@@ -1515,6 +1515,7 @@ std::shared_ptr<const ModuleFacts> ModuleLoader::storeFacts(ISymbol module) {
 }
 
 void ModuleLoader::applyImportedFacts(CompileContext& ctx, ISymbol self) {
+    PROFILE("ModuleLoader::applyImportedFacts");
     // The modules whose facts this compile may read: its callables' homes and its imports. Never
     // every module of the process, whose facts are out or not by timing.
     FlatSet<ISymbol> modules;

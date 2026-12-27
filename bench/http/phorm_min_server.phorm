@@ -46,10 +46,11 @@ function write_all(Socket sock, TlsConnection* tc, const string s) -> void {
 // serves HTTPS, else null.
 function serve_conn(int clientSock, bool* shutdown, TlsServer* tls) -> bool {
     Socket sock = Socket::handle(clientSock);
+    const OwnedSocket owner = owned_socket(sock);
     TlsConnection* tc = null;
     if (tls !=@ null) {
         TlsResult<TlsConnection> made = tls_accept(tls, sock);
-        if (made.tag != TlsResult<TlsConnection>::ok) { return false; }   // the socket is closed
+        if (made.tag != TlsResult<TlsConnection>::ok) { return false; }
         tc =@ tls_box(move(made.ok));
     }
     u8<8192> buf;
@@ -90,7 +91,6 @@ function serve_conn(int clientSock, bool* shutdown, TlsServer* tls) -> bool {
     }
 
     tls_free(tc, true);   // the session ends while the socket is still this connection's
-    close_socket(sock);
     return quit;
 }
 

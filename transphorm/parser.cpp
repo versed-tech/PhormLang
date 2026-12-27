@@ -806,6 +806,7 @@ TypeInfo::ConstPointer Parser::resolveNamedType() {
         const Token typeTok = current;
         ISymbol typeName = current.lexeme;
         advance();  // consume type name
+        firstName = moduleOfQualifier(firstName);
 
         // Resolve module.Type (struct or enum) from the TYPE REGISTRY -- the fundamental state both
         // the legacy and v2 front-ends already populate (legacy registers a dep's types during parse;
@@ -1143,10 +1144,10 @@ TypeInfo::ConstPointer Parser::parseTypeArgument() {
         const ParserCheckpoint saved = checkpoint();
         ISymbol module, name = current.lexeme;
         advance();
-        if (current.lexeme == sym::DOT && ModuleLoader::hasQualifier(name)) {
+        if (current.lexeme == sym::DOT && ModuleLoader::hasQualifier(moduleOfQualifier(name))) {
             advance();
             if (current.type == Token::Type::IDENTIFIER) {
-                module = name;
+                module = moduleOfQualifier(name);
                 name = current.lexeme;
                 advance();
             }
@@ -2170,16 +2171,17 @@ std::unique_ptr<Node> Parser::parsePrimaryIdentifier() {
                   identName.c_str(), current.lexeme == sym::DOT ? 1 : 0,
                   ModuleLoader::hasQualifier(identName) ? 1 : 0);
         if (auto generic = tryParseQualifiedGenericFn(tok, identName)) return parsePostfix(std::move(generic));
-        if (current.lexeme == sym::DOT && ModuleLoader::hasQualifier(identName)) {
+        const ISymbol qualifiedModule = moduleOfQualifier(identName);
+        if (current.lexeme == sym::DOT && ModuleLoader::hasQualifier(qualifiedModule)) {
             const ParserCheckpoint saved = checkpoint();
             advance(); // consume '.'
             if (current.type == Token::Type::IDENTIFIER) {
                 ISymbol typeName = current.lexeme;
-                // Is `typeName` a type (struct/enum) in module `identName`? Ask the TYPE REGISTRY
+                // Is `typeName` a type (struct/enum) in that module? Ask the TYPE REGISTRY
                 // (the fundamental state both legacy and v2 populate), not the loader interface object.
-                bool isModuleType = lexer.callables().types().get(typeName, identName) != nullptr;
+                bool isModuleType = lexer.callables().types().get(typeName, qualifiedModule) != nullptr;
                 if (isModuleType) {
-                    moduleQualifier = identName;
+                    moduleQualifier = qualifiedModule;
                     identName = typeName;
                     advance(); // consume type name
                 } else {
@@ -2187,7 +2189,7 @@ std::unique_ptr<Node> Parser::parsePrimaryIdentifier() {
                     // queryable, so ask THIS compile's own resolved interface of that module (imported
                     // before the parse), never the owning module's.
                     bool isModuleGlobal = false;
-                    if (const auto* iface = lexer.context().importedInterface(identName)) {
+                    if (const auto* iface = lexer.context().importedInterface(qualifiedModule)) {
                         for (const auto& gd : iface->globals) {
                             if (gd.name == typeName) { isModuleGlobal = true; break; }
                         }
@@ -2196,7 +2198,7 @@ std::unique_ptr<Node> Parser::parsePrimaryIdentifier() {
                         // Emit identifier with separate module qualifier
                         advance(); // consume global name
                         auto node = Node::makeIdentifier(typeName);
-                        node->identifier.module = identName;
+                        node->identifier.module = qualifiedModule;
                         setLoc(node, tok);
                         return parsePostfix(std::move(node));
                     }
@@ -2392,10 +2394,14 @@ std::unique_ptr<Node> Parser::parseVariantOfType(TypeInfo::ConstPointer type, co
     return expr;
 }
 
+ISymbol Parser::moduleOfQualifier(ISymbol qualifier) const {
+    auto alias = importAliases_.find(qualifier);
+    return alias != importAliases_.end() ? alias->second : qualifier;
+}
+
 std::unique_ptr<Node> Parser::tryParseQualifiedGenericFn(const Token& tok, ISymbol qualifier) {
     if (current.lexeme != sym::DOT) return nullptr;
-    auto alias = importAliases_.find(qualifier);
-    const ISymbol module = alias != importAliases_.end() ? alias->second : qualifier;
+    const ISymbol module = moduleOfQualifier(qualifier);
     if (!ModuleLoader::hasQualifier(module)) return nullptr;
     const ParserCheckpoint saved = checkpoint();
     advance();   // consume '.'
@@ -3436,32 +3442,32 @@ std::unique_ptr<Node> Parser::parseVarDeclNamedBy(TypeInfo::ConstPointer type, s
 // must exist IN that module, so `fs.something_else` is not mistaken for one.
 bool Parser::isModuleQualifiedTypeAhead() {
     if (current.type != Token::Type::IDENTIFIER) return false;
-    if (!ModuleLoader::hasQualifier(current.lexeme)) return false;
+    const ISymbol moduleName = moduleOfQualifier(current.lexeme);
+    if (!ModuleLoader::hasQualifier(moduleName)) return false;
 
     const ParserCheckpoint saved = checkpoint();
-    ISymbol moduleName = current.lexeme;
     bool isDecl = false;
 
     advance();
     if (current.lexeme == sym::DOT) {
         advance();
-        if (current.type == Token::Type::IDENTIFIER &&
-            lexer.callables().types().get(current.lexeme, moduleName) != nullptr) {
-            advance();
-            // Skip the type's own suffixes so `fs.Watcher* w` and
-            // `fs.FileEvent[] evs` are recognised too, not just the bare form.
-            while (current.type == Token::Type::MULTIPLY ||
-                   current.type == Token::Type::ARRAY_BRACKETS ||
-                   current.type == Token::Type::LSQUARE ||
-                   current.type == Token::Type::RSQUARE) {
-                advance();
-            }
-            isDecl = (current.type == Token::Type::IDENTIFIER);
+        if (current.type == Token::Type::IDENTIFIER && moduleHasType(current.lexeme, moduleName)) {
+            // The whole type, so `fs.Watcher* w`, `fs.FileEvent[] evs` and
+            // `optional.Optional<int> o` are recognised too, not just the bare form.
+            rewind(saved);
+            auto diagMark = diag.mark();
+            isDecl = parseType() != nullptr && current.type == Token::Type::IDENTIFIER;
+            diag.rewind(diagMark);
         }
     }
 
     rewind(saved);
     return isDecl;
+}
+
+bool Parser::moduleHasType(ISymbol name, ISymbol module) const {
+    const TypeRegistry& types = lexer.callables().types();
+    return types.get(name, module) != nullptr || types.findGenericTemplate(name, module) != nullptr;
 }
 
 std::unique_ptr<Node> Parser::parseGlobalVarDecl() {
@@ -6787,20 +6793,21 @@ std::unique_ptr<Node> Parser::tryParseDeclaration() {
     }
 
     // Check for module-qualified type: module.Type varName
-    if (current.type == Token::Type::IDENTIFIER && ModuleLoader::hasQualifier(current.lexeme)) {
+    if (current.type == Token::Type::IDENTIFIER &&
+        ModuleLoader::hasQualifier(moduleOfQualifier(current.lexeme))) {
         // Peek ahead to verify module.TypeName pattern before committing
         const ParserCheckpoint saved = checkpoint();
-        ISymbol moduleName = current.lexeme;
+        const ISymbol moduleName = moduleOfQualifier(current.lexeme);
         advance();  // consume module name
 
         if (current.type == Token::Type::DOT) {
             advance();  // consume '.'
             if (current.type == Token::Type::IDENTIFIER) {
                 ISymbol typeName = current.lexeme;
-                // Is `typeName` a type (struct/enum) in module `moduleName`? Ask the TYPE REGISTRY
-                // (the fundamental state both legacy and v2 populate), not the loader interface object.
-                bool isModuleType = lexer.callables().types().get(typeName, moduleName) != nullptr;
-                if (isModuleType) {
+                // Is `typeName` a type (struct/enum, generic or not) in module `moduleName`? Ask the
+                // TYPE REGISTRY (the fundamental state both legacy and v2 populate), not the loader
+                // interface object.
+                if (moduleHasType(typeName, moduleName)) {
                     // Restore and parse properly through parseType()
                     rewind(saved);
                     auto type = parseType();
@@ -6809,7 +6816,7 @@ std::unique_ptr<Node> Parser::tryParseDeclaration() {
                         advance();
                         return parseVarDecl(type, &name, false);
                     }
-                    // Shouldn't happen — we verified the type exists
+                    // An expression that starts with the type: a literal, a cast, a variant.
                     rewind(saved);
                 }
             }

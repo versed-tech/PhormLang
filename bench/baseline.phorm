@@ -21,7 +21,6 @@
 
 import array;
 import string;
-import io;
 import fs;
 import sysinfo;   // machine_id() -- CPU/OS provenance for a snapshot
 import json;

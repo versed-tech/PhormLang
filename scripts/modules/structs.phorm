@@ -67,6 +67,15 @@ function _init_find_top_byte(string_view body, size_t start, char target) -> siz
     return NPOS;
 }
 
+// Whether the field `name` of `type` is a pointer: it is set with `=@`, since `=` would write through
+// the null it holds. A name `type` does not have is reported where it is assigned.
+function _init_is_pointer(Syntax type, string_view name) -> bool {
+    for 0..field_count(type) : i {
+        if (field_name(type, i) == name) { return type_kind(field_type(type, i)) == TYPE_POINTER; }
+    }
+    return false;
+}
+
 // The `.{}` handler. Body parses as a comma-separated list of `name: expr`
 // entries; an empty body emits just the default-ctor call.
 //
@@ -137,9 +146,11 @@ function _init_find_top_byte(string_view body, size_t start, char target) -> siz
                 string fval_s  = fval;
                 char*  fname_c = data(&fname_s);
                 char*  fval_c  = data(&fval_s);
-                push(&stmts, quote {
-                    __init_tmp.#fname_c = #fval_c;
-                });
+                if (_init_is_pointer(ctx, fname)) {
+                    push(&stmts, quote { __init_tmp.#fname_c =@ #fval_c; });
+                } else {
+                    push(&stmts, quote { __init_tmp.#fname_c = #fval_c; });
+                }
             }
             if (comma == NPOS) { break; }
             segStart = comma + 1;

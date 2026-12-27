@@ -43,8 +43,35 @@ function P3(int x, int y, int z) -> P3 { P3 r; r.x = x; r.y = y; r.z = z; return
     while (j < hi) { *(p +@ (a + j)) = *(p +@ (a + j)) + j; ++j; }
 }
 
-function main() -> int {
+#noinline function bytes_at(u8* p) -> u64 { return bit_cast<u64>(p); }
+#noinline function const_bytes_at(const u8* p) -> u64 { return bit_cast<u64>(p); }
+
+// A pointer to a pointer where the generic u8* is wanted, const or not: itself, never what it points at.
+function check_generic_pointer() -> int {
     int fails = 0;
+    u64 x = 7, y = 8, z = 9;
+    u8* p = &x;
+    u8** slot = &p;
+    fails += eq_u64("u8** as u8*", bytes_at(slot), bit_cast<u64>(slot));
+    fails += eq_u64("u8** as const u8*", const_bytes_at(slot), bit_cast<u64>(slot));
+    const u8* c = &x;
+    const u8** const_slot = &c;
+    fails += eq_u64("const u8** as const u8*", const_bytes_at(const_slot), bit_cast<u64>(const_slot));
+
+    // What it is for: a container of u8* moves its slots by their bytes.
+    u8*[] ps = [&x, &y, &z];
+    const u8*[] copy = ps;
+    fails += eq_b("an Array<u8*> copied", copy[0] ==@ ps[0] && copy[2] ==@ ps[2], true);
+    erase(ps, 0);
+    fails += eq_b("... one erased", ps[0] ==@ copy[1] && ps[1] ==@ copy[2], true);
+    insert(ps, 0, copy[0]);
+    fails += eq_b("... and inserted", ps[0] ==@ copy[0] && ps[1] ==@ copy[1] && ps[2] ==@ copy[2], true);
+    fails += eq_b("... nothing pointed at written", x == 7 && y == 8 && z == 9, true);
+    return fails;
+}
+
+function main() -> int {
+    int fails = check_generic_pointer();
 
     // ---- element-size 1: u8 buffer (no scaling) ----
     u8<5> ub;

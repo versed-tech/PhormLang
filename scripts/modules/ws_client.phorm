@@ -48,7 +48,6 @@
 // stays put on the caller's stack; we mutate it in place.
 
 import string;
-import io;
 import array;
 import unicode_utf8;
 import http_proto;

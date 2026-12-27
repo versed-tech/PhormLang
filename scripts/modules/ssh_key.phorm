@@ -1,0 +1,529 @@
+// ssh_key.phorm -- SSH's keys: read from a key file, signed with and checked, and the lists of the
+// servers' that are known (~/.ssh/known_hosts) and of a user's that a server takes (authorized_keys).
+//
+//     const SshKey key = ssh_key_file("C:/Users/me/.ssh/id_ed25519", passphrase)!;
+//
+// Ed25519, ECDSA on the three NIST curves, and RSA with SHA-2. RSA with SHA-1 ("ssh-rsa" as a way to
+// sign) and DSA are not here: neither is safe any more.
+//
+// A key file is one of ssh-keygen's, with a passphrase or without, or an RSA key as OpenSSL and
+// Amazon write it ("BEGIN RSA PRIVATE KEY") without one.
+
+import array;
+import ed25519;
+import encoding;
+import fs;
+import os_crypto;
+import result;
+import ssh_wire;
+import string;
+import umap;
+
+export using<T> SshResult = Result<string, T>;
+
+export enum SshKeyKind : u8 { ed25519, ecdsa, rsa };
+
+// `blob` is the public key as it goes over the wire. `secret` is Ed25519's seed or ECDSA's number.
+export struct SshKey {
+    SshKeyKind kind;
+    Curve curve;        // ECDSA's
+    string type;        // "ssh-ed25519", "ecdsa-sha2-nistp256", "ssh-rsa"
+    string blob;
+    string point;       // the public key itself, but for RSA's
+    string secret;
+    RsaKey rsa;
+};
+
+// ============================================================================
+// Ways to sign
+// ============================================================================
+
+struct _Way {
+    SshKeyKind kind;
+    Curve curve;
+    HashKind hash;
+    const char* type;   // of the keys that sign so
+};
+
+const umap<string, _Way> _WAYS = {
+    "ssh-ed25519": _Way{SshKeyKind::ed25519, Curve::x25519, HashKind::sha512, "ssh-ed25519"},
+    "ecdsa-sha2-nistp256": _Way{SshKeyKind::ecdsa, Curve::p256, HashKind::sha256, "ecdsa-sha2-nistp256"},
+    "ecdsa-sha2-nistp384": _Way{SshKeyKind::ecdsa, Curve::p384, HashKind::sha384, "ecdsa-sha2-nistp384"},
+    "ecdsa-sha2-nistp521": _Way{SshKeyKind::ecdsa, Curve::p521, HashKind::sha512, "ecdsa-sha2-nistp521"},
+    "rsa-sha2-512": _Way{SshKeyKind::rsa, Curve::x25519, HashKind::sha512, "ssh-rsa"},
+    "rsa-sha2-256": _Way{SshKeyKind::rsa, Curve::x25519, HashKind::sha256, "ssh-rsa"}
+};
+
+// Their names, the preferred ones first.
+export const auto SSH_WAYS = ["ssh-ed25519", "ecdsa-sha2-nistp256", "ecdsa-sha2-nistp384", "ecdsa-sha2-nistp521",
+                              "rsa-sha2-512", "rsa-sha2-256"];
+
+export function ssh_way_type(const string way) -> string {
+    const _Way* w = umap.lookup(_WAYS, way);
+    return w ==@ null ? "" : w.type;
+}
+
+// How `key` signs, the preferred way.
+export function ssh_way_of(const SshKey* key) -> string {
+    return key.kind == SshKeyKind::rsa ? string("rsa-sha2-512") : key.type;
+}
+
+export function ssh_public_key(const string blob) -> SshResult<SshKey> {
+    SshKey k;
+    k.blob = blob;
+    SshReader r = ssh_reader(k.blob);
+    k.type = take_text(&r);
+    const _Way* way = umap.lookup(_WAYS, k.type == "ssh-rsa" ? string("rsa-sha2-512") : k.type);
+    if (way ==@ null) { return SshResult<SshKey>::error("a key of a kind that is not known here: " + k.type); }
+    k.kind = way.kind;
+    k.curve = way.curve;
+    switch (k.kind) {
+        case SshKeyKind::ed25519: k.point = take_text(&r);
+        case SshKeyKind::ecdsa:
+            take_text(&r);    // the curve's name, which the type has said
+            k.point = take_text(&r);
+        case SshKeyKind::rsa:
+            k.rsa.e = take_text(&r);
+            k.rsa.n = take_text(&r);
+    }
+    if (r.cut) { return SshResult<SshKey>::error("a key that is cut short"); }
+    return SshResult<SshKey>::ok(k);
+}
+
+// Whether `signature`, as it goes over the wire, is the key's of `message`, made in `way`.
+export function ssh_verify(const SshKey* key, const string way, const string message, const string signature) -> bool {
+    const _Way* w = umap.lookup(_WAYS, way);
+    SshReader r = ssh_reader(signature);
+    const string named = take_text(&r), bytes = take_text(&r);
+    if (w ==@ null || w.kind != key.kind || w.curve != key.curve || named != way || r.cut) { return false; }
+    switch (key.kind) {
+        case SshKeyKind::ed25519: return ed25519_verify(key.point, message, bytes);
+        case SshKeyKind::rsa: return rsa_verify(&key.rsa, w.hash, message, bytes);
+        case SshKeyKind::ecdsa:
+            SshReader n = ssh_reader(bytes);
+            const string first = fixed_width(take_text(&n), curve_size(key.curve));
+            const string second = fixed_width(take_text(&n), curve_size(key.curve));
+            return !n.cut && ecdsa_verify(key.curve, key.point, w.hash, message, first + second);
+    }
+}
+
+export function ssh_sign(const SshKey* key, const string way, const string message) -> SshResult<string> {
+    const _Way* w = umap.lookup(_WAYS, way);
+    if (w ==@ null || w.kind != key.kind || w.curve != key.curve) { return SshResult<string>::error("this key does not sign as " + way); }
+    string bytes;
+    switch (key.kind) {
+        case SshKeyKind::ed25519: bytes = ed25519_sign(key.secret, message)!;
+        case SshKeyKind::rsa: bytes = rsa_sign(&key.rsa, w.hash, message)!;
+        case SshKeyKind::ecdsa:
+            const size_t size = curve_size(key.curve);
+            const string both = ecdsa_sign(key.curve, key.point, key.secret, w.hash, message)!;
+            put_number(&bytes, substr(both, 0, size));
+            put_number(&bytes, substr(both, size));
+    }
+    string out;
+    put_text(&out, way);
+    put_text(&out, bytes);
+    return SshResult<string>::ok(out);
+}
+
+// ============================================================================
+// A passphrase made into a key: bcrypt's (the cipher Blowfish), as ssh-keygen uses it
+// ============================================================================
+
+const size_t _PI_WORDS = 1042;    // Blowfish starts as that many words of pi's digits
+const size_t _PI_KEPT = 1044;     // and two more, for what rounding takes
+
+// out +- times * arctan(1/x), as words after the point.
+function _add_arctan(u32* out, u32 times, u32 x, bool minus) -> void {
+    u32[] power, term;
+    resize(power, _PI_KEPT + 1);    // word 0 is before the point
+    resize(term, _PI_KEPT + 1);
+    power[0] = times;
+    u64 rest = 0;
+    for 0..len(power) : i {
+        rest = (rest << 32) | power[i];
+        power[i] = u32(rest / x);
+        rest %= x;
+    }
+    const u64 square = x * x;
+    size_t first = 0;               // the words of `power` before it are zero
+    for (u64 odd = 1; first < len(power); odd += 2) {
+        u64 rest_term = 0, rest_power = 0;
+        for first..len(power) : i {
+            rest_term = (rest_term << 32) | power[i];
+            term[i] = u32(rest_term / odd);
+            rest_term %= odd;
+            rest_power = (rest_power << 32) | power[i];
+            power[i] = u32(rest_power / square);
+            rest_power %= square;
+        }
+        const bool less = minus != ((odd & 2) != 0);
+        u64 carry = less ? 1 : 0;
+        for (size_t i = len(power); i > 0; --i) {
+            const u32 t = i - 1 >= first ? term[i - 1] : 0;
+            carry += u64(out[i - 1]) + (less ? ~t : t);
+            out[i - 1] = u32(carry & 0xffffffff);
+            carry >>= 32;
+        }
+        while (first < len(power) && power[first] == 0) { ++first; }
+    }
+}
+
+// Blowfish's tables: 18 words of keys, then four boxes of 256.
+struct _Blowfish { u32<1042> w; };
+
+// The digits of pi after the point (Machin: pi = 16 arctan(1/5) - 4 arctan(1/239)).
+function _pi() -> _Blowfish {
+    u32[] sum;
+    resize(sum, _PI_KEPT + 1);
+    _add_arctan(&sum[0], 16, 5, false);
+    _add_arctan(&sum[0], 4, 239, true);
+    _Blowfish b;
+    memcpy(&b, &sum[1], sizeof<_Blowfish>());
+    return b;
+}
+
+function _encipher(const _Blowfish* b, u32* left, u32* right) -> void {
+    u32 l = *left, r = *right;
+    for 0..16 : i {
+        l ^= b.w[i];
+        r ^= ((b.w[18 + (l >> 24)] + b.w[274 + ((l >> 16) & 255)]) ^ b.w[530 + ((l >> 8) & 255)]) + b.w[786 + (l & 255)];
+        const u32 t = l;
+        l = r;
+        r = t;
+    }
+    *left = r ^ b.w[17];
+    *right = l ^ b.w[16];
+}
+
+// The next word of `s`, which starts again at its end.
+function _word(const string s, size_t* at) -> u32 {
+    u32 v = 0;
+    for 0..4 : _ {
+        v = (v << 8) | u8(s[*at]);
+        *at = (*at + 1) % len(s);
+    }
+    return v;
+}
+
+// The tables mixed with `key`, and with `salt` when there is one.
+function _expand(_Blowfish* b, const string salt, const string key) -> void {
+    size_t at = 0;
+    for 0..18 : i { b.w[i] ^= _word(key, &at); }
+    at = 0;
+    u32 l = 0, r = 0;
+    for (size_t i = 0; i < len(b.w); i += 2) {
+        if (!empty(salt)) {
+            l ^= _word(salt, &at);
+            r ^= _word(salt, &at);
+        }
+        _encipher(b, &l, &r);
+        b.w[i] = l;
+        b.w[i + 1] = r;
+    }
+}
+
+function _bcrypt_hash(const _Blowfish* pi, const string pass, const string salt) -> string {
+    _Blowfish b = *pi;
+    _expand(&b, salt, pass);
+    for 0..64 : _ {
+        _expand(&b, "", salt);
+        _expand(&b, "", pass);
+    }
+    const string text = "OxychromaticBlowfishSwatDynamite";
+    u32<8> w;
+    size_t at = 0;
+    for 0..8 : i { w[i] = _word(text, &at); }
+    for 0..64 : _ {
+        for 0..4 : i { _encipher(&b, &w[2 * i], &w[2 * i + 1]); }
+    }
+    string out;
+    for w : v { append(&out, u8*(v), 4); }
+    return out;
+}
+
+// `size` bytes of `pass` and `salt` ("bcrypt_pbkdf", as OpenBSD has it).
+export function ssh_passphrase_key(const string pass, const string salt, u32 rounds, size_t size) -> SshResult<string> {
+    if (empty(pass) || empty(salt) || rounds == 0 || size == 0) { return SshResult<string>::error("no passphrase"); }
+    const _Blowfish pi = _pi();
+    const string hashed = digest(HashKind::sha512, pass)!;
+    const size_t stride = (size + 31) / 32, each = (size + stride - 1) / stride;
+    string out;
+    resize(&out, size, '\0');
+    for 0..stride : block {
+        string counted = salt;
+        put_u32(&counted, block + 1);
+        string part = _bcrypt_hash(&pi, hashed, digest(HashKind::sha512, counted)!);
+        string sum = part;
+        for 1..rounds : _ {
+            part = _bcrypt_hash(&pi, hashed, digest(HashKind::sha512, part)!);
+            for 0..len(sum) : i { sum[i] = char(u8(sum[i]) ^ u8(part[i])); }
+        }
+        // Each block's bytes are spread over the whole, not put one block after another.
+        for 0..each : i {
+            if (i * stride + block < size) { out[i * stride + block] = sum[i]; }
+        }
+    }
+    return SshResult<string>::ok(out);
+}
+
+// ============================================================================
+// Key files
+// ============================================================================
+
+// What is between the lines `-----BEGIN what-----` and `-----END what-----`, decoded; "" when they
+// are not there.
+function _armored(const string text, const string what) -> SshResult<string> {
+    const string begins = "-----BEGIN " + what + "-----", ends = "-----END " + what + "-----";
+    const size_t from = find(text, begins), to = find(text, ends);
+    if (from == NPOS || to == NPOS || to < from) { return SshResult<string>::ok(""); }
+    string body;
+    const string between = substr(text, from + len(begins), to - from - len(begins));
+    for 0..len(between) : i {
+        const char c = between[i];
+        if (c != ' ' && c != '\t' && c != '\r' && c != '\n') { push_back(&body, c); }
+    }
+    return base64_decode(body);
+}
+
+// The key and the counter `cipher` starts with, from the passphrase.
+const umap<string, int> _KEY_BYTES = {"aes128-ctr": 16, "aes192-ctr": 24, "aes256-ctr": 32};
+
+function _opened(const string sealed, const string cipher, const string kdf, const string options, const string passphrase)
+        -> SshResult<string> {
+    if (cipher == "none") { return SshResult<string>::ok(sealed); }
+    const int* size = umap.lookup(_KEY_BYTES, cipher);
+    if (size ==@ null || kdf != "bcrypt") {
+        return SshResult<string>::error("the key is encrypted with " + cipher + ", which is not read here (ssh-keygen -p -Z aes256-ctr changes it)");
+    }
+    if (empty(passphrase)) { return SshResult<string>::error("the key has a passphrase"); }
+    SshReader o = ssh_reader(options);
+    const string salt = take_text(&o);
+    const u32 rounds = take_u32(&o);
+    const string made = ssh_passphrase_key(passphrase, salt, rounds, *size + 16)!;
+    return aes_ctr(substr(made, 0, *size), substr(made, *size), sealed);
+}
+
+function _openssh_key(const string bytes, const string passphrase) -> SshResult<SshKey> {
+    const string magic = "openssh-key-v1";
+    SshReader r = ssh_reader(bytes);
+    if (take(&r, len(magic)) != string_view(magic) || take_u8(&r) != 0) { return SshResult<SshKey>::error("not a key file of ssh-keygen's"); }
+    const string cipher = take_text(&r), kdf = take_text(&r), options = take_text(&r);
+    if (take_u32(&r) != 1) { return SshResult<SshKey>::error("a key file with more than one key"); }
+    SshKey k = ssh_public_key(take_text(&r))!;
+    const string sealed = take_text(&r);
+    if (r.cut) { return SshResult<SshKey>::error("the key file is cut short"); }
+    const string plain = _opened(sealed, cipher, kdf, options, passphrase)!;
+    SshReader p = ssh_reader(plain);
+    const u32 once = take_u32(&p), again = take_u32(&p);
+    if (once != again) { return SshResult<SshKey>::error("the passphrase is wrong"); }
+    if (take_text(&p) != string_view(k.type)) { return SshResult<SshKey>::error("the key file's two halves are of different keys"); }
+    switch (k.kind) {
+        case SshKeyKind::ed25519:
+            take_text(&p);    // the public key again
+            k.secret = substr(take_text(&p), 0, 32);
+        case SshKeyKind::ecdsa:
+            take_text(&p);    // the curve
+            take_text(&p);    // the public key
+            k.secret = take_text(&p);
+        case SshKeyKind::rsa:
+            take_text(&p);    // n
+            take_text(&p);    // e
+            k.rsa.d = take_text(&p);
+            take_text(&p);    // the inverse of q, which is worked out again
+            k.rsa.p = take_text(&p);
+            k.rsa.q = take_text(&p);
+    }
+    if (p.cut) { return SshResult<SshKey>::error("the key file is cut short"); }
+    return SshResult<SshKey>::ok(k);
+}
+
+// The next part of a DER text, which has to be of the kind `tag`.
+function _der(SshReader* r, int tag) -> string_view {
+    if (take_u8(r) != tag) { r.cut = true; }
+    u64 n = take_u8(r);
+    if (n > 128) {
+        const u64 digits = n - 128;
+        n = 0;
+        if (digits > 4) { r.cut = true; }
+        else { for 0..digits : _ { n = (n << 8) | take_u8(r); } }
+    }
+    return take(r, n);
+}
+
+// RSAPrivateKey (RFC 8017, A.1.2): a version, n, e, d, p, q and what follows from them.
+function _pkcs1_key(const string bytes) -> SshResult<SshKey> {
+    SshReader whole = ssh_reader(bytes);
+    SshReader r = ssh_reader(_der(&whole, 48));
+    _der(&r, 2);
+    const string n = _der(&r, 2), e = _der(&r, 2), d = _der(&r, 2), p = _der(&r, 2), q = _der(&r, 2);
+    if (whole.cut || r.cut) { return SshResult<SshKey>::error("the key file cannot be read"); }
+    string blob;
+    put_text(&blob, "ssh-rsa");
+    put_number(&blob, e);
+    put_number(&blob, n);
+    SshKey k = ssh_public_key(blob)!;
+    k.rsa.d = d;
+    k.rsa.p = p;
+    k.rsa.q = q;
+    return SshResult<SshKey>::ok(k);
+}
+
+// A private key from what its file has in it. `passphrase` is "" for a key without one.
+export function ssh_key(const string text, const string passphrase) -> SshResult<SshKey> {
+    const string own = _armored(text, "OPENSSH PRIVATE KEY")!;
+    if (!empty(own)) { return _openssh_key(own, passphrase); }
+    if (starts_with(text, "PuTTY-User-Key-File")) {
+        return SshResult<SshKey>::error("a key of PuTTY's: PuTTYgen exports it as an OpenSSH key");
+    }
+    if (contains(text, "-----BEGIN RSA PRIVATE KEY-----") && !contains(text, "ENCRYPTED")) {
+        return _pkcs1_key(_armored(text, "RSA PRIVATE KEY")!);
+    }
+    if (contains(text, "PRIVATE KEY-----")) {
+        return SshResult<SshKey>::error("a key file of a kind that is not read here: ssh-keygen -p -f FILE writes it anew");
+    }
+    return SshResult<SshKey>::error("not a private key");
+}
+
+export function ssh_key_file(const string path, const string passphrase) -> SshResult<SshKey> {
+    const SshResult<string> text = read_text(path);
+    if (text.tag == SshResult<string>::error) { return SshResult<SshKey>::error(text.error); }
+    const SshResult<SshKey> k = ssh_key(text.ok, passphrase);
+    if (k.tag == SshResult<SshKey>::error) { return SshResult<SshKey>::error(path + ": " + k.error); }
+    return k;
+}
+
+// ============================================================================
+// Known servers
+// ============================================================================
+
+// `other`: the server is known, by another key. `revoked`: this very key is never to be taken.
+export enum SshKnown : u8 { yes, unknown, other, revoked };
+
+// The name a server has in the list.
+export function ssh_host_name(const string host, int port) -> string {
+    const string name = to_lower(host);
+    if (port == 22) { return name; }
+    string out = "[";
+    out << name << "]:" << port;
+    return out;
+}
+
+// Whether `pattern` (* is any text, ? any character) is the whole of `name`.
+function _matches(string_view pattern, string_view name) -> bool {
+    size_t p = 0, n = 0, star = NPOS, tried = 0;
+    while (n < len(name)) {
+        if (p < len(pattern) && pattern[p] == '*') {
+            star = p;
+            tried = n;
+            ++p;
+        } else if (p < len(pattern) && (pattern[p] == '?' || pattern[p] == name[n])) {
+            ++p;
+            ++n;
+        } else if (star != NPOS) {
+            p = star + 1;
+            ++tried;
+            n = tried;
+        } else { return false; }
+    }
+    while (p < len(pattern) && pattern[p] == '*') { ++p; }
+    return p == len(pattern);
+}
+
+// "|1|salt|hash": the name's hash, so that the list does not tell where its owner goes.
+function _is_hash_of(string_view field, const string name) -> bool {
+    const string_view[] parts = split(field, '|');
+    if (len(parts) != 4 || parts[1] != string_view("1")) { return false; }
+    const SshResult<string> salt = base64_decode(parts[2]), want = base64_decode(parts[3]);
+    if (salt.tag == SshResult<string>::error || want.tag == SshResult<string>::error) { return false; }
+    const SshResult<string> got = hmac(HashKind::sha1, salt.ok, name);
+    return got.tag == SshResult<string>::ok && got.ok == want.ok;
+}
+
+function _names(string_view field, const string name) -> bool {
+    if (starts_with(field, "|")) { return _is_hash_of(field, name); }
+    bool found = false;
+    for split(field, ',') : one {
+        const bool never = starts_with(*one, "!");
+        if (_matches(to_lower(never ? substr(*one, 1) : *one), name)) {
+            if (never) { return false; }
+            found = true;
+        }
+    }
+    return found;
+}
+
+// The words of a line of a list; none for an empty line or a remark.
+function _words(string_view line) -> string_view[] {
+    string_view[] words;
+    for split(trim(line), ' ') : w { if (!empty(*w)) { push(words, *w); } }
+    if (!empty(words) && starts_with(words[0], "#")) { clear(words); }
+    return words;
+}
+
+// Each line of the list `text` that names the server, as its type and its key; `revoked` for one
+// that says never to take the key.
+function _each_known(const string text, const string name, closure(string_view, string_view, bool) -> void visit) -> void {
+    for split(text, '\n') : raw {
+        const string_view[] words = _words(*raw);
+        if (empty(words)) { continue; }
+        const bool marked = starts_with(words[0], "@");
+        const bool revoked = words[0] == string_view("@revoked");
+        if (marked && !revoked) { continue; }    // an authority that signs keys: not known here
+        const size_t at = marked ? 1 : 0;
+        if (len(words) < at + 3 || !_names(words[at], name)) { continue; }
+        visit(words[at + 1], words[at + 2], revoked);
+    }
+}
+
+// Whether the list `text` (known_hosts) has the key `blob` for the server `name` (ssh_host_name).
+export function ssh_known(const string text, const string name, const string blob) -> SshKnown {
+    SshKnown answer = SshKnown::unknown;
+    SshKnown* a = &answer;
+    const string wanted = base64_encode(blob);
+    _each_known(text, name, closure(string_view type, string_view key, bool revoked) -> void {
+        const bool same = key == string_view(wanted);
+        if (revoked) { if (same) { *a = SshKnown::revoked; } }
+        else if (*a != SshKnown::revoked) {
+            if (same) { *a = SshKnown::yes; }
+            else if (*a != SshKnown::yes) { *a = SshKnown::other; }
+        }
+    });
+    return answer;
+}
+
+// The types of the keys the server is known by, to ask it for one of those.
+export function ssh_known_types(const string text, const string name) -> string[] {
+    string[] out;
+    string[]* o = &out;
+    _each_known(text, name, closure(string_view type, string_view key, bool revoked) -> void {
+        if (!revoked) { push(*o, string(type)); }
+    });
+    return out;
+}
+
+// The line that adds the server to the list.
+export function ssh_known_line(const string name, const string type, const string blob) -> string {
+    return name + " " + type + " " + base64_encode(blob) + "\n";
+}
+
+// Whether the key `blob` is in `text`, a list of the keys a user may log in with (authorized_keys). A
+// line that starts with options is passed over: they limit what its key may do, and that is not
+// done here.
+export function ssh_authorized(const string text, const string blob) -> bool {
+    SshReader r = ssh_reader(blob);
+    const string_view type = take_text(&r);
+    const string wanted = base64_encode(blob);
+    for split(text, '\n') : line {
+        const string_view[] words = _words(*line);
+        if (len(words) >= 2 && words[0] == type && words[1] == string_view(wanted)) { return true; }
+    }
+    return false;
+}
+
+// A key as people compare it, "SHA256:" and its hash.
+export function ssh_fingerprint(const string blob) -> string {
+    const SshResult<string> h = digest(HashKind::sha256, blob);
+    if (h.tag == SshResult<string>::error) { return h.error; }
+    return "SHA256:" + strip_suffix(base64_encode(h.ok), "=");
+}

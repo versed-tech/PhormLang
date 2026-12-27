@@ -1,0 +1,187 @@
+// shared_folder.phorm -- a folder that a server gives to its clients, and nothing outside it: what
+// the FTP and the SFTP server both work on.
+//
+//     const SharedFolder f = shared_folder("C:/data/out", true)!;
+//     for shared_list(&f, "/reports")! : e { ... }
+//
+// A client's path starts at the folder, "/" being the folder itself, and ".." at its top stays there.
+// A name the system would take for something else than a file in the folder is refused: a drive, a
+// device, a second stream of a file. A LINK in the folder is followed, wherever it goes: whoever puts
+// one there shares what it points at.
+//
+// What went wrong is said in kinds, never in the system's words, which have the real path in them.
+
+import array;
+import datetime;
+import fs;
+import result;
+import string;
+
+export struct SharedFolder {
+    string root;        // where it is, without a slash at its end
+    bool read_only;
+};
+
+export struct SharedEntry {
+    string name;
+    FileInfo info;
+};
+
+export function shared_folder(const string root, bool read_only) -> Result<string, SharedFolder> {
+    if (!is_dir(root)) { return Result<string, SharedFolder>::error("there is no folder " + root); }
+    SharedFolder f;
+    f.root = root;
+    while (ends_with(f.root, "/") || ends_with(f.root, "\\")) { f.root = substr(f.root, 0, len(f.root) - 1); }
+    f.read_only = read_only;
+    return Result<string, SharedFolder>::ok(f);
+}
+
+// ============================================================================
+// Paths
+// ============================================================================
+
+#if (PLATFORM == "Windows")
+// Windows takes these for a device in every folder, whatever follows their first dot.
+const auto _DEVICES = [
+    "con", "prn", "aux", "nul", "conin$", "conout$",
+    "com1", "com2", "com3", "com4", "com5", "com6", "com7", "com8", "com9", "com¹", "com²", "com³",
+    "lpt1", "lpt2", "lpt3", "lpt4", "lpt5", "lpt6", "lpt7", "lpt8", "lpt9", "lpt¹", "lpt²", "lpt³"
+];
+
+const string _NOT_IN_NAMES = "\\:*?\"<>|";
+
+function _is_plain(string_view name) -> bool {
+    const char last = name[len(name) - 1];
+    if (last == '.' || last == ' ') { return false; }    // which Windows drops
+    for 0..len(name) : i { if (find(_NOT_IN_NAMES, name[i]) != NPOS) { return false; } }
+    const string stem = to_lower(trim(substr(name, 0, find(name, '.'))));
+    for _DEVICES : device { if (stem == string_view(*device)) { return false; } }
+    return true;
+}
+#else
+function _is_plain(string_view name) -> bool { return true; }
+#endif
+
+function _is_name(string_view name) -> bool {
+    for 0..len(name) : i { if (u8(name[i]) < 32 || u8(name[i]) == 127) { return false; } }    // a line's end would forge a reply
+    return _is_plain(name);
+}
+
+// The client's path `given`, said from the folder `at` it is in, from the top: "/a/b", or "/".
+export function shared_path(const string at, const string given) -> FileAtResult<string> {
+    const string whole = starts_with(given, "/") ? given : at + "/" + given;
+    string_view[] names;
+    for split(whole, '/') : part {
+        if (empty(*part) || *part == string_view(".")) { continue; }
+        if (*part == string_view("..")) {
+            if (!empty(names)) { erase(names, len(names) - 1); }
+            continue;
+        }
+        if (!_is_name(*part)) { return FileAtResult<string>::error(FileFault::refused); }
+        push(names, *part);
+    }
+    string out;
+    for names : name { out << "/" << *name; }
+    return FileAtResult<string>::ok(empty(out) ? string("/") : out);
+}
+
+// Where that is on this machine.
+function _real(const SharedFolder* f, const string path) -> FileAtResult<string> {
+    const string inside = shared_path("/", path)!;
+    return FileAtResult<string>::ok(f.root + inside);
+}
+
+// The same for something that is to be changed, which the folder itself never is.
+function _to_change(const SharedFolder* f, const string path) -> FileAtResult<string> {
+    if (f.read_only || shared_path("/", path)! == "/") { return FileAtResult<string>::error(FileFault::refused); }
+    return _real(f, path);
+}
+
+// What an operation came to; one that failed did so on `real`.
+function _outcome(const FsResult<bool> r, const string real) -> FileAtResult<bool> {
+    if (r.tag == FsResult<bool>::ok) { return FileAtResult<bool>::ok(true); }
+    return FileAtResult<bool>::error(exists(real) ? FileFault::refused : FileFault::missing);
+}
+
+// ============================================================================
+// What is there
+// ============================================================================
+
+export function shared_stat(const SharedFolder* f, const string path) -> FileAtResult<FileInfo> {
+    const FsResult<FileInfo> info = stat(_real(f, path)!);
+    if (info.tag == FsResult<FileInfo>::error) { return FileAtResult<FileInfo>::error(FileFault::missing); }
+    return FileAtResult<FileInfo>::ok(info.ok);
+}
+
+// What is in the folder `path`. A name no client could ask for is left out, and so is a link to
+// nothing.
+export function shared_list(const SharedFolder* f, const string path) -> FileAtResult<SharedEntry[]> {
+    const string real = _real(f, path)!;
+    if (!is_dir(real)) { return FileAtResult<SharedEntry[]>::error(FileFault::missing); }
+    SharedEntry[] out;
+    SharedEntry[]* o = &out;
+    const string* folder = &real;
+    const bool opened = each_entry(real, closure(string_view name, int attributes) -> void {
+        if (!_is_name(name)) { return; }
+        SharedEntry e;
+        e.name = name;
+        const FsResult<FileInfo> info = stat(join(*folder, e.name));
+        if (info.tag == FsResult<FileInfo>::error) { return; }
+        e.info = info.ok;
+        push(*o, move(e));
+    });
+    if (!opened) { return FileAtResult<SharedEntry[]>::error(FileFault::refused); }
+    return FileAtResult<SharedEntry[]>::ok(move(out));
+}
+
+const auto _MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+
+function _two(int n) -> string { return (n < 10 ? "0" : "") + to_string(n); }
+
+// The line `ls -l` would write for it, which clients show and older ones read: the time without its
+// year, or for what is not of the last half year the year without its time.
+export function shared_line(const SharedEntry* e, Instant now) -> string {
+    const DateTime t = to_datetime(e.info.modified);
+    const i64 age = now.secs - e.info.modified.secs;
+    string out = e.info.is_dir ? "drwxr-xr-x" : (e.info.is_readonly ? "-r--r--r--" : "-rw-r--r--");
+    out << " 1 ftp ftp " << pad_left(to_string(e.info.size), 12) << " " << _MONTHS[t.date.month - 1] << " " << _two(t.date.day) << " ";
+    if (age >= 0 && age < 15552000) { out << _two(t.time.hour) << ":" << _two(t.time.minute); }
+    else { out << " " << t.date.year; }
+    return out << " " << e.name;
+}
+
+// ============================================================================
+// Using and changing it
+// ============================================================================
+
+export function shared_open(const SharedFolder* f, const string path, FileUse use, FileStart start) -> FileAtResult<FileAt> {
+    const string real = use == FileUse::read && start == FileStart::there ? _real(f, path)! : _to_change(f, path)!;
+    if (is_dir(real)) { return FileAtResult<FileAt>::error(FileFault::refused); }
+    return file_at(real, use, start);
+}
+
+export function shared_remove(const SharedFolder* f, const string path) -> FileAtResult<bool> {
+    const string real = _to_change(f, path)!;
+    return _outcome(remove(real), real);
+}
+
+export function shared_rmdir(const SharedFolder* f, const string path) -> FileAtResult<bool> {
+    const string real = _to_change(f, path)!;
+    return _outcome(rmdir(real), real);
+}
+
+// One folder, in one that is there.
+export function shared_mkdir(const SharedFolder* f, const string path) -> FileAtResult<bool> {
+    const string real = _to_change(f, path)!;
+    if (exists(real)) { return FileAtResult<bool>::error(FileFault::taken); }
+    if (!is_dir(parent(real))) { return FileAtResult<bool>::error(FileFault::missing); }
+    return mkdir(real).tag == FsResult<bool>::ok ? FileAtResult<bool>::ok(true) : FileAtResult<bool>::error(FileFault::refused);
+}
+
+// `over`: in place of a file that has the new name.
+export function shared_rename(const SharedFolder* f, const string from, const string to, bool over) -> FileAtResult<bool> {
+    const string old = _to_change(f, from)!, new_ = _to_change(f, to)!;
+    if (!exists(old) || !is_dir(parent(new_))) { return FileAtResult<bool>::error(FileFault::missing); }
+    if (!over && exists(new_)) { return FileAtResult<bool>::error(FileFault::taken); }
+    return _outcome(rename(old, new_), old);
+}

@@ -890,6 +890,7 @@ IRGen::BodyNeededNow::~BodyNeededNow() {
 }
 
 void IRGen::settleDeferredSpecs(IR& forIR) {
+    PROFILE("IRGen::settleDeferredSpecs");
     ir_ = &forIR;
     // Still the no-execution window: a body generated here records the specializations it needs
     // (appended to deferredSpecs_, settled by this same loop) and queues its glue, as Pass 3 would.

@@ -141,7 +141,7 @@ export struct Route {
 
 export struct ServerConfig {
     int port;
-    // The interface to listen on, a numeric IPv4 address (io's listen_on): "127.0.0.1"
+    // The interface to listen on, a numeric IPv4 address (net's listen_on): "127.0.0.1"
     // is this machine only -- a test server's choice. Empty (the zero value, like the
     // other fields here) is every interface.
     string bind_address;
@@ -1438,10 +1438,10 @@ actor _connection(int clientSock, Route[]* routes, ServerConfig* cfg, TlsServer*
     _Peer peer;
     peer.sock = client;
     if (tls !=@ null) {
-        // The handshake, on this connection's own fiber. A failed one closes the socket.
+        // The handshake, on this connection's own fiber.
         TlsResult<TlsConnection> made = tls_accept(tls, client);
         if (made.tag != TlsResult<TlsConnection>::ok) {
-            release_client_socket(slot);
+            if (release_client_socket(slot)) { close_socket(client); }
             return;
         }
         peer.tls =@ tls_box(move(made.ok));

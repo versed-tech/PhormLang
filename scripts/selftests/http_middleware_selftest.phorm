@@ -7,7 +7,6 @@ import array;
 import atomic;
 import fs;
 import http_proto;
-import io;
 import loopback_server;
 import optional;
 import process;

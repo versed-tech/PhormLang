@@ -1,7 +1,9 @@
 #include <transphorm/actor_charging.h>
 
 #include <platphorm/flat_map.h>
+#include <platphorm/profile_scope.h>
 
+#include <transphorm/body_calls.h>
 #include <transphorm/callable_registry.h>
 #include <transphorm/ir_access.h>   // InstrAccess::isPreemptCheck
 #include <transphorm/ir_core.h>
@@ -19,6 +21,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <vector>
 
 static constexpr std::string_view kChargingSuffix = "$actor";
 
@@ -59,7 +62,7 @@ bool needsChargingSpecialization(const CallableInfo* ci) {
     // Whenever its charging version could differ -- it is not inert (callPlainFromActor, the served
     // payload's final fact) -- not only when it charges itself: one with no loop of its own leads to
     // one through its callees (umap.set -> _um_rehash), and its plain body calls them plain.
-    return f->isPipelined() && !f->imported && (reductionCostWouldCharge(*f) || !callPlainFromActor(ci));
+    return f->isPipelined() && !f->imported && (!callPlainFromActor(ci) || reductionCostWouldCharge(*f));
 }
 
 bool hasChargingVersion(const ChargingBuilt& built, const CallableInfo* ci) {
@@ -117,13 +120,9 @@ bool syncActorDispatch(IR& ir) {
     return changed;
 }
 
-bool linksActorDispatch(const IR& ir) {
-    for (const auto& f : ir.functions) {
-        if (!f) continue;
-        for (const auto& blk : f->blocks)
-            for (const Instruction& in : blk->instructions)
-                if (in.op == OpRegistry::CALL_INDIRECT && in.hasFlag(FLAG_ACTOR_DISPATCH)) return true;
-    }
+bool linksActorDispatch(const IR& ir, const CallableRegistry& callables) {
+    for (const auto& f : ir.functions)
+        if (f && (bodyCalls(*f, callables)->indirect & BodyCalls::kActorDispatch)) return true;
     return false;
 }
 
@@ -274,63 +273,75 @@ const char* servableReason(const IR& ir, const Function& f,
     return nullptr;
 }
 
+// Why a function is shared, or leads to a charge. Every body gets one and only a trace or a verify
+// record reads it, so the text is made there.
+struct ChargingReason {
+    const char* kind = "";
+    ISymbol name{};   // the caller or callee it holds through, if any
+    std::string text() const;
+};
+
+std::string ChargingReason::text() const {
+    return name.empty() ? std::string(kind) : std::string(kind) + " " + name.c_str();
+}
+
 FlatSet<const Function*> sharedChargingFunctions(
     const IR& ir, const CallableRegistry& callables, IRGen& gen,
     const std::function<bool(const Function&)>& calledFromOutside) {
+    PROFILE("Actor::sharedFunctions");
     // Reached by code that is not actor code: called from it, through a pointer anyone may hold,
     // or from outside this compile -- which a specialization always is, being served to other
     // compiles from the spec store.
     // Each with why (the actor-reach-debug verdict below names it).
-    FlatMap<const Function*, std::string> shared;
+    FlatMap<const Function*, ChargingReason> shared;
     for (const auto& f : ir.functions)
-        if (const char* why = f ? servableReason(ir, *f, calledFromOutside) : nullptr) shared.emplace(f.get(), why);
+        if (const char* why = f ? servableReason(ir, *f, calledFromOutside) : nullptr)
+            shared.emplace(f.get(), ChargingReason{why, ISymbol()});
     for (const auto& f : ir.functions) {
         if (!f || f->actorReachable() || isChargingName(f->name)) continue;
-        for (const auto& blk : f->blocks)
-            for (const Instruction& in : blk->instructions)
-                if (in.op == OpRegistry::CALL)
-                    if (const Function* g = linkedFunction(in.callTarget))
-                        shared.emplace(g, std::string("plain-caller ") + f->name.c_str());
+        const std::shared_ptr<const BodyCalls> calls = bodyCalls(*f, callables);
+        for (const CallableInfo* ci : calls->calls)
+            if (const Function* g = linkedFunction(ci)) shared.emplace(g, ChargingReason{"plain-caller", f->name});
         // Its drops call destructors too, once the pipeline expands them.
         forEachDropImpliedCallee(*f, ir.types, [&](const CallableInfo* d) {
-            if (const Function* g = linkedFunction(d)) shared.emplace(g, std::string("plain-dropper ") + f->name.c_str());
+            if (const Function* g = linkedFunction(d)) shared.emplace(g, ChargingReason{"plain-dropper", f->name});
         });
     }
     for (const CallableInfo* ci : addressTakenCallables(ir, callables))
-        if (const Function* g = linkedFunction(ci)) shared.emplace(g, "address-taken");
+        if (const Function* g = linkedFunction(ci)) shared.emplace(g, ChargingReason{"address-taken", ISymbol()});
 
-    FlatMap<const Function*, std::string> leads;
-    for (bool changed = true; changed;) {
-        changed = false;
-        for (const auto& f : ir.functions) {
-            if (!f || leads.count(f.get())) continue;
-            std::string why = reductionCostWouldCharge(*f) ? "charges" : "";
-            for (const auto& blk : f->blocks) {
-                for (const Instruction& in : blk->instructions) {
-                    if (!why.empty()) break;
-                    if (in.op == OpRegistry::CALL_INDIRECT) why = "calls-indirect";
-                    else if (in.op == OpRegistry::CALL && in.callTarget) {
-                        if (needsChargingSpecialization(in.callTarget))
-                            why = std::string("calls-served-charging-spec ") + in.callTarget->mangledName.c_str();
-                        else if (leads.count(linkedFunction(in.callTarget)))
-                            why = std::string("calls-lead ") + in.callTarget->mangledName.c_str();
-                    }
-                }
-                if (!why.empty()) break;
-            }
-            if (why.empty())
-                forEachDropImpliedCallee(*f, ir.types, [&](const CallableInfo* d) {
-                    if (!why.empty()) return;
-                    if (needsChargingSpecialization(d))
-                        why = std::string("drops-served-charging-spec ") + d->mangledName.c_str();
-                    else if (leads.count(linkedFunction(d)))
-                        why = std::string("drops-lead ") + d->mangledName.c_str();
-                });
-            if (!why.empty()) {
-                leads.emplace(f.get(), std::move(why));
-                changed = true;
-            }
-        }
+    // What leads to a charge: by itself, or through what it calls or drops. Each body is read once;
+    // one that does not lead by itself waits at its callees, and follows the first that leads.
+    FlatMap<const Function*, ChargingReason> leads;
+    struct Waiting {
+        const Function* caller;
+        ChargingReason why;
+    };
+    FlatMap<const Function*, std::vector<Waiting>> waitingOn;
+    std::vector<const Function*> found;
+    auto lead = [&](const Function* f, const ChargingReason& why) {
+        if (leads.emplace(f, why).second) found.push_back(f);
+    };
+    for (const auto& f : ir.functions) {
+        if (!f) continue;
+        const std::shared_ptr<const BodyCalls> calls = bodyCalls(*f, callables);
+        if (wouldCharge(*f, *calls)) lead(f.get(), ChargingReason{"charges", ISymbol()});
+        else if (calls->indirect) lead(f.get(), ChargingReason{"calls-indirect", ISymbol()});
+        if (leads.count(f.get())) continue;
+        auto reach = [&](const CallableInfo* ci, const char* servedKind, const char* leadKind) {
+            if (needsChargingSpecialization(ci)) lead(f.get(), ChargingReason{servedKind, ci->mangledName});
+            else if (const Function* g = linkedFunction(ci))
+                waitingOn[g].push_back(Waiting{f.get(), ChargingReason{leadKind, ci->mangledName}});
+        };
+        for (const CallableInfo* ci : calls->calls) reach(ci, "calls-served-charging-spec", "calls-lead");
+        forEachDropImpliedCallee(*f, ir.types, [&](const CallableInfo* d) {
+            reach(d, "drops-served-charging-spec", "drops-lead");
+        });
+    }
+    for (size_t i = 0; i < found.size(); ++i) {
+        const auto callers = waitingOn.find(found[i]);
+        if (callers == waitingOn.end()) continue;
+        for (const Waiting& w : callers->second) lead(w.caller, w.why);
     }
 
     // Only what a charging version can be built for: from a declaration, or a compiler-built
@@ -363,8 +374,8 @@ FlatSet<const Function*> sharedChargingFunctions(
         // by design.)
         if (splittable && !split && leadsToCharge && phorm_verify::enabled())
             phorm_verify::record("actor-split", f->name.c_str(), "body", "shared-function-charged-in-place",
-                                 "shared (" + shared.at(f.get()) + ") and leads to a charge (" + leads.at(f.get()) +
-                                     "), but already pipelined, so it keeps one charged body other code calls");
+                                 "shared (" + shared.at(f.get()).text() + ") and leads to a charge (" +
+                                     leads.at(f.get()).text() + "), but already pipelined, so it keeps one charged body other code calls");
         if (actorChargeTraceOn() && f->actorReachable() && !f->isActor() && !isChargingName(f->name)) {
             auto s = shared.find(f.get());
             auto l = leads.find(f.get());
@@ -373,7 +384,8 @@ FlatSet<const Function*> sharedChargingFunctions(
                        split ? "split" : "keep", (int)splitCandidate(ir, callables, f.get()),
                        (int)f->isPipelined(), (int)hasDeclaration(f.get()),
                        f->callable ? (int)f->callable->instantiation : -1,
-                       s == shared.end() ? "no" : s->second.c_str(), l == leads.end() ? "no" : l->second.c_str());
+                       s == shared.end() ? "no" : s->second.text().c_str(),
+                       l == leads.end() ? "no" : l->second.text().c_str());
         }
     }
     return out;
@@ -381,6 +393,7 @@ FlatSet<const Function*> sharedChargingFunctions(
 
 bool splitSharedActorFunctions(IR& ir, CallableRegistry& callables, IRGen& gen,
                                const std::function<bool(const Function&)>& calledFromOutside) {
+    PROFILE("Actor::splitShared");
     bool any = false;
     for (;;) {
         const FlatSet<const Function*> shared =
@@ -429,6 +442,7 @@ bool splitSharedActorFunctions(IR& ir, CallableRegistry& callables, IRGen& gen,
 }
 
 void rederiveActorFacts(IR& ir, CallableRegistry& callables) {
+    PROFILE("Actor::rederiveFacts");
     do {
         clearActorFacts(ir);
         computeMaySuspendAttributes(ir, callables);

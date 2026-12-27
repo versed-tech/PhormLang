@@ -53,7 +53,7 @@
 // Usage:  phorm tools/run_conphorm.phorm [--only LEG]... [--tests FILTER]
 //                                        [--workers N] [--threads N] [--timeout-ms N]
 //                                        [--conphorm PATH] [--trace DIR] [--stem PREFIX]
-//                                        [--watchdog-ms N] [--prewarm] [--list]
+//                                        [--watchdog-ms N] [--cold] [--list]
 //         Run from the repository root (the legs' configs/ paths are relative to it).
 //         PHORM_MODULES_PATH must point at scripts/modules.
 import std;
@@ -102,30 +102,30 @@ int[]    g_host_level;
 // read back from its pmod. -1 for any other leg.
 int[]    g_cold_of;
 
-// THE PRE-WARM. A verified leg trusts only pmods newer than its recompile epoch, which is
-// its own start unless told otherwise, so each of the seven verified full-suite legs
-// would compile every module it imports cold, under the verifier. Instead the driver writes
-// one epoch stamp, compiles every module the tests import once per module set under the
-// verifier (phorm, whose pmods conphorm shares: setCompilerHashExecutable), and hands
-// every leg the stamp as PHORM_RECOMPILE_SINCE, so the legs load those pmods.
+// THE SHARED EPOCH. A verified leg trusts only pmods newer than its recompile epoch, and with none
+// given only those it wrote itself, so each verified full-suite leg would compile every module it
+// imports cold, under the verifier. Instead every leg is handed one stamp as PHORM_RECOMPILE_SINCE:
+// the caller's when it has set one (a gate's covers its self-tests too), else the driver's, and it
+// then compiles every module the tests import once per module set under the verifier first (phorm,
+// whose pmods conphorm shares: setCompilerHashExecutable), so the legs load those pmods. Every
+// leg is verified, the targeted ones too: a pmod newer than the stamp is taken as a verified build.
+// Under --tests nothing is compiled ahead: a few cases need few modules.
 //
 // A module SET is one pmod fingerprint: `jit` and `track-allocs` are RuntimeOnly, so `jit`
 // loads the pmods `nojit` pre-warms, and `legacy-jit-o0` those of `legacy-o0`; neither is
 // pre-warmed itself. The test snippets each case compiles are not pmods; the legs still
 // verify them.
 //
-// OPT-IN (--prewarm), because it saves CPU and not wall. Measured on one binary, all
-// 14 legs: with it, 17.3 s of pre-warm + 84.1 s of legs (494 s
-// summed); without, 97.8 s of legs (548 s summed). The legs load the pre-warmed pmods
-// (jit-o2's library recompiles 77 -> 5), but without it the seven legs already compile
-// their modules in parallel, and the pre-warm moves that work up front in series. A leg's
-// wall is its own cases. On a second machine the stage went 134.9 s -> 140.5 s.
-const int WARM_SHARED   = 1;   // loads pmods newer than the driver's epoch stamp
+// --cold gives every leg its own epoch, its start. Measured 2026-12-27, one binary, 31 legs, a
+// 16-thread laptop: 37.6 s of pre-warm + 257.7 s of legs (1,497 s summed) against 445.5 s cold
+// (2,608 s summed). The web server round trip alone was 32 s cold at -O2 and 0.7 s warm.
+const int WARM_SHARED   = 1;   // loads pmods newer than the shared epoch stamp
 const int WARM_PREWARM  = 2;   // WARM_SHARED, and its module set is pre-warmed
 
 string g_conphorm = "";
 string g_phorm    = "";   // the phorm beside g_conphorm: the pre-warm compiler
-string g_epoch    = "";   // the epoch stamp, written before the pre-warm
+string g_epoch    = "";   // the shared epoch stamp, or "" (--cold)
+bool   g_own_epoch = false;   // this driver wrote g_epoch: it is not the caller's
 string g_trace    = "";   // where every artifact goes: <trace>/<stem><slug>.{xml,log}
 // Artifact stem, so a SECOND gate can use this driver without writing over the
 // first one's evidence. `test_release_` is what the Windows gate reads back and
@@ -212,6 +212,14 @@ function add_warm_twins() -> void {
 // The epoch stamp a cold leg writes before it starts, which its warm twin hands its children.
 function cold_epoch(int i) -> string {
     return join(g_trace, g_stem + g_slug[i] + string(".epoch"));
+}
+
+// The epoch leg `i` runs under, "" for its own start: the shared one, except that a leg with a warm
+// twin compiles its modules itself and the twin loads those, unless the caller's epoch covers both.
+function leg_epoch(int i) -> string {
+    if (len(g_epoch) > 0 && !g_own_epoch) { return g_epoch; }
+    if (g_cold_of[i] >= 0) { return cold_epoch(g_cold_of[i]); }
+    return has_warm_twin(i) ? string("") : g_epoch;
 }
 
 // Whether leg `i` has a warm twin, so writes its epoch stamp.
@@ -445,17 +453,13 @@ function leg_opts(int i) -> RunOpts {
             push(vals, string(ev[k]));
         }
     }
-    //   PHORM_RECOMPILE_SINCE   -- the shared epoch (see WARM_*), so a verified leg loads the
-    //                              pre-warmed pmods. Ignored by a leg with no verifier set.
-    //                              A warm twin with no shared epoch (no --prewarm, none from the
-    //                              gate's environment) takes its cold twin's own stamp, so it
-    //                              loads what that leg compiled rather than compiling it again.
-    if (len(g_epoch) > 0) {   // empty without --prewarm: each leg's epoch is its own start
-        push(keys, string("PHORM_RECOMPILE_SINCE"));
-        push(vals, g_epoch);
-    } else if (g_cold_of[i] >= 0 && len(getenv_or("PHORM_RECOMPILE_SINCE", "")) == 0) {
-        push(keys, string("PHORM_RECOMPILE_SINCE"));
-        push(vals, cold_epoch(g_cold_of[i]));
+    //   PHORM_RECOMPILE_SINCE   -- leg_epoch. Set even when empty, over the caller's under --cold.
+    //   PHORM_VERIFY            -- every leg that shares the driver's epoch is verified.
+    push(keys, string("PHORM_RECOMPILE_SINCE"));
+    push(vals, leg_epoch(i));
+    if (g_own_epoch) {
+        push(keys, string("PHORM_VERIFY"));
+        push(vals, string("1"));
     }
     if (g_watchdog_ms > 0) {
         push(keys, string("PHORM_WATCHDOG_MS"));
@@ -839,8 +843,10 @@ function run_prewarm(int i, string script) -> int {
 
 // The WARM_PREWARM leg whose module set leg `i` loads: itself, or for a leg that shares
 // one (`jit` loads nojit's, `legacy-jit-o0` legacy-o0's: the same pmod fingerprint), the
-// full leg with its opt level and a config differing only in RuntimeOnly flags. -1 if none.
+// full leg with its opt level and a config differing only in RuntimeOnly flags. -1 if none, as
+// for a leg with a warm twin and the twin (leg_epoch).
 function prewarm_source(int i) -> int {
+    if (g_cold_of[i] >= 0 || has_warm_twin(i)) { return -1; }
     if (g_warm[i] == WARM_PREWARM) { return i; }
     if (g_shard[i] > 0) { return leg_named(g_name[i]); }   // its first shard
     if (g_name[i] == "jit") { return leg_named("nojit"); }
@@ -853,15 +859,21 @@ function leg_named(string_view name) -> int {
     return -1;
 }
 
-// Write the epoch stamp, then pre-warm the module set of every selected leg that has one,
-// at once. A pre-warm that fails leaves its modules to the legs, which compile them as
-// before; the run goes on, but says so.
-function prewarm_modules(int workers, const bool[] selected) -> bool {
+// Write the epoch stamp, then, but under --tests, pre-warm the module set of every selected leg
+// that has one, at once. A pre-warm that fails leaves its modules to the legs, which compile them;
+// the run goes on, but says so.
+function share_modules(int workers, const bool[] selected) -> bool {
     // write_text truncates an existing file, which is what moves its mtime to now.
     g_epoch = join(g_trace, g_stem + string("epoch"));
     FsResult<bool> stamped = write_text(g_epoch, "");
     if (stamped.tag != Result<string, bool>::ok) {
         print(`run_conphorm: cannot write the recompile epoch {g_epoch}: {stamped.error}`);
+        return false;
+    }
+    g_own_epoch = true;
+    if (len(g_tests) > 0) { return true; }
+    if (!exists(g_phorm)) {
+        print(`run_conphorm: no {g_phorm} beside {g_conphorm} to pre-warm the modules with`);
         return false;
     }
     string script = prewarm_program_for_dir(join(cwd(), "conphorm"), ".cpp",
@@ -940,8 +952,8 @@ function main(int argc, char** argv) -> int {
         with_default(int_opt("timeout-ms", 0, "per-leg timeout"), "0"),
         with_default(int_opt("watchdog-ms", 0,
             "PHORM_WATCHDOG_MS for each leg: conphorm's hang watchdog, which aborts a wedged leg (default: none)"), "0"),
-        flag("prewarm", 0,
-            "pre-warm each verified module set once and share the epoch: less CPU, not less wall (see THE PRE-WARM)"),
+        flag("cold", 0,
+            "every leg compiles its modules itself instead of sharing one build of them (see THE SHARED EPOCH)"),
         flag("list", 0, "print the leg table and exit")
     ];
     ArgsResult<ArgResult> pa = parse_args_strict(args_view(argc, argv), specs);
@@ -1009,13 +1021,10 @@ function main(int argc, char** argv) -> int {
     if (len(g_conphorm) == 0) {
         g_conphorm = tree_program(cwd(), "conphorm");
     }
-    const bool prewarm = get_flag(&opts, "prewarm");
+    const bool cold = get_flag(&opts, "cold");
+    if (!cold) { g_epoch = getenv_or("PHORM_RECOMPILE_SINCE", ""); }
     // conphorm keys its pmods by this executable, so it is the one that has to build them.
     g_phorm = join(parent(g_conphorm), string("phorm") + exe_suffix());
-    if (prewarm && !exists(g_phorm)) {
-        print(`run_conphorm: no {g_phorm} beside {g_conphorm} to pre-warm the modules with`);
-        return 2;
-    }
     // getenv_or, not `string(getenv(...))`: the char* ctor calls strlen, so an
     // UNSET variable segfaults inside string@char* rather than yielding "".
     g_modules = getenv_or("PHORM_MODULES_PATH", "");
@@ -1072,7 +1081,7 @@ function main(int argc, char** argv) -> int {
     int* legs_p = &legs[0];
 
     print(`=== conphorm legs: {m} legs, {workers} workers x {g_threads} compile threads ===`);
-    if (prewarm && !prewarm_modules(workers, selected)) { return 2; }
+    if (!cold && len(g_epoch) == 0 && !share_modules(workers, selected)) { return 2; }
 
     i64 t0 = timer_start();
     // Phase 0 the cold legs, legs[0, m1); phase 1 the warm twins, legs[m1, m).

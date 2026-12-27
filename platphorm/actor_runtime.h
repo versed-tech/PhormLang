@@ -314,7 +314,7 @@ struct ActorState {
     // of how deep the suspend goes. Direct suspends (receive,
     // check_preempt) park actorCtx.rbp at the body's frame too, so
     // they'd work either way; indirect suspends (e.g. body calls
-    // io.io_read which calls _io_read which yields) park actorCtx.rbp
+    // net.io_read which calls _io_read which yields) park actorCtx.rbp
     // deep in the runtime helper chain — frameRbp is the only correct
     // base for the frame destructor in that case.
     void* frameRbp = nullptr;

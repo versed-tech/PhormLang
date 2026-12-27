@@ -9,7 +9,7 @@
 import array;
 import string;
 import thread;
-import io;
+import net;
 import webclient;
 import http_proto;
 import testkit;

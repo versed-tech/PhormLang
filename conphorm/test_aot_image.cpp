@@ -1409,7 +1409,7 @@ TEST_CASE("AOT shared library: the runtime each kind of module links", "[aot][ex
             }
         )PH", {"actor_runtime"}, {"signal_runtime", "foreign_bind", "native_library", "alloc_tracker"}},
         // All of std imported, one string function used: the image holds only what the export
-        // reaches, not the lifecycle code std's other types asked for (io's, fs's), which named
+        // reaches, not the lifecycle code std's other types asked for (net's, fs's), which named
         // the I/O runtime and through it the scheduler. string binds C runtime externs, so the
         // library loader stays.
         {"lm_std", R"PH(

@@ -2,7 +2,7 @@
 // multipart/form-data uploads, where one request ends and the next begins, the read timeout
 // against a client that sends nothing -- and os_random_hex for the tokens a session cookie carries. Over a loopback server.
 import array;
-import io;
+import net;
 import loopback_server;
 import os_random;
 import result;

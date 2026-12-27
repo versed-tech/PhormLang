@@ -156,6 +156,10 @@ int TypeRegistry::derefCost(TypeInfo::ConstPointer actual,
     if (!pointee) return -1;
     if (expected->isPointer()) {
         if (!pointee->unwrap()->isPointer() || isGenericPointer(expected)) return -1;
+        // Nor from a `u8**` into a pointer to a u8* that adds const (`operator []`'s `const T*`
+        // over an Array<u8*>): that is the pointer itself. The u8* it points at converts to any
+        // pointer, this one included, so the rule below would read it.
+        if (isGenericPointer(pointee) && isGenericPointer(expected->base)) return -1;
         return compatibilityBase(pointee, expected);
     }
     return compatibility(pointee, expected);
@@ -169,8 +173,10 @@ int TypeRegistry::derefCost(TypeInfo::ConstPointer actual,
 bool TypeRegistry::derefLoadsInPlace(TypeInfo::ConstPointer actual,
                                      TypeInfo::ConstPointer expected) const {
     if (!actual || !expected || !actual->isPointer()) return false;
-    // A u8* takes the pointer itself (`u8** -> u8*` is a pointer cast, not a deref).
-    if (expected->isPointer() && expected->base == builtins().t_u8) return false;
+    // A u8* or void*, const or not, takes the pointer itself (`u8** -> const u8*` is a pointer
+    // cast, not a deref), as derefCost has it: read through here, memmove's source in an
+    // Array<u8*>'s erase was the element and not its slot.
+    if (isGenericPointer(expected)) return false;
     if (actual->pointsTo(expected)) return true;
     TypeInfo::ConstPointer pointee = actual->pointee();
     if (!pointee || derefCost(actual, expected) < 0) return false;

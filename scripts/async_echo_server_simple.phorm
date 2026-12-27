@@ -1,6 +1,6 @@
 import array;
 import umap;
-import io;
+import net;
 
 // Simple Async Echo Server — event loop, no actors
 // Equivalent to actor_echo_server.phorm for benchmarking comparison.

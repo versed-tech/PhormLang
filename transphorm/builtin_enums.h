@@ -10,8 +10,8 @@
 //
 // Each macro takes an X(name, tag) callback.
 //
-// File, FileRW, Socket, SocketRW and IoCompletion are defined by the io module
-// (scripts/modules/io.phorm). The platform is the host-injected `PLATFORM`
+// File and FileRW are defined by the fs module, Socket, SocketRW and IoCompletion by net
+// (scripts/modules). The platform is the host-injected `PLATFORM`
 // comptime define (`#if (PLATFORM == "Windows")`; comptime_defines.h).
 
 #include <transphorm/symbols.h>

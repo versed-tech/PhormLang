@@ -103,7 +103,6 @@
 //   # --target narrows it :
 //   phorm bench/ab.phorm --mode memclass
 
-import io;
 import string;
 import array;
 import optional;

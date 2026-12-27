@@ -21,7 +21,7 @@ import http_proto;
 import httpload;
 import args;
 import thread;
-import io;
+import net;
 
 // =============================================================================
 // Server side

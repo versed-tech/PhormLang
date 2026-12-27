@@ -1499,25 +1499,25 @@ TEST_CASE("Actor - receive with timeout: deadline expires returns false",
 
 TEST_CASE("Actor - receive with timeout: zero timeout polls without blocking",
           "[actors][receive-timeout][exec]") {
-    // timeout == 0 is a non-blocking poll — empty mailbox returns false
-    // immediately. We can verify by sending after a deliberate sleep_ms;
-    // the actor's first poll must miss it.
+    // timeout == 0 is a non-blocking poll: an empty mailbox returns false at once. The one message
+    // is sent only after that poll has answered. Sent on a delay instead, a late actor's poll took
+    // it, its receive() waited for another, and the shutdown waited for the actor for good.
     Runtime rt;
     auto result = rt.run(R"(
+        import atomic;
         int first  = -999;
         int second = -999;
         actor poller() receives int {
             int got = 0;
             // 1st poll with mailbox empty — must return false.
-            if (receive(&got, 0)) { first = 1; } else { first = 0; }
+            atomic_store_at(&first, receive(&got, 0) ? 1 : 0);
             // Now block for the message that main is about to send.
             int v = receive();
             second = v;
         }
         function main() -> int {
             actor<poller>* h = spawn(poller);
-            // Give the actor a moment to land on its first receive(...,0).
-            sleep_ms(50);
+            while (atomic_load_at(&first) == -999) { sleep_ms(1); }
             send(h, 7);
             wait_for_actor(h, 5000);
             return first * 100 + second;
@@ -1922,15 +1922,15 @@ TEST_CASE("Actor - normal completion past receive leaves currentSuspendId clean"
 
 TEST_CASE("Actor - killed parked in I/O wrapper cleans up body locals",
           "[actors][cleanup][exec]") {
-    // The body's IR shows a CALL into the io module's `io.io_read` wrapper,
+    // The body's IR shows a CALL into the net module's `net.io_read` wrapper,
     // not a direct CALL to the underscored `_io_read` builtin. Without
     // inter-procedural may-suspend analysis drop-elab can't see that
-    // `io.io_read` transitively yields and would emit no suspend point
+    // `net.io_read` transitively yields and would emit no suspend point
     // for this CALL, leaking `s` when main kills the actor mid-park.
     //
-    // computeMaySuspendAttributes (ir_core.cpp) marks `io.io_read` with
+    // computeMaySuspendAttributes (ir_core.cpp) marks `net.io_read` with
     // maySuspendInActor because it directly CALLs `_io_read`; drop-elab
-    // then treats the actor body's CALL into io.io_read as a suspend
+    // then treats the actor body's CALL into net.io_read as a suspend
     // point and the synthesized frame destructor knows about `s`.
     //
     // This case also exercises the body-RBP capture: when the actor is
@@ -1942,7 +1942,7 @@ TEST_CASE("Actor - killed parked in I/O wrapper cleans up body locals",
     // for `s` find the right slot.
     requireRunsCleanNoLeak(R"(
         import string;
-        import io;
+        import net;
         actor waiter(int sock) {
             string s = "alive-on-frame";
             u8<128> buf;
@@ -2346,7 +2346,7 @@ TEST_CASE("Actor kill - a callee parked in sleep frees its locals", "[actors][cl
 // connects as `csock` and runs `rest` (`lsock` the listening socket).
 static std::string serverProgram(const char* decls, const char* served, const char* rest) {
     return std::string(R"(
-        import io;
+        import net;
         import string;
 )") + decls + R"(
         actor server(int listen_sock) receives int {
@@ -2625,6 +2625,47 @@ TEST_CASE("Actor kill - unwind edges keep a promoted slot's loop-exit value", "[
             send(a, 290);
             wait_for_actor(a, 10000);
             return g_main == g_actor && g_main == 3480 ? 0 : 1;
+        }
+    )", 0);
+}
+
+TEST_CASE("Actor kill - a loop condition that builds a temporary does not take the unwind edge",
+          "[actors][kill][exec]") {
+    // The condition passes a string as a string_view, so the loop head's check is followed by an
+    // address and that temporary's STACK_ALLOC. The kill test was placed past them, as past a
+    // call's result, and no longer folded into the check: its branch read the flags of the check's
+    // stack compare and unwound an actor nobody had killed, so `whole` answered a zeroed Result.
+    // Seen at -O0 with ssa-regalloc=1, where nothing moves the address out of the way.
+    requireRunsCleanNoLeak(R"(
+        import string;
+        import result;
+        struct Folder { string root; bool read_only; };
+        #noinline
+        function whole(const string root, bool read_only) -> Result<string, Folder> {
+            Folder f;
+            f.root = root;
+            while (ends_with(f.root, "/") || ends_with(f.root, "\\")) {
+                f.root = substr(f.root, 0, len(f.root) - 1);
+            }
+            f.read_only = read_only;
+            return Result<string, Folder>::ok(f);
+        }
+        function right() -> bool {
+            const Result<string, Folder> r = whole("a/folder/with/a/long/enough/name//", true);
+            return r.tag == Result<string, Folder>::ok && r.ok.root == "a/folder/with/a/long/enough/name" &&
+                   r.ok.read_only;
+        }
+        bool g_right = false;
+        actor worker() receives int {
+            int go = receive();
+            g_right = right();
+        }
+        function main() -> int {
+            if (!right()) { return 1; }
+            actor<worker>* a = spawn(worker);
+            send(a, 1);
+            wait_for_actor(a, 10000);
+            return g_right ? 0 : 2;
         }
     )", 0);
 }

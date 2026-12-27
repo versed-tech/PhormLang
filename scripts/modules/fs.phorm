@@ -33,7 +33,6 @@ import array;
 import string;
 import result;
 import datetime;
-import io;
 import os;      // getenv, for temp_dir()
 import encoding; // utf16_to_utf8, for the UTF-16 names ReadDirectoryChangesW returns
 
@@ -92,6 +91,12 @@ const int INVALID_HANDLE = -1;
     // thread closing a watch is routinely not the one that armed it. See
     // watch_close.
     extern function CancelIoEx(i64 h, u8* overlapped) -> int as _CancelIoEx;
+
+    // A file read and written at any place (FileAt).
+    extern function ReadFile(i64 h, void* buf, u32 n, u32* done, void* overlapped) -> int as _ReadFile;
+    extern function WriteFile(i64 h, const void* buf, u32 n, u32* done, void* overlapped) -> int as _WriteFile;
+    extern function GetFileSizeEx(i64 h, i64* size) -> int as _GetFileSizeEx;
+    extern function GetLastError() -> u32 as _GetLastError;
 }
 
 // Without the 8.3 short names (FindExInfoBasic), which nothing here reads: half the time.
@@ -123,6 +128,11 @@ function _FindFirstFile(const char* pattern, void* findData) -> i64 {
     extern function read(int fd, void* buf, size_t n) -> i64 as _c_read;
     extern function write(int fd, void* buf, size_t n) -> i64 as _c_write;
     extern function close(int fd) -> int as _c_close;
+
+    // A file read and written at any place (FileAt).
+    extern function pread(int fd, void* buf, size_t n, i64 at) -> i64 as _c_pread;
+    extern function pwrite(int fd, const void* buf, size_t n, i64 at) -> i64 as _c_pwrite;
+    extern function lseek(int fd, i64 by, int from) -> i64 as _c_lseek;
 
     // Directory watching. IN_NONBLOCK on the inotify fd is what makes `drain` non-blocking: read() then returns -1
     // with EAGAIN instead of parking, so no poll/select is needed.
@@ -486,6 +496,146 @@ export function temp_dir() -> string {
 }
 
 // ============================================================================
+// Waiting parked
+// ============================================================================
+
+// `_io_park_wait`'s result, named once for every caller (the watches here, process's
+// pipes). >= 0 is progress. The failures are distinct because they send a reader to
+// different places: a caller outside an actor made a usage mistake, an OS error is an I/O
+// problem. Sharing one code would report a watch whose directory was deleted under a
+// parked ACTOR as "requires an actor".
+export const int IO_PARK_TIMEOUT = -2;
+// Called outside an actor (no worker to free, no scheduler to hold the deadline). A value
+// no OS error can take: an OS failure arrives as -(its error code), and codes are positive.
+export const int IO_PARK_NOT_AN_ACTOR = 0 - 2147483647 - 1;
+
+// Why a park failed, for the caller's message: "" when `n` is not a failure (progress, or
+// the deadline, which callers report as an ordinary empty result).
+export function io_park_failure(int n) -> string {
+    if (n >= 0 || n == IO_PARK_TIMEOUT) { return ""; }
+    if (n == IO_PARK_NOT_AN_ACTOR) {
+        return "parked waiting requires an actor (only an actor has a worker to free while it waits)";
+    }
+    if (n == -1) { return "the wait could not be submitted (the OS reported no error)"; }
+    string msg;
+    msg << "OS error " << (0 - n);
+    return msg;
+}
+
+// ============================================================================
+// Open files
+// ============================================================================
+
+// File enum: result of file_open
+// error(string) = tag 0 (falsy), handle(u8*) = tag 1 (truthy)
+export enum File : u8 { error(string), handle(u8*) };
+
+// POSTFIX, for the reason `result` states: `!` is valid on both sides, and a
+// declaration that does not say which is read as prefix. Tested for the variant the
+// fall-through reads, also as `result`'s is: the read's own tag guard then repeats the
+// test and is dropped.
+export #inline operator postfix ! (File r) -> u8* {
+    if (r.tag != File::handle) { #return #return_type::error(r.error); }
+    return r.handle;
+}
+
+// FileRW enum: result of file_read/file_write
+// error(string) = tag 0 (falsy), bytes(int) = tag 1 (truthy)
+export enum FileRW : u8 { error(string), bytes(int) };
+
+export #inline operator postfix ! (FileRW r) -> int {
+    if (r.tag != FileRW::bytes) { #return #return_type::error(r.error); }
+    return r.bytes;
+}
+
+export function file_exists(const char* path) -> bool {
+    return _file_exists(path);
+}
+
+export function file_exists(const string path) -> bool {
+    return _file_exists(data(path));
+}
+
+export function file_open(const char* path, const char* mode) -> File {
+    u8* fp = _file_open(path, mode);
+    if (fp ==@ null) { return File::error(string(_strerror(_file_errno()))); }
+    return File::handle(fp);
+}
+
+export function file_open(const string path, const string mode) -> File {
+    u8* fp = _file_open(data(path), data(mode));
+    if (fp ==@ null) { return File::error(string(_strerror(_file_errno()))); }
+    return File::handle(fp);
+}
+
+export function file_close(File f) -> void {
+    if (f.tag == File::handle) {
+        _file_close(f.handle);
+    }
+}
+
+export function file_read(File f, u8* buf, size_t size) -> FileRW {
+    if (f.tag == File::error) { return FileRW::error(string("invalid file handle")); }
+    int n = _file_read(f.handle, buf, size);
+    if (n < 0) { return FileRW::error(string(_strerror(-n))); }
+    return FileRW::bytes(n);
+}
+
+export function file_write(File f, const u8* buf, size_t size) -> FileRW {
+    if (f.tag == File::error) { return FileRW::error(string("invalid file handle")); }
+    int n = _file_write(f.handle, buf, size);
+    if (n < 0) { return FileRW::error(string(_strerror(-n))); }
+    return FileRW::bytes(n);
+}
+
+export function file_write(File f, const string str) -> FileRW {
+    return file_write(f, data(str), len(str));
+}
+
+// The rest of the file. A file whose size reads 0 is read to its end in pieces: Linux's /proc and
+// /sys files all report 0 and hold content (a process's /proc/PID/stat), as a pipe or a
+// character device may; returning "" for them read every one of those as empty.
+export function file_read_all(File f) -> string {
+    if (f.tag == File::error) { return ""; }
+    size_t sz = file_size(f);
+    if (sz == 0) {
+        string out;
+        u8<4096> chunk;
+        while (true) {
+            const int n = _file_read(f.handle, begin(chunk), 4096);
+            if (n <= 0) { return out; }
+            append(&out, begin(chunk), n);
+        }
+    }
+    // Allocate a ThinArray<char>-formatted buffer (string's heap arm):
+    // [capacity(8)][size(8)][data...NUL]
+    u8* block = alloc(16 + sz + 1);
+    *size_t*(block) = sz + 1;
+    char* ptr = block +@ 16;
+    // Read file data directly into buffer
+    size_t total = 0;
+    while (total < sz) {
+        int n = _file_read(f.handle, u8*(ptr) +@ total, sz - total);
+        if (n <= 0) { break; }
+        total += n;
+    }
+    ptr +@ total = 0;
+    *size_t*(block +@ 8) = total;
+    // Build string in heap mode: zero-copy adopt
+    string res;
+    res.data.heap.ptr =@ ptr;
+    res.info = 0;
+    return res;
+}
+
+export function file_size(File f) -> size_t {
+    if (f.tag == File::error) { return 0; }
+    int n = _file_size(f.handle);
+    if (n < 0) { return 0; }
+    return n;
+}
+
+// ============================================================================
 // File read/write (whole file convenience)
 // ============================================================================
 
@@ -770,16 +920,20 @@ export function walk(const string path) -> FsResult<Array<DirEntry>> {
 // Create directory (and parents if needed)
 export function mkdir(const string path) -> FsResult<bool> {
     if (is_dir(path)) { return FsResult<bool>::ok(true); }
-    string p = parent(path);
-    if (len(p) > 0 && !is_dir(p)) {
-        FsResult<bool> pr = mkdir(p);
-        if (pr.tag == FsResult<bool>::error) { return pr; }
+    string[] missing = [path];    // the deepest first
+    string at = parent(path);
+    while (!empty(at) && !is_dir(at)) {
+        push(missing, at);
+        at = parent(at);
     }
-    int rc = _CreateDirectory(data(path), null);
-    // There already after all is made: "a/b/" is its own parent "a/b" and a slash, and another process may be first.
-    if (rc == 0 && !is_dir(path)) {
-        string m; m << "failed to create directory: " << path;
-        return FsResult<bool>::error(m);
+    while (!empty(missing)) {
+        const string dir = erase(missing, len(missing) - 1);
+        int rc = _CreateDirectory(data(dir), null);
+        // There already after all is made: "a/b/" is its own parent "a/b" and a slash, and another process may be first.
+        if (rc == 0 && !is_dir(dir)) {
+            string m; m << "failed to create directory: " << dir;
+            return FsResult<bool>::error(m);
+        }
     }
     return FsResult<bool>::ok(true);
 }
@@ -855,6 +1009,210 @@ export function rename(const string src, const string dst) -> FsResult<bool> {
         return FsResult<bool>::error(m);
     }
     return FsResult<bool>::ok(true);
+}
+
+// ============================================================================
+// Files read and written at any place
+// ============================================================================
+//
+//     const FileAt f = file_at(path, FileUse::read, FileStart::there)!;
+//     const size_t n = file_read_at(&f, offset, begin(buf), len(buf))!;    // 0 at its end
+//
+// Of any size, and in any order: what a file server needs, whose client asks for the pieces it
+// wants. A FileAt is closed when its owner goes. Others may read, write, rename and delete the file
+// meanwhile, on Windows too.
+
+export enum FileUse : u8 { read, write, both };
+
+// What has to be there, and what is made of it. `there`: only a file that is there. `emptied`: the
+// same, and its content is dropped. `kept`: made when it is not there. `replaced`: made, or emptied.
+// `fresh`: made, and one that is there is an error.
+export enum FileStart : u8 { there, emptied, kept, replaced, fresh };
+
+// Why it did not work, in the kinds a caller can do something about.
+export enum FileFault : u8 { missing, refused, taken, failed };
+
+export function to_string(FileFault f) -> string {
+    switch (f) {
+        case FileFault::missing: return "there is no such file";
+        case FileFault::refused: return "permission denied";
+        case FileFault::taken: return "there is one already";
+        case FileFault::failed: return "the system failed";
+    }
+}
+
+export using<T> FileAtResult = Result<FileFault, T>;
+
+export struct FileAt {
+    i64 handle;
+    bool is_open;
+};
+
+function FileAt(FileAt&& f) -> FileAt {
+    FileAt result;
+    memcpy(&result, &f, sizeof<FileAt>());
+    memset(&f, 0, sizeof<FileAt>());
+    return result;
+}
+
+#if (PLATFORM == "Windows")
+
+function _at_close(i64 h) -> void { _CloseHandle(h); }
+
+function _at_fault() -> FileFault {
+    switch (_GetLastError()) {
+        case 2, 3, 123: return FileFault::missing;     // no file, no directory, no such name
+        case 5, 19, 32: return FileFault::refused;     // access denied, write protected, in use
+        case 80, 183: return FileFault::taken;
+        default: return FileFault::failed;
+    }
+}
+
+function _at_access(FileUse use) -> u32 {
+    switch (use) {
+        case FileUse::read: return 0x80000000;
+        case FileUse::write: return 0x40000000;
+        case FileUse::both: return 0xC0000000;
+    }
+}
+
+function _at_disposition(FileStart start) -> u32 {
+    switch (start) {
+        case FileStart::there: return 3;
+        case FileStart::emptied: return 5;
+        case FileStart::kept: return 4;
+        case FileStart::replaced: return 2;
+        case FileStart::fresh: return 1;
+    }
+}
+
+function _at_open(const string path, FileUse use, FileStart start) -> FileAtResult<i64> {
+    const i64 h = _CreateFile(data(path), _at_access(use), 7, null, _at_disposition(start), 128, 0);    // shared; an ordinary file
+    if (h == INVALID_HANDLE) { return FileAtResult<i64>::error(_at_fault()); }
+    return FileAtResult<i64>::ok(h);
+}
+
+// An OVERLAPPED that names the place; the call still waits, as the file was not opened for more.
+struct _AtPlace { u64 internal, internal_high, at, event; };
+
+function _at_place(u64 at) -> _AtPlace {
+    _AtPlace p;
+    p.at = at;
+    return p;
+}
+
+function _at_read_some(i64 h, u64 at, u8* buf, size_t n) -> FileAtResult<size_t> {
+    _AtPlace place = _at_place(at);
+    u32 done = 0;
+    if (_ReadFile(h, buf, u32(n), &done, &place) == 0 && _GetLastError() != 38) { return FileAtResult<size_t>::error(_at_fault()); }    // 38: its end
+    return FileAtResult<size_t>::ok(done);
+}
+
+function _at_write_some(i64 h, u64 at, const u8* buf, size_t n) -> FileAtResult<size_t> {
+    _AtPlace place = _at_place(at);
+    u32 done = 0;
+    if (_WriteFile(h, buf, u32(n), &done, &place) == 0) { return FileAtResult<size_t>::error(_at_fault()); }
+    return FileAtResult<size_t>::ok(done);
+}
+
+export function file_size(const FileAt* f) -> FileAtResult<i64> {
+    i64 size = 0;
+    if (_GetFileSizeEx(f.handle, &size) == 0) { return FileAtResult<i64>::error(_at_fault()); }
+    return FileAtResult<i64>::ok(size);
+}
+
+#else
+
+function _at_close(i64 h) -> void { _c_close(int(h)); }
+
+function _at_fault() -> FileFault {
+    switch (_file_errno()) {
+        case 2, 20: return FileFault::missing;               // ENOENT, ENOTDIR
+        case 1, 13, 21, 26, 30: return FileFault::refused;   // EPERM, EACCES, EISDIR, ETXTBSY, EROFS
+        case 17: return FileFault::taken;                    // EEXIST
+        default: return FileFault::failed;
+    }
+}
+
+function _at_access(FileUse use) -> int {
+    switch (use) {
+        case FileUse::read: return 0;
+        case FileUse::write: return 1;
+        case FileUse::both: return 2;
+    }
+}
+
+// O_CREAT 64, O_EXCL 128, O_TRUNC 512.
+function _at_disposition(FileStart start) -> int {
+    switch (start) {
+        case FileStart::there: return 0;
+        case FileStart::emptied: return 512;
+        case FileStart::kept: return 64;
+        case FileStart::replaced: return 64 | 512;
+        case FileStart::fresh: return 64 | 128;
+    }
+}
+
+// O_NONBLOCK, or a pipe would be waited for until it has another end; O_CLOEXEC, or a program
+// started meanwhile would have it too.
+function _at_open(const string path, FileUse use, FileStart start) -> FileAtResult<i64> {
+    const int fd = _c_open(data(path), _at_access(use) | _at_disposition(start) | 2048 | 524288, 438);    // 0666, less the umask
+    if (fd < 0) { return FileAtResult<i64>::error(_at_fault()); }
+    return FileAtResult<i64>::ok(fd);
+}
+
+function _at_read_some(i64 h, u64 at, u8* buf, size_t n) -> FileAtResult<size_t> {
+    const i64 done = _c_pread(int(h), buf, n, i64(at));
+    if (done < 0) { return FileAtResult<size_t>::error(_at_fault()); }
+    return FileAtResult<size_t>::ok(size_t(done));
+}
+
+function _at_write_some(i64 h, u64 at, const u8* buf, size_t n) -> FileAtResult<size_t> {
+    const i64 done = _c_pwrite(int(h), buf, n, i64(at));
+    if (done < 0) { return FileAtResult<size_t>::error(_at_fault()); }
+    return FileAtResult<size_t>::ok(size_t(done));
+}
+
+export function file_size(const FileAt* f) -> FileAtResult<i64> {
+    const i64 size = _c_lseek(int(f.handle), 0, 2);
+    if (size < 0) { return FileAtResult<i64>::error(_at_fault()); }
+    return FileAtResult<i64>::ok(size);
+}
+
+#endif
+
+destructor FileAt { if (this.is_open) { _at_close(this.handle); } }
+
+export function file_at(const string path, FileUse use, FileStart start) -> FileAtResult<FileAt> {
+    FileAt f;
+    f.handle = _at_open(path, use, start)!;
+    f.is_open = true;
+    return FileAtResult<FileAt>::ok(move(f));
+}
+
+const size_t _AT_MOST = 1073741824;    // bytes one call to the system is asked for
+
+// Up to `n` bytes from the place `at` on; fewer only where the file ends, 0 at its end or past it.
+export function file_read_at(const FileAt* f, u64 at, u8* buf, size_t n) -> FileAtResult<size_t> {
+    size_t done = 0;
+    while (done < n) {
+        const size_t some = _at_read_some(f.handle, at + done, buf +@ done, n - done < _AT_MOST ? n - done : _AT_MOST)!;
+        if (some == 0) { break; }
+        done += some;
+    }
+    return FileAtResult<size_t>::ok(done);
+}
+
+// All `n` bytes, from the place `at` on. A place past the file's end makes it longer, with zeros
+// between.
+export function file_write_at(const FileAt* f, u64 at, const u8* buf, size_t n) -> FileAtResult<bool> {
+    size_t done = 0;
+    while (done < n) {
+        const size_t some = _at_write_some(f.handle, at + done, buf +@ done, n - done < _AT_MOST ? n - done : _AT_MOST)!;
+        if (some == 0) { return FileAtResult<bool>::error(FileFault::failed); }
+        done += some;
+    }
+    return FileAtResult<bool>::ok(true);
 }
 
 // ============================================================================

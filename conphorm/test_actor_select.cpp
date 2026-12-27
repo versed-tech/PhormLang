@@ -56,7 +56,7 @@ static void requireSelectReturns(const std::string& source, int64_t expectedRetu
 static std::string selectServerProgram(const char* globals, const char* onAcceptFail,
                                        const char* serve, const char* drive, const char* result) {
     return std::string(R"(
-        import io;
+        import net;
 )") + globals + R"(
         actor server(int listen_sock) receives string {
             Socket l = Socket::handle(listen_sock);
@@ -146,7 +146,7 @@ TEST_CASE("io_select: Timeout branch - idle deadline expiry", "[actor][select]")
 // three, and returns `result`.
 static std::string connectedPairProgram(const char* decls, const char* body, const char* result) {
     return std::string(R"(
-        import io;
+        import net;
 )") + decls + R"(
         function main() -> int {
             Socket l = listen_on("127.0.0.1", __PORT__);
@@ -222,7 +222,7 @@ TEST_CASE("io: a plain read sent a message while parked keeps reading", "[actor]
 
 TEST_CASE("io_select: Error branch — invalid Socket short-circuit", "[actor][select]") {
     requireSelectReturns(R"(
-        import io;
+        import net;
 
         int g_result = -99;
 
@@ -412,7 +412,7 @@ TEST_CASE("io_select: alternating Message/Timeout iterations",
 // nothing to do with select.
 TEST_CASE("io_select: sustained idle-timeout loop", "[actor][select][race]") {
     requireSelectReturns(R"(
-        import io;
+        import net;
 
         int<6> g_timeouts;
 

@@ -2418,8 +2418,8 @@ BasicBlock* DropElaboration::expandDrop(BasicBlock* currentBlock,
 // captured-at-entry RBP regardless of how deep the runtime helper
 // has gone when the actor is killed.
 //
-// **Inter-procedural coverage**: actor bodies often invoke the io module
-// wrappers `io.io_read` / `io.accept` / etc., not the underscored
+// **Inter-procedural coverage**: actor bodies often invoke the net module
+// wrappers `net.io_read` / `net.accept` / etc., not the underscored
 // `_io_read` builtin directly. Computing Function::maySuspend /
 // maySuspendInActor as a global pre-pass (computeMaySuspendAttributes
 // in ir_core.cpp) lets us treat any CALL into a may-suspend Phorm
@@ -2624,7 +2624,7 @@ bool DropElaboration::isSuspendOp(const Instruction& instr, bool inActor) const 
         // Indirect: any CALL into a Phorm function that may suspend, as this caller must read it
         // (calleeMaySuspend). For actor bodies the actor-context answer (covers I/O); for
         // coroutine / plain bodies only the always-yields one (so a coroutine that calls
-        // `io.io_read` doesn't wrongly get a frame-dtor entry -- that path is sync).
+        // `net.io_read` doesn't wrongly get a frame-dtor entry -- that path is sync).
         if (!isSuspend && opaqueChargingCallee(t)) isSuspend = true;   // never read its body
         else if (Function* callee = isSuspend ? nullptr : linkedFunction(t))
             isSuspend = calleeMaySuspend(*func_, *callee, inActor);
@@ -2790,8 +2790,11 @@ void DropElaboration::insertUnwindEdges(CFG& cfg, AnalysisManager& am) {
         // Past the stores that put the call's result in its slot, and the slot's STACK_ALLOC: on
         // the unwind path the result is then defined, and dropped as any produced value -- what an
         // unwinding callee returns is a value to drop (killUnwindReturnValue). Only plain moves and
-        // stores: nothing that reads the result runs before the edge.
-        for (size_t j = cut; j < bb->instructions.size(); ++j) {
+        // stores: nothing that reads the result runs before the edge. A preemption check has no
+        // result: a STACK_ALLOC after it belongs to the next expression, and the kill test, which
+        // folds into the check (Ssa::InlineCharge), must stand right behind it.
+        const bool isCheck = InstrAccess::isPreemptCheck(bb->instructions[s.call]);
+        for (size_t j = cut; !isCheck && j < bb->instructions.size(); ++j) {
             const Op op = bb->instructions[j].op;
             if (op == OpRegistry::STACK_ALLOC) {
                 cut = j + 1;

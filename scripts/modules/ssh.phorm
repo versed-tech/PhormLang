@@ -1,0 +1,265 @@
+// ssh.phorm -- a connection to an SSH server (RFC 4251 to 4254): the server's key checked, the user
+// logged in, and one of its subsystems talked to. What sftp goes over (the sftp and ftp modules).
+//
+//     Ssh c = ssh_connect(SshServer("files.example.com"), ssh_login(user, password))!;
+//     ssh_subsystem(&c, "sftp")!;
+//
+// What is said is ssh_link's: ssh_write, ssh_read and ssh_close. The other side is ssh_server.
+//
+// THE SERVER'S KEY is looked up in the list of known servers, ~/.ssh/known_hosts unless the
+// SshServer names another. One that is not there is added, its key taken as it is that first time,
+// as `ssh -o StrictHostKeyChecking=accept-new` does. One that is there with another key is refused:
+// it is another machine, or its key was changed, and only its owner can say which.
+//
+// The user is logged in by a key file, by a password, or by the questions a server asks instead of
+// one (keyboard-interactive), when it asks for a password alone.
+//
+// ONE THING AT A TIME: an Ssh is one conversation, so one actor or thread uses it. In an actor it
+// needs a larger stack than the default: spawn<128>.
+//
+// NOT HERE: running a command or a shell, forwarding ports, ssh-agent, certificates.
+
+import array;
+import fs;
+import net;
+import os;          // getenv
+import result;
+import ssh_key;
+import ssh_link;
+import ssh_wire;
+import string;
+
+export struct SshServer {
+    string host;
+    int port;
+    int timeout_ms;         // how long the server may be silent
+    string known_hosts;     // the list of known servers, "" for the user's own
+    u64 rekey_after;        // bytes either way after which new keys are agreed on
+};
+
+export function SshServer(const string host) -> SshServer {
+    SshServer s;
+    s.host = host;
+    s.port = 22;
+    s.timeout_ms = 30000;
+    s.rekey_after = SSH_REKEY_AFTER;
+    return s;
+}
+
+// A key file is tried first, then the password; either may be "".
+export struct SshLogin { string user, password, key_file, passphrase; };
+
+export function ssh_login(const string user, const string password) -> SshLogin {
+    SshLogin l;
+    l.user = user;
+    l.password = password;
+    return l;
+}
+
+export function ssh_key_login(const string user, const string key_file, const string passphrase) -> SshLogin {
+    SshLogin l;
+    l.user = user;
+    l.key_file = key_file;
+    l.passphrase = passphrase;
+    return l;
+}
+
+// ============================================================================
+// Who the server is
+// ============================================================================
+
+function _known_path(const SshServer* s) -> string {
+    if (!empty(s.known_hosts)) { return s.known_hosts; }
+    #if (PLATFORM == "Windows")
+    return getenv_or("USERPROFILE", ".") + "/.ssh/known_hosts";
+    #else
+    return getenv_or("HOME", ".") + "/.ssh/known_hosts";
+    #endif
+}
+
+function _known(const SshServer* s) -> SshResult<string> {
+    const string path = _known_path(s);
+    return is_file(path) ? read_text(path) : SshResult<string>::ok("");
+}
+
+// The ways to sign that are asked for: those of the keys the server is known by come first, so that
+// it shows one of those and not another it has as well.
+function _ways(const string known, const string name) -> string {
+    string first, rest;
+    const string[] types = ssh_known_types(known, name);
+    for SSH_WAYS : way {
+        const string w = *way;
+        if (contains(types, ssh_way_type(w))) { first << (empty(first) ? "" : ",") << w; }
+        else { rest << (empty(rest) ? "" : ",") << w; }
+    }
+    return first + (empty(first) || empty(rest) ? "" : ",") + rest;
+}
+
+// The server is who it was, or is met for the first time and added to the list.
+function _trust(Ssh* c, const string name, const string path, const string known) -> SshResult<bool> {
+    switch (ssh_known(known, name, c.host_key)) {
+        case SshKnown::yes: return SshResult<bool>::ok(true);
+        case SshKnown::revoked: return ssh_fail<bool>(c, name + ": its key is one that " + path + " says never to trust");
+        case SshKnown::other:
+            return ssh_fail<bool>(c, name + " is not the server it was: its key is now " + ssh_fingerprint(c.host_key)
+                + ". If its owner says that is right, take its old line out of " + path);
+        case SshKnown::unknown:
+            const string folder = parent(path);
+            if (!empty(folder) && !is_dir(folder)) { mkdir(folder)!; }
+            const SshKey key = ssh_public_key(c.host_key)!;
+            const string line = ssh_known_line(name, key.type, key.blob);
+            append_text(path, empty(known) || ends_with(known, "\n") ? line : "\n" + line)!;
+            return SshResult<bool>::ok(true);
+    }
+}
+
+// ============================================================================
+// Logging in (RFC 4252; keyboard-interactive: RFC 4256)
+// ============================================================================
+
+function _auth(const string user, const string method) -> string {
+    string out = ssh_message(SshMsg::auth);
+    put_text(&out, user);
+    put_text(&out, "ssh-connection");
+    put_text(&out, method);
+    return out;
+}
+
+// The server's answer to an attempt. `ways`: what it would still take, when it did not let in.
+function _verdict(Ssh* c, string* ways, string* question) -> SshResult<bool> {
+    while (true) {
+        const string message = ssh_next(c)!;
+        if (ssh_is(message, SshMsg::auth_success)) { return SshResult<bool>::ok(true); }
+        SshReader r = ssh_reader(message);
+        take_u8(&r);
+        if (ssh_is(message, SshMsg::auth_banner)) { continue; }
+        if (ssh_is(message, SshMsg::auth_failure)) {
+            *ways = take_text(&r);
+            return SshResult<bool>::ok(false);
+        }
+        if (ssh_is(message, SshMsg::auth_more)) {
+            *question = message;
+            return SshResult<bool>::ok(false);
+        }
+        return ssh_fail<bool>(c, "the server's answer to the login makes no sense");
+    }
+}
+
+function _by_key(Ssh* c, const SshLogin* login, string* ways) -> SshResult<bool> {
+    const SshKey key = ssh_key_file(login.key_file, login.passphrase)!;
+    const string way = ssh_way_of(&key);
+    string ask = _auth(login.user, "publickey"), signed, question;
+    put_u8(&ask, 1);
+    put_text(&ask, way);
+    put_text(&ask, key.blob);
+    put_text(&signed, c.session);
+    const string signature = ssh_sign(&key, way, signed << ask)!;
+    put_text(&ask, signature);
+    ssh_send(c, ask)!;
+    return _verdict(c, ways, &question);
+}
+
+function _by_password(Ssh* c, const SshLogin* login, string* ways) -> SshResult<bool> {
+    string ask = _auth(login.user, "password"), question;
+    put_u8(&ask, 0);
+    put_text(&ask, login.password);
+    ssh_send(c, ask)!;
+    const bool in_now = _verdict(c, ways, &question)!;
+    if (!empty(question)) { return ssh_fail<bool>(c, "the login was refused: the password has run out and must be changed"); }
+    return SshResult<bool>::ok(in_now);
+}
+
+// The server's own questions: one is taken to ask for the password, none is answered with nothing.
+function _by_questions(Ssh* c, const SshLogin* login, string* ways) -> SshResult<bool> {
+    string ask = _auth(login.user, "keyboard-interactive");
+    put_text(&ask, "");
+    put_text(&ask, "");
+    ssh_send(c, ask)!;
+    bool answered = false;
+    while (true) {
+        string question;
+        const bool in_now = _verdict(c, ways, &question)!;
+        if (in_now || empty(question)) { return SshResult<bool>::ok(in_now); }
+        SshReader r = ssh_reader(question);
+        take_u8(&r);
+        for 0..3 : _ { take_text(&r); }
+        const u32 count = take_u32(&r);
+        if (count > 1 || (count == 1 && answered)) {
+            return ssh_fail<bool>(c, "the login was refused: the server asks for more than a password: " + string(take_text(&r)));
+        }
+        string answer = ssh_message(SshMsg::auth_answers);
+        put_u32(&answer, count);
+        if (count == 1) {
+            put_text(&answer, login.password);
+            answered = true;
+        }
+        ssh_send(c, answer)!;
+    }
+}
+
+function _takes(const string ways, const string method) -> bool { return ssh_common(method, ways) != ""; }
+
+function _log_in(Ssh* c, const SshLogin* login) -> SshResult<bool> {
+    string ask = ssh_message(SshMsg::service);
+    put_text(&ask, "ssh-userauth");
+    ssh_send(c, ask)!;
+    if (!ssh_is(ssh_next(c)!, SshMsg::service_accept)) { return ssh_fail<bool>(c, "the server takes no logins"); }
+    string ways, question;
+    ssh_send(c, _auth(login.user, "none"))!;    // which tells what it takes
+    if (_verdict(c, &ways, &question)!) { return SshResult<bool>::ok(true); }
+    if (!empty(login.key_file) && _takes(ways, "publickey") && _by_key(c, login, &ways)!) { return SshResult<bool>::ok(true); }
+    if (!empty(login.password)) {
+        if (_takes(ways, "password") && _by_password(c, login, &ways)!) { return SshResult<bool>::ok(true); }
+        if (_takes(ways, "keyboard-interactive") && _by_questions(c, login, &ways)!) { return SshResult<bool>::ok(true); }
+    }
+    return ssh_fail<bool>(c, "the login was refused; the server takes " + ways);
+}
+
+// ============================================================================
+// Connecting
+// ============================================================================
+
+export function ssh_connect(const SshServer server, const SshLogin login) -> SshResult<Ssh> {
+    const string name = ssh_host_name(server.host, server.port);
+    Ssh c;
+    c.side = SshSide::client;
+    c.timeout_ms = server.timeout_ms;
+    c.rekey_after = server.rekey_after;
+    c.sock = owned_socket(connect(server.host, server.port));
+    if (!is_open(&c.sock)) { return SshResult<Ssh>::error(name + ": " + c.sock.sock.error); }
+    const string known = _known(&server)!;
+    c.ways = _ways(known, name);
+    ssh_greet(&c)!;
+    ssh_agree(&c, "")!;
+    _trust(&c, name, _known_path(&server), known)!;
+    _log_in(&c, &login)!;
+    return SshResult<Ssh>::ok(move(c));
+}
+
+// Opens the server's subsystem `name`, which ssh_write and ssh_read then talk to.
+export function ssh_subsystem(Ssh* c, const string name) -> SshResult<bool> {
+    string open = ssh_message(SshMsg::open);
+    put_text(&open, "session");
+    ssh_put_room(c, &open);
+    ssh_send(c, open)!;
+    const string opened = ssh_next(c)!;
+    SshReader r = ssh_reader(opened);
+    take_u8(&r);
+    take_u32(&r);
+    c.channel = take_u32(&r);
+    if (ssh_is(opened, SshMsg::open_failure)) { return SshResult<bool>::error("the server refused: " + string(take_text(&r))); }
+    if (!ssh_is(opened, SshMsg::open_ok)) { return ssh_fail<bool>(c, "the server's answer makes no sense"); }
+    ssh_take_room(c, &r)!;
+
+    string ask = ssh_channel_message(c, SshMsg::request);
+    put_text(&ask, "subsystem");
+    put_u8(&ask, 1);
+    put_text(&ask, name);
+    ssh_send(c, ask)!;
+    while (true) {
+        const string message = ssh_next(c)!;
+        if (ssh_is(message, SshMsg::request_ok)) { return SshResult<bool>::ok(true); }
+        if (ssh_is(message, SshMsg::request_failure) || c.ended) { return SshResult<bool>::error("the server has no " + name); }
+        ssh_heed(c, message)!;    // the window, which it often opens before it answers
+    }
+}

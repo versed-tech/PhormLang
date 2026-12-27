@@ -27,7 +27,6 @@
 // machine, clock-pin state, or any flag that changes emitted code -- which is
 // exactly the class of mistake that made a stale comparison look like a result.
 // =============================================================================
-import io;
 import string;
 import array;
 import umap;

@@ -7,7 +7,7 @@
 // `.invalid` names, which only the proxy ever sees.
 import string;
 import array;
-import io;
+import net;
 import os;
 import thread;
 import proxy;

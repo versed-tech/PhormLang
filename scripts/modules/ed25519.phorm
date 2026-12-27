@@ -1,0 +1,389 @@
+// ed25519.phorm -- Ed25519 signatures (RFC 8032): sign, verify, and the public key of a private one.
+//
+// Phorm's own, because Windows has none to offer; SHA-512 comes from the system (os_crypto).
+//
+// Keys and signatures are bytes in a `string`: a private key is its 32-byte seed, a public key 32
+// bytes, a signature 64.
+//
+// NOTHING HERE BRANCHES ON A SECRET OR LOOKS UP MEMORY BY ONE. Every signature runs the same
+// instructions whatever the key: a conditional choice is made with masks, and a table is read whole
+// for each entry wanted from it.
+//
+// The field is the integers modulo p = 2^255 - 19, as five 51-bit limbs. The curve is
+// -x^2 + y^2 = 1 + d x^2 y^2, its points in extended coordinates (Hisil, Wong, Carter and Dawson,
+// "Twisted Edwards Curves Revisited"), whose addition formula has no exceptions on this curve.
+
+import array;
+import bits;        // mul_wide
+import os_crypto;
+import result;
+import string;
+
+const u64 _MASK = 2251799813685247;    // 2^51 - 1
+
+// Each limb stays under 2^52 between operations.
+struct _Field { u64<5> v; };
+
+// X/Z, Y/Z, and T = X Y / Z.
+struct _Point { _Field x, y, z, t; };
+
+const u64<5> _D = [929955233495203, 466365720129213, 1662059464998953, 2033849074728123, 1442794654840575];
+const u64<5> _TWICE_D = [1859910466990425, 932731440258426, 1072319116312658, 1815898335770999, 633789495995903];
+const u64<5> _ROOT_OF_MINUS_1 = [1718705420411056, 234908883556509, 2233514472574048, 2117202627021982, 765476049583133];
+const u64<5> _BASE_X = [1738742601995546, 1146398526822698, 2070867633025821, 562264141797630, 587772402128613];
+const u64<5> _BASE_Y = [1801439850948184, 1351079888211148, 450359962737049, 900719925474099, 1801439850948198];
+const u64<5> _BASE_T = [1841354044333475, 16398895984059, 755974180946558, 900171276175154, 1821297809914039];
+
+// How many points there are in the base point's group.
+const u64<4> _ORDER = [0x5812631a5cf5d3ed, 0x14def9dea2f79cd6, 0x0, 0x1000000000000000];
+
+function _field(const u64<5> v) -> _Field {
+    _Field r;
+    for 0..5 : i { r.v[i] = v[i]; }
+    return r;
+}
+
+function _small(u64 n) -> _Field {
+    _Field r;
+    r.v[0] = n;
+    return r;
+}
+
+// What each limb has over 51 bits goes to the next, and the last one's to the first: 2^255 is 19.
+function _carry(_Field* a) -> void {
+    const u64 c0 = a.v[0] >> 51, c1 = a.v[1] >> 51, c2 = a.v[2] >> 51, c3 = a.v[3] >> 51, c4 = a.v[4] >> 51;
+    a.v[0] = (a.v[0] & _MASK) + c4 * 19;
+    a.v[1] = (a.v[1] & _MASK) + c0;
+    a.v[2] = (a.v[2] & _MASK) + c1;
+    a.v[3] = (a.v[3] & _MASK) + c2;
+    a.v[4] = (a.v[4] & _MASK) + c3;
+}
+
+function _add(const _Field* a, const _Field* b) -> _Field {
+    _Field r;
+    for 0..5 : i { r.v[i] = a.v[i] + b.v[i]; }
+    _carry(&r);
+    return r;
+}
+
+// a - b + 2p, so that no limb goes below zero.
+function _sub(const _Field* a, const _Field* b) -> _Field {
+    _Field r;
+    r.v[0] = a.v[0] + 4503599627370458 - b.v[0];
+    for 1..5 : i { r.v[i] = a.v[i] + 4503599627370494 - b.v[i]; }
+    _carry(&r);
+    return r;
+}
+
+// A sum of products of 128 bits.
+struct _Wide { u64 low, high; };
+
+function _add_product(_Wide* w, u64 a, u64 b) -> void {
+    u64 high;
+    const u64 low = mul_wide(a, b, &high);
+    const u64 sum = w.low + low;
+    w.high += high + (((w.low & low) | ((w.low | low) & ~sum)) >> 63);    // the carry, without a branch
+    w.low = sum;
+}
+
+function _mul(const _Field* a, const _Field* b) -> _Field {
+    _Wide<5> w;
+    // A product at or past limb 5 stands for 19 times itself, five limbs lower.
+    for 0..5 : i {
+        for 0..5 - i : j { _add_product(&w[i + j], a.v[i], b.v[j]); }
+        const u64 folded = a.v[i] * 19;
+        for 5 - i..5 : j { _add_product(&w[i + j - 5], folded, b.v[j]); }
+    }
+    _Field r;
+    u64 carry = 0;
+    for 0..5 : i {
+        r.v[i] = (w[i].low & _MASK) + carry;
+        carry = (w[i].low >> 51) | (w[i].high << 13);
+    }
+    r.v[0] += carry * 19;
+    _carry(&r);
+    return r;
+}
+
+// a to the power whose `bits` bits are all ones but the lowest five, which are `low`'s. The
+// exponents are constants, so choosing by their bits tells nothing.
+function _power(const _Field* a, int bits, u32 low) -> _Field {
+    _Field r = _small(1);
+    for (int i = bits - 1; i >= 0; --i) {
+        r = _mul(&r, &r);
+        if (i >= 5 || ((low >> i) & 1) != 0) { r = _mul(&r, a); }
+    }
+    return r;
+}
+
+// 1/a, as a^(p - 2). Of zero it is zero.
+function _inverse(const _Field* a) -> _Field { return _power(a, 255, 11); }
+
+// The one representation below p, lowest byte first.
+function _bytes_of(const _Field* a) -> u8<32> {
+    _Field r = *a;
+    _carry(&r);
+    // Whether it is p or more: then adding 19 carries out of the top.
+    u64 q = (r.v[0] + 19) >> 51;
+    for 1..5 : i { q = (r.v[i] + q) >> 51; }
+    r.v[0] += 19 * q;
+    for 0..4 : i {
+        r.v[i + 1] += r.v[i] >> 51;
+        r.v[i] &= _MASK;
+    }
+    r.v[4] &= _MASK;
+    const u64<4> words = [r.v[0] | (r.v[1] << 51), (r.v[1] >> 13) | (r.v[2] << 38),
+                          (r.v[2] >> 26) | (r.v[3] << 25), (r.v[3] >> 39) | (r.v[4] << 12)];
+    u8<32> out;
+    memcpy(&out, &words, 32);
+    return out;
+}
+
+// The top bit is not part of the number.
+function _field_of(const u8* bytes) -> _Field {
+    u64<4> w;
+    memcpy(&w, bytes, 32);
+    _Field r;
+    r.v[0] = w[0] & _MASK;
+    r.v[1] = ((w[0] >> 51) | (w[1] << 13)) & _MASK;
+    r.v[2] = ((w[1] >> 38) | (w[2] << 26)) & _MASK;
+    r.v[3] = ((w[2] >> 25) | (w[3] << 39)) & _MASK;
+    r.v[4] = (w[3] >> 12) & _MASK;
+    return r;
+}
+
+// Whether the 32 bytes are the same, looking at all of them.
+function _same(const u8* a, const u8* b) -> bool {
+    u8 differs = 0;
+    for 0..32 : i { differs |= a[i] ^ b[i]; }
+    return differs == 0;
+}
+
+function _equal(const _Field* a, const _Field* b) -> bool {
+    const u8<32> x = _bytes_of(a), y = _bytes_of(b);
+    return _same(begin(x), begin(y));
+}
+
+function _nothing() -> _Point {    // the point that adds nothing
+    _Point r;
+    r.y = _small(1);
+    r.z = _small(1);
+    return r;
+}
+
+function _base() -> _Point {
+    _Point r;
+    r.x = _field(_BASE_X);
+    r.y = _field(_BASE_Y);
+    r.z = _small(1);
+    r.t = _field(_BASE_T);
+    return r;
+}
+
+function _of_parts(const _Field* e, const _Field* f, const _Field* g, const _Field* h) -> _Point {
+    _Point r;
+    r.x = _mul(e, f);
+    r.y = _mul(g, h);
+    r.z = _mul(f, g);
+    r.t = _mul(e, h);
+    return r;
+}
+
+function _add(const _Point* p, const _Point* q) -> _Point {
+    const _Field twice_d = _field(_TWICE_D);
+    const _Field py = _sub(&p.y, &p.x), qy = _sub(&q.y, &q.x), px = _add(&p.y, &p.x), qx = _add(&q.y, &q.x);
+    const _Field a = _mul(&py, &qy), b = _mul(&px, &qx), tt = _mul(&p.t, &q.t), zz = _mul(&p.z, &q.z);
+    const _Field c = _mul(&tt, &twice_d), d = _add(&zz, &zz);
+    const _Field e = _sub(&b, &a), f = _sub(&d, &c), g = _add(&d, &c), h = _add(&b, &a);
+    return _of_parts(&e, &f, &g, &h);
+}
+
+function _double(const _Point* p) -> _Point {
+    const _Field a = _mul(&p.x, &p.x), b = _mul(&p.y, &p.y), zz = _mul(&p.z, &p.z), xy = _add(&p.x, &p.y);
+    const _Field c = _add(&zz, &zz), h = _add(&a, &b), square = _mul(&xy, &xy);
+    const _Field e = _sub(&h, &square), g = _sub(&a, &b);
+    const _Field f = _add(&c, &g);
+    return _of_parts(&e, &f, &g, &h);
+}
+
+// table[at], every entry read.
+function _pick(const _Point* table, u64 at) -> _Point {
+    _Point r;
+    u64* to = u64*(&r);    // a point is 20 limbs
+    for 0..16 : i {
+        const u64 differs = i ^ at;
+        const u64 mask = ((differs | (0 - differs)) >> 63) - 1;    // all ones for the entry wanted
+        const u64* from = u64*(&table[i]);
+        for 0..20 : k { to[k] |= from[k] & mask; }
+    }
+    return r;
+}
+
+// `p` added to itself `n` times, `n` 32 bytes with the lowest first: four bits at a time.
+function _times(const u8* n, const _Point* p) -> _Point {
+    _Point<16> table;
+    table[0] = _nothing();
+    for 1..16 : i { table[i] = _add(&table[i - 1], p); }
+    _Point r = _nothing();
+    for (int i = 63; i >= 0; --i) {
+        for 0..4 : _ { r = _double(&r); }
+        const _Point part = _pick(&table[0], (n[i / 2] >> (4 * (i % 2))) & 15);
+        r = _add(&r, &part);
+    }
+    return r;
+}
+
+// A point's 32 bytes: y, with the lowest bit of x on top.
+function _encoded(const _Point* p) -> u8<32> {
+    const _Field z = _inverse(&p.z);
+    const _Field x = _mul(&p.x, &z), y = _mul(&p.y, &z);
+    u8<32> out = _bytes_of(&y);
+    const u8<32> xs = _bytes_of(&x);
+    out[31] |= u8((xs[0] & 1) << 7);
+    return out;
+}
+
+// False when no point of the curve is written so. Only public keys come here.
+function _decoded(const u8* bytes, _Point* out) -> bool {
+    const _Field one = _small(1), d = _field(_D), zero = _small(0);
+    const _Field y = _field_of(bytes);
+    const _Field yy = _mul(&y, &y);
+    const _Field dyy = _mul(&d, &yy);
+    const _Field u = _sub(&yy, &one), v = _add(&dyy, &one);    // x^2 = u / v
+    // x = u v^3 (u v^7)^((p - 5) / 8), or that times the root of -1 (RFC 8032, 5.1.3).
+    const _Field v2 = _mul(&v, &v);
+    const _Field v3 = _mul(&v2, &v);
+    const _Field uv3 = _mul(&u, &v3), v4 = _mul(&v2, &v2);
+    const _Field uv7 = _mul(&uv3, &v4);
+    const _Field root = _power(&uv7, 252, 29);
+    _Field x = _mul(&uv3, &root);
+    const _Field xx = _mul(&x, &x);
+    const _Field vxx = _mul(&v, &xx), minus_u = _sub(&zero, &u);
+    if (!_equal(&vxx, &u)) {
+        if (!_equal(&vxx, &minus_u)) { return false; }
+        const _Field i = _field(_ROOT_OF_MINUS_1);
+        x = _mul(&x, &i);
+    }
+    const u8<32> xs = _bytes_of(&x);
+    const u8 sign = bytes[31] >> 7;
+    if (_equal(&x, &zero) && sign == 1) { return false; }
+    if ((xs[0] & 1) != sign) { x = _sub(&zero, &x); }
+    out.x = x;
+    out.y = y;
+    out.z = one;
+    out.t = _mul(&x, &y);
+    return true;
+}
+
+// a - _ORDER into `out`, and whether that went below zero, as 1 or 0.
+function _less_order(const u64* a, u64* out) -> u64 {
+    u64 borrow = 0;
+    for 0..4 : i {
+        const u64 n = _ORDER[i];
+        const u64 r = a[i] - n - borrow;
+        borrow = ((~a[i] & n) | ((~a[i] | n) & r)) >> 63;
+        out[i] = r;
+    }
+    return borrow;
+}
+
+// The number of `words` words, lowest first, modulo the order of the group: a bit at a time, each
+// step doing the same.
+function _modulo_order(const u64* n, int words) -> u64<4> {
+    u64<4> r, less;
+    for (int i = 64 * words - 1; i >= 0; --i) {
+        for (int k = 3; k > 0; --k) { r[k] = (r[k] << 1) | (r[k - 1] >> 63); }
+        r[0] = (r[0] << 1) | ((n[i / 64] >> (i % 64)) & 1);
+        const u64 keep = 0 - _less_order(&r[0], &less[0]);
+        for 0..4 : k { r[k] = (r[k] & keep) | (less[k] & ~keep); }
+    }
+    return r;
+}
+
+// a b + c, modulo the order.
+function _mul_add(const u64* a, const u64* b, const u64* c) -> u64<4> {
+    u64<8> n;
+    for 0..4 : i { n[i] = c[i]; }
+    for 0..4 : i {
+        u64 carry = 0;
+        for 0..4 : j {
+            _Wide w;
+            w.low = n[i + j];
+            _add_product(&w, a[i], b[j]);
+            _add_product(&w, carry, 1);
+            n[i + j] = w.low;
+            carry = w.high;
+        }
+        n[i + 4] += carry;    // which was zero but for c's, and c ends below word 4
+    }
+    return _modulo_order(&n[0], 8);
+}
+
+// SHA-512 of the three, one after another, modulo the order.
+function _hashed(const string a, const string b, const string message) -> CryptoResult<u64<4>> {
+    string all = a;
+    all << b << message;
+    const string h = digest(HashKind::sha512, all)!;
+    u64<8> words;
+    memcpy(&words, data(h), 64);
+    return CryptoResult<u64<4>>::ok(_modulo_order(&words[0], 8));
+}
+
+// What a seed stands for: the private number, and the half of its hash that makes each signature's
+// own secret.
+struct _Secret { u64<4> number; string prefix; };
+
+function _secret(const string seed) -> CryptoResult<_Secret> {
+    if (len(seed) != 32) { return CryptoResult<_Secret>::error("an Ed25519 private key has 32 bytes"); }
+    const string h = digest(HashKind::sha512, seed)!;
+    _Secret s;
+    memcpy(&s.number, data(h), 32);
+    s.number[0] &= ~u64(7);
+    s.number[3] = (s.number[3] & 0x7fffffffffffffff) | 0x4000000000000000;
+    s.prefix = substr(h, 32);
+    return CryptoResult<_Secret>::ok(s);
+}
+
+function _text(const u8<32> bytes) -> string { return string(begin(bytes), 32); }
+
+function _base_times(const u64<4> n) -> string {
+    const _Point base = _base();
+    const _Point p = _times(&n[0], &base);
+    return _text(_encoded(&p));
+}
+
+export function ed25519_public(const string seed) -> CryptoResult<string> {
+    const _Secret s = _secret(seed)!;
+    return CryptoResult<string>::ok(_base_times(s.number));
+}
+
+export function ed25519_sign(const string seed, const string message) -> CryptoResult<string> {
+    const _Secret s = _secret(seed)!;
+    const string mine = _base_times(s.number);
+    const u64<4> r = _hashed(s.prefix, "", message)!;
+    string signature = _base_times(r);
+    const u64<4> k = _hashed(signature, mine, message)!;
+    const u64<4> last = _mul_add(&k[0], &s.number[0], &r[0]);
+    append(&signature, u8*(&last), 32);
+    return CryptoResult<string>::ok(signature);
+}
+
+export function ed25519_verify(const string key, const string message, const string signature) -> bool {
+    if (len(key) != 32 || len(signature) != 64) { return false; }
+    u64<4> s, less;
+    memcpy(&s, data(signature) +@ 32, 32);
+    if (_less_order(&s[0], &less[0]) == 0) { return false; }    // a second form of the same signature
+    _Point a;
+    if (!_decoded(data(key), &a)) { return false; }
+    const CryptoResult<u64<4>> k = _hashed(substr(signature, 0, 32), key, message);
+    if (k.tag == CryptoResult<u64<4>>::error) { return false; }
+    // s B - k A is the signature's first half again.
+    const _Field zero = _small(0);
+    a.x = _sub(&zero, &a.x);
+    a.t = _sub(&zero, &a.t);
+    const _Point base = _base();
+    const _Point sb = _times(&s[0], &base), ka = _times(&k.ok[0], &a);
+    const _Point sum = _add(&sb, &ka);
+    const u8<32> r = _encoded(&sum);
+    return _same(begin(r), data(signature));
+}

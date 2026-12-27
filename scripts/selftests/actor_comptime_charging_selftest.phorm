@@ -30,15 +30,22 @@ actor script_probe(int n) {
     g_script_preemptions = acc < 0 ? -2 : i64(actor_preemption_count(self()));
 }
 
+i64 g_table_length = -1;
+
+actor table_probe(int rounds) { g_table_length = cc_names_length(rounds); }
+
 function main() -> int {
     const int n = 200000;
     actor<module_probe>* m = spawn(module_probe, n);
     while (alive(m)) { }
     actor<script_probe>* s = spawn(script_probe, n);
     while (alive(s)) { }
+    actor<table_probe>* t = spawn(table_probe, 1000);
+    while (alive(t)) { }
     int rc = 0;
     rc += ok("the control: a script-compiled loop called from an actor preempts", g_script_preemptions > 0);
     rc += ok(`a loop in a module with a top-level #assert, called from an actor, preempts ({g_module_preemptions} times)`,
              g_module_preemptions > 0);
+    rc += eq_i64("an actor reads a table its module made with #run", g_table_length, 6000);
     return rc;
 }

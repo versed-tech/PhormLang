@@ -10,7 +10,7 @@
 // connection; here it shows as a gap or a short stream.
 import string;
 import array;
-import io;
+import net;
 import atomic;
 import testkit;
 

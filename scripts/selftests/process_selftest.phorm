@@ -36,7 +36,6 @@ import string;
 import array;
 import optional;
 import result;
-import io;
 import testkit;
 import test_env;
 

@@ -1,145 +1,10 @@
-// io.phorm — File I/O, Socket I/O, Async I/O types and wrappers
+// net.phorm -- sockets: listening, connecting, reading and writing, each blocking its thread or
+// parking its actor, ending another actor's I/O, and completions polled for. Files are fs's.
 
 import array;
 import string;
 import result;
 import atomic;
-
-// =============================================================================
-// File I/O Types and Wrappers
-// =============================================================================
-
-// File enum: result of file_open
-// error(string) = tag 0 (falsy), handle(u8*) = tag 1 (truthy)
-// `_io_park_wait`'s result, named once for every caller (fs's watches, process's
-// pipes). >= 0 is progress. The failures are distinct because they send a reader to
-// different places: a caller outside an actor made a usage mistake, an OS error is an I/O
-// problem. Sharing one code would report a watch whose directory was deleted under a
-// parked ACTOR as "requires an actor".
-export const int IO_PARK_TIMEOUT = -2;
-// Called outside an actor (no worker to free, no scheduler to hold the deadline). A value
-// no OS error can take: an OS failure arrives as -(its error code), and codes are positive.
-export const int IO_PARK_NOT_AN_ACTOR = 0 - 2147483647 - 1;
-
-// Why a park failed, for the caller's message: "" when `n` is not a failure (progress, or
-// the deadline, which callers report as an ordinary empty result).
-export function io_park_failure(int n) -> string {
-    if (n >= 0 || n == IO_PARK_TIMEOUT) { return ""; }
-    if (n == IO_PARK_NOT_AN_ACTOR) {
-        return "parked waiting requires an actor (only an actor has a worker to free while it waits)";
-    }
-    if (n == -1) { return "the wait could not be submitted (the OS reported no error)"; }
-    string msg;
-    msg << "OS error " << (0 - n);
-    return msg;
-}
-
-export enum File : u8 { error(string), handle(u8*) };
-
-// POSTFIX, for the reason `result` states: `!` is valid on both sides, and a
-// declaration that does not say which is read as prefix. Tested for the variant the
-// fall-through reads, also as `result`'s is: the read's own tag guard then repeats the
-// test and is dropped.
-export #inline operator postfix ! (File r) -> u8* {
-    if (r.tag != File::handle) { #return #return_type::error(r.error); }
-    return r.handle;
-}
-
-// FileRW enum: result of file_read/file_write
-// error(string) = tag 0 (falsy), bytes(int) = tag 1 (truthy)
-export enum FileRW : u8 { error(string), bytes(int) };
-
-export #inline operator postfix ! (FileRW r) -> int {
-    if (r.tag != FileRW::bytes) { #return #return_type::error(r.error); }
-    return r.bytes;
-}
-
-export function file_exists(const char* path) -> bool {
-    return _file_exists(path);
-}
-
-export function file_exists(const string path) -> bool {
-    return _file_exists(data(path));
-}
-
-export function file_open(const char* path, const char* mode) -> File {
-    u8* fp = _file_open(path, mode);
-    if (fp ==@ null) { return File::error(string(_strerror(_file_errno()))); }
-    return File::handle(fp);
-}
-
-export function file_open(const string path, const string mode) -> File {
-    u8* fp = _file_open(data(path), data(mode));
-    if (fp ==@ null) { return File::error(string(_strerror(_file_errno()))); }
-    return File::handle(fp);
-}
-
-export function file_close(File f) -> void {
-    if (f.tag == File::handle) {
-        _file_close(f.handle);
-    }
-}
-
-export function file_read(File f, u8* buf, size_t size) -> FileRW {
-    if (f.tag == File::error) { return FileRW::error(string("invalid file handle")); }
-    int n = _file_read(f.handle, buf, size);
-    if (n < 0) { return FileRW::error(string(_strerror(-n))); }
-    return FileRW::bytes(n);
-}
-
-export function file_write(File f, const u8* buf, size_t size) -> FileRW {
-    if (f.tag == File::error) { return FileRW::error(string("invalid file handle")); }
-    int n = _file_write(f.handle, buf, size);
-    if (n < 0) { return FileRW::error(string(_strerror(-n))); }
-    return FileRW::bytes(n);
-}
-
-export function file_write(File f, const string str) -> FileRW {
-    return file_write(f, data(str), len(str));
-}
-
-// The rest of the file. A file whose size reads 0 is read to its end in pieces: Linux's /proc and
-// /sys files all report 0 and hold content (a process's /proc/PID/stat), as a pipe or a
-// character device may; returning "" for them read every one of those as empty.
-export function file_read_all(File f) -> string {
-    if (f.tag == File::error) { return ""; }
-    size_t sz = file_size(f);
-    if (sz == 0) {
-        string out;
-        u8<4096> chunk;
-        while (true) {
-            const int n = _file_read(f.handle, begin(chunk), 4096);
-            if (n <= 0) { return out; }
-            append(&out, begin(chunk), n);
-        }
-    }
-    // Allocate a ThinArray<char>-formatted buffer (string's heap arm):
-    // [capacity(8)][size(8)][data...NUL]
-    u8* block = alloc(16 + sz + 1);
-    *size_t*(block) = sz + 1;
-    char* ptr = block +@ 16;
-    // Read file data directly into buffer
-    size_t total = 0;
-    while (total < sz) {
-        int n = _file_read(f.handle, u8*(ptr) +@ total, sz - total);
-        if (n <= 0) { break; }
-        total += n;
-    }
-    ptr +@ total = 0;
-    *size_t*(block +@ 8) = total;
-    // Build string in heap mode — zero-copy adopt
-    string res;
-    res.data.heap.ptr =@ ptr;
-    res.info = 0;
-    return res;
-}
-
-export function file_size(File f) -> size_t {
-    if (f.tag == File::error) { return 0; }
-    int n = _file_size(f.handle);
-    if (n < 0) { return 0; }
-    return n;
-}
 
 // =============================================================================
 // Socket I/O Types and Wrappers
@@ -171,6 +36,32 @@ export #inline operator postfix ! (SocketRW r) -> int {
 // OS socket (phorm_listen returns the platform backend's SOCKET / fd unchanged).
 #from #if (PLATFORM == "Windows") "ws2_32" #else "libc.so.6" #endif {
     extern function getsockname(i64 s, u8* name, int* namelen) -> int as _c_getsockname;
+    extern function getpeername(i64 s, u8* name, int* namelen) -> int as _c_getpeername;
+}
+
+// A sockaddr_in's address: the family and the port come before it, two bytes each.
+function _numeric_address(const u8* addr) -> string {
+    string out;
+    out << addr[4] << "." << addr[5] << "." << addr[6] << "." << addr[7];
+    return out;
+}
+
+// The numeric IPv4 address a connected socket's other end is at, or "" when it has none. A host's
+// name can stand for several machines: a second connection meant for the same one goes here.
+export function peer_address(Socket s) -> string {
+    u8<128> addr;
+    int addrlen = 128;
+    if (s.tag == Socket::error || _c_getpeername(s.handle, &addr[0], &addrlen) != 0) { return ""; }
+    return _numeric_address(&addr[0]);
+}
+
+// The numeric IPv4 address of this end of a connected socket, or "" when it has none: of this
+// machine's addresses, the one the other end reached it at.
+export function local_address(Socket s) -> string {
+    u8<128> addr;
+    int addrlen = 128;
+    if (s.tag == Socket::error || _c_getsockname(s.handle, &addr[0], &addrlen) != 0) { return ""; }
+    return _numeric_address(&addr[0]);
 }
 
 // The local port a socket is bound to, or -1. `listen(0)` lets the OS choose a free
@@ -194,8 +85,9 @@ export function listen(int port) -> Socket {
 // Listens on one interface, named by a numeric IPv4 address: "127.0.0.1" accepts only
 // connections from this machine (what a test server wants -- nothing outside can reach
 // it, and Windows raises no firewall prompt for it), "0.0.0.0" every interface.
-export function listen_on(string address, int port) -> Socket {
-    int sock = _listen(data(&address), port);
+export function listen_on(string_view address, int port) -> Socket {
+    string address_z = address;    // as connect's
+    int sock = _listen(data(&address_z), port);
     if (sock < 0) { return Socket::error(_io_strerror(-sock)); }
     socket_trace("listen", sock);
     return Socket::handle(sock);
@@ -441,6 +333,55 @@ export function io_cancel_request(IoCancel* c) -> void {
 }
 
 export function io_cancel_requested(IoCancel* c) -> bool { return load(&c.requested) != 0; }
+
+// =============================================================================
+// A socket with one owner
+// =============================================================================
+
+// A socket that is closed when its owner goes, on whichever way out: moved, never copied. `sock` is
+// what the calls above take. With a `cancel`, it is attached there for as long as it is open, and
+// detached before it is closed, so another actor can end its I/O at any moment.
+export struct OwnedSocket {
+    Socket sock;
+    IoCancel* cancel;
+};
+
+destructor OwnedSocket {
+    if (this.sock.tag == Socket::handle) {
+        if (this.cancel !=@ null) { io_cancel_detach(this.cancel); }
+        close_socket(this.sock);
+    }
+}
+
+function OwnedSocket(OwnedSocket&& s) -> OwnedSocket {
+    OwnedSocket result;
+    memcpy(&result, &s, sizeof<OwnedSocket>());
+    memset(&s, 0, sizeof<OwnedSocket>());
+    return result;
+}
+
+export function owned_socket(Socket s) -> OwnedSocket {
+    OwnedSocket result;
+    result.sock = s;
+    return result;
+}
+
+// An IoCancel holds one socket at a time: the last one given to it.
+export function owned_socket(Socket s, IoCancel* cancel) -> OwnedSocket {
+    OwnedSocket result;
+    result.sock = s;
+    result.cancel =@ cancel;
+    io_cancel_attach(cancel, s);
+    return result;
+}
+
+export function is_open(const OwnedSocket* s) -> bool { return s.sock.tag == Socket::handle; }
+
+// Closes it before its owner goes.
+export function close(OwnedSocket* s) -> void {
+    OwnedSocket none;
+    *s = move(none);
+}
 
 // setsockopt: set socket option (general-purpose)
 // Returns 0 on success, -1 on error.

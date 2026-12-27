@@ -31,8 +31,9 @@
 #include <utility>
 
 // Forward declarations
+struct BodyCalls;         // body_calls.h -- a Function keeps its final body's
 struct CallableInfo;
-struct TypeInfo;          // type_info.h -- held only by pointer
+struct TypeInfo;        // type_info.h -- held only by pointer
 class TypeRegistry;
 class CallableRegistry;
 struct CompileContext;    // compile_context.h -- IR holds it by reference
@@ -812,7 +813,8 @@ public:
     // creates a fiber context for actors; etc.
     FunctionKind kind = FunctionKind::Regular;
 
-    // A `#run` / `#assert` body's `__run_N` wrapper (IRGen::buildRunWrapper): run at compile time
+    // A `#run` / `#assert` body's `__run_N` wrapper (IRGen::buildRunWrapper), or the `__freeze_N` /
+    // `__freeze_drop_N` that store and drop its result (buildFreezeWrappers): run at compile time
     // only, never by actor code, so a charging build gives it no version. Not serialized: it is
     // read only by the compile that built the wrapper.
     bool comptimeWrapper = false;
@@ -853,6 +855,8 @@ public:
     // body and read by every later one, which then solves the call graph without reading the
     // instructions again. Atomic because inferences on two threads may both reach one body.
     std::atomic<std::shared_ptr<const PurityBodySummary>> puritySummary;
+    // Whom this body calls, once it is pipelined (bodyCalls), kept the same way.
+    std::atomic<std::shared_ptr<const BodyCalls>> keptCalls;
 
     // True when this function REFERENCES a body that has a stable home in another module's pmod
     // (a concrete dep function/member, or a cloned __phorm_init/fini/thaw) -- so the consumer must
@@ -1025,7 +1029,7 @@ public:
     //                     (reductionCostWouldCharge) and made it a suspend point on that word.
     //   MaySuspend        yields regardless of context: CORO_YIELD, __actor_receive(_tmo),
     //                     __check_preempt, or a callee that may suspend. Drop elaboration uses it
-    //                     for indirect suspend points, e.g. an actor body calling io.io_read (a
+    //                     for indirect suspend points, e.g. an actor body calling net.io_read (a
     //                     wrapper) which calls _io_read (the intrinsic that yields the fiber).
     //   MaySuspendInActor additionally yields in actor context: the I/O intrinsics _accept,
     //                     _connect, _io_read, _io_write, which the actor runtime intercepts (in
@@ -1532,7 +1536,7 @@ Function* frameDtorBodyOf(const Function& dtor, const CallableRegistry& callable
 // Propagation (transitive): if F CALLs G, F inherits G's flags. Iterates
 // to fixed point so chains of any length close. Run before per-function
 // drop-elaboration so it can detect indirect suspends — e.g. an actor
-// body calling io.io_read (an io module wrapper) which calls _io_read.
+// body calling net.io_read (a net module wrapper) which calls _io_read.
 //
 // The two flavors split the I/O case so coroutine bodies (which fall
 // through to sync I/O) don't get false positives.

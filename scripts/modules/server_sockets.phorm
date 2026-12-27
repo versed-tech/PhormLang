@@ -23,7 +23,7 @@
 // search of every row, twice per request: with more connections than workers a holder preempted
 // in the search left the others spinning -- 80% of a server's CPU at 32 connections on 8 workers
 // (VTune, the Acer, 2026-12-14), 46k req/s where 8 connections did 214k.
-import io;       // Socket, close_socket
+import net;       // Socket, close_socket
 import thread;   // SpinLock / SpinGuard
 import atomic;   // atomic_cas_at / atomic_load_at / atomic_store_at / atomic_exchange_at
 

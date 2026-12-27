@@ -1036,9 +1036,9 @@ The override is per-\emph{spawn}, not per-actor-type: different call sites of th
 Use \texttt{send()} and \texttt{receive()} for communication:
 
 \begin{lstlisting}
-actor accumulator() receives int {
+actor accumulator(int count) receives int {
     int sum = 0;
-    while (true) {
+    for 0..count : _ {
         int msg = receive();   // Block until message arrives
         sum = sum + msg;
         print(`Sum: {sum}`);
@@ -1046,14 +1046,13 @@ actor accumulator() receives int {
 }
 
 function main() -> int {
-    actor<accumulator>* acc = spawn(accumulator);
+    actor<accumulator>* acc = spawn(accumulator, 3);
 
     send(acc, 10);    // Fire-and-forget
     send(acc, 20);
     send(acc, 12);
 
-    sleep_ms(200);    // Give the actor time to print before main returns
-    return 0;
+    return 0;         // The program ends once the actor has: Sum: 42
 }
 \end{lstlisting}
 
@@ -1158,6 +1157,17 @@ Actor states:
     \item \textbf{Suspended}: Blocked on \texttt{receive()} or preempted
     \item \textbf{Dead}: Completed or terminated
 \end{itemize}
+
+\paragraph{End of the program.} A program ends when \texttt{main} has returned and every actor is dead. An actor still working is let finish; one blocked in \texttt{receive()} for a message nobody sends keeps the program running indefinitely, whatever \texttt{main} waited or slept before it returned. Every actor therefore needs a way to end:
+\begin{itemize}
+    \item a count of messages to take, as \texttt{accumulator} above
+    \item a message that tells it to stop, as in the complete example below; it is taken after the messages sent before it
+    \item a timed receive, which returns \texttt{false} when no message comes
+    \item \texttt{kill(actor)}, which runs its destructors and drops the messages left in its mailbox
+\end{itemize}
+A \texttt{wait\_for\_actor} that returned \texttt{false} has not ended the actor: the program still waits for it. A panic in \texttt{main} ends the program without waiting for actors to finish.
+
+\paragraph{Ordering.} A \texttt{sleep\_ms} after \texttt{spawn} does not guarantee that the actor has begun; on a loaded machine it may not have. When the order matters, have the actor send a message or set a flag with \texttt{atomic\_store\_at}, and wait for that.
 
 \subsection{Complete Example}
 
@@ -2536,7 +2546,7 @@ function main() -> int {
 
 Aliases are useful when module names are long or when you want a more concise prefix.
 An alias stands for its module everywhere a module qualifier is written: calls
-(\texttt{tc.add}), globals and constants (\texttt{tc.PI}), function-pointer globals
+(\texttt{tc.add}), types (\texttt{tc.Complex z;}), globals and constants (\texttt{tc.PI}), function-pointer globals
 (\texttt{tc.handler(x)}), and operators (\texttt{a tc.+ b}, see
 Section~\ref{sec:qualified-operators}). Importing a module under an alias and again under
 its own name (directly or through a dependency) imports it once.
@@ -3078,7 +3088,7 @@ import std;
 \texttt{std} brings in \texttt{memory}, \texttt{array}, \texttt{span}, \texttt{deque},
 \texttt{stable\_array}, \texttt{small\_array}, \texttt{ring\_array}, \texttt{priority\_queue},
 \texttt{bitset}, \texttt{hash}, \texttt{string}, \texttt{result}, \texttt{optional},
-\texttt{pair}, \texttt{umap}, \texttt{uset}, \texttt{omap}, \texttt{oset}, \texttt{io},
+\texttt{pair}, \texttt{umap}, \texttt{uset}, \texttt{omap}, \texttt{oset}, \texttt{net},
 \texttt{comprehension}, \texttt{os}, \texttt{macro}, \texttt{structs}, \texttt{algorithm},
 \texttt{rng}, \texttt{math}, \texttt{datetime}, \texttt{fs}, \texttt{encoding} and
 \texttt{atomic}. A program (or a module) may instead import just the modules it uses, e.g.\

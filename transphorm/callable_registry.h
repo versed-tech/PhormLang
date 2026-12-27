@@ -1475,16 +1475,17 @@ public:
     // selected. `--flag derived-op-eager` registers them here instead,
     // for differential checks. A function_ptr's `c_callback` is registered here always.
     void derivedTypeRegistered(TypeInfo::ConstPointer type);
-    // Register `type`'s operators if it is a pointer / function-pointer type whose operators
-    // are not registered yet. Called with every argument type of a lookup that could select
+    // Register `type`'s operators if it is a pointer, function-pointer or closure type whose
+    // operators are not registered yet. Called with every argument type of a lookup that could select
     // one. Idempotent.
     void ensureDerivedOps(TypeInfo::ConstPointer type);
 
-    // Register ==@ / !=@ overloads for a function_ptr type so user
-    // code can null-check function pointers (`fn !=@ null`). Pointer
+    // Register ==@ / !=@ overloads for a function_ptr or closure type so user
+    // code can null-check one (`fn !=@ null`). Pointer
     // arithmetic, ordering comparisons, and ++@/--@ aren't registered
-    // — those don't have meaningful semantics on a function_ptr.
-    void registerFunctionPtrEqualityOps(TypeInfo::ConstPointer fnPtrType);
+    // -- those don't have meaningful semantics on a callable. A closure compares by its
+    // handle: a copy is another closure, so only a null test says anything about it.
+    void registerCallableEqualityOps(TypeInfo::ConstPointer callableType);
     // c_callback(f) for a function_ptr type: registered with the type itself, never deferred.
     void registerFunctionPtrCallback(TypeInfo::ConstPointer fnPtrType);
     // import-use: record the callables registered since `firstNew` as `type`'s operators.

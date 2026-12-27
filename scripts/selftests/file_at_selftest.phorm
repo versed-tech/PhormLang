@@ -1,0 +1,67 @@
+// file_at_selftest.phorm -- fs's FileAt: pieces of a file read and written in any order, a place past its
+// end, one 4 GB past it, each way to open a file against one that is there and one that is not, and the
+// file closed when its owner goes.
+import fs;
+import process;    // current_process_id
+import string;
+import testkit;
+
+function fault_of(FileAtResult<FileAt> r) -> string {
+    return r.tag == FileAtResult<FileAt>::ok ? string("opened") : to_string(r.error);
+}
+
+function piece(const FileAt* f, u64 at, size_t n) -> string {
+    u8<64> buf;
+    const FileAtResult<size_t> r = file_read_at(f, at, begin(buf), n);
+    return r.tag == FileAtResult<size_t>::ok ? string(begin(buf), r.ok) : string("(an error)");
+}
+
+function put(const FileAt* f, u64 at, const string text) -> bool {
+    return file_write_at(f, at, data(text), len(text)).tag == FileAtResult<bool>::ok;
+}
+
+function pieces(const string path) -> int {
+    const FileAt f = move(file_at(path, FileUse::both, FileStart::fresh).ok);
+    int bad = ok("the end first", put(&f, 6, "world"));
+    bad += ok("then the start", put(&f, 0, "hello,"));
+    bad += eq_s("the whole", piece(&f, 0, 64), "hello,world");
+    bad += eq_s("a piece", piece(&f, 4, 4), "o,wo");
+    bad += eq_s("at its end", piece(&f, 11, 4), "");
+    bad += eq_s("past it", piece(&f, 500, 4), "");
+    bad += eq_s("past it by 4 GB, a place that 32 bits would make its start", piece(&f, 4294967296, 4), "");
+    bad += ok("written past its end", put(&f, 13, "!"));
+    bad += ok("zeros between", len(piece(&f, 0, 64)) == 14 && piece(&f, 11, 3) == string("\0\0!", 3));
+    bad += eq_i64("its size", must(file_size(&f)), 14);
+    return bad;
+}
+
+function ways(const string path) -> int {
+    must(remove(path));
+    int bad = eq_s("there, not there", fault_of(file_at(path, FileUse::read, FileStart::there)), "there is no such file");
+    bad += eq_s("emptied, not there", fault_of(file_at(path, FileUse::write, FileStart::emptied)), "there is no such file");
+    bad += eq_s("fresh", fault_of(file_at(path, FileUse::write, FileStart::fresh)), "opened");
+    bad += eq_s("fresh again", fault_of(file_at(path, FileUse::write, FileStart::fresh)), "there is one already");
+    must(write_text(path, "text"));
+    bad += eq_s("kept", fault_of(file_at(path, FileUse::write, FileStart::kept)), "opened");
+    bad += eq_s("keeps it", must(read_text(path)), "text");
+    bad += eq_s("emptied", fault_of(file_at(path, FileUse::write, FileStart::emptied)), "opened");
+    bad += eq_s("empties it", must(read_text(path)), "");
+    must(write_text(path, "text"));
+    bad += eq_s("replaced", fault_of(file_at(path, FileUse::write, FileStart::replaced)), "opened");
+    bad += eq_s("empties it too", must(read_text(path)), "");
+    must(remove(path));
+    bad += eq_s("kept, not there", fault_of(file_at(path, FileUse::write, FileStart::kept)), "opened");
+    bad += eq_s("a directory to write to", fault_of(file_at(temp_dir(), FileUse::write, FileStart::there)), "permission denied");
+    bad += eq_s("in no directory", fault_of(file_at(path + "/none/x", FileUse::read, FileStart::there)), "there is no such file");
+    const FileAt reading = move(file_at(path, FileUse::read, FileStart::there).ok);
+    bad += ok("not to be written", !put(&reading, 0, "x"));
+    return bad;
+}
+
+function main() -> int {
+    const string path = join(temp_dir(), `phorm_file_at_{current_process_id()}.bin`);
+    int bad = pieces(path) + ways(path);
+    bad += ok("closed, and so it can go", remove(path).tag == FsResult<bool>::ok && !exists(path));
+    if (bad == 0) { print("[OK] file_at"); }
+    return bad;
+}

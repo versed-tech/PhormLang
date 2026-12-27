@@ -1669,6 +1669,31 @@ bool TypeChecker::bindsFunction(const StringType& name, const Node* node) const 
     return s && s->functions.count(name) != 0;
 }
 
+bool TypeChecker::callsLocalValue(const StringType& name) const {
+    const Scope* s = bindingScope(name);
+    if (!s || s == &scopes.front() || s->functions.count(name) != 0) return false;
+    const TypeInfo::ConstPointer type = s->symbols.at(name);
+    if (!type) return false;
+    if (types.isCallable(type)) return true;
+    const TypeInfo::ConstPointer object = structCallee(type);
+    if (!object) return false;
+    // By the struct alone: an operator its constness rules out is an error to report, not a
+    // reason to call a function instead.
+    const ISymbol base = CallableRegistry::extractBaseTypeName(object->unwrap());
+    for (const auto* op : callables.getOperatorOverloads(sym::OP_CALL_OP, Fixity::INDEX)) {
+        if (op->signature.size() < 2) continue;
+        const TypeInfo::ConstPointer receiver = structCallee(op->signature[1]);
+        if (receiver && CallableRegistry::extractBaseTypeName(receiver->unwrap()) == base) return true;
+    }
+    return false;
+}
+
+TypeInfo::ConstPointer TypeChecker::structCallee(TypeInfo::ConstPointer type) {
+    const TypeInfo::ConstPointer value = type->unwrap();
+    if (value->isPointer()) type = value->base;
+    return type && type->unwrap()->kind == TypeInfo::Kind::STRUCT ? type : nullptr;
+}
+
 const VisibleSet& TypeChecker::visibleHere() const {
     if (!transportedVisible_.empty() && transportedVisible_.back()) return *transportedVisible_.back();
     return ctx.visibleModules(currentModuleName_);
@@ -11282,6 +11307,12 @@ TypeInfo::ConstPointer TypeChecker::checkBinaryValueOp(Node& expr, TypeInfo::Con
         l = pointerValueOf(l);
         r = pointerValueOf(r);
     }
+    // A comparison only reads a closure's handle, so a const closure compares as it is; the
+    // operator's by-value signature would otherwise ask for a copy of what it owns.
+    if (sym::isPointerComparisonOp(expr.binary.lexeme)) {
+        if (l->isClosure()) l = l->unwrap();
+        if (r->isClosure()) r = r->unwrap();
+    }
     TypeInfo::ConstPointer l_deref = l;
     TypeInfo::ConstPointer r_deref = r;
 
@@ -12121,8 +12152,11 @@ TypeInfo::ConstPointer TypeChecker::checkExprCall(Node& expr, TypeInfo::ConstPoi
     // UFCS: obj.func(args) -> func(obj, args)
     rewriteUfcsCall(expr);
 
-    bool calleeIsIdentifier = expr.call.callee->kind == NodeKind::IDENTIFIER;
-    if (calleeIsIdentifier) {
+    const Node& callee = *expr.call.callee;
+    const bool asksForFunction = callLocalOnly || !callQualifier.empty() ||
+        (callee.kind == NodeKind::IDENTIFIER && !callee.identifier.explicitTypeArgs.empty());
+    if (callee.kind == NodeKind::IDENTIFIER &&
+        (asksForFunction || !callsLocalValue(callee.identifier.name))) {
         bool fellThrough = false;
         TypeInfo::ConstPointer identResult =
             checkExprCallIdentifier(expr, callQualifier, callLocalOnly, fellThrough);
@@ -13186,13 +13220,7 @@ TypeInfo::ConstPointer TypeChecker::checkExprCallVariableCallee(
     }
     if (!types.isCallable(calleeType)) {
         // Check for user-defined operator() on struct types
-        auto resolveCallee = calleeType;
-        // Auto-deref pointer-to-struct for operator lookup
-        if (resolveCallee->isPointer() && resolveCallee->base &&
-            resolveCallee->base->kind == TypeInfo::Kind::STRUCT) {
-            resolveCallee = resolveCallee->base;
-        }
-        if (resolveCallee->kind == TypeInfo::Kind::STRUCT) {
+        if (const auto resolveCallee = structCallee(calleeType)) {
             // Type-check arguments. Same peek-then-pass shape as the
             // unqualified-call path: for each user-arg slot $i$,
             // intersect signature[i+2] across viable `operator()`

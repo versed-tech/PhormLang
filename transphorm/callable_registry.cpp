@@ -2592,22 +2592,23 @@ void CallableRegistry::derivedTypeRegistered(TypeInfo::ConstPointer type) {
 void CallableRegistry::ensureDerivedOps(TypeInfo::ConstPointer type) {
     if (!type) return;
     type = type->unwrap();   // a top-level const names the same pointer type's operators
-    if (type->kind != TypeInfo::Kind::POINTER && type->kind != TypeInfo::Kind::FUNCTION_PTR) return;
+    const bool nullableCallable =
+        type->kind == TypeInfo::Kind::FUNCTION_PTR || type->kind == TypeInfo::Kind::CLOSURE;
+    if (type->kind != TypeInfo::Kind::POINTER && !nullableCallable) return;
     if (!derivedOpsRegistered_.insert(type).second) return;
-    if (type->kind == TypeInfo::Kind::POINTER) registerPointerOperators(type);
-    else registerFunctionPtrEqualityOps(type);
+    if (nullableCallable) registerCallableEqualityOps(type);
+    else registerPointerOperators(type);
 }
 
-void CallableRegistry::registerFunctionPtrEqualityOps(TypeInfo::ConstPointer fnPtrType) {
-    if (!fnPtrType || fnPtrType->kind != TypeInfo::Kind::FUNCTION_PTR) return;
+void CallableRegistry::registerCallableEqualityOps(TypeInfo::ConstPointer callableType) {
     const size_t firstNew = allCallables_.size();
     const auto& b = types_.builtins();
     // Only equality and inequality. No ordering (sorting function
     // pointers is meaningless), no arithmetic (you don't increment a
     // function pointer the way you do a buffer pointer).
-    registerBuiltinOp(sym::OP_EQ_AT, Fixity::INFIX, {b.t_bool, fnPtrType, fnPtrType});
-    registerBuiltinOp(sym::OP_NE_AT, Fixity::INFIX, {b.t_bool, fnPtrType, fnPtrType});
-    recordDerivedOps(firstNew, fnPtrType, DerivedOpKind::FNPTR_OP);
+    registerBuiltinOp(sym::OP_EQ_AT, Fixity::INFIX, {b.t_bool, callableType, callableType});
+    registerBuiltinOp(sym::OP_NE_AT, Fixity::INFIX, {b.t_bool, callableType, callableType});
+    recordDerivedOps(firstNew, callableType, DerivedOpKind::CALLABLE_OP);
 }
 
 void CallableRegistry::registerFunctionPtrCallback(TypeInfo::ConstPointer fnPtrType) {
@@ -3011,7 +3012,7 @@ void CallableRegistry::registerHostIntrinsics() {
     reg(ISYM("_actor_profile_get"), {b.t_byte_ptr, b.t_void}, &Interpreter::intrinsic_actor_profile_get);
     reg(ISYM("_actor_profile_set"), {b.t_void, b.t_byte_ptr}, &Interpreter::intrinsic_actor_profile_set);
 
-    // File I/O intrinsics (primitive types only — the io module wraps with File/FileRW enums)
+    // File I/O intrinsics (primitive types only — the fs module wraps with File/FileRW enums)
     // _file_open(const char* path, const char* mode) -> u8* (FILE* as opaque ptr, null on error)
     reg(ISYM("_file_open"), {b.t_byte_ptr, b.t_const_char_ptr, b.t_const_char_ptr}, &Interpreter::intrinsic_file_open);
     // _file_read(u8* fd, u8* buf, size_t size) -> int (bytes read, -errno on error)
@@ -3116,7 +3117,7 @@ void CallableRegistry::registerFileAndNetIntrinsics() {
     // _file_errno() -> int (last C errno value)
     reg(ISYM("_file_errno"), {b.t_int, b.t_void}, &Interpreter::intrinsic_file_errno);
 
-    // Network I/O intrinsics (primitive types only — the io module wraps with Socket/SocketRW enums)
+    // Network I/O intrinsics (primitive types only — the net module wraps with Socket/SocketRW enums)
     // _listen(char* address, int port) -> int (socket handle, -errno on error)
     reg(ISYM("_listen"), {b.t_int, b.t_char_ptr, b.t_int}, &Interpreter::intrinsic_listen);
     // _connect(char* host, int port) -> int (socket handle, -1 on error)
@@ -3135,7 +3136,7 @@ void CallableRegistry::registerFileAndNetIntrinsics() {
     // on a directory watch, a pipe or a device with no runtime change.
     //   _io_park_prepare(i64 handle) -> u8*   token (null = failed)
     //   _io_park_wait(u8* token, int timeout_ms) -> int
-    //       >=0 progress, -2 timed out, INT32_MIN not an actor (io's
+    //       >=0 progress, -2 timed out, INT32_MIN not an actor (fs's
     //       IO_PARK_NOT_AN_ACTOR), other negative -(OS error), -1 when none
     //   _io_park_release(u8* token) -> void
     //   _io_park_cancel(u8* token) -> int      1 = cancelled, 0 = nothing to cancel

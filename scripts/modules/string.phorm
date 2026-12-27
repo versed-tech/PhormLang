@@ -523,7 +523,7 @@ export function insert(string* s, size_t pos, const string other) -> void {
 export function erase(string* s, size_t pos, size_t count) -> void {
     size_t slen = len(*s);
     if (pos >= slen) { return; }
-    if (pos + count > slen) { count = slen - pos; }
+    if (count > slen - pos) { count = slen - pos; }
     char* p = data(*s);
     if (pos + count < slen) {
         memmove(u8*(p +@ pos), u8*(p +@ (pos + count)), slen - pos - count);
@@ -535,7 +535,7 @@ export function replace(string* s, size_t pos, size_t count, const string rep) -
     size_t slen = len(*s);
     size_t rlen = len(rep);
     if (pos > slen) { return; }
-    if (pos + count > slen) { count = slen - pos; }
+    if (count > slen - pos) { count = slen - pos; }
     size_t new_len = slen - count + rlen;
     ensure_capacity(s, new_len);
     char* p = data(*s);
@@ -767,7 +767,7 @@ export function substr(const string s, size_t start, size_t n) -> string {
         empty_s.info = STRING_IS_SSO;
         return empty_s;
     }
-    if (start + n > slen) { n = slen - start; }
+    if (n > slen - start) { n = slen - start; }
     return string(data(s) +@ start, n);
 }
 
@@ -1250,7 +1250,7 @@ export function substr(string_view sv, size_t start, size_t n) -> string_view {
         out.length = 0;
         return out;
     }
-    if (start + n > sv.length) { n = sv.length - start; }
+    if (n > sv.length - start) { n = sv.length - start; }
     out.ptr =@ sv.ptr +@ start;
     out.length = n;
     return out;
@@ -1546,7 +1546,7 @@ export function subview(string_view sv, size_t start, size_t n) -> string_view {
         empty_sv.length = 0;
         return empty_sv;
     }
-    if (start + n > sv.length) { n = sv.length - start; }
+    if (n > sv.length - start) { n = sv.length - start; }
     string_view result;
     result.ptr =@ sv.ptr +@ start;
     result.length = n;

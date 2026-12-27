@@ -17,7 +17,7 @@
 // =============================================================================
 
 import string;
-import io;
+import net;
 import array;
 import result;
 import http_proto;
@@ -34,7 +34,7 @@ export using<T> TransportResult = Result<string, T>;
 //
 // `cancel` is null unless a caller wants to abandon this connection from another actor: then
 // the socket is attached to it while it is in use, so a request ends a read in flight (see
-// io's IoCancel). Connect and the TLS handshake are not interruptible -- the socket exists only
+// net's IoCancel). Connect and the TLS handshake are not interruptible -- the socket exists only
 // once they return -- but a cancel issued meanwhile is seen at the next check.
 // `trust_pem`: a certificate (PEM file) a TLS connection trusts beside the system's -- a server
 // with its own, as the tests' localhost one (tls_connect_trusting). Empty: the system's alone.

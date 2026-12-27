@@ -29,7 +29,7 @@ import string;
 import umap;
 import uset;      // uset<string> for workspace-symbol dedup
 import json;
-import io;        // Socket / io_read / io_write for TCP mode
+import net;        // Socket / io_read / io_write for TCP mode
 import compiler; // compile() / Diagnostic / Token / CompileResult
 import memory;   // clone<T>()
 import fs;        // read_text — used to slurp imported module sources
@@ -3117,7 +3117,7 @@ export function run_tcp(int port) -> int {
 }
 
 // run_tcp on a socket already listening: accept one connection, serve it, close both. A caller
-// that listens on port 0 learns the port the system chose (io's local_port) before serving, so
+// that listens on port 0 learns the port the system chose (net's local_port) before serving, so
 // runs at once never contend for one (the driver's, in the gate's four configs).
 export function serve_tcp(Socket listener) -> int {
     eprint("[run_tcp] listen OK, calling accept");

@@ -6,7 +6,6 @@
 
 import webclient;
 import string;
-import io;
 import fs;
 
 function main(int argc, char** argv) -> int {

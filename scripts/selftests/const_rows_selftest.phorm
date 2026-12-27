@@ -170,7 +170,7 @@ export const CrRect ONE = #run { return CrRect(3, 30); };
 "));
     const string program = join(dir, "cr_main.phorm");
     must(write_text(program, "import array;
-import io;
+import string;
 import cr_rect;
 import cr_table;
 function main() -> int {

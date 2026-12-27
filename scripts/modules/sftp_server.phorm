@@ -1,0 +1,293 @@
+// sftp_server.phorm -- SFTP's requests (version 3) answered from a shared folder, over an SSH
+// connection whose client is logged in. The ftp_server module is what a program imports.
+//
+//     ssh_serve_subsystem(&c, "sftp")!;
+//     sftp_serve(&c, &folder, closure(bool in_the_middle) -> void { })!;
+//
+// NOT HERE: a file's owner, permissions and times set by the client (it is told so, and goes on), and
+// links made or read.
+
+import array;
+import datetime;
+import fs;
+import result;
+import sftp_wire;
+import shared_folder;
+import ssh_key;
+import ssh_link;
+import ssh_wire;
+import string;
+
+const size_t _MOST = 1048576;          // bytes a request may have
+const size_t _MOST_READ = 262144;      // bytes one read is answered with
+const size_t _NAMES = 100;             // in one answer
+
+// What the client has open, and calls by its number.
+struct _Open {
+    u32 number;               // 0 for none
+    FileAt file;
+    bool is_folder;
+    SharedEntry[] entries;    // a folder's, `told` of them told
+    size_t told;
+};
+
+function _Open(_Open&& o) -> _Open {
+    _Open result;
+    memcpy(&result, &o, sizeof<_Open>());
+    memset(&o, 0, sizeof<_Open>());
+    return result;
+}
+
+struct _Sftp {
+    const SharedFolder* folder;
+    _Open<64> open;
+    u32 last;                 // the number the last one of those was given
+};
+
+// What is open as `number`, or null; for 0, room for one more.
+function _find(_Sftp* s, u32 number) -> _Open* {
+    for s.open : o { if (o.number == number) { return o; } }
+    return null;
+}
+
+// ============================================================================
+// Answers
+// ============================================================================
+
+function _answer(int kind, u32 id) -> string {
+    string out;
+    put_u8(&out, kind);
+    put_u32(&out, id);
+    return out;
+}
+
+function _status(u32 id, u32 code, const string text) -> string {
+    string out = _answer(SFTP_STATUS, id);
+    put_u32(&out, code);
+    put_text(&out, text);
+    put_text(&out, "");
+    return out;
+}
+
+function _code(FileFault f) -> u32 {
+    switch (f) {
+        case FileFault::missing: return SFTP_MISSING;
+        case FileFault::refused: return SFTP_REFUSED;
+        case FileFault::taken, FileFault::failed: return SFTP_FAILURE;
+    }
+}
+
+function _fault(u32 id, FileFault f) -> string { return _status(id, _code(f), to_string(f)); }
+
+function _done(u32 id, const FileAtResult<bool> r) -> string {
+    return r.tag == FileAtResult<bool>::ok ? _status(id, SFTP_OK, "") : _fault(id, r.error);
+}
+
+function _nonsense(u32 id) -> string { return _status(id, SFTP_FAILURE, "that request makes no sense"); }
+
+function _put_attributes(string* out, const FileInfo* info) -> void {
+    put_u32(out, SFTP_HAS_SIZE | SFTP_HAS_MODE | SFTP_HAS_TIMES);
+    put_u64(out, info.size);
+    put_u32(out, info.is_dir ? 16877 : (info.is_readonly ? 33060 : 33188));    // drwxr-xr-x, -r--r--r--, -rw-r--r--
+    for 0..2 : _ { put_u32(out, info.modified.secs); }
+}
+
+function _attributes(u32 id, const FileInfo* info) -> string {
+    string out = _answer(SFTP_ATTRS, id);
+    _put_attributes(&out, info);
+    return out;
+}
+
+// ============================================================================
+// Requests
+// ============================================================================
+
+function _keep(_Sftp* s, u32 id, _Open&& o) -> string {
+    _Open* room = _find(s, 0);
+    if (room ==@ null) { return _status(id, SFTP_FAILURE, "too many files are open"); }
+    s.last += 1;
+    if (s.last == 0) { s.last = 1; }
+    *room = move(o);
+    room.number = s.last;
+    string out = _answer(SFTP_HANDLE, id);
+    put_u32(&out, 4);
+    put_u32(&out, s.last);
+    return out;
+}
+
+function _start(u32 how) -> FileStart {
+    if ((how & SFTP_MAKE) == 0) { return (how & SFTP_EMPTY) != 0 ? FileStart::emptied : FileStart::there; }
+    if ((how & SFTP_NEW) != 0) { return FileStart::fresh; }
+    return (how & SFTP_EMPTY) != 0 ? FileStart::replaced : FileStart::kept;
+}
+
+function _open_file(_Sftp* s, u32 id, const string path, u32 how) -> string {
+    const bool reads = (how & SFTP_TO_READ) != 0, writes = (how & (SFTP_TO_WRITE | SFTP_AT_END)) != 0;
+    if (!reads && !writes) { return _nonsense(id); }
+    // Each write says where it goes, and version 3 leaves it open what that means at the end.
+    if ((how & SFTP_AT_END) != 0) { return _status(id, SFTP_UNSUPPORTED, "a file is not opened to be added to"); }
+    FileAtResult<FileAt> file = shared_open(s.folder, path, writes ? (reads ? FileUse::both : FileUse::write) : FileUse::read, _start(how));
+    if (file.tag == FileAtResult<FileAt>::error) { return _fault(id, file.error); }
+    _Open o;
+    o.file = move(file.ok);
+    return _keep(s, id, move(o));
+}
+
+function _open_folder(_Sftp* s, u32 id, const string path) -> string {
+    FileAtResult<SharedEntry[]> all = shared_list(s.folder, path);
+    if (all.tag == FileAtResult<SharedEntry[]>::error) { return _fault(id, all.error); }
+    _Open o;
+    o.is_folder = true;
+    o.entries = move(all.ok);
+    return _keep(s, id, move(o));
+}
+
+function _names(u32 id, _Open* o) -> string {
+    size_t n = len(o.entries) - o.told;
+    if (n == 0) { return _status(id, SFTP_END, ""); }
+    if (n > _NAMES) { n = _NAMES; }
+    const Instant today = now();
+    string out = _answer(SFTP_NAME, id);
+    put_u32(&out, n);
+    for 0..n : i {
+        const SharedEntry* e = &o.entries[o.told + i];
+        put_text(&out, e.name);
+        put_text(&out, shared_line(e, today));
+        _put_attributes(&out, &e.info);
+    }
+    o.told += n;
+    return out;
+}
+
+function _read(u32 id, const _Open* o, SshReader* r) -> string {
+    const u64 at = take_u64(r);
+    size_t n = take_u32(r);
+    if (r.cut || o.is_folder) { return _nonsense(id); }
+    if (n > _MOST_READ) { n = _MOST_READ; }
+    string out = _answer(SFTP_DATA, id);
+    const size_t head = len(out) + 4;
+    resize(&out, head + n, '\0');
+    const FileAtResult<size_t> got = file_read_at(&o.file, at, data(out) +@ head, n);
+    if (got.tag == FileAtResult<size_t>::error) { return _fault(id, got.error); }
+    if (got.ok == 0 && n > 0) { return _status(id, SFTP_END, ""); }
+    resize(&out, head + got.ok, '\0');
+    string size;
+    put_u32(&size, got.ok);
+    memcpy(data(out) +@ (head - 4), data(size), 4);
+    return out;
+}
+
+function _write(u32 id, const _Open* o, SshReader* r) -> string {
+    const u64 at = take_u64(r);
+    const string_view piece = take_text(r);
+    if (r.cut || o.is_folder) { return _nonsense(id); }
+    return _done(id, file_write_at(&o.file, at, data(piece), len(piece)));
+}
+
+function _stat_open(u32 id, const _Open* o) -> string {
+    if (o.is_folder) { return _nonsense(id); }
+    const FileAtResult<i64> size = file_size(&o.file);
+    if (size.tag == FileAtResult<i64>::error) { return _fault(id, size.error); }
+    string out = _answer(SFTP_ATTRS, id);
+    put_u32(&out, SFTP_HAS_SIZE);
+    put_u64(&out, size.ok);
+    return out;
+}
+
+function _stat_path(_Sftp* s, u32 id, const string path) -> string {
+    const FileAtResult<FileInfo> info = shared_stat(s.folder, path);
+    return info.tag == FileAtResult<FileInfo>::ok ? _attributes(id, &info.ok) : _fault(id, info.error);
+}
+
+function _real_path(u32 id, const string path) -> string {
+    const FileAtResult<string> whole = shared_path("/", path);
+    if (whole.tag == FileAtResult<string>::error) { return _fault(id, whole.error); }
+    string out = _answer(SFTP_NAME, id);
+    put_u32(&out, 1);
+    for 0..2 : _ { put_text(&out, whole.ok); }
+    put_u32(&out, 0);    // nothing said of it
+    return out;
+}
+
+// What is open and called `handle` goes to one of these.
+function _with_open(_Sftp* s, int kind, u32 id, const string handle, SshReader* r) -> string {
+    SshReader h = ssh_reader(handle);
+    const u32 number = take_u32(&h);
+    _Open* o = number == 0 ? null : _find(s, number);
+    if (o ==@ null) { return _status(id, SFTP_FAILURE, "that is not open"); }
+    switch (kind) {
+        case SFTP_CLOSE:
+            _Open none;
+            *o = move(none);
+            return _status(id, SFTP_OK, "");
+        case SFTP_READ: return _read(id, o, r);
+        case SFTP_WRITE: return _write(id, o, r);
+        case SFTP_FSTAT: return _stat_open(id, o);
+        default: return o.is_folder ? _names(id, o) : _nonsense(id);
+    }
+}
+
+function _hello() -> string {
+    string out;
+    put_u8(&out, SFTP_VERSION);
+    put_u32(&out, 3);
+    put_text(&out, SFTP_RENAME_OVER);
+    put_text(&out, "1");
+    return out;
+}
+
+function _reply(_Sftp* s, const string request) -> string {
+    SshReader r = ssh_reader(request);
+    const int kind = take_u8(&r);
+    if (kind == SFTP_INIT) { return _hello(); }
+    const u32 id = take_u32(&r);
+    const string what = take_text(&r);    // a path, what is open, or an extension's name
+    if (r.cut) { return _nonsense(id); }
+    switch (kind) {
+        case SFTP_OPEN:
+            const u32 how = take_u32(&r);
+            return r.cut ? _nonsense(id) : _open_file(s, id, what, how);
+        case SFTP_CLOSE, SFTP_READ, SFTP_WRITE, SFTP_FSTAT, SFTP_READDIR: return _with_open(s, kind, id, what, &r);
+        case SFTP_OPENDIR: return _open_folder(s, id, what);
+        case SFTP_STAT, SFTP_LSTAT: return _stat_path(s, id, what);
+        case SFTP_REALPATH: return _real_path(id, what);
+        case SFTP_REMOVE: return _done(id, shared_remove(s.folder, what));
+        case SFTP_MKDIR: return _done(id, shared_mkdir(s.folder, what));
+        case SFTP_RMDIR: return _done(id, shared_rmdir(s.folder, what));
+        case SFTP_RENAME:
+            const string to = take_text(&r);
+            return r.cut ? _nonsense(id) : _done(id, shared_rename(s.folder, what, to, false));
+        case SFTP_EXTENDED:
+            const string from = take_text(&r), over = take_text(&r);
+            if (what == SFTP_RENAME_OVER && !r.cut) { return _done(id, shared_rename(s.folder, from, over, true)); }
+            return _status(id, SFTP_UNSUPPORTED, "");
+        default: return _status(id, SFTP_UNSUPPORTED, "");
+    }
+}
+
+function _has_open(const _Sftp* s) -> bool {
+    for s.open : o { if (o.number != 0) { return true; } }
+    return false;
+}
+
+// Answers requests until the client has no more; an error is a client that broke off. Before each
+// one is waited for, `waits` is told whether the client is in the middle of something: has a file or
+// a folder open.
+export function sftp_serve(Ssh* c, const SharedFolder* folder, closure(bool) -> void waits) -> SshResult<bool> {
+    _Sftp s;
+    s.folder =@ folder;
+    while (true) {
+        waits(_has_open(&s));
+        const SshResult<string> head = ssh_read(c, 4);
+        if (head.tag == SshResult<string>::error) {
+            return empty(c.lost) ? SshResult<bool>::ok(true) : SshResult<bool>::error(c.lost);
+        }
+        SshReader r = ssh_reader(head.ok);
+        const size_t n = take_u32(&r);
+        if (n == 0 || n > _MOST) { return ssh_blame<bool>(c, "sent what is no SFTP request"); }
+        const string answer = _reply(&s, ssh_read(c, n)!);
+        string out;
+        put_text(&out, answer);
+        ssh_write(c, out)!;
+    }
+}

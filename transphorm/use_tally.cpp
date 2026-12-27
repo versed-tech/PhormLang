@@ -36,7 +36,7 @@ const TallyInfo& info(UseTally t) {
         {"imported-ast", "nodes",
          {"type template", "generic ctor", "generic dtor", "generic fn", "concrete inline"}},
         {"store-ir", "instrs", {"built", "fresh-loaded"}},
-        {"derived-op", "bytes", {"pointer op", "fn-ptr op"}},
+        {"derived-op", "bytes", {"pointer op", "callable op"}},
     };
     return kInfo[static_cast<int>(t)];
 }

@@ -309,7 +309,7 @@ type ::= ['const'] base-type {type-suffix} ['const']
 
 base-type ::= builtin-type
             | type-name                         -- a struct, union, enum or alias
-            | identifier '.' type-name          -- module-qualified: io.File
+            | identifier '.' type-name          -- module-qualified: fs.File
             | '.' type-name                     -- this unit's own: .Point
             | identifier '::' identifier        -- a scoped alias: T::element_type
             | function-type | lambda-type | closure-type

@@ -18,7 +18,7 @@ import webserver;
 import http_proto;
 import process;
 import thread;
-import io;
+import net;
 import args;
 
 // Read a full HTTP response ; true iff the status line starts with "200".

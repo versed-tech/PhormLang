@@ -809,7 +809,7 @@ TEST_CASE("cfg-simplify SSA Exec: a switch whose last case is the default keeps 
 // a copy map keyed by destination would read the asm result as a copy of the bool. The setcc
 // fold would then rewrite the `!live` test to the compare that produced the bool, and every
 // later sweep rewrite it to the same compare again and report a change -- the pass never
-// finishing (io.io_cancel_attach, whose atomic load is an `#asm`).
+// finishing (net.io_cancel_attach, whose atomic load is an `#asm`).
 static const char* const kSetccOfAsmResult = R"(
 import atomic;
 struct Box { atomic<int> requested; int hits; }

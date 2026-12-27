@@ -586,7 +586,8 @@ extern "C" int64_t phorm_syn_str_list_lit(const char* const* buf, int64_t n) {
 // ============================================================================
 
 extern "C" int64_t phorm_expected_type() {
-    auto t = g_comptimeExpectedType;
+    // What a `const T` is given is a T: a handler that makes one in a variable has to write to it.
+    auto t = TypeRegistry::withoutConst(g_comptimeExpectedType);
     if (!t) return -1;
     return static_cast<int64_t>(
         comptimeArenaOrThrow().registerNode(Node::makeTypeRef(t)));

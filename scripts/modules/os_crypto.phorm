@@ -1,0 +1,807 @@
+// os_crypto.phorm -- hashes, AES, key agreement and signatures from the operating system's own
+// library: CNG (bcrypt.dll) on Windows, OpenSSL's libcrypto on Linux.
+//
+// Every value is bytes in a `string`, and numbers are big-endian, as the protocols that carry them
+// write them:
+//   an AES key                 16 or 32 bytes (24 as well for aes_ctr)
+//   a point of a NIST curve    4, then X, then Y, each as long as the curve (curve_size)
+//   a public key of X25519     its 32 bytes, as RFC 7748 has them
+//   an ECDSA signature         r, then s, each as long as the curve
+//   RSA's numbers              with or without leading zeros
+//
+// A signature is of a MESSAGE, hashed here. Verifying answers false for anything that is not a good
+// signature, a malformed key included. The rest answers a Result; an error there is the library's
+// refusal, never a wrong key.
+//
+// There is no Ed25519 here, since Windows has none: the ed25519 module is Phorm's own.
+
+import string;
+import array;
+import result;
+import foreign_handle;
+#if (PLATFORM == "Windows")
+import wstring;
+#else
+import os_random;   // a private key of X25519 is 32 random bytes
+#endif
+
+export using<T> CryptoResult = Result<string, T>;
+
+export enum HashKind : u8 { sha1, sha256, sha384, sha512 };
+
+export function hash_size(HashKind h) -> size_t {
+    switch (h) {
+        case HashKind::sha1: return 20;
+        case HashKind::sha256: return 32;
+        case HashKind::sha384: return 48;
+        case HashKind::sha512: return 64;
+    }
+}
+
+export enum Curve : u8 { x25519, p256, p384, p521 };
+
+// The bytes of one coordinate, and of a private number.
+export function curve_size(Curve c) -> size_t {
+    switch (c) {
+        case Curve::x25519, Curve::p256: return 32;
+        case Curve::p384: return 48;
+        case Curve::p521: return 66;
+    }
+}
+
+// What an RSA key is made of. A public key has `n` and `e` only.
+export struct RsaKey { string n, e, d, p, q; };
+
+const size_t _GCM_TAG = 16;
+const size_t _GCM_NONCE = 12;
+
+function _bytes(const string s) -> const u8* { return data(s); }
+
+// `s` as a number of exactly `size` bytes: zeros put before it, or taken off. Empty when it is larger.
+export function fixed_width(const string s, size_t size) -> string {
+    size_t from = 0;
+    while (from < len(s) && s[from] == '\0') { ++from; }
+    string out;
+    if (len(s) - from > size) { return out; }
+    resize(&out, size - (len(s) - from), '\0');
+    append(&out, _bytes(s) +@ from, len(s) - from);
+    return out;
+}
+
+function _is_point(Curve c, const string point) -> bool {
+    return len(point) == 2 * curve_size(c) + 1 && point[0] == char(4);
+}
+
+#if (PLATFORM == "Windows")
+
+struct _AlgorithmKind {};
+export struct CryptoKeyKind {};
+struct _SecretKind {};
+using HAlgorithm = ForeignHandle<_AlgorithmKind>;
+export using HKey = ForeignHandle<CryptoKeyKind>;
+using _HSecret = ForeignHandle<_SecretKind>;
+
+#from "bcrypt" {
+    extern function BCryptOpenAlgorithmProvider(HAlgorithm* out, const u16* id, const u16* implementation, u32 flags) -> i32 as _open_algorithm;
+    extern function BCryptCloseAlgorithmProvider(HAlgorithm h, u32 flags) -> i32 as _close_algorithm;
+    extern function BCryptSetProperty(HAlgorithm h, const u16* name, const u8* value, u32 size, u32 flags) -> i32 as _set_property;
+    extern function BCryptHash(HAlgorithm h, const u8* secret, u32 secret_size, const u8* input, u32 size, u8* out, u32 out_size) -> i32 as _hash;
+    extern function BCryptGenerateSymmetricKey(HAlgorithm h, HKey* out, u8* object, u32 object_size, const u8* secret, u32 size, u32 flags) -> i32 as _symmetric_key;
+    extern function BCryptDestroyKey(HKey k) -> i32 as _destroy_key;
+    extern function BCryptEncrypt(HKey k, const u8* input, u32 size, u8* padding, u8* iv, u32 iv_size, u8* out, u32 out_size, u32* written, u32 flags) -> i32 as _encrypt;
+    extern function BCryptDecrypt(HKey k, const u8* input, u32 size, u8* padding, u8* iv, u32 iv_size, u8* out, u32 out_size, u32* written, u32 flags) -> i32 as _decrypt;
+    extern function BCryptGenerateKeyPair(HAlgorithm h, HKey* out, u32 bits, u32 flags) -> i32 as _key_pair;
+    extern function BCryptFinalizeKeyPair(HKey k, u32 flags) -> i32 as _finalize_pair;
+    extern function BCryptExportKey(HKey k, HKey wrapped_by, const u16* kind, u8* out, u32 out_size, u32* written, u32 flags) -> i32 as _export_key;
+    extern function BCryptImportKeyPair(HAlgorithm h, HKey wrapped_by, const u16* kind, HKey* out, const u8* blob, u32 size, u32 flags) -> i32 as _import_pair;
+    extern function BCryptSecretAgreement(HKey mine, HKey theirs, _HSecret* out, u32 flags) -> i32 as _agree;
+    extern function BCryptDeriveKey(_HSecret s, const u16* kdf, u8* parameters, u8* out, u32 out_size, u32* written, u32 flags) -> i32 as _derive;
+    extern function BCryptDestroySecret(_HSecret s) -> i32 as _destroy_secret;
+    extern function BCryptVerifySignature(HKey k, u8* padding, const u8* hash, u32 hash_size, const u8* signature, u32 size, u32 flags) -> i32 as _verify;
+    extern function BCryptSignHash(HKey k, u8* padding, const u8* hash, u32 hash_size, u8* out, u32 out_size, u32* written, u32 flags) -> i32 as _sign;
+}
+
+const u32 _PAD_PKCS1 = 2;
+
+// BCRYPT_AUTHENTICATED_CIPHER_MODE_INFO.
+struct _GcmInfo {
+    u32 size, version;
+    const u8* nonce;
+    u32 nonce_size;
+    const u8* extra;
+    u32 extra_size;
+    u8* tag;
+    u32 tag_size;
+    u8* mac;
+    u32 mac_size, extra_total;
+    u64 data_total;
+    u32 flags;
+};
+
+function<T> _refused(const char* what, i32 status) -> CryptoResult<T> {
+    string m = what;
+    m << " failed (NTSTATUS " << status << ")";
+    return CryptoResult<T>::error(m);
+}
+
+struct _Algorithm { HAlgorithm h; };
+destructor _Algorithm { if (!is_null(this.h)) { _close_algorithm(this.h, 0); } }
+function _Algorithm(_Algorithm&& a) -> _Algorithm { _Algorithm r; r.h = a.h; a.h.v = 0; return r; }
+
+struct _Key { HKey h; };
+destructor _Key { if (!is_null(this.h)) { _destroy_key(this.h); } }
+function _Key(_Key&& k) -> _Key { _Key r; r.h = k.h; k.h.v = 0; return r; }
+
+// The algorithm `id`, `property` set to `value` when it has a name.
+function _algorithm(const char* id, const char* property, const char* value) -> CryptoResult<_Algorithm> {
+    _Algorithm a;
+    wstring name = id;
+    i32 rc = _open_algorithm(&a.h, data(&name), null, 0);
+    if (rc != 0) { return _refused<_Algorithm>(id, rc); }
+    if (len(property) > 0) {
+        wstring p = property, v = value;
+        rc = _set_property(a.h, data(&p), data(&v), u32(2 * (len(v) + 1)), 0);
+        if (rc != 0) { return _refused<_Algorithm>(value, rc); }
+    }
+    return CryptoResult<_Algorithm>::ok(move(a));
+}
+
+function _hash_name(HashKind h) -> const char* {
+    switch (h) {
+        case HashKind::sha1: return "SHA1";
+        case HashKind::sha256: return "SHA256";
+        case HashKind::sha384: return "SHA384";
+        case HashKind::sha512: return "SHA512";
+    }
+}
+
+export function digest(HashKind h, const string message) -> CryptoResult<string> {
+    const _Algorithm a = _algorithm(_hash_name(h), "", "")!;
+    string out;
+    resize(&out, hash_size(h), '\0');
+    const i32 rc = _hash(a.h, null, 0, _bytes(message), u32(len(message)), data(out), u32(len(out)));
+    if (rc != 0) { return _refused<string>("BCryptHash", rc); }
+    return CryptoResult<string>::ok(out);
+}
+
+// AES in Galois/Counter mode, for one key.
+export struct AesGcm { HKey key; };
+destructor AesGcm { if (!is_null(this.key)) { _destroy_key(this.key); } }
+function AesGcm(AesGcm&& s) -> AesGcm { AesGcm r; r.key = s.key; s.key.v = 0; return r; }
+
+function _aes(const string key, const char* mode) -> CryptoResult<_Key> {
+    const _Algorithm a = _algorithm("AES", "ChainingMode", mode)!;
+    _Key k;
+    const i32 rc = _symmetric_key(a.h, &k.h, null, 0, _bytes(key), u32(len(key)), 0);
+    if (rc != 0) { return _refused<_Key>("BCryptGenerateSymmetricKey", rc); }
+    return CryptoResult<_Key>::ok(move(k));
+}
+
+export function aes_gcm(const string key) -> CryptoResult<AesGcm> {
+    _Key k = _aes(key, "ChainingModeGCM")!;
+    AesGcm g;
+    g.key = k.h;
+    k.h.v = 0;
+    return CryptoResult<AesGcm>::ok(move(g));
+}
+
+function _gcm_info(const u8* nonce, const u8* extra, size_t extra_size, u8* tag) -> _GcmInfo {
+    _GcmInfo i;
+    i.size = u32(sizeof<_GcmInfo>());
+    i.version = 1;
+    i.nonce =@ nonce;
+    i.nonce_size = u32(_GCM_NONCE);
+    i.extra =@ extra;
+    i.extra_size = u32(extra_size);
+    i.tag =@ tag;
+    i.tag_size = u32(_GCM_TAG);
+    return i;
+}
+
+// The `n` bytes at `text` encrypted where they are, with a nonce of 12 bytes never used before with
+// this key, and their tag of 16 bytes written to `tag`. The tag covers `extra` too, which is not
+// encrypted.
+export function gcm_seal(AesGcm* g, const u8* nonce, const u8* extra, size_t extra_size, u8* text, size_t n, u8* tag) -> bool {
+    _GcmInfo i = _gcm_info(nonce, extra, extra_size, tag);
+    u32 written = 0;
+    return _encrypt(g.key, text, u32(n), &i, null, 0, text, u32(n), &written, 0) == 0;
+}
+
+// The other way. False when anything in it was changed; what is at `text` then means nothing.
+export function gcm_open(AesGcm* g, const u8* nonce, const u8* extra, size_t extra_size, u8* text, size_t n, const u8* tag) -> bool {
+    u8<16> expected;
+    memcpy(&expected, tag, _GCM_TAG);
+    _GcmInfo i = _gcm_info(nonce, extra, extra_size, begin(expected));
+    u32 written = 0;
+    return _decrypt(g.key, text, u32(n), &i, null, 0, text, u32(n), &written, 0) == 0;
+}
+
+// AES in counter mode, which is its own reverse: `counter`, 16 bytes, counts the blocks up. CNG has
+// no such mode, so the counters are encrypted here and laid over the text.
+export function aes_ctr(const string key, const string counter, const string text) -> CryptoResult<string> {
+    if (len(counter) != 16) { return CryptoResult<string>::error("a counter has 16 bytes"); }
+    const _Key k = _aes(key, "ChainingModeECB")!;
+    string pad, at = counter;
+    while (len(pad) < len(text)) {
+        pad << at;
+        for (int i = 15; i >= 0; --i) {
+            at[i] = char(u8(at[i]) + 1);
+            if (at[i] != '\0') { break; }
+        }
+    }
+    u32 written = 0;
+    const i32 rc = _encrypt(k.h, _bytes(pad), u32(len(pad)), null, null, 0, data(pad), u32(len(pad)), &written, 0);
+    if (rc != 0) { return _refused<string>("BCryptEncrypt", rc); }
+    string out;
+    for 0..len(text) : i { push_back(&out, char(u8(text[i]) ^ u8(pad[i]))); }
+    return CryptoResult<string>::ok(out);
+}
+
+// A key pair made for one agreement.
+export struct EcdhKey {
+    Curve curve;
+    HKey key;
+};
+destructor EcdhKey { if (!is_null(this.key)) { _destroy_key(this.key); } }
+function EcdhKey(EcdhKey&& s) -> EcdhKey { EcdhKey r; r.curve = s.curve; r.key = s.key; s.key.v = 0; return r; }
+
+function _ecdh_algorithm(Curve c) -> CryptoResult<_Algorithm> {
+    switch (c) {
+        case Curve::x25519: return _algorithm("ECDH", "ECCCurveName", "curve25519");
+        case Curve::p256: return _algorithm("ECDH_P256", "", "");
+        case Curve::p384: return _algorithm("ECDH_P384", "", "");
+        case Curve::p521: return _algorithm("ECDH_P521", "", "");
+    }
+}
+
+function _curve_bits(Curve c) -> u32 {
+    switch (c) {
+        case Curve::x25519: return 255;
+        case Curve::p256: return 256;
+        case Curve::p384: return 384;
+        case Curve::p521: return 521;
+    }
+}
+
+export function ecdh_key(Curve c) -> CryptoResult<EcdhKey> {
+    const _Algorithm a = _ecdh_algorithm(c)!;
+    EcdhKey k;
+    k.curve = c;
+    i32 rc = _key_pair(a.h, &k.key, _curve_bits(c), 0);
+    if (rc == 0) { rc = _finalize_pair(k.key, 0); }
+    if (rc != 0) { return _refused<EcdhKey>("BCryptGenerateKeyPair", rc); }
+    return CryptoResult<EcdhKey>::ok(move(k));
+}
+
+// What goes to the other side.
+export function ecdh_public(const EcdhKey* k) -> CryptoResult<string> {
+    wstring kind = "ECCPUBLICBLOB";
+    u8<256> blob;
+    u32 written = 0;
+    HKey none;
+    const i32 rc = _export_key(k.key, none, data(&kind), begin(blob), u32(len(blob)), &written, 0);
+    if (rc != 0) { return _refused<string>("BCryptExportKey", rc); }
+    const size_t size = curve_size(k.curve);
+    string out;
+    if (k.curve == Curve::x25519) { append(&out, begin(blob) +@ 8, size); }    // X alone
+    else {
+        push_back(&out, 4);
+        append(&out, begin(blob) +@ 8, 2 * size);
+    }
+    return CryptoResult<string>::ok(out);
+}
+
+function _put_u32(string* out, u32 v) -> void { append(out, u8*(&v), 4); }
+
+const u32 _ECDH_PUBLIC = 1347109701;    // any named curve ("ECKP")
+
+function _ecdh_magic(Curve c) -> u32 {
+    switch (c) {
+        case Curve::x25519: return _ECDH_PUBLIC;
+        case Curve::p256: return 827016005;     // "ECK1"
+        case Curve::p384: return 860570437;     // "ECK3"
+        case Curve::p521: return 894124869;     // "ECK5"
+    }
+}
+
+function _import(const _Algorithm* a, const char* kind, const string blob) -> CryptoResult<_Key> {
+    wstring w = kind;
+    _Key k;
+    HKey none;
+    const i32 rc = _import_pair(a.h, none, data(&w), &k.h, _bytes(blob), u32(len(blob)), 0);
+    if (rc != 0) { return _refused<_Key>("BCryptImportKeyPair", rc); }
+    return CryptoResult<_Key>::ok(move(k));
+}
+
+// What both sides now know and nobody else does: X of the shared point, for X25519 its 32 bytes as
+// RFC 7748 has them. The other side's key is refused when it is no point of the curve.
+export function ecdh_shared(const EcdhKey* k, const string theirs) -> CryptoResult<string> {
+    const size_t size = curve_size(k.curve);
+    string blob;
+    _put_u32(&blob, _ecdh_magic(k.curve));
+    _put_u32(&blob, u32(size));
+    if (k.curve == Curve::x25519) {
+        if (len(theirs) != size) { return CryptoResult<string>::error("the other side's key has the wrong size"); }
+        blob << theirs;
+        resize(&blob, len(blob) + size, '\0');
+    } else {
+        if (!_is_point(k.curve, theirs)) { return CryptoResult<string>::error("the other side's key is no point"); }
+        append(&blob, _bytes(theirs) +@ 1, 2 * size);
+    }
+    const _Algorithm a = _ecdh_algorithm(k.curve)!;
+    const _Key peer = _import(&a, "ECCPUBLICBLOB", blob)!;
+    _HSecret secret;
+    i32 rc = _agree(k.key, peer.h, &secret, 0);
+    if (rc != 0) { return _refused<string>("BCryptSecretAgreement", rc); }
+    wstring raw = "TRUNCATE";
+    string low;
+    resize(&low, size, '\0');
+    u32 written = 0;
+    rc = _derive(secret, data(&raw), null, data(low), u32(size), &written, 0);
+    _destroy_secret(secret);
+    if (rc != 0) { return _refused<string>("BCryptDeriveKey", rc); }
+    // CNG gives it the other way round, X25519's too, though that one's public key it has as RFC 7748.
+    string out;
+    for 0..size : i { push_back(&out, low[size - 1 - i]); }
+    return CryptoResult<string>::ok(out);
+}
+
+function _ecdsa_name(Curve c) -> const char* {
+    switch (c) {
+        case Curve::x25519: return "none";
+        case Curve::p256: return "ECDSA_P256";
+        case Curve::p384: return "ECDSA_P384";
+        case Curve::p521: return "ECDSA_P521";
+    }
+}
+
+// A public ("ECS1", "ECS3", "ECS5") or private (one more) signing key, in CNG's form.
+function _ecdsa_blob(Curve c, const string point, const string secret) -> string {
+    u32 magic = 0;
+    switch (c) {
+        case Curve::x25519: panic("X25519 signs nothing");
+        case Curve::p256: magic = 827540293;
+        case Curve::p384: magic = 861094725;
+        case Curve::p521: magic = 894649157;
+    }
+    if (!empty(secret)) { magic += 16777216; }
+    string blob;
+    _put_u32(&blob, magic);
+    _put_u32(&blob, u32(curve_size(c)));
+    append(&blob, _bytes(point) +@ 1, len(point) - 1);
+    return blob << secret;
+}
+
+export function ecdsa_verify(Curve c, const string point, HashKind h, const string message, const string signature) -> bool {
+    if (c == Curve::x25519 || !_is_point(c, point) || len(signature) != 2 * curve_size(c)) { return false; }
+    const CryptoResult<_Algorithm> a = _algorithm(_ecdsa_name(c), "", "");
+    if (a.tag == CryptoResult<_Algorithm>::error) { return false; }
+    const CryptoResult<_Key> k = _import(&a.ok, "ECCPUBLICBLOB", _ecdsa_blob(c, point, ""));
+    const CryptoResult<string> d = digest(h, message);
+    if (k.tag == CryptoResult<_Key>::error || d.tag == CryptoResult<string>::error) { return false; }
+    return _verify(k.ok.h, null, _bytes(d.ok), u32(len(d.ok)), _bytes(signature), u32(len(signature)), 0) == 0;
+}
+
+function _signed(const _Key* k, HashKind h, const string message, u8* padding, u32 flags) -> CryptoResult<string> {
+    const string d = digest(h, message)!;
+    u8<2048> out;
+    u32 written = 0;
+    const i32 rc = _sign(k.h, padding, _bytes(d), u32(len(d)), begin(out), u32(len(out)), &written, flags);
+    if (rc != 0) { return _refused<string>("BCryptSignHash", rc); }
+    return CryptoResult<string>::ok(string(begin(out), written));
+}
+
+// `secret`: the private number.
+export function ecdsa_sign(Curve c, const string point, const string secret, HashKind h, const string message) -> CryptoResult<string> {
+    const string number = fixed_width(secret, curve_size(c));
+    if (!_is_point(c, point) || empty(number)) { return CryptoResult<string>::error("not a key of this curve"); }
+    const _Algorithm a = _algorithm(_ecdsa_name(c), "", "")!;
+    const _Key k = _import(&a, "ECCPRIVATEBLOB", _ecdsa_blob(c, point, number))!;
+    return _signed(&k, h, message, null, 0);
+}
+
+function _trimmed(const string number) -> string {
+    size_t from = 0;
+    while (from < len(number) && number[from] == '\0') { ++from; }
+    return substr(number, from);
+}
+
+function _rsa(const RsaKey* k, bool secret) -> CryptoResult<_Key> {
+    const string n = _trimmed(k.n), e = _trimmed(k.e), p = _trimmed(k.p), q = _trimmed(k.q);
+    string blob;
+    _put_u32(&blob, secret ? 843141970 : 826364754);    // "RSA2", "RSA1"
+    _put_u32(&blob, u32(8 * len(n)));
+    _put_u32(&blob, u32(len(e)));
+    _put_u32(&blob, u32(len(n)));
+    _put_u32(&blob, secret ? u32(len(p)) : 0);
+    _put_u32(&blob, secret ? u32(len(q)) : 0);
+    blob << e << n;
+    if (secret) { blob << p << q; }
+    const _Algorithm a = _algorithm("RSA", "", "")!;
+    return _import(&a, secret ? "RSAPRIVATEBLOB" : "RSAPUBLICBLOB", blob);
+}
+
+// RSA with PKCS #1 v1.5 padding.
+export function rsa_verify(const RsaKey* k, HashKind h, const string message, const string signature) -> bool {
+    const CryptoResult<_Key> key = _rsa(k, false);
+    const CryptoResult<string> d = digest(h, message);
+    const string s = fixed_width(signature, len(_trimmed(k.n)));
+    if (key.tag == CryptoResult<_Key>::error || d.tag == CryptoResult<string>::error || empty(s)) { return false; }
+    wstring name = _hash_name(h);
+    u16* padding = data(&name);    // BCRYPT_PKCS1_PADDING_INFO: the hash's name
+    return _verify(key.ok.h, &padding, _bytes(d.ok), u32(len(d.ok)), _bytes(s), u32(len(s)), _PAD_PKCS1) == 0;
+}
+
+export function rsa_sign(const RsaKey* k, HashKind h, const string message) -> CryptoResult<string> {
+    const _Key key = _rsa(k, true)!;
+    wstring name = _hash_name(h);
+    u16* padding = data(&name);
+    return _signed(&key, h, message, &padding, _PAD_PKCS1);
+}
+
+#else
+
+export struct CipherKind {};
+export struct PkeyKind {};
+export struct EcKeyKind {};
+struct _RsaKind {};
+struct _BnKind {};
+struct _SigKind {};
+struct _StaticKind {};
+export using HCipher = ForeignHandle<CipherKind>;
+export using HPkey = ForeignHandle<PkeyKind>;
+export using HEcKey = ForeignHandle<EcKeyKind>;
+using _HRsa = ForeignHandle<_RsaKind>;
+using _HBn = ForeignHandle<_BnKind>;
+using _HSig = ForeignHandle<_SigKind>;
+using _HStatic = ForeignHandle<_StaticKind>;    // a table of the library's, or a part of a key: never freed
+
+// The low-level EC, ECDSA and RSA calls: OpenSSL 3 calls them deprecated and exports them all, and
+// LibreSSL has no others.
+#from #if (PLATFORM == "Linux") "libcrypto.so.3" #else "libcrypto.dylib" #endif {
+    extern function EVP_sha1() -> _HStatic as _evp_sha1;
+    extern function EVP_sha256() -> _HStatic as _evp_sha256;
+    extern function EVP_sha384() -> _HStatic as _evp_sha384;
+    extern function EVP_sha512() -> _HStatic as _evp_sha512;
+    extern function EVP_Digest(const u8* bytes, size_t n, u8* out, u32* size, _HStatic kind, u8* engine) -> int as _evp_digest;
+    extern function EVP_aes_128_gcm() -> _HStatic as _evp_aes_128_gcm;
+    extern function EVP_aes_256_gcm() -> _HStatic as _evp_aes_256_gcm;
+    extern function EVP_aes_128_ctr() -> _HStatic as _evp_aes_128_ctr;
+    extern function EVP_aes_192_ctr() -> _HStatic as _evp_aes_192_ctr;
+    extern function EVP_aes_256_ctr() -> _HStatic as _evp_aes_256_ctr;
+    extern function EVP_CIPHER_CTX_new() -> HCipher as _cipher_new;
+    extern function EVP_CIPHER_CTX_free(HCipher c) -> void as _cipher_free;
+    extern function EVP_CIPHER_CTX_ctrl(HCipher c, int what, int n, u8* p) -> int as _cipher_ctrl;
+    extern function EVP_CipherInit_ex(HCipher c, _HStatic kind, u8* engine, const u8* key, const u8* iv, int encrypt) -> int as _cipher_init;
+    extern function EVP_CipherUpdate(HCipher c, u8* out, int* written, const u8* input, int n) -> int as _cipher_update;
+    extern function EVP_CipherFinal_ex(HCipher c, u8* out, int* written) -> int as _cipher_final;
+    extern function EVP_PKEY_new_raw_private_key(int kind, u8* engine, const u8* key, size_t n) -> HPkey as _pkey_private;
+    extern function EVP_PKEY_new_raw_public_key(int kind, u8* engine, const u8* key, size_t n) -> HPkey as _pkey_public;
+    extern function EVP_PKEY_get_raw_public_key(HPkey k, u8* out, size_t* n) -> int as _pkey_get_public;
+    extern function EVP_PKEY_free(HPkey k) -> void as _pkey_free;
+    extern function EVP_PKEY_CTX_new(HPkey k, u8* engine) -> HCipher as _pkey_ctx_new;
+    extern function EVP_PKEY_CTX_free(HCipher c) -> void as _pkey_ctx_free;
+    extern function EVP_PKEY_derive_init(HCipher c) -> int as _derive_init;
+    extern function EVP_PKEY_derive_set_peer(HCipher c, HPkey theirs) -> int as _derive_set_peer;
+    extern function EVP_PKEY_derive(HCipher c, u8* out, size_t* n) -> int as _derive;
+    extern function EC_KEY_new_by_curve_name(int curve) -> HEcKey as _ec_new;
+    extern function EC_KEY_free(HEcKey k) -> void as _ec_free;
+    extern function EC_KEY_generate_key(HEcKey k) -> int as _ec_generate;
+    extern function EC_KEY_get0_group(HEcKey k) -> _HStatic as _ec_group;
+    extern function EC_KEY_get0_public_key(HEcKey k) -> _HStatic as _ec_public;
+    extern function EC_KEY_oct2key(HEcKey k, const u8* point, size_t n, u8* ctx) -> int as _ec_set_public;
+    extern function EC_KEY_set_private_key(HEcKey k, _HBn secret) -> int as _ec_set_private;
+    extern function EC_POINT_point2oct(_HStatic group, _HStatic point, int form, u8* out, size_t n, u8* ctx) -> size_t as _ec_point_bytes;
+    extern function ECDH_compute_key(u8* out, size_t n, _HStatic theirs, HEcKey mine, u8* kdf) -> int as _ecdh;
+    extern function ECDSA_SIG_new() -> _HSig as _sig_new;
+    extern function ECDSA_SIG_free(_HSig s) -> void as _sig_free;
+    extern function ECDSA_SIG_set0(_HSig s, _HBn r, _HBn t) -> int as _sig_set;
+    extern function ECDSA_SIG_get0_r(_HSig s) -> _HBn as _sig_r;
+    extern function ECDSA_SIG_get0_s(_HSig s) -> _HBn as _sig_s;
+    extern function ECDSA_do_verify(const u8* hash, int n, _HSig s, HEcKey k) -> int as _ecdsa_verify;
+    extern function ECDSA_do_sign(const u8* hash, int n, HEcKey k) -> _HSig as _ecdsa_sign;
+    extern function BN_bin2bn(const u8* bytes, int n, u8* into) -> _HBn as _bn;
+    extern function BN_bn2binpad(_HBn b, u8* out, int n) -> int as _bn_bytes;
+    extern function BN_clear_free(_HBn b) -> void as _bn_free;
+    extern function RSA_new() -> _HRsa as _rsa_new;
+    extern function RSA_free(_HRsa r) -> void as _rsa_free;
+    extern function RSA_size(_HRsa r) -> int as _rsa_size;
+    extern function RSA_set0_key(_HRsa r, _HBn n, _HBn e, _HBn d) -> int as _rsa_set_key;
+    extern function RSA_set0_factors(_HRsa r, _HBn p, _HBn q) -> int as _rsa_set_factors;
+    extern function RSA_verify(int hash_kind, const u8* hash, u32 n, const u8* signature, u32 size, _HRsa r) -> int as _rsa_verify;
+    extern function RSA_sign(int hash_kind, const u8* hash, u32 n, u8* out, u32* size, _HRsa r) -> int as _rsa_sign;
+}
+
+const int _GCM_GET_TAG = 16;
+const int _GCM_SET_TAG = 17;
+const int _KIND_X25519 = 1034;
+const int _POINT_UNCOMPRESSED = 4;
+
+function<T> _refused(const char* what) -> CryptoResult<T> {
+    string m = what;
+    return CryptoResult<T>::error(m << " failed");
+}
+
+function _evp_hash(HashKind h) -> _HStatic {
+    switch (h) {
+        case HashKind::sha1: return _evp_sha1();
+        case HashKind::sha256: return _evp_sha256();
+        case HashKind::sha384: return _evp_sha384();
+        case HashKind::sha512: return _evp_sha512();
+    }
+}
+
+export function digest(HashKind h, const string message) -> CryptoResult<string> {
+    string out;
+    resize(&out, hash_size(h), '\0');
+    u32 size = 0;
+    if (_evp_digest(_bytes(message), len(message), data(out), &size, _evp_hash(h), null) != 1) { return _refused<string>("EVP_Digest"); }
+    return CryptoResult<string>::ok(out);
+}
+
+// AES in Galois/Counter mode, for one key.
+export struct AesGcm { HCipher seal, open; };
+destructor AesGcm {
+    if (!is_null(this.seal)) { _cipher_free(this.seal); }
+    if (!is_null(this.open)) { _cipher_free(this.open); }
+}
+function AesGcm(AesGcm&& s) -> AesGcm {
+    AesGcm r;
+    r.seal = s.seal;
+    r.open = s.open;
+    s.seal.v = 0;
+    s.open.v = 0;
+    return r;
+}
+
+export function aes_gcm(const string key) -> CryptoResult<AesGcm> {
+    if (len(key) != 16 && len(key) != 32) { return CryptoResult<AesGcm>::error("an AES key has 16 or 32 bytes"); }
+    const _HStatic kind = len(key) == 16 ? _evp_aes_128_gcm() : _evp_aes_256_gcm();
+    AesGcm g;
+    g.seal = _cipher_new();
+    g.open = _cipher_new();
+    if (_cipher_init(g.seal, kind, null, _bytes(key), null, 1) != 1 || _cipher_init(g.open, kind, null, _bytes(key), null, 0) != 1) {
+        return _refused<AesGcm>("EVP_CipherInit_ex");
+    }
+    return CryptoResult<AesGcm>::ok(move(g));
+}
+
+// The `n` bytes at `text` encrypted where they are, with a nonce of 12 bytes never used before with
+// this key, and their tag of 16 bytes written to `tag`. The tag covers `extra` too, which is not
+// encrypted.
+export function gcm_seal(AesGcm* g, const u8* nonce, const u8* extra, size_t extra_size, u8* text, size_t n, u8* tag) -> bool {
+    _HStatic same;
+    int written = 0;
+    u8<16> rest;
+    return _cipher_init(g.seal, same, null, null, nonce, 1) == 1
+        && _cipher_update(g.seal, null, &written, extra, int(extra_size)) == 1
+        && _cipher_update(g.seal, text, &written, text, int(n)) == 1
+        && _cipher_final(g.seal, begin(rest), &written) == 1
+        && _cipher_ctrl(g.seal, _GCM_GET_TAG, int(_GCM_TAG), tag) == 1;
+}
+
+// The other way. False when anything in it was changed; what is at `text` then means nothing.
+export function gcm_open(AesGcm* g, const u8* nonce, const u8* extra, size_t extra_size, u8* text, size_t n, const u8* tag) -> bool {
+    _HStatic same;
+    int written = 0;
+    u8<16> expected, rest;
+    memcpy(&expected, tag, _GCM_TAG);
+    return _cipher_init(g.open, same, null, null, nonce, 0) == 1
+        && _cipher_update(g.open, null, &written, extra, int(extra_size)) == 1
+        && _cipher_update(g.open, text, &written, text, int(n)) == 1
+        && _cipher_ctrl(g.open, _GCM_SET_TAG, int(_GCM_TAG), begin(expected)) == 1
+        && _cipher_final(g.open, begin(rest), &written) == 1;
+}
+
+// AES in counter mode, which is its own reverse: `counter`, 16 bytes, counts the blocks up.
+export function aes_ctr(const string key, const string counter, const string text) -> CryptoResult<string> {
+    if (len(counter) != 16) { return CryptoResult<string>::error("a counter has 16 bytes"); }
+    if (len(key) != 16 && len(key) != 24 && len(key) != 32) { return CryptoResult<string>::error("an AES key has 16, 24 or 32 bytes"); }
+    const _HStatic kind = len(key) == 16 ? _evp_aes_128_ctr() : len(key) == 24 ? _evp_aes_192_ctr() : _evp_aes_256_ctr();
+    const HCipher c = _cipher_new();
+    string out = text;
+    int written = 0;
+    const bool done = _cipher_init(c, kind, null, _bytes(key), _bytes(counter), 1) == 1
+        && _cipher_update(c, data(out), &written, _bytes(text), int(len(text))) == 1;
+    _cipher_free(c);
+    if (!done) { return _refused<string>("AES"); }
+    return CryptoResult<string>::ok(out);
+}
+
+// A key pair made for one agreement.
+export struct EcdhKey {
+    Curve curve;
+    HPkey raw;      // X25519's
+    HEcKey key;     // a NIST curve's
+};
+destructor EcdhKey {
+    if (!is_null(this.raw)) { _pkey_free(this.raw); }
+    if (!is_null(this.key)) { _ec_free(this.key); }
+}
+function EcdhKey(EcdhKey&& s) -> EcdhKey {
+    EcdhKey r;
+    r.curve = s.curve;
+    r.raw = s.raw;
+    r.key = s.key;
+    s.raw.v = 0;
+    s.key.v = 0;
+    return r;
+}
+
+function _curve_number(Curve c) -> int {
+    switch (c) {
+        case Curve::x25519: return _KIND_X25519;
+        case Curve::p256: return 415;
+        case Curve::p384: return 715;
+        case Curve::p521: return 716;
+    }
+}
+
+export function ecdh_key(Curve c) -> CryptoResult<EcdhKey> {
+    EcdhKey k;
+    k.curve = c;
+    if (c == Curve::x25519) {
+        const u8[] secret = os_random_bytes(32)!;
+        k.raw = _pkey_private(_KIND_X25519, null, begin(secret), len(secret));
+        if (is_null(k.raw)) { return _refused<EcdhKey>("EVP_PKEY_new_raw_private_key"); }
+    } else {
+        k.key = _ec_new(_curve_number(c));
+        if (is_null(k.key) || _ec_generate(k.key) != 1) { return _refused<EcdhKey>("EC_KEY_generate_key"); }
+    }
+    return CryptoResult<EcdhKey>::ok(move(k));
+}
+
+// What goes to the other side.
+export function ecdh_public(const EcdhKey* k) -> CryptoResult<string> {
+    u8<160> out;
+    size_t n = len(out);
+    if (k.curve == Curve::x25519) {
+        if (_pkey_get_public(k.raw, begin(out), &n) != 1) { return _refused<string>("EVP_PKEY_get_raw_public_key"); }
+    } else {
+        n = _ec_point_bytes(_ec_group(k.key), _ec_public(k.key), _POINT_UNCOMPRESSED, begin(out), len(out), null);
+        if (n == 0) { return _refused<string>("EC_POINT_point2oct"); }
+    }
+    return CryptoResult<string>::ok(string(begin(out), n));
+}
+
+// A NIST curve's key of its public point, and of its private number when there is one. Null when the
+// point is not on the curve.
+function _ec_key(Curve c, const string point, const string secret) -> HEcKey {
+    HEcKey k;
+    if (c == Curve::x25519 || !_is_point(c, point)) { return k; }
+    k = _ec_new(_curve_number(c));
+    bool good = _ec_set_public(k, _bytes(point), len(point), null) == 1;
+    if (good && !empty(secret)) {
+        const _HBn b = _bn(_bytes(secret), int(len(secret)), null);
+        good = _ec_set_private(k, b) == 1;    // which copies it
+        _bn_free(b);
+    }
+    if (!good) { _ec_free(k); k.v = 0; }
+    return k;
+}
+
+// What both sides now know and nobody else does: X of the shared point, for X25519 its 32 bytes as
+// RFC 7748 has them. The other side's key is refused when it is no point of the curve.
+export function ecdh_shared(const EcdhKey* k, const string theirs) -> CryptoResult<string> {
+    u8<80> out;
+    const size_t size = curve_size(k.curve);
+    size_t n = size;
+    bool done = false;
+    if (k.curve == Curve::x25519) {
+        if (len(theirs) != size) { return CryptoResult<string>::error("the other side's key has the wrong size"); }
+        const HPkey peer = _pkey_public(_KIND_X25519, null, _bytes(theirs), len(theirs));
+        const HCipher c = _pkey_ctx_new(k.raw, null);
+        done = _derive_init(c) == 1 && _derive_set_peer(c, peer) == 1 && _derive(c, begin(out), &n) == 1;
+        _pkey_ctx_free(c);
+        _pkey_free(peer);
+    } else {
+        const HEcKey peer = _ec_key(k.curve, theirs, "");
+        if (is_null(peer)) { return CryptoResult<string>::error("the other side's key is no point"); }
+        done = _ecdh(begin(out), size, _ec_public(peer), k.key, null) == int(size);
+        _ec_free(peer);
+    }
+    if (!done) { return _refused<string>("the key agreement"); }
+    return CryptoResult<string>::ok(string(begin(out), size));
+}
+
+function _half(const string signature, size_t from, size_t size) -> _HBn { return _bn(_bytes(signature) +@ from, int(size), null); }
+
+export function ecdsa_verify(Curve c, const string point, HashKind h, const string message, const string signature) -> bool {
+    const size_t size = curve_size(c);
+    const CryptoResult<string> d = digest(h, message);
+    if (len(signature) != 2 * size || d.tag == CryptoResult<string>::error) { return false; }
+    const HEcKey k = _ec_key(c, point, "");
+    if (is_null(k)) { return false; }
+    const _HSig s = _sig_new();
+    _sig_set(s, _half(signature, 0, size), _half(signature, size, size));    // which are its own now
+    const bool good = _ecdsa_verify(_bytes(d.ok), int(len(d.ok)), s, k) == 1;
+    _sig_free(s);
+    _ec_free(k);
+    return good;
+}
+
+// `secret`: the private number.
+export function ecdsa_sign(Curve c, const string point, const string secret, HashKind h, const string message) -> CryptoResult<string> {
+    const string d = digest(h, message)!;
+    const HEcKey k = _ec_key(c, point, secret);
+    if (is_null(k)) { return CryptoResult<string>::error("not a key of this curve"); }
+    const _HSig s = _ecdsa_sign(_bytes(d), int(len(d)), k);
+    _ec_free(k);
+    if (is_null(s)) { return _refused<string>("ECDSA_do_sign"); }
+    const size_t size = curve_size(c);
+    string out;
+    resize(&out, 2 * size, '\0');
+    _bn_bytes(_sig_r(s), data(out), int(size));
+    _bn_bytes(_sig_s(s), data(out) +@ size, int(size));
+    _sig_free(s);
+    return CryptoResult<string>::ok(out);
+}
+
+function _number(const string bytes) -> _HBn { return _bn(_bytes(bytes), int(len(bytes)), null); }
+
+function _rsa(const RsaKey* k, bool secret) -> _HRsa {
+    const _HRsa r = _rsa_new();
+    _HBn none;
+    _rsa_set_key(r, _number(k.n), _number(k.e), secret ? _number(k.d) : none);    // the numbers are its own now
+    if (secret) { _rsa_set_factors(r, _number(k.p), _number(k.q)); }
+    return r;
+}
+
+function _hash_number(HashKind h) -> int {
+    switch (h) {
+        case HashKind::sha1: return 64;
+        case HashKind::sha256: return 672;
+        case HashKind::sha384: return 673;
+        case HashKind::sha512: return 674;
+    }
+}
+
+// RSA with PKCS #1 v1.5 padding.
+export function rsa_verify(const RsaKey* k, HashKind h, const string message, const string signature) -> bool {
+    const CryptoResult<string> d = digest(h, message);
+    if (d.tag == CryptoResult<string>::error || empty(k.n) || empty(k.e)) { return false; }
+    const _HRsa r = _rsa(k, false);
+    const string s = fixed_width(signature, _rsa_size(r));
+    const bool good = !empty(s) && _rsa_verify(_hash_number(h), _bytes(d.ok), u32(len(d.ok)), _bytes(s), u32(len(s)), r) == 1;
+    _rsa_free(r);
+    return good;
+}
+
+export function rsa_sign(const RsaKey* k, HashKind h, const string message) -> CryptoResult<string> {
+    const string d = digest(h, message)!;
+    const _HRsa r = _rsa(k, true);
+    string out;
+    resize(&out, _rsa_size(r), '\0');
+    u32 size = 0;
+    const bool done = _rsa_sign(_hash_number(h), _bytes(d), u32(len(d)), data(out), &size, r) == 1;
+    _rsa_free(r);
+    if (!done) { return _refused<string>("RSA_sign"); }
+    return CryptoResult<string>::ok(substr(out, 0, size));
+}
+
+#endif
+
+// The hash of `message` that only one who has `key` can make (HMAC, RFC 2104).
+export function hmac(HashKind h, const string key, const string message) -> CryptoResult<string> {
+    const size_t block = h == HashKind::sha384 || h == HashKind::sha512 ? 128 : 64;
+    string k = key;
+    if (len(k) > block) { k = digest(h, k)!; }
+    resize(&k, block, '\0');
+    string inner, outer;
+    for 0..block : i {
+        push_back(&inner, char(u8(k[i]) ^ 54));
+        push_back(&outer, char(u8(k[i]) ^ 92));
+    }
+    inner << message;
+    return digest(h, outer << digest(h, inner)!);
+}
+
+// Whether `given` is `secret`, in a time that tells nobody how much of it was right, nor how long it
+// is: their hashes are compared, every byte of them.
+export function same_secret(const string given, const string secret) -> bool {
+    const CryptoResult<string> a = digest(HashKind::sha256, given), b = digest(HashKind::sha256, secret);
+    if (a.tag == CryptoResult<string>::error || b.tag == CryptoResult<string>::error) { return false; }
+    int differ = 0;
+    for 0..len(a.ok) : i { differ |= u8(a.ok[i]) ^ u8(b.ok[i]); }
+    return differ == 0;
+}

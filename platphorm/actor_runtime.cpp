@@ -3430,7 +3430,7 @@ extern "C" int64_t phorm_actor_self() {
 // `push rbp; mov rbp, rsp` prologue, the saved-RBP slot lives at
 // _AddressOfReturnAddress() - 8 of the helper's own frame, and the
 // value there is the caller's RBP — i.e. the body's RBP. This works
-// for indirect suspends (e.g. body → io.io_read → _io_read) where
+// for indirect suspends (e.g. body → net.io_read → _io_read) where
 // actorCtx.rbp would otherwise point deep into the runtime helper
 // chain rather than at the body frame.
 // Caller passes RBP explicitly: under MSVC's frame-pointer omission in

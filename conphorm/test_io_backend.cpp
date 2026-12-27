@@ -678,7 +678,7 @@ TEST_CASE("IO - C++ async echo server multiple clients", "[io_backend][async][cp
 static Strng phormSyncEchoServer(uint16_t port, int bufSize) {
     const std::string buf = std::to_string(bufSize);
     const std::string src = R"(
-        import io;
+        import net;
         function main() -> int {
             // Create listen socket - returns Socket enum
             Socket listenSock = listen_on("127.0.0.1", __PORT__);
@@ -737,7 +737,7 @@ static Strng phormEchoClient(uint16_t port, const std::string& message) {
     std::string pushes;
     for (char c : message) pushes += std::string("            push(buffer, '") + c + "');\n";
     const std::string src = R"(
-        import io;
+        import net;
         function main() -> int {
             // Connect to server
             Socket sock = connect("127.0.0.1", __PORT__);
@@ -853,7 +853,7 @@ TEST_CASE("IO - Phorm sync echo server handles long message", "[io_backend][sync
 // fails), then runs `rest`, the remainder of main.
 static Strng phormAsyncServer(uint16_t port, const char* rest) {
     const std::string src = std::string(R"(
-        import io;
+        import net;
         function main() -> int {
             // Create listen socket - returns Socket enum
             Socket listenSock = listen_on("127.0.0.1", __PORT__);

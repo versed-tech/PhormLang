@@ -1,0 +1,56 @@
+// connect_nodelay_selftest.phorm -- a connection sends a small message at once (TCP_NODELAY), the
+// side that made it as well as the side that accepted it, in a thread and in an actor.
+//
+// Without it a small message waits until the one before it is acknowledged, and the other side holds
+// that back about 40 ms: a client that sends a few small messages before it reads, as SFTP's does,
+// waited at every one of them (Linux: 2.1 s for five megabytes in small pieces over loopback).
+import atomic;
+import net;
+import string;
+import testkit;
+
+#from #if (PLATFORM == "Windows") "ws2_32" #else "libc.so.6" #endif {
+    extern function getsockopt(i64 s, int level, int name, u8* value, int* size) -> int;
+}
+
+const int IPPROTO_TCP = 6, TCP_NODELAY = 1;
+
+function at_once(const Socket s) -> bool {
+    int on = 0, size = 4;
+    return s.tag == Socket::handle && getsockopt(s.handle, IPPROTO_TCP, TCP_NODELAY, &on, &size) == 0 && on != 0;
+}
+
+struct Attempt {
+    int port;
+    bool at_once;
+    atomic<i32> done;
+};
+
+actor connector() receives Attempt* {
+    Attempt* a = receive();
+    if (a ==@ null) { return; }
+    Socket s = connect("127.0.0.1", a.port);
+    a.at_once = at_once(s);
+    close_socket(s);
+    store(&a.done, 1);
+}
+
+function main() -> int {
+    expect_checks(3);
+    Socket l = listen_on("127.0.0.1", 0);
+    const int port = local_port(l);
+    Socket made = connect("127.0.0.1", port), taken = accept(l);
+    int bad = ok("made", at_once(made)) + ok("accepted", at_once(taken));
+    close_socket(made);
+    close_socket(taken);
+
+    Attempt a;
+    a.port = port;
+    actor<connector>* c = spawn<128>(connector);
+    send(c, &a);
+    for (int waited = 0; load(&a.done) == 0 && waited < 5000; waited += 5) { sleep_ms(5); }
+    bad += ok("made by an actor", load(&a.done) != 0 && a.at_once);
+    close_socket(l);
+    if (bad == 0) { print("[OK] connect_nodelay"); }
+    return bad;
+}

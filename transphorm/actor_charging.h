@@ -93,7 +93,7 @@ bool syncActorDispatch(IR& ir);
 // FLAG_ACTOR_DISPATCH): what makes the program link an address-taken function's charging version.
 // Asked of the linked bodies, not of the charging builds that ran: a build demanded for one version
 // can hold an indirect call in a version the program never links.
-bool linksActorDispatch(const IR& ir);
+bool linksActorDispatch(const IR& ir, const CallableRegistry& callables);
 
 // A call worth asking about: a FUNCTION of a module (not a builtin, not the program's own). A
 // static library's charging versions come from its archive (built with --preempt) or are refused.

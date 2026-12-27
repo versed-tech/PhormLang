@@ -358,7 +358,7 @@ void IRGen::pipelineAllFunctions(IR& target, int optLevel, const FlatSet<Functio
 
     // Inter-procedural may-suspend analysis runs before any per-function
     // pass so drop-elab can detect indirect suspend points through
-    // io module wrappers (io.io_read → _io_read, etc.).
+    // net module wrappers (net.io_read -> _io_read, etc.).
     { PROFILE("pipelineAll::computeMaySuspend");
       computeMaySuspendAttributes(target, callables_); }
 
@@ -1984,6 +1984,7 @@ void IRGen::buildFreezeWrappers(TypeInfo::ConstPointer returnType, bool isSimple
     ISymbol fname = ISymbol::intern(
         ("__freeze_" + std::to_string(runBlockCounter_)).c_str());
     auto ffunc = std::make_unique<Function>(fname, b.t_void);
+    ffunc->comptimeWrapper = true;
     // The canonical reset, for the reason the wrapper above uses it. Reached on
     // the freezeEligible path, exactly the needs-cleanup types an inherited
     // destination vreg corrupts.
@@ -2036,6 +2037,7 @@ void IRGen::buildFreezeWrappers(TypeInfo::ConstPointer returnType, bool isSimple
     ISymbol dname = ISymbol::intern(
         ("__freeze_drop_" + std::to_string(runBlockCounter_)).c_str());
     auto dfunc = std::make_unique<Function>(dname, b.t_void);
+    dfunc->comptimeWrapper = true;
     // The canonical reset again (`xmmVirtuals_` and `blockNrvoDest_` included).
     beginFunctionBody(dfunc.get());
     VReg pReg = allocGprWord();

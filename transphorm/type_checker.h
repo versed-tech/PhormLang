@@ -384,6 +384,12 @@ public:
     // Whether `name` here is bound to a FUNCTION declaration rather than a variable (a hygienic
     // binding is a variable).
     bool bindsFunction(const StringType& name, const Node* node) const;
+    // Whether a call `name(...)` here calls a local variable or parameter, which hides every
+    // function of the name: its value is a closure, a function pointer or a struct with
+    // `operator ()`. A local that cannot be called hides none (`const size_t len = len(s);`).
+    bool callsLocalValue(const StringType& name) const;
+    // The struct a callee of `type` is, or points at, with its constness; null when it is neither.
+    static TypeInfo::ConstPointer structCallee(TypeInfo::ConstPointer type);
     // The names a closure or coroutine literal here may CAPTURE: what `lookup`
     // would find in a non-global scope, innermost binding winning. A global is
     // never captured; the body reaches it directly, as a function's does.

@@ -120,6 +120,17 @@ function main() -> int {
     fails += eq_s("substr from start", substr(hw, 0, 5), "Hello");
     fails += eq_s("substr from middle", substr(hw, 6, 5), "World");
     fails += eq_s("substr to end (no length)", substr(hw, 6), "World");
+    // A length past the end is the end, the largest one too, where start + length wraps round.
+    fails += eq_s("substr to NPOS", substr(hw, 6, NPOS), "World");
+    fails += eq_s("substr of a view to NPOS", to_string(substr(view(hw), 6, NPOS)), "World");
+    fails += eq_s("subview to NPOS", to_string(subview(view(hw), 6, NPOS)), "World");
+    {
+        string cut = hw, put = hw;
+        erase(&cut, 5, NPOS);
+        fails += eq_s("erase to NPOS", cut, "Hello");
+        replace(&put, 6, NPOS, "there");
+        fails += eq_s("replace to NPOS", put, "Hello there");
+    }
     fails += eq_i("substr single char", charAt(substr("Hello", 1, 1), 0), 'e');
 
     // --- find: existing, at start, missing (NPOS), single char (first hit) ---

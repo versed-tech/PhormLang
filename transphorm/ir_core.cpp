@@ -7,9 +7,11 @@
 
 #include <platphorm/flag_registry.h>   // kActorReachDebugFn
 #include <platphorm/flat_map.h>
+#include <platphorm/profile_scope.h>
 
 #include <transphorm/actor_charging.h>   // isChargingName / chargingMangledName: the inert verdict's callees
 #include <transphorm/ast.h>  // Full definition of Node for unique_ptr<Node> destructor
+#include <transphorm/body_calls.h>
 #include <transphorm/callable_registry.h>   // resolveCallName: namedCallees' #asm callees
 #include <transphorm/compile_context.h>
 #include <transphorm/compile_timing.h>               // Probe: per-block cost of Function::clone
@@ -1169,9 +1171,8 @@ std::vector<const CallableInfo*> addressTakenCallables(const IR& ir, const Calla
     };
     for (const auto& f : ir.functions) {
         if (!f) continue;
-        for (const auto& blk : f->blocks)
-            for (const auto& instr : blk->instructions)
-                if (instr.op == OpRegistry::FUNC_ADDR) take(callTargetOf(instr, callables));
+        const std::shared_ptr<const BodyCalls> calls = bodyCalls(*f, callables);
+        for (const CallableInfo* ci : calls->addressed) take(ci);
     }
     for (const CallableInfo* ci : functionPointerGlobalTargets(ir, callables)) take(ci);
     return out;
@@ -1190,7 +1191,6 @@ static void forEachDirectCallee(const Function& f, TypeRegistry& types,
 
 // The call graph computeMaySuspendAttributes' actor-reachability and call-cycle phases walk.
 struct ActorCallGraph {
-    static constexpr char kPlainDispatch = 1, kActorDispatch = 2;
     std::vector<Function*> fns{};
     FlatMap<const Function*, size_t> indexOf{};
     // An indirect call reaches every address-taken function -- or, from actor code
@@ -1199,7 +1199,7 @@ struct ActorCallGraph {
     std::vector<size_t> actorDispatched{};
     std::vector<std::vector<size_t>> callees{};
     std::vector<std::vector<size_t>> dropped{};   // the destructors each function's drops call
-    std::vector<char> callsIndirect{};
+    std::vector<uint8_t> callsIndirect{};         // BodyCalls::indirect
     bool cycleChecks = false;
 
     void build(IR& ir, CallableRegistry& callables);
@@ -1252,21 +1252,18 @@ void ActorCallGraph::build(IR& ir, CallableRegistry& callables) {
     dropped.assign(fns.size(), {});
     callsIndirect.assign(fns.size(), 0);
     for (size_t i = 0; i < fns.size(); ++i) {
-        forEachDirectCallee(*fns[i], ir.types, [&](const CallableInfo* ci, bool viaDrop) {
+        const std::shared_ptr<const BodyCalls> calls = bodyCalls(*fns[i], callables);
+        auto addTo = [&](std::vector<size_t>& edges, const CallableInfo* ci) {
             const size_t c = indexOfCallable(ci);
-            if (c != SIZE_MAX) (viaDrop ? dropped : callees)[i].push_back(c);
-        });
-        for (auto& blk : fns[i]->blocks)
-            for (const auto& instr : blk->instructions) {
-                if (instr.op == OpRegistry::CALL_INDIRECT)
-                    callsIndirect[i] |= instr.hasFlag(FLAG_ACTOR_DISPATCH) ? kActorDispatch : kPlainDispatch;
-                // A coroutine created here runs its body on the creator's behalf: from actor code,
-                // on the actor's worker, as actor code (preemptible, killable).
-                if (const Function* body = coroutineBodyAddressed(instr)) {
-                    auto it = indexOf.find(const_cast<Function*>(body));
-                    if (it != indexOf.end()) callees[i].push_back(it->second);
-                }
-            }
+            if (c != SIZE_MAX) edges.push_back(c);
+        };
+        for (const CallableInfo* ci : calls->calls) addTo(callees[i], ci);
+        forEachDropImpliedCallee(*fns[i], ir.types, [&](const CallableInfo* d) { addTo(dropped[i], d); });
+        callsIndirect[i] = calls->indirect;
+        // A coroutine created here runs its body on the creator's behalf: from actor code,
+        // on the actor's worker, as actor code (preemptible, killable).
+        for (const CallableInfo* ci : calls->addressed)
+            if (const Function* body = linkedFunction(ci); body && body->isCoroutine()) addTo(callees[i], ci);
     }
 }
 
@@ -1275,9 +1272,9 @@ void ActorCallGraph::forEachCallee(size_t i, const Visit& visit) const {
     for (size_t c : callees[i]) visit(c, "call");
     for (size_t c : dropped[i]) visit(c, "drop");
     if (!cycleChecks) return;
-    if (callsIndirect[i] & kPlainDispatch)
+    if (callsIndirect[i] & BodyCalls::kPlainDispatch)
         for (size_t c : addressTaken) visit(c, "indirect");
-    if (callsIndirect[i] & kActorDispatch)
+    if (callsIndirect[i] & BodyCalls::kActorDispatch)
         for (size_t c : actorDispatched) visit(c, "actor-dispatch");
 }
 
@@ -1616,12 +1613,20 @@ void finishSuspendFacts(Function& f, const CallableRegistry& callables) {
 void computeMaySuspendAttributes(IR& ir, CallableRegistry& callables) {
     actorChargeTrace("[ACTOR-FACTS] derive ir=%p fns=%zu", (void*)&ir, ir.functions.size());
     ActorCallGraph graph;
-    graph.build(ir, callables);
-    graph.markActorReachable();
-    if (graph.cycleChecks) graph.markCallCycles();
-
-    markDirectSuspenders(ir, callables);
-    propagateMaySuspend(ir);
+    {
+        PROFILE("Actor::callGraph");
+        graph.build(ir, callables);
+    }
+    {
+        PROFILE("Actor::reachAndCycles");
+        graph.markActorReachable();
+        if (graph.cycleChecks) graph.markCallCycles();
+    }
+    {
+        PROFILE("Actor::maySuspend");
+        markDirectSuspenders(ir, callables);
+        propagateMaySuspend(ir);
+    }
 
     // No stripping here. IRGen emits checks in actor bodies ONLY, and
     // Ssa::ReductionCost INSERTS them into actor-reachable callees once this

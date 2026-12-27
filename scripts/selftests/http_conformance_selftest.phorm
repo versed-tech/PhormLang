@@ -18,7 +18,7 @@
 import webserver;
 import http_proto;
 import thread;
-import io;
+import net;
 
 int g_pass = 0;
 int g_fail = 0;

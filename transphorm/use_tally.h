@@ -15,13 +15,13 @@ enum class UseTally : uint8_t {
     IMPORTED_AST,   // template ASTs a consumer imports from a pmod (size: AST nodes)
     STORE_IR,       // functions published to the spec store (size: IR instructions; a fresh
                     // load's image reference, not decoded: its record's bytes)
-    DERIVED_OP,     // operator entries registered for a pointer / function-pointer type (size: bytes)
+    DERIVED_OP,     // operator entries registered for a pointer / callable type (size: bytes)
 };
 
 // Kinds, one enum per tally, in the order use_tally.cpp names them.
 enum class ImportedAstKind : uint8_t { TYPE_TEMPLATE, CTOR, DTOR, GENERIC_FN, CONCRETE_INLINE };
 enum class StoreIrKind : uint8_t { BUILT, FRESH_LOADED };
-enum class DerivedOpKind : uint8_t { POINTER_OP, FNPTR_OP };
+enum class DerivedOpKind : uint8_t { POINTER_OP, CALLABLE_OP };
 
 bool useTallyOn();
 void useTallyRecord(UseTally tally, const void* key, const void* owner, ISymbol group,

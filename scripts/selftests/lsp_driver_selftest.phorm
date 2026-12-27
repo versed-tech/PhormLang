@@ -15,7 +15,7 @@
 import lsp;
 import lsp_client;
 import thread;
-import io;
+import net;
 import string;
 import json;
 import testkit;

@@ -16,7 +16,6 @@
 // parent's CPU here; the Phorm and Rust servers are one process each.
 // =============================================================================
 
-import io;
 import os;          // cpu_times (this process), parse_int
 import string;
 import array;

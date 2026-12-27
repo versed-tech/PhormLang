@@ -10,7 +10,7 @@
 #include <cstdint>
 #include <cstddef>
 
-// IoCompletion tag values (must match enum IoCompletion in io.phorm)
+// IoCompletion tag values (must match enum IoCompletion in net.phorm)
 constexpr uint8_t IO_TAG_ACCEPT       = 0;
 constexpr uint8_t IO_TAG_ACCEPT_ERROR = 1;
 constexpr uint8_t IO_TAG_READ         = 2;
@@ -64,7 +64,7 @@ void     phorm_io_park_release(int64_t token);
 int32_t  phorm_io_park_cancel(int64_t token);
 int32_t  phorm_io_park_wait(int64_t token, int64_t timeout_ms);
 // phorm_io_park_wait's answer outside an actor. A value no failure can take: an OS failure is
-// -(its error code), and codes are positive. io.phorm names it IO_PARK_NOT_AN_ACTOR.
+// -(its error code), and codes are positive. fs.phorm names it IO_PARK_NOT_AN_ACTOR.
 constexpr int32_t kIoParkNotAnActor = INT32_MIN;
 // v1.2 multiplex primitive — wait on socket bytes, mailbox message, or
 // idle timer. See runtime_io.cpp for the int32 return-value encoding

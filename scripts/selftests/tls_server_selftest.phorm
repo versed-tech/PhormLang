@@ -8,7 +8,7 @@
 // The certificate is scripts/testdata/tls's, a test credential for localhost; self-tests run from
 // the repository root. spawn<128>: a TLS handshake overflows the default 16 KB fiber stack.
 import std;
-import io;
+import net;
 import tls;
 import testkit;
 import tls_testkit;
@@ -45,8 +45,8 @@ actor server() receives int {
     }
     TlsServer srv = move(made.ok);
     // The trusted client: its request, then the reply.
-    Socket first = accept(Socket::handle(g_listen));
-    TlsResult<TlsConnection> c = tls_accept(&srv, first);
+    OwnedSocket first = owned_socket(accept(Socket::handle(g_listen)));
+    TlsResult<TlsConnection> c = tls_accept(&srv, first.sock);
     if (c.tag != TlsResult<TlsConnection>::ok) {
         g_serverError = `tls_accept: {c.error}`;
         return;
@@ -58,8 +58,8 @@ actor server() receives int {
     TlsResult<int> w = tls_write(&conn, reply);
     if (w.tag != TlsResult<int>::ok) { g_serverError = `tls_write: {w.error}`; }
     // The untrusted client: its handshake fails, and so does ours.
-    Socket second = accept(Socket::handle(g_listen));
-    g_untrustedRefused = tls_accept(&srv, second).tag == TlsResult<TlsConnection>::error;
+    OwnedSocket second = owned_socket(accept(Socket::handle(g_listen)));
+    g_untrustedRefused = tls_accept(&srv, second.sock).tag == TlsResult<TlsConnection>::error;
 }
 
 function main() -> int {

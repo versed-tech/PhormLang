@@ -478,6 +478,8 @@ public:
     // `(` or `{`. The latter returns false when `expr` holds an error to return as it is.
     std::unique_ptr<Node> parsePrimaryIdentifier();
     std::unique_ptr<Node> tryParseGenericFnCall(const Token& tok, ISymbol identName);
+    // The module a qualifier written `q.` names: what `import M as q;` made it stand for, else `q`.
+    ISymbol moduleOfQualifier(ISymbol qualifier) const;
     // `mod.name<T>` after `mod` (a module or an import's alias), for a generic function of that
     // module: `name<T>` carrying the module. Null with nothing consumed when it is not one.
     std::unique_ptr<Node> tryParseQualifiedGenericFn(const Token& tok, ISymbol qualifier);
@@ -580,6 +582,7 @@ public:
     std::unique_ptr<Node> parseVarDeclAfterType(TypeInfo::ConstPointer type);
     std::unique_ptr<Node> parseGlobalVarDecl();  // Top-level global variable declaration
     bool isModuleQualifiedTypeAhead();           // sitting on `module.Type name`?
+    bool moduleHasType(ISymbol name, ISymbol module) const;   // a type or a generic one, by that name
     bool parenthesizedForIsCStyle();             // at `for (`: a `;` directly inside?
     std::unique_ptr<Node> parseFunctionDecl();
     std::unique_ptr<Node> parseDestructorDecl();

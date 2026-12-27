@@ -285,6 +285,7 @@
     <ClCompile Include="ast_json.cpp" />
     <ClCompile Include="asm_name.cpp" />
     <ClCompile Include="arg_binding.cpp" />
+    <ClCompile Include="body_calls.cpp" />
     <ClCompile Include="borrow_infer.cpp" />
     <ClCompile Include="compile_timing.cpp" />
     <ClCompile Include="phorm_runtime.cpp" />
@@ -491,6 +492,7 @@
     <ClInclude Include="json_escape.h" />
     <ClInclude Include="asm_name.h" />
     <ClInclude Include="arg_binding.h" />
+    <ClInclude Include="body_calls.h" />
     <ClInclude Include="borrow_facts.h" />
     <ClInclude Include="borrow_frame_audit.h" />
     <ClInclude Include="borrow_infer.h" />

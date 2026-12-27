@@ -313,7 +313,7 @@ export function advance(ParseState* ps) -> char {
 
 // Advance n bytes without returning content (fast bulk skip)
 export function advance_by(ParseState* ps, size_t n) -> void {
-    if (ps.pos + n > len(ps.input)) { n = len(ps.input) - ps.pos; }
+    if (n > remaining(ps)) { n = remaining(ps); }
     _update_pos(ps, n);
 }
 

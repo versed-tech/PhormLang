@@ -1,0 +1,81 @@
+// ws_wake_selftest.phorm -- another actor has a WebSocket connection send the latest state (ws_wake,
+// on_wake) and no queue of old ones: a client that does not read while a million states pass, each
+// larger than would fit the socket's buffers together, then reads a few and the last. A connection
+// that has ended may still be woken.
+import atomic;
+import loopback_server;
+import string;
+import testkit;
+import thread;
+import webserver;
+import ws_client;
+import ws_server;
+
+i64 g_state = 0;
+int g_woken = 0;     // 1 from a wake until its on_wake ran
+int g_wakes = 0;
+actor<ws_connection>* g_conn = null;
+string g_filler;     // makes a message 64 KB
+
+function opened(WsConn* conn) -> void {
+    g_conn =@ conn.actor_ref;
+    ws_send_text(conn, "open");
+}
+
+function send_state(WsConn* conn) -> void {
+    atomic_store_at(&g_woken, 0);
+    atomic_fetch_add_at(&g_wakes, 1);
+    ws_send_text(conn, `{atomic_load_at(&g_state)} {g_filler}`);
+}
+
+function upgrade(HttpRequestView req) -> WsHandler {
+    WsCallbacks cb;
+    cb.on_open = opened;
+    cb.on_wake = send_state;
+    return ws_callbacks(cb);
+}
+
+function wake() -> void {
+    int none = 0;
+    if (atomic_cas_at(&g_woken, &none, 1)) { ws_wake(g_conn); }
+}
+
+function main() -> int {
+    int fails = 0;
+    for 0..64 * 1024 : _ { g_filler << '.'; }
+    int port = 0;
+    Thread srv = serve_loopback([ws("/", upgrade)], &port);
+    if (srv.tag != Thread::ok || port == 0) { return ok("the server started", false); }
+    WsClient c = WsClient();
+    const auto res = ws_client_connect(&c, "127.0.0.1", port, "/", WsClientConfig());
+    if (res.tag == WsClientResult::error) { return ok(`connected: {res.error}`, false); }
+    fails += ok("open", ws_client_recv(&c).tag == WsEvent::Text);
+
+    // Nobody reads: the connection's write waits, and so does its next wake.
+    const i64 states = 1000000;
+    for 0..states : i {
+        atomic_store_at(&g_state, i + 1);
+        wake();
+    }
+    sleep_ms(100);
+    const int before = atomic_load_at(&g_wakes);
+    fails += ok(`a client that does not read holds the sending up ({before} messages)`, before < 1000);
+
+    int got = 0;
+    string last;
+    while (last != `{states}` && got < 2000) {
+        const WsEvent ev = ws_client_recv(&c);
+        if (ev.tag != WsEvent::Text) { break; }
+        ++got;
+        last = substr(ev.Text, 0, find(ev.Text, " "));
+        wake();    // the last state may have been set while the mark was on
+    }
+    fails += eq_s(`read again, the last state is there, after {got}`, last, `{states}`);
+
+    ws_client_close(&c, 1000, "");
+    fails += ok("the connection ends", wait_for_actor(g_conn, 5000));
+    ws_wake(g_conn);
+    request_shutdown();
+    join(srv.ok);
+    return fails;
+}

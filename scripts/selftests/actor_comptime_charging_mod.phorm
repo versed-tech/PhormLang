@@ -3,12 +3,37 @@
 // bodies before its charging build looks at them, which then renamed none: json (two #asserts)
 // had no charging version at all, so its functions ran plain in actors, never preempted.
 
+import array;
+import string;
+
 // A loop long enough, called from an actor, to pass many reduction budgets. Not inlined: inlined
 // into the actor, the loop is the actor's own and charges whatever the module's build does.
 export #noinline function cc_spin(int n) -> i64 {
     i64 acc = 0;
     for 0..n : i { acc += i64(i) % 7; }
     return acc;
+}
+
+// A value computed at compile time that owns memory: storing it takes two more functions the
+// compiler writes, run at compile time only, which the charging build refused to give a version
+// (ui_pack's default style table, once an actor's program called into it).
+struct CcTable { string[] names; }
+
+function cc_table() -> CcTable {
+    CcTable t;
+    push(t.names, "one");
+    push(t.names, "two");
+    return t;
+}
+
+const CcTable CC_TABLE = #run { return cc_table(); };
+
+export #noinline function cc_names_length(int rounds) -> i64 {
+    i64 total = 0;
+    for 0..rounds : i {
+        for CC_TABLE.names : n { total += i64(len(n)); }
+    }
+    return total;
 }
 
 function cc_spins_at_comptime() -> bool { return cc_spin(10) == 24; }

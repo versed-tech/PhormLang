@@ -1,6 +1,6 @@
 import array;
 import string;
-import io;
+import net;
 
 // Actor-Based Echo Server
 // Demonstrates Erlang-style actors with transparent async I/O

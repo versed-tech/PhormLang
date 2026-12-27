@@ -82,7 +82,7 @@ TEST_CASE("Webserver in spawn_thread: real request round-trip + clean shutdown",
         import webserver;
         import http_proto;
         import thread;
-        import io;
+        import net;
 
         function handle_hello(HttpRequestView req) -> HttpResponse {
             return ok("hello world");
@@ -141,7 +141,7 @@ TEST_CASE("Webserver in spawn_thread: clean /quit shutdown",
         import webserver;
         import http_proto;
         import thread;
-        import io;
+        import net;
 
         function handle_quit(HttpRequestView req) -> HttpResponse {
             request_shutdown();

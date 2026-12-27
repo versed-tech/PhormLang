@@ -2,7 +2,7 @@
 // localhost (made by make_test_cert.sh), as the files a server loads and the PEM a client trusts.
 // Self-tests run from the repository root, so the paths are relative to it.
 import string;
-import io;
+import net;
 import tls;
 
 export const string TLS_TEST_CERT_PEM = "scripts/testdata/tls/localhost.crt.pem";

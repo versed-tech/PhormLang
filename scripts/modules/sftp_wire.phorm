@@ -1,0 +1,19 @@
+// sftp_wire.phorm -- SFTP's numbers (version 3, draft-ietf-secsh-filexfer-02), for the client (sftp)
+// and the server (sftp_server).
+
+export const int SFTP_INIT = 1, SFTP_VERSION = 2, SFTP_OPEN = 3, SFTP_CLOSE = 4, SFTP_READ = 5, SFTP_WRITE = 6;
+export const int SFTP_LSTAT = 7, SFTP_FSTAT = 8, SFTP_OPENDIR = 11, SFTP_READDIR = 12, SFTP_REMOVE = 13;
+export const int SFTP_MKDIR = 14, SFTP_RMDIR = 15, SFTP_REALPATH = 16, SFTP_STAT = 17, SFTP_RENAME = 18;
+export const int SFTP_STATUS = 101, SFTP_HANDLE = 102, SFTP_DATA = 103, SFTP_NAME = 104, SFTP_ATTRS = 105;
+export const int SFTP_EXTENDED = 200;
+
+// What a status says.
+export const u32 SFTP_OK = 0, SFTP_END = 1, SFTP_MISSING = 2, SFTP_REFUSED = 3, SFTP_FAILURE = 4, SFTP_UNSUPPORTED = 8;
+
+// How a file is opened.
+export const u32 SFTP_TO_READ = 1, SFTP_TO_WRITE = 2, SFTP_AT_END = 4, SFTP_MAKE = 8, SFTP_EMPTY = 16, SFTP_NEW = 32;
+
+// What is said of a file, one bit for each, in this order.
+export const u32 SFTP_HAS_SIZE = 1, SFTP_HAS_OWNER = 2, SFTP_HAS_MODE = 4, SFTP_HAS_TIMES = 8, SFTP_HAS_MORE = 2147483648;
+
+export const char* SFTP_RENAME_OVER = "posix-rename@openssh.com";    // a new name may be one that is there

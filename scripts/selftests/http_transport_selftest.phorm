@@ -5,7 +5,7 @@
 // `sock` is 0), used to close that number again: whatever socket held it by then was closed
 // under its owner, which read "Bad file descriptor" (uge's server test, every client but one).
 import string;
-import io;
+import net;
 import http_transport;
 import testkit;
 

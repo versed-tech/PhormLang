@@ -1,0 +1,388 @@
+// ftp_server_selftest.phorm -- the ftp_server module on this machine, over each of its protocols:
+//   * the ftp module's client lists, fetches, stores, renames and deletes, by a password and by a key;
+//   * an account cannot leave its folder, one that may only read cannot change it, and nobody comes in
+//     with a wrong password, no password or another's key;
+//   * the commands that client never says: going on in the middle of a file, at its end, folders, the
+//     older lists, active mode refused, and over FTPS nothing before TLS, nor said in the clear;
+//   * it stops with clients still there, and says what is wrong with a configuration.
+// Self-tests run from the repository root.
+import algorithm;    // sort
+import array;
+import datetime;     // Instant
+import fs;
+import ftp;
+import ftp_server;
+import net;
+import optional;
+import os;           // parse_int
+import process;      // current_process_id
+import result;
+import string;
+import testkit;
+import tls_testkit;
+
+const string PASSWORD = "open sesame";
+const string KEYS = "scripts/testdata/ssh/";
+const string TODAY = "tenor,rate\r\n2,3.5\n";
+
+string g_root = "";    // of all that is made here
+
+function text_of(const FtpResult<string> r) -> string { return r.tag == FtpResult<string>::ok ? r.ok : "(" + r.error + ")"; }
+function<T> said(const FtpResult<T>* r) -> string { return r.tag == FtpResult<T>::ok ? string("done") : r.error; }
+
+// Every byte there is, in an order that no 64 KB of it repeats at the same place.
+function every_byte() -> string {
+    string out;
+    for 0..300007 : i { push_back(&out, char((i * 7 + i / 256) % 256)); }
+    return out;
+}
+
+// ann may do everything, bob only read, and carol comes with a key.
+function config(FtpProtocol protocol) -> FtpServerConfig {
+    FtpServerConfig c = ftp_server_config(protocol);
+    c.bind_address = "127.0.0.1";
+    c.port = 0;
+    c.tls = tls_test_files();
+    c.host_key = KEYS + "ed25519";
+    push(c.accounts, ftp_account("ann", PASSWORD, g_root + "/shared"));
+    FtpAccount bob = ftp_account("bob", "reads", g_root + "/shared");
+    bob.read_only = true;
+    push(c.accounts, bob);
+    if (protocol == FtpProtocol::sftp) {
+        FtpAccount carol = ftp_account("carol", "", g_root + "/shared");
+        carol.authorized_keys = g_root + "/keys";
+        push(c.accounts, carol);
+    }
+    return c;
+}
+
+function login_to(const FtpServing* s, FtpProtocol protocol, const FtpLogin login) -> FtpResult<Ftp> {
+    FtpServer at = FtpServer(protocol, "localhost");
+    at.port = ftp_server_port(s);
+    at.timeout_ms = 10000;
+    at.known_hosts = g_root + "/known_hosts";
+    if (protocol != FtpProtocol::sftp) { at.trust_pem = TLS_TEST_CERT_PEM; }
+    return ftp_connect_to(at, login);
+}
+
+function names_in(Ftp* f, const string path) -> string {
+    const FtpResult<FtpEntry[]> all = ftp_list(f, path);
+    if (all.tag == FtpResult<FtpEntry[]>::error) { return "(" + all.error + ")"; }
+    string[] names;
+    for all.ok : e {
+        string line = e.name;
+        line << (e.kind == FtpKind::directory ? string("/") : ":" + to_string(e.size ?? i64(-1)));
+        if (e.modified.tag == Instant?::none) { line << "?"; }
+        push(names, line);
+    }
+    sort(names);
+    return join(names, " ");
+}
+
+// ============================================================================
+// The ftp module's client
+// ============================================================================
+
+function works(const string label, FtpProtocol protocol) -> int {
+    FtpResult<FtpServing> made = ftp_server_start(config(protocol));
+    if (made.tag == FtpResult<FtpServing>::error) { return ok(label + ": " + made.error, false); }
+    const FtpServing s = move(made.ok);
+    int bad = 0;
+    {
+        FtpResult<Ftp> came = login_to(&s, protocol, ftp_login("ann", PASSWORD));
+        if (came.tag == FtpResult<Ftp>::error) { return ok(label + ": " + came.error, false); }
+        Ftp f = move(came.ok);
+        bad += eq_s(label + ": a file", text_of(ftp_get(&f, "today.csv")), TODAY);
+        bad += eq_s(label + ": what is there", names_in(&f, ""), `old ones/ today.csv:{len(TODAY)}`);
+        bad += eq_s(label + ": in a folder", names_in(&f, "old ones"), "x:1");
+        const string big = every_byte();
+        FtpResult<bool> r = ftp_put(&f, "old ones/a name.bin", big);
+        bad += eq_s(label + ": stored", said(&r), "done");
+        bad += ok(label + ": as it was", must(read_text(g_root + "/shared/old ones/a name.bin")) == big);
+        const FtpResult<string> back = ftp_get(&f, "/old ones/a name.bin");
+        bad += ok(label + ": and back", back.tag == FtpResult<string>::ok && back.ok == big);
+        bad += eq_s(label + ": more than was asked for", text_of(ftp_get(&f, "old ones/a name.bin", 100000)), "(old ones/a name.bin: it has more than 100000 bytes)");
+        bad += eq_s(label + ": the next is a file, of as many bytes as may be", text_of(ftp_get(&f, "today.csv", len(TODAY))), TODAY);
+        r = ftp_put(&f, "old ones/a name.bin", "");
+        bad += eq_s(label + ": an empty one in its place", said(&r), "done");
+        bad += eq_s(label + ": is empty", text_of(ftp_get(&f, "old ones/a name.bin")), "");
+        r = ftp_rename(&f, "old ones/a name.bin", "b.bin");
+        bad += eq_s(label + ": to another folder", said(&r), "done");
+        r = ftp_delete(&f, "b.bin");
+        bad += eq_s(label + ": deleted", said(&r), "done");
+        r = ftp_delete(&f, "b.bin");
+        bad += has_s(label + ": deleted again", said(&r), "o such file");
+        bad += has_s(label + ": not above the folder", text_of(ftp_get(&f, "../secret.txt")), "o such file");
+        bad += has_s(label + ": nor by its real name", text_of(ftp_get(&f, g_root + "/secret.txt")), "(");
+        r = ftp_put(&f, "../secret.txt", "mine");
+        bad += eq_s(label + ": what is stored there", said(&r), "done");
+        bad += eq_s(label + ": is in the folder", text_of(ftp_get(&f, "secret.txt")), "mine");
+        r = ftp_delete(&f, "secret.txt");
+        bad += eq_s(label + ": and goes", said(&r), "done");
+        bad += eq_s(label + ": the one above is as it was", must(read_text(g_root + "/secret.txt")), "secret");
+        ftp_close(&f);
+    }
+    {
+        FtpResult<Ftp> came = login_to(&s, protocol, ftp_login("bob", "reads"));
+        if (came.tag == FtpResult<Ftp>::error) { return ok(label + ": bob: " + came.error, false); }
+        Ftp f = move(came.ok);
+        bad += eq_s(label + ": bob reads", text_of(ftp_get(&f, "today.csv")), TODAY);
+        FtpResult<bool> r = ftp_put(&f, "today.csv", "no");
+        bad += has_s(label + ": and does not write", said(&r), "ermission denied");
+        r = ftp_delete(&f, "today.csv");
+        bad += has_s(label + ": nor delete", said(&r), "ermission denied");
+        r = ftp_rename(&f, "today.csv", "x.csv");
+        bad += has_s(label + ": nor rename", said(&r), "ermission denied");
+        bad += eq_s(label + ": it is as it was", text_of(ftp_get(&f, "today.csv")), TODAY);
+    }
+    const FtpResult<Ftp> wrong = login_to(&s, protocol, ftp_login("ann", "reads"));
+    bad += ok(label + ": not with bob's password", wrong.tag == FtpResult<Ftp>::error);
+    const FtpResult<Ftp> nobody = login_to(&s, protocol, ftp_login("dave", ""));
+    bad += ok(label + ": nor somebody unknown", nobody.tag == FtpResult<Ftp>::error);
+    return bad;
+}
+
+function keys() -> int {
+    const FtpServing s = must(ftp_server_start(config(FtpProtocol::sftp)));
+    int bad = 0;
+    for ["p256", "rsa"] : key {
+        FtpResult<Ftp> came = login_to(&s, FtpProtocol::sftp, ftp_key_login("carol", KEYS + *key, ""));
+        bad += eq_s(string(*key) + ": let in", said(&came), "done");
+        if (came.tag == FtpResult<Ftp>::ok) { bad += eq_s(string(*key) + ": a file", text_of(ftp_get(&came.ok, "today.csv")), TODAY); }
+    }
+    const FtpResult<Ftp> other = login_to(&s, FtpProtocol::sftp, ftp_key_login("carol", KEYS + "p384", ""));
+    bad += ok("a key that is not hers", other.tag == FtpResult<Ftp>::error);
+    const FtpResult<Ftp> ann = login_to(&s, FtpProtocol::sftp, ftp_key_login("ann", KEYS + "p256", ""));
+    bad += ok("hers for another", ann.tag == FtpResult<Ftp>::error);
+    const FtpResult<Ftp> none = login_to(&s, FtpProtocol::sftp, ftp_login("carol", ""));
+    bad += ok("no password, for one who has none", none.tag == FtpResult<Ftp>::error);
+    return bad;
+}
+
+// ============================================================================
+// By hand
+// ============================================================================
+
+struct Talk {
+    OwnedSocket sock;
+    string unread;
+};
+
+function talk_to(int port) -> Talk {
+    Talk t;
+    t.sock = owned_socket(connect("127.0.0.1", port));
+    return t;
+}
+
+function next_line(Talk* t) -> string {
+    while (true) {
+        const size_t end = find(t.unread, '\n');
+        if (end != NPOS) {
+            const string line = trim_right(substr(t.unread, 0, end));
+            t.unread = substr(t.unread, end + 1);
+            return line;
+        }
+        u8<4096> buf;
+        const SocketRW r = io_read_tmo(t.sock.sock, begin(buf), len(buf), 10000);
+        if (r.tag != SocketRW::bytes || r.bytes <= 0) { return "(over)"; }
+        append(&t.unread, begin(buf), size_t(r.bytes));
+    }
+}
+
+// The last line of the reply.
+function reply(Talk* t) -> string {
+    while (true) {
+        const string line = next_line(t);
+        if (line == "(over)" || (len(line) > 3 && is_digit(line[0]) && line[3] == ' ')) { return line; }
+    }
+}
+
+function tell(Talk* t, const string text) -> void { io_write_all(t.sock.sock, data(text), len(text)); }
+
+function ask(Talk* t, const string command) -> string {
+    tell(t, command + "\r\n");
+    return reply(t);
+}
+
+function code(Talk* t, const string command) -> string { return substr(ask(t, command), 0, 3); }
+
+// The second connection, by PASV.
+function files(Talk* t) -> OwnedSocket {
+    const string there = ask(t, "PASV");
+    const string_view[] n = split(there, ',');
+    int high = 0, low = 0;
+    const bool said_ = len(n) == 6 && parse_int(n[4], &high) && parse_int(substr(n[5], 0, find(n[5], ')')), &low);
+    return owned_socket(said_ ? connect("127.0.0.1", high * 256 + low) : Socket::error(there));
+}
+
+// What `command` sends, and what is said of it.
+function fetched(Talk* t, const string command) -> string {
+    OwnedSocket d = files(t);
+    string out = substr(ask(t, command), 0, 3);
+    if (out != "150") { return out; }
+    out = "";
+    u8<4096> buf;
+    while (true) {
+        const SocketRW r = io_read_tmo(d.sock, begin(buf), len(buf), 10000);
+        if (r.tag != SocketRW::bytes || r.bytes <= 0) { break; }
+        append(&out, begin(buf), size_t(r.bytes));
+    }
+    return out + "|" + substr(reply(t), 0, 3);
+}
+
+function stored(Talk* t, const string command, const string text) -> string {
+    {
+        OwnedSocket d = files(t);
+        const string begun = substr(ask(t, command), 0, 3);
+        if (begun != "150") { return begun; }
+        io_write_all(d.sock, data(text), len(text));
+    }
+    return substr(reply(t), 0, 3);
+}
+
+function by_hand() -> int {
+    const FtpServing s = must(ftp_server_start(config(FtpProtocol::ftp)));
+    Talk t = talk_to(ftp_server_port(&s));
+    int bad = eq_s("a greeting", reply(&t), "220 ready");
+    bad += eq_s("nothing before the login", code(&t, "PWD"), "530");
+    bad += eq_s("the password first", code(&t, "PASS x"), "503");
+    bad += eq_s("a user", code(&t, "USER ann"), "331");
+    bad += eq_s("a wrong password", code(&t, "PASS x"), "530");
+    bad += eq_s("the right one", code(&t, "user ann") + code(&t, "pass " + PASSWORD), "331230");
+    bad += eq_s("where", ask(&t, "PWD"), "257 \"/\" is where you are");
+    bad += eq_s("into a folder", code(&t, "CWD old ones"), "250");
+    bad += eq_s("where now", ask(&t, "PWD"), "257 \"/old ones\" is where you are");
+    bad += eq_s("a list of names", fetched(&t, "NLST"), "x\r\n|226");
+    bad += has_s("a list as ls has it", fetched(&t, "LIST -la"), " x\r\n|226");
+    bad += eq_s("and up", code(&t, "CDUP") + code(&t, "CDUP"), "250250");
+    bad += eq_s("not into a file", code(&t, "CWD today.csv"), "550");
+    bad += eq_s("a size", ask(&t, "SIZE today.csv"), `213 {len(TODAY)}`);
+    bad += eq_z("a time", len(ask(&t, "MDTM today.csv")), 18);
+    bad += eq_s("one file's facts", code(&t, "MLST today.csv"), "250");
+    bad += eq_s("from the middle", code(&t, "REST 12") + fetched(&t, "RETR today.csv"), "3502,3.5\n|226");
+    bad += eq_s("and then from the start", fetched(&t, "RETR today.csv"), TODAY + "|226");
+    bad += eq_s("a folder made", code(&t, "MKD new"), "257");
+    bad += eq_s("a file in it", stored(&t, "STOR new/a", "12345"), "226");
+    bad += eq_s("more at its end", stored(&t, "APPE new/a", "678"), "226");
+    bad += eq_s("and in its middle", code(&t, "REST 2") + stored(&t, "STOR new/a", "xx"), "350226");
+    bad += eq_s("all of it", fetched(&t, "RETR new/a"), "12xx5678|226");
+    bad += eq_s("a folder that is not empty", code(&t, "RMD new"), "550");
+    bad += eq_s("emptied", code(&t, "DELE new/a") + code(&t, "RMD new"), "250250");
+    bad += eq_s("a new name without the old one", code(&t, "RNTO y"), "503");
+    bad += eq_s("not to another machine", code(&t, "PORT 10,0,0,1,0,80") + code(&t, "EPRT |1|10.0.0.1|80|"), "502502");
+    bad += eq_s("no file without a connection", code(&t, "RETR today.csv"), "425");
+    bad += eq_s("a word it does not know", code(&t, "SITE CHMOD 777 x"), "502");
+    bad += eq_s("goodbye", ask(&t, "QUIT") + next_line(&t), "221 goodbye(over)");
+
+    Talk guess = talk_to(ftp_server_port(&s));
+    reply(&guess);
+    string got;
+    for 0..3 : _ { got << code(&guess, "USER ann") << code(&guess, "PASS x") << " "; }
+    bad += eq_s("three guesses", got + next_line(&guess), "331530 331530 331421 (over)");
+    Talk endless = talk_to(ftp_server_port(&s));
+    reply(&endless);
+    string word;
+    for 0..10000 : _ { word << "a"; }
+    tell(&endless, word);
+    bad += eq_s("a line with no end", reply(&endless), "500 that line has no end");
+    return bad;
+}
+
+function in_the_clear() -> int {
+    const FtpServing s = must(ftp_server_start(config(FtpProtocol::ftps)));
+    Talk t = talk_to(ftp_server_port(&s));
+    reply(&t);
+    int bad = eq_s("no user before TLS", code(&t, "USER ann"), "530");
+    bad += eq_s("nor a password", code(&t, "PASS " + PASSWORD), "503");
+    bad += eq_s("nor files", code(&t, "PROT P"), "503");
+    tell(&t, "AUTH TLS\r\nUSER ann\r\n");
+    bad += eq_s("something said after AUTH in the clear", next_line(&t), "(over)");
+    return bad;
+}
+
+// ============================================================================
+// Starting and stopping
+// ============================================================================
+
+function stops(const string label, FtpProtocol protocol) -> int {
+    int bad = 0;
+    FtpServing s = must(ftp_server_start(config(protocol)));
+    const OwnedSocket silent = owned_socket(connect("127.0.0.1", ftp_server_port(&s)));    // it never says a word
+    FtpResult<Ftp> came = login_to(&s, protocol, ftp_login("ann", PASSWORD));
+    bad += eq_s(label + ": let in", said(&came), "done");
+    const i64 t = timer_start();
+    ftp_server_stop(&s);
+    const double ms = timer_elapsed_ms(t);
+    bad += ok(`{label}: stopped with two clients there, {ms} ms`, ms < 3000.0);
+    if (came.tag == FtpResult<Ftp>::ok) { bad += ok(label + ": the client knows", ftp_get(&came.ok, "today.csv").tag == FtpResult<string>::error); }
+    return bad;
+}
+
+function no_more_than_it_takes() -> int {
+    FtpServerConfig c = config(FtpProtocol::ftp);
+    c.most_clients = 1;
+    c.idle_ms = 300;
+    const FtpServing s = must(ftp_server_start(c));
+    Talk first = talk_to(ftp_server_port(&s));
+    int bad = eq_s("the first", reply(&first), "220 ready");
+    Talk second = talk_to(ftp_server_port(&s));
+    bad += eq_s("one too many", next_line(&second), "(over)");
+    bad += eq_s("let in", code(&first, "USER ann") + code(&first, "PASS " + PASSWORD), "331230");
+    bad += eq_s("silent for too long", next_line(&first), "421 nothing was said for too long");
+    return bad;
+}
+
+function why_not(const FtpServerConfig c) -> string {
+    const FtpResult<FtpServing> r = ftp_server_start(c);
+    return said(&r);
+}
+
+function complaints() -> int {
+    FtpServerConfig c = config(FtpProtocol::sftp);
+    c.host_key = g_root + "/none";
+    int bad = has_s("no key of its own", why_not(c), "ssh-keygen");
+    c = config(FtpProtocol::ftp);
+    c.accounts[1].password = "";
+    bad += eq_s("an open account", why_not(c), "bob has neither a password nor a list of keys");
+    c = config(FtpProtocol::ftp);
+    c.accounts[0].folder = g_root + "/none";
+    bad += has_s("no folder", why_not(c), "ann: there is no folder");
+    c = config(FtpProtocol::ftps);
+    c.tls.pfx = "none";
+    c.tls.cert_pem = "none";
+    bad += ok("no certificate", why_not(c) != "done");
+    clear(c.accounts);
+    bad += eq_s("no accounts", why_not(c), "there is no account to log in with");
+    c = config(FtpProtocol::ftp);
+    const FtpServing s = must(ftp_server_start(c));
+    c.port = ftp_server_port(&s);
+    bad += has_s("a port that is taken", why_not(c), `port {c.port}: `);
+    return bad;
+}
+
+function main() -> int {
+    g_root = replace_all(fs.join(temp_dir(), `phorm_ftp_server_{current_process_id()}`), "\\", "/");
+    must(mkdir(g_root));
+    must(mkdir(g_root + "/shared"));
+    must(mkdir(g_root + "/shared/old ones"));
+    must(write_text(g_root + "/shared/today.csv", TODAY));
+    must(write_text(g_root + "/shared/old ones/x", "x"));
+    must(write_text(g_root + "/secret.txt", "secret"));
+    must(write_text(g_root + "/keys", "# carol's\n" + must(read_text(KEYS + "p256.pub")) + must(read_text(KEYS + "rsa.pub"))));
+
+    int bad = works("ftp", FtpProtocol::ftp);
+    bad += works("ftps", FtpProtocol::ftps);
+    bad += works("ftps, at once", FtpProtocol::ftps_implicit);
+    bad += works("sftp", FtpProtocol::sftp);
+    bad += keys();
+    bad += by_hand();
+    bad += in_the_clear();
+    bad += stops("ftp", FtpProtocol::ftp);
+    bad += stops("ftps", FtpProtocol::ftps);
+    bad += stops("sftp", FtpProtocol::sftp);
+    bad += no_more_than_it_takes();
+    bad += complaints();
+    must(remove_all(g_root));
+    if (bad == 0) { print("[OK] ftp_server"); }
+    return bad;
+}

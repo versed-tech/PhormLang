@@ -2915,10 +2915,14 @@ VReg IRGen::genMoveExpr(const Node& expr, int32_t& owned) {
     // address, loads the handle, zeroes the source (the callee owns it now,
     // which is the documented `T&&` contract), and emits the CONSUME_SLOT and
     // MOVE_OWNERSHIP markers drop elaboration reads.
-    if (srcType && srcType->isRvalueRef() && srcType->base
-        && !srcType->base->isAddressCarried() && types_.needsCleanup(srcType->base)
-        && moveData.value->isLValue()) {
-        return takeOwnershipSmallHandle(*moveData.value, srcType->base);
+    //
+    // So is every other PLACE that is not a variable of this body's own: a field, an
+    // element, a pointee, a global. The rename below retires a variable's drop, and nothing
+    // else's: what a field is part of still drops it, so it must be left empty here.
+    if (srcValueType && !srcValueType->isAddressCarried() && types_.needsCleanup(srcValueType) &&
+        moveData.value->isLValue() &&
+        (srcType->isRvalueRef() || ownedHomeSlot(*moveData.value) == kNoStackSlot)) {
+        return takeOwnershipSmallHandle(*moveData.value, srcValueType);
     }
 
     VReg srcReg = genExpr(*moveData.value, nullptr, NO_REG);

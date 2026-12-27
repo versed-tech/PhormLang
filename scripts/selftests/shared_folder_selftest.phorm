@@ -1,0 +1,116 @@
+// shared_folder_selftest.phorm -- shared_folder: no path a client can say leads out of the folder or
+// to a device, what is in it can be listed, read and changed, and a read-only one cannot be changed.
+import algorithm;    // sort
+import array;
+import datetime;
+import fs;
+import process;    // current_process_id
+import result;
+import shared_folder;
+import string;
+import testkit;
+
+function path_of(const string at, const string given) -> string {
+    const FileAtResult<string> r = shared_path(at, given);
+    return r.tag == FileAtResult<string>::ok ? r.ok : "(" + to_string(r.error) + ")";
+}
+
+function<T> said(const FileAtResult<T> r) -> string { return r.tag == FileAtResult<T>::ok ? string("done") : to_string(r.error); }
+
+function paths() -> int {
+    int bad = eq_s("the top", path_of("/", ""), "/");
+    bad += eq_s("a file here", path_of("/a", "b.txt"), "/a/b.txt");
+    bad += eq_s("one from the top", path_of("/a", "/b.txt"), "/b.txt");
+    bad += eq_s("slashes and dots", path_of("/a", "./x//y/."), "/a/x/y");
+    bad += eq_s("one up", path_of("/a/b", ".."), "/a");
+    bad += eq_s("up past the top", path_of("/a", "../../../etc/passwd"), "/etc/passwd");
+    bad += eq_s("up past the top, from it", path_of("/", "/../../x"), "/x");
+    bad += eq_s("a line's end", path_of("/", "a\r\nb"), "(permission denied)");
+    bad += eq_s("a zero byte", path_of("/", string("a\0b", 3)), "(permission denied)");
+    #if (PLATFORM == "Windows")
+    const auto refused = ["C:/Windows/win.ini", "c:", "a\\..\\..\\b", "..\\b", "file.txt::$DATA", "a.txt:b", "nul", "NUL.txt",
+                          "sub/Con", "com1.log", "COM² .x", "lpt9", "conout$", "...", "a.", "a ", ".. /x", "a?", "a*", "a|b", "\\\\server\\share"];
+    for refused : name { bad += eq_s(*name, path_of("/", *name), "(permission denied)"); }
+    const auto fine = ["console", "nul1", "com10", "a.b.c", ".profile", "über.csv"];
+    for fine : name { bad += eq_s(*name, path_of("/", *name), "/" + string(*name)); }
+    #endif
+    return bad;
+}
+
+function names_in(const SharedFolder* f, const string path) -> string {
+    string[] names;
+    const FileAtResult<SharedEntry[]> all = shared_list(f, path);
+    if (all.tag == FileAtResult<SharedEntry[]>::error) { return "(" + to_string(all.error) + ")"; }
+    for all.ok : e { push(names, e.name + (e.info.is_dir ? string("/") : ":" + to_string(e.info.size))); }
+    sort(names);
+    string out;
+    for names : name { out << *name << " "; }
+    return trim(out);
+}
+
+function changes(const string root) -> int {
+    const SharedFolder f = must(shared_folder(root + "/shared/", false));
+    int bad = eq_s("what is there", names_in(&f, "/"), "a.txt:5 sub/");
+    bad += eq_s("a new folder", said(shared_mkdir(&f, "/new")), "done");
+    bad += eq_s("again", said(shared_mkdir(&f, "/new")), "there is one already");
+    bad += eq_s("in none", said(shared_mkdir(&f, "/none/x")), "there is no such file");
+    {
+        const FileAtResult<FileAt> made = shared_open(&f, "/new/b.bin", FileUse::write, FileStart::replaced);
+        bad += eq_s("a new file", said(made), "done");
+        if (made.tag == FileAtResult<FileAt>::ok) { bad += eq_s("written", said(file_write_at(&made.ok, 0, "abc", 3)), "done"); }
+    }
+    bad += eq_s("there it is", names_in(&f, "/new"), "b.bin:3");
+    bad += eq_i64("its size", must(shared_stat(&f, "/new/b.bin")).size, 3);
+    bad += eq_s("a folder is no file", said(shared_open(&f, "/new", FileUse::read, FileStart::there)), "permission denied");
+    bad += eq_s("a folder that is not empty", said(shared_rmdir(&f, "/new")), "permission denied");
+    bad += eq_s("renamed to one there", said(shared_rename(&f, "/new/b.bin", "/a.txt", false)), "there is one already");
+    bad += eq_s("in its place", said(shared_rename(&f, "/new/b.bin", "/a.txt", true)), "done");
+    bad += eq_s("renamed from nothing", said(shared_rename(&f, "/new/b.bin", "/c.txt", true)), "there is no such file");
+    bad += eq_s("the folder gone", said(shared_rmdir(&f, "/new")), "done");
+    bad += eq_s("a file gone", said(shared_remove(&f, "/a.txt")), "done");
+    bad += eq_s("and gone", said(shared_remove(&f, "/a.txt")), "there is no such file");
+    bad += eq_s("not the folder itself", said(shared_rmdir(&f, "/sub/..")), "permission denied");
+    bad += eq_s("what is above it is not", said(shared_stat(&f, "/../secret.txt")), "there is no such file");
+    bad += eq_s("nor can it go", said(shared_remove(&f, "../secret.txt")), "there is no such file");
+    bad += ok("and it is still there", is_file(root + "/secret.txt"));
+    bad += eq_s("what is left", names_in(&f, "/"), "sub/");
+    return bad;
+}
+
+function only_read(const string root) -> int {
+    const SharedFolder f = must(shared_folder(root + "/shared", true));
+    int bad = eq_s("read only: read", said(shared_open(&f, "/a.txt", FileUse::read, FileStart::there)), "done");
+    bad += eq_s("read only: written", said(shared_open(&f, "/a.txt", FileUse::write, FileStart::there)), "permission denied");
+    bad += eq_s("read only: made by reading", said(shared_open(&f, "/z.txt", FileUse::read, FileStart::kept)), "permission denied");
+    bad += eq_s("read only: gone", said(shared_remove(&f, "/a.txt")), "permission denied");
+    bad += eq_s("read only: renamed", said(shared_rename(&f, "/a.txt", "/b.txt", true)), "permission denied");
+    bad += eq_s("read only: a folder", said(shared_mkdir(&f, "/x")), "permission denied");
+    bad += eq_s("read only: a folder gone", said(shared_rmdir(&f, "/sub")), "permission denied");
+    bad += eq_s("as it was", names_in(&f, "/"), "a.txt:5 sub/");
+    return bad;
+}
+
+function lines() -> int {
+    SharedEntry e;
+    e.name = "a b.csv";
+    e.info.is_file = true;
+    e.info.size = 1234;
+    e.info.modified = to_instant(datetime(2026, 12, 4, 9, 5, 0));
+    int bad = eq_s("a line", shared_line(&e, to_instant(datetime(2026, 12, 27, 0, 0, 0))), "-rw-r--r-- 1 ftp ftp         1234 Dec 04 09:05 a b.csv");
+    bad += eq_s("an old one", shared_line(&e, to_instant(datetime(2027, 12, 27, 0, 0, 0))), "-rw-r--r-- 1 ftp ftp         1234 Dec 04  2026 a b.csv");
+    e.info.is_dir = true;
+    bad += ok("a folder's", starts_with(shared_line(&e, now()), "drwx"));
+    return bad;
+}
+
+function main() -> int {
+    const string root = join(temp_dir(), `phorm_shared_{current_process_id()}`);
+    must(mkdir(root + "/shared/sub"));
+    must(write_text(root + "/shared/a.txt", "hello"));
+    must(write_text(root + "/secret.txt", "not yours"));
+    int bad = paths() + only_read(root) + changes(root) + lines();
+    bad += ok("no folder", shared_folder(root + "/none", true).tag == Result<string, SharedFolder>::error);
+    must(remove_all(root));
+    if (bad == 0) { print("[OK] shared_folder"); }
+    return bad;
+}
