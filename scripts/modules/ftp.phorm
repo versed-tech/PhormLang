@@ -1,0 +1,679 @@
+// ftp.phorm -- files on another machine: listed, fetched, stored, renamed and deleted.
+//
+//     Ftp f = ftp_connect(FtpProtocol::ftps, "files.example.com", ftp_login(user, password))!;
+//     for ftp_list(&f, "settlements")! : e { print(e.name); }
+//     const string text = ftp_get(&f, "settlements/today.csv")!;
+//     ftp_close(&f);
+//
+// ONE MODULE FOR EACH PROTOCOL, the first argument saying which. The calls after that are the same:
+//   ftp             in the clear: the password and every file can be read on the way
+//   ftps            the same port, turned to TLS before the login (AUTH TLS, RFC 4217)
+//   ftps_implicit   TLS from the first byte, on a port of its own (990)
+// A server's certificate is checked as a web server's is (tls).
+//
+// Another port, another wait or a certificate of the server's own: fill in an FtpServer, and
+// `ftp_connect_to` it.
+//
+// ftp_get and ftp_put hold a file in memory; ftp_download and ftp_upload go to and from a file on
+// this machine a piece at a time. Bytes arrive as they were sent (TYPE I): no line ending is changed.
+//
+// ONE THING AT A TIME: an Ftp is one conversation, so one actor or thread uses it. When it is lost
+// (the server closed it, or was silent for the wait) every later call says so; connect again. An
+// error the server answers with, a file that is not there, leaves it usable. In an actor, TLS needs
+// a larger stack than the default: spawn<128>.
+//
+// NOT HERE: active mode, in which the server connects back to this machine (a firewall stops that);
+// going through a web proxy; IPv6.
+
+import string;
+import array;
+import result;
+import optional;
+import io;
+import os;          // parse_int
+import datetime;
+import parsing;     // is_digit
+import tls;
+import umap;
+
+export using<T> FtpResult = Result<string, T>;
+
+export enum FtpProtocol : u8 { ftp, ftps, ftps_implicit };
+
+// Who connects. An empty user is "anonymous", which a public server takes.
+export struct FtpLogin {
+    string user;
+    string password;
+};
+
+export function ftp_login(const string user, const string password) -> FtpLogin {
+    FtpLogin l;
+    l.user = user;
+    l.password = password;
+    return l;
+}
+
+// Where to connect. `trust_pem`: a certificate (PEM file) trusted beside the system's, for a server
+// with one of its own (tls_connect_trusting). `timeout_ms`: how long the server may be silent.
+export struct FtpServer {
+    FtpProtocol protocol;
+    string host;
+    int port;
+    int timeout_ms;
+    string trust_pem;
+};
+
+export function ftp_default_port(FtpProtocol p) -> int {
+    switch (p) {
+        case FtpProtocol::ftp, FtpProtocol::ftps: return 21;
+        case FtpProtocol::ftps_implicit: return 990;
+    }
+}
+
+export function FtpServer(FtpProtocol protocol, const string host) -> FtpServer {
+    FtpServer s;
+    s.protocol = protocol;
+    s.host = host;
+    s.port = ftp_default_port(protocol);
+    s.timeout_ms = 30000;
+    return s;
+}
+
+export enum FtpKind : u8 { file, directory, link, other };
+
+// One name in a directory. `size` and `modified` are there when the server says them exactly: an
+// older one (no MLSD) says a time without its zone, and often without its year, which is left out.
+export struct FtpEntry {
+    string name;
+    FtpKind kind;
+    i64? size;
+    Instant? modified;
+};
+
+export struct Ftp {
+    FtpServer server;
+    string address;         // the machine that answered: files come from the same one
+    Socket control;
+    TlsConnection tls;      // the conversation's, when it is `secure`
+    bool secure;
+    string unread;          // of the server's replies, past the last one taken
+    bool lists_exactly;     // it has MLSD
+    bool plain_passive;     // it refused EPSV: PASV from then on
+    string lost;            // why the conversation is over, "" while it is not
+};
+
+destructor Ftp { _ftp_hang_up(&this.control, &this.tls, this.secure); }
+
+function Ftp(Ftp&& s) -> Ftp {
+    Ftp result;
+    memcpy(&result, &s, sizeof<Ftp>());
+    memset(&s, 0, sizeof<Ftp>());
+    return result;
+}
+
+// The second connection, on which a list or a file comes or goes.
+struct _FtpData {
+    Socket sock;
+    TlsConnection tls;
+    bool secure;
+};
+
+destructor _FtpData { _ftp_hang_up(&this.sock, &this.tls, this.secure); }
+
+function _FtpData(_FtpData&& s) -> _FtpData {
+    _FtpData result;
+    memcpy(&result, &s, sizeof<_FtpData>());
+    memset(&s, 0, sizeof<_FtpData>());
+    return result;
+}
+
+function _ftp_hang_up(Socket* sock, TlsConnection* tls, bool secure) -> void {
+    if (sock.tag != Socket::handle) { return; }
+    if (secure) { tls_close(tls); }
+    close_socket(*sock);
+    *sock = Socket::error("closed");
+}
+
+// ============================================================================
+// The conversation: commands and replies
+// ============================================================================
+
+const size_t _FTP_REPLY_MOST = 1048576;   // bytes a reply may have
+const size_t _FTP_PIECE = 65536;          // bytes of a file at a time
+
+struct _FtpReply {
+    int code;
+    string text;    // all its lines; of several, the first and last with their code
+};
+
+// The conversation is over, and why.
+function _ftp_lose(Ftp* f, const string why) -> string {
+    f.lost = why;
+    _ftp_hang_up(&f.control, &f.tls, f.secure);
+    return why;
+}
+
+function _ftp_about(const string what, const string why) -> string { return what + ": " + why; }
+
+function _ftp_silence(const Ftp* f) -> string {
+    string out = "the server was silent for ";
+    out << f.server.timeout_ms << " ms";
+    return out;
+}
+
+// The next line of the server's, without its end.
+function _ftp_line(Ftp* f) -> FtpResult<string> {
+    while (true) {
+        const size_t end = find(f.unread, '\n');
+        if (end != NPOS) {
+            const string line = trim_right(substr(f.unread, 0, end));
+            f.unread = substr(f.unread, end + 1);
+            return FtpResult<string>::ok(line);
+        }
+        if (len(f.unread) > _FTP_REPLY_MOST) { return FtpResult<string>::error(_ftp_lose(f, "the server's reply has no end")); }
+        u8<4096> buf;
+        const SocketRW r = tls_or_plain_read(f.control, f.secure ? &f.tls : null, begin(buf), len(buf), f.server.timeout_ms);
+        if (r.tag == SocketRW::timeout) { return FtpResult<string>::error(_ftp_lose(f, _ftp_silence(f))); }
+        if (r.tag != SocketRW::bytes || r.bytes <= 0) {
+            return FtpResult<string>::error(_ftp_lose(f, "the server closed the connection"));
+        }
+        append(&f.unread, begin(buf), size_t(r.bytes));
+    }
+}
+
+// The code a line starts with, or 0.
+function _ftp_code(const string line) -> int {
+    int code = 0;
+    if (len(line) < 3 || !(is_digit(line[0]) && is_digit(line[1]) && is_digit(line[2]))) { return 0; }
+    return parse_int(substr(line, 0, 3), &code) ? code : 0;
+}
+
+// One reply. "230-" starts one of several lines, which "230 " ends; between them is anything.
+function _ftp_reply(Ftp* f) -> FtpResult<_FtpReply> {
+    _FtpReply r;
+    string line = _ftp_line(f)!;
+    r.code = _ftp_code(line);
+    r.text = line;
+    if (r.code == 0) { return FtpResult<_FtpReply>::error(_ftp_lose(f, _ftp_about("not an FTP server, it said", line))); }
+    if (len(line) > 3 && line[3] == '-') {
+        while (true) {
+            line = _ftp_line(f)!;
+            r.text << "\n" << line;
+            if (len(r.text) > _FTP_REPLY_MOST) { return FtpResult<_FtpReply>::error(_ftp_lose(f, "the server's reply has no end")); }
+            if (_ftp_code(line) == r.code && (len(line) == 3 || line[3] == ' ')) { break; }
+        }
+    }
+    return FtpResult<_FtpReply>::ok(r);
+}
+
+function _ftp_say(Ftp* f, const string command) -> FtpResult<bool> {
+    if (!empty(f.lost)) { return FtpResult<bool>::error(_ftp_about("not connected", f.lost)); }
+    const string line = command + "\r\n";
+    if (!tls_or_plain_write(f.control, f.secure ? &f.tls : null, data(line), len(line))) {
+        return FtpResult<bool>::error(_ftp_lose(f, "the connection broke"));
+    }
+    return FtpResult<bool>::ok(true);
+}
+
+// `command`, and what the server says to it, whatever that is.
+function _ftp_ask(Ftp* f, const string command) -> FtpResult<_FtpReply> {
+    _ftp_say(f, command)!;
+    return _ftp_reply(f);
+}
+
+// A reply as the reason something failed: its last line.
+function _ftp_why(const _FtpReply* r, const string what) -> string {
+    const size_t last = rfind(r.text, '\n');
+    return _ftp_about(what, last == NPOS ? r.text : substr(r.text, last + 1));
+}
+
+// A reply that has to be of the hundred `kind` (2: done, 3: more is wanted, 1: under way).
+function _ftp_expect(const _FtpReply r, int kind, const string what) -> FtpResult<bool> {
+    if (r.code / 100 != kind) { return FtpResult<bool>::error(_ftp_why(&r, what)); }
+    return FtpResult<bool>::ok(true);
+}
+
+// A path goes to the server as one line, so it may not hold the end of one: what followed would be a
+// command of its own.
+function _ftp_path(const string path) -> FtpResult<bool> {
+    for 0..len(path) : i {
+        if (path[i] == '\r' || path[i] == '\n' || path[i] == '\0') {
+            return FtpResult<bool>::error("a path cannot have the end of a line in it");
+        }
+    }
+    return FtpResult<bool>::ok(true);
+}
+
+// ============================================================================
+// Connecting
+// ============================================================================
+
+export function ftp_connect(FtpProtocol protocol, const string host, const FtpLogin login) -> FtpResult<Ftp> {
+    return ftp_connect_to(FtpServer(protocol, host), login);
+}
+
+export function ftp_connect_to(const FtpServer server, const FtpLogin login) -> FtpResult<Ftp> {
+    _ftp_path(login.user)!;
+    _ftp_path(login.password)!;
+    Ftp f;
+    f.server = server;
+    f.control = connect(server.host, server.port);
+    if (f.control.tag == Socket::error) {
+        return FtpResult<Ftp>::error(_ftp_about(server.host + ":" + to_string(server.port), f.control.error));
+    }
+    f.address = peer_address(f.control);
+    if (server.protocol == FtpProtocol::ftps_implicit) { _ftp_secure(&f)!; }
+
+    _FtpReply hello = _ftp_reply(&f)!;
+    if (hello.code == 120) { hello = _ftp_reply(&f)!; }    // "ready in some minutes", then it is
+    _ftp_expect(hello, 2, server.host)!;
+    if (server.protocol == FtpProtocol::ftps) {
+        _ftp_expect(_ftp_ask(&f, "AUTH TLS")!, 2, server.host + " has no TLS")!;
+        // What came with that reply came in the clear, from anyone on the way.
+        if (!empty(f.unread)) { return FtpResult<Ftp>::error(server.host + " said more before TLS began"); }
+        _ftp_secure(&f)!;
+    }
+
+    const bool anonymous = empty(login.user);
+    const _FtpReply user = _ftp_ask(&f, "USER " + (anonymous ? string("anonymous") : login.user))!;
+    if (user.code != 230) {
+        _ftp_expect(user, 3, "the login was refused")!;
+        const string password = anonymous && empty(login.password) ? string("anonymous@") : login.password;
+        _ftp_expect(_ftp_ask(&f, "PASS " + password)!, 2, "the login was refused")!;
+    }
+    if (f.secure) {
+        _ftp_expect(_ftp_ask(&f, "PBSZ 0")!, 2, "files cannot go by TLS")!;
+        _ftp_expect(_ftp_ask(&f, "PROT P")!, 2, "files cannot go by TLS")!;
+    }
+
+    const _FtpReply features = _ftp_ask(&f, "FEAT")!;    // refused by one that has none
+    if (features.code == 211) {
+        const string all = to_upper(features.text);
+        f.lists_exactly = contains(all, "\n MLST");
+        if (contains(all, "\n UTF8")) { _ftp_ask(&f, "OPTS UTF8 ON")!; }    // some have it on, and refuse this
+    }
+    _ftp_expect(_ftp_ask(&f, "TYPE I")!, 2, "files cannot come as they are")!;
+    return FtpResult<Ftp>::ok(move(f));
+}
+
+// TLS on the conversation from here on. A handshake that fails has closed the socket.
+function _ftp_secure(Ftp* f) -> FtpResult<bool> {
+    Socket sock = f.control;
+    f.control = Socket::error("closed");
+    TlsResult<TlsConnection> made = tls_connect_on_trusting(sock, f.server.host, f.server.trust_pem);
+    if (made.tag == TlsResult<TlsConnection>::error) { return FtpResult<bool>::error(_ftp_about(f.server.host, made.error)); }
+    f.control = sock;
+    f.tls = move(made.ok);
+    f.secure = true;
+    return FtpResult<bool>::ok(true);
+}
+
+// Says goodbye and closes the connection. An Ftp that is dropped closes without a word.
+export function ftp_close(Ftp* f) -> void {
+    if (!empty(f.lost)) { return; }
+    const FtpResult<_FtpReply> bye = _ftp_ask(f, "QUIT");
+    if (bye.tag == FtpResult<_FtpReply>::ok) { _ftp_lose(f, "it was closed"); }
+}
+
+// ============================================================================
+// The second connection
+// ============================================================================
+
+// The port in a reply to EPSV, "(|||6446|)", or -1.
+function _ftp_epsv_port(const string text) -> int {
+    const size_t bars = find(text, "|||");
+    if (bars == NPOS) { return -1; }
+    const string rest = substr(text, bars + 3);
+    const size_t end = find(rest, '|');
+    int port = 0;
+    return end != NPOS && parse_int(substr(rest, 0, end), &port) && port > 0 && port < 65536 ? port : -1;
+}
+
+// The port in a reply to PASV, "(192,168,1,2,25,46)", or -1. The address in it is not used: behind
+// a router it is often the server's inner one, and a hostile server's could be anybody's.
+function _ftp_pasv_port(const string text) -> int {
+    int<6> n;
+    int count = 0;
+    const string numbers = substr(text, 4);    // past the code
+    ParseState ps = numbers;
+    while (!at_end(&ps) && count < 6) {
+        if (!is_digit(peek(&ps))) {
+            if (count > 0 && peek(&ps) != ',') { return -1; }
+            advance(&ps);
+            continue;
+        }
+        const Result<string, int> v = scan_int(&ps);
+        if (v.tag == Result<string, int>::error || v.ok > 255) { return -1; }
+        n[count] = v.ok;
+        ++count;
+    }
+    return count == 6 ? n[4] * 256 + n[5] : -1;
+}
+
+// The port the server will have the next list or file on.
+function _ftp_passive(Ftp* f) -> FtpResult<int> {
+    if (!f.plain_passive) {
+        const _FtpReply r = _ftp_ask(f, "EPSV")!;
+        if (r.code == 229) {
+            const int port = _ftp_epsv_port(r.text);
+            if (port < 0) { return FtpResult<int>::error(_ftp_why(&r, "no port in the server's reply")); }
+            return FtpResult<int>::ok(port);
+        }
+        if (r.code < 500) { return FtpResult<int>::error(_ftp_why(&r, "no connection for files")); }
+        f.plain_passive = true;    // it does not know the command
+    }
+    const _FtpReply r = _ftp_ask(f, "PASV")!;
+    const int port = r.code == 227 ? _ftp_pasv_port(r.text) : -1;
+    if (port < 0) { return FtpResult<int>::error(_ftp_why(&r, "no connection for files")); }
+    return FtpResult<int>::ok(port);
+}
+
+// `command`, whose bytes go over a second connection: that connection, once the server has begun.
+// It is one more TLS session of the same client's, which many servers insist on.
+function _ftp_begin(Ftp* f, const string command, const string what) -> FtpResult<_FtpData> {
+    const int port = _ftp_passive(f)!;
+    _FtpData d;
+    d.sock = connect(f.address, port);
+    if (d.sock.tag == Socket::error) {
+        return FtpResult<_FtpData>::error(_ftp_about(what, _ftp_about(f.server.host + ":" + to_string(port), d.sock.error)));
+    }
+    _ftp_expect(_ftp_ask(f, command)!, 1, what)!;
+    if (f.secure) {
+        Socket sock = d.sock;
+        d.sock = Socket::error("closed");    // a handshake that fails has closed it
+        TlsResult<TlsConnection> made = tls_connect_on_resuming(sock, f.server.host, f.server.trust_pem, &f.tls);
+        if (made.tag == TlsResult<TlsConnection>::error) {
+            const _FtpReply r = _ftp_reply(f)!;
+            return FtpResult<_FtpData>::error(_ftp_why(&r, _ftp_about(what, made.error)));
+        }
+        d.sock = sock;
+        d.tls = move(made.ok);
+        d.secure = true;
+    }
+    return FtpResult<_FtpData>::ok(move(d));
+}
+
+// The end of what `_ftp_begin` began: whether the server has sent, or has, all of it.
+function _ftp_end(Ftp* f, const string what) -> FtpResult<bool> {
+    return _ftp_expect(_ftp_reply(f)!, 2, what);
+}
+
+// What `command` sends, each piece given to `take`.
+function _ftp_receive(Ftp* f, const string command, const string what,
+                      closure(const u8*, size_t) -> FtpResult<bool> take) -> FtpResult<bool> {
+    FtpResult<bool> taken = FtpResult<bool>::ok(true);
+    {
+        _FtpData d = _ftp_begin(f, command, what)!;
+        u8[] buf;
+        resize(buf, _FTP_PIECE);
+        while (taken.tag == FtpResult<bool>::ok) {
+            const SocketRW r = tls_or_plain_read(d.sock, d.secure ? &d.tls : null, begin(buf), len(buf), f.server.timeout_ms);
+            if (r.tag == SocketRW::timeout) { return FtpResult<bool>::error(_ftp_lose(f, _ftp_about(what, _ftp_silence(f)))); }
+            if (r.tag == SocketRW::error) {
+                // Cut off, and what the server sent last may be gone though it counts it as sent.
+                taken = FtpResult<bool>::error(_ftp_about(what, r.error));
+                break;
+            }
+            if (r.bytes <= 0) { break; }    // whether that was all, the server's last reply says
+            taken = take(begin(buf), size_t(r.bytes));
+        }
+    }
+    const FtpResult<bool> ended = _ftp_end(f, what);
+    return taken.tag == FtpResult<bool>::error ? taken : ended;
+}
+
+// `command`, sent what `give` puts in the buffer it is handed, until it puts nothing.
+function _ftp_send(Ftp* f, const string command, const string what,
+                   closure(u8*, size_t) -> FtpResult<size_t> give) -> FtpResult<bool> {
+    _FtpData d = _ftp_begin(f, command, what)!;
+    TlsConnection* tls = d.secure ? &d.tls : null;
+    u8[] buf;
+    resize(buf, _FTP_PIECE);
+    while (true) {
+        const FtpResult<size_t> n = give(begin(buf), len(buf));
+        if (n.tag == FtpResult<size_t>::error) {
+            // Ended as a whole file ends, the part sent would pass for one.
+            _ftp_lose(f, _ftp_about(what + " was given up", n.error));
+            return FtpResult<bool>::error(n.error);
+        }
+        if (n.ok == 0) { break; }
+        if (!tls_or_plain_write(d.sock, tls, begin(buf), n.ok)) {
+            _ftp_end(f, what)!;    // why the server stopped, when it says
+            return FtpResult<bool>::error(_ftp_about(what, "the connection broke"));
+        }
+    }
+    // The end is told, and what the server says until its own is read. That is no part of a file but
+    // may be the ticket the next connection resumes this session with; and closed with something
+    // unread, a connection is reset, and what is still on its way to the server lost.
+    if (tls !=@ null && !tls_end_writing(tls)) {
+        return FtpResult<bool>::error(_ftp_lose(f, _ftp_about(what, "the connection broke")));
+    }
+    shutdown_socket(d.sock, 1);
+    while (true) {
+        const SocketRW r = tls_or_plain_read(d.sock, tls, begin(buf), len(buf), f.server.timeout_ms);
+        if (r.tag != SocketRW::bytes || r.bytes <= 0) { break; }
+    }
+    return _ftp_end(f, what);
+}
+
+// ============================================================================
+// Directories
+// ============================================================================
+
+function _ftp_digits(const string s) -> i64? {
+    u64 v = 0;
+    if (empty(s) || !is_digit(s[0]) || !parse_uint(s, 10, &v) || v > 9223372036854775807) { return i64?::none(); }
+    return i64?::value(i64(v));
+}
+
+// MLSD's time, "20261224103000" or with ".123" after it, always UTC.
+function _ftp_time(const string s) -> Instant? {
+    int year = 0, month = 0, day = 0, hour = 0, minute = 0, second = 0;
+    const bool read = len(s) >= 14 && parse_int(substr(s, 0, 4), &year) && parse_int(substr(s, 4, 2), &month)
+        && parse_int(substr(s, 6, 2), &day) && parse_int(substr(s, 8, 2), &hour)
+        && parse_int(substr(s, 10, 2), &minute) && parse_int(substr(s, 12, 2), &second);
+    if (!read || month < 1 || month > 12 || day < 1 || day > days_in_month(year, month)) { return Instant?::none(); }
+    return Instant?::value(to_instant(datetime(year, month, day, hour, minute, second)));
+}
+
+enum _FtpFact : u8 { size, modified, type };
+const umap<string, _FtpFact> _FTP_FACTS = {"size": _FtpFact::size, "modify": _FtpFact::modified, "type": _FtpFact::type};
+
+// `itself`: the directory that is listed, or the one above it.
+struct _FtpType {
+    FtpKind kind;
+    bool itself;
+};
+const umap<string, _FtpType> _FTP_TYPES = {
+    "file": _FtpType{FtpKind::file, false},
+    "dir": _FtpType{FtpKind::directory, false},
+    "cdir": _FtpType{FtpKind::directory, true},
+    "pdir": _FtpType{FtpKind::directory, true},
+    "os.unix=slink": _FtpType{FtpKind::link, false},
+    "os.unix=symlink": _FtpType{FtpKind::link, false}
+};
+
+// A line of MLSD (RFC 3659),"type=file;size=12;modify=20261224103000; a name". False for the
+// directory itself and the one above it.
+export function _ftp_exact_entry(const string line, FtpEntry* e) -> FtpResult<bool> {
+    const size_t space = find(line, ' ');
+    if (space == NPOS) { return FtpResult<bool>::error(_ftp_about("a line of its list cannot be read", line)); }
+    e.name = substr(line, space + 1);
+    e.kind = FtpKind::other;
+    for split(substr(line, 0, space), ';') : fact {
+        const size_t eq = find(fact, '=');
+        if (eq == NPOS) { continue; }
+        const _FtpFact* known = umap.lookup(_FTP_FACTS, to_lower(substr(fact, 0, eq)));
+        if (known ==@ null) { continue; }
+        const string value = substr(fact, eq + 1);
+        switch (*known) {
+            case _FtpFact::size: e.size = _ftp_digits(value);
+            case _FtpFact::modified: e.modified = _ftp_time(value);
+            case _FtpFact::type:
+                // A link says where it leads after a colon: "OS.unix=slink:/there".
+                const _FtpType* type = umap.lookup(_FTP_TYPES, to_lower(substr(value, 0, find(value, ':'))));
+                if (type !=@ null && type.itself) { return FtpResult<bool>::ok(false); }
+                if (type !=@ null) { e.kind = type.kind; }
+        }
+    }
+    return FtpResult<bool>::ok(true);
+}
+
+// The next word of `line` from `*at` on, which is then past it.
+function _ftp_word(string_view line, size_t* at) -> string_view {
+    size_t i = *at;
+    while (i < len(line) && line[i] == ' ') { ++i; }
+    const size_t from = i;
+    while (i < len(line) && line[i] != ' ') { ++i; }
+    *at = i;
+    return substr(line, from, i - from);
+}
+
+const auto _FTP_MONTHS = ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"];
+
+function _ftp_is_month(string_view word) -> bool {
+    const string w = to_lower(word);
+    for _FTP_MONTHS : m { if (w == string(*m)) { return true; } }
+    return false;
+}
+
+// A line of LIST, which has no rule: as `ls -l` writes it,
+//     -rw-r--r--   1 owner group     1234 Dec 24 10:00 a name
+// or as Windows' server does,
+//     12-24-26  10:00AM       <DIR>          a name
+// False for a line that is no entry ("total 12") and for "." and "..".
+export function _ftp_listed_entry(const string line, FtpEntry* e) -> FtpResult<bool> {
+    const string_view v = line;
+    size_t at = 0;
+    if (empty(trim(line)) || starts_with(line, "total ")) { return FtpResult<bool>::ok(false); }
+    if (is_digit(v[0])) {
+        _ftp_word(v, &at);    // the date
+        _ftp_word(v, &at);    // the time
+        const string size = _ftp_word(v, &at);
+        while (at < len(v) && v[at] == ' ') { ++at; }
+        e.kind = size == "<DIR>" ? FtpKind::directory : FtpKind::file;
+        e.size = _ftp_digits(size);
+        if (at == len(v) || (e.kind == FtpKind::file && e.size.tag == i64?::none)) {
+            return FtpResult<bool>::error(_ftp_about("a line of its list cannot be read", line));
+        }
+        e.name = substr(v, at);
+        return FtpResult<bool>::ok(true);
+    }
+    switch (v[0]) {
+        case '-': e.kind = FtpKind::file;
+        case 'd': e.kind = FtpKind::directory;
+        case 'l': e.kind = FtpKind::link;
+        default: e.kind = FtpKind::other;
+    }
+    // The owner and the group may be missing or have odd names: the size is the word before the month.
+    string before;
+    while (at < len(v)) {
+        const string word = _ftp_word(v, &at);
+        if (_ftp_is_month(word) && !empty(before) && is_digit(before[0])) {
+            e.size = e.kind == FtpKind::file ? _ftp_digits(before) : i64?::none();
+            _ftp_word(v, &at);    // the day
+            _ftp_word(v, &at);    // the time, or the year
+            if (at + 1 >= len(v)) { break; }
+            e.name = substr(v, at + 1);    // one space, and a name may start with more
+            const size_t arrow = find(e.name, " -> ");
+            if (e.kind == FtpKind::link && arrow != NPOS) { e.name = substr(e.name, 0, arrow); }
+            return FtpResult<bool>::ok(e.name != "." && e.name != "..");
+        }
+        before = word;
+    }
+    return FtpResult<bool>::error(_ftp_about("a line of its list cannot be read", line));
+}
+
+// What is in the directory `path`, or with "" in the one the login starts in. In the server's order.
+export function ftp_list(Ftp* f, const string path) -> FtpResult<FtpEntry[]> {
+    _ftp_path(path)!;
+    const string verb = f.lists_exactly ? "MLSD" : "LIST";
+    const string text = _ftp_text(f, empty(path) ? verb : verb + " " + path, empty(path) ? string("the directory") : path)!;
+    FtpEntry[] out;
+    for split(text, '\n') : raw {
+        const string line = strip_suffix(*raw, "\r");
+        if (empty(line)) { continue; }
+        FtpEntry e;
+        const bool there = (f.lists_exactly ? _ftp_exact_entry(line, &e) : _ftp_listed_entry(line, &e))!;
+        if (there) { push(out, e); }
+    }
+    return FtpResult<FtpEntry[]>::ok(out);
+}
+
+// ============================================================================
+// Files
+// ============================================================================
+
+function _ftp_text(Ftp* f, const string command, const string what) -> FtpResult<string> {
+    string out;
+    string* into = &out;
+    _ftp_receive(f, command, what, closure(const u8* bytes, size_t n) -> FtpResult<bool> {
+        append(into, bytes, n);
+        return FtpResult<bool>::ok(true);
+    })!;
+    return FtpResult<string>::ok(out);
+}
+
+// The file `path`, whole.
+export function ftp_get(Ftp* f, const string path) -> FtpResult<string> {
+    _ftp_path(path)!;
+    return _ftp_text(f, "RETR " + path, path);
+}
+
+// The file `path` into the file `local` of this machine. One that fails halfway leaves the part it
+// has, and says so.
+export function ftp_download(Ftp* f, const string path, const string local) -> FtpResult<bool> {
+    _ftp_path(path)!;
+    File out = file_open(local, "wb");
+    if (out.tag == File::error) { return FtpResult<bool>::error(_ftp_about(local, out.error)); }
+    const FtpResult<bool> done = _ftp_receive(f, "RETR " + path, path, closure(const u8* bytes, size_t n) -> FtpResult<bool> {
+        const FileRW w = file_write(out, bytes, n);
+        if (w.tag == FileRW::error) { return FtpResult<bool>::error(_ftp_about(local, w.error)); }
+        if (size_t(w.bytes) != n) { return FtpResult<bool>::error(_ftp_about(local, "only part of it could be written")); }
+        return FtpResult<bool>::ok(true);
+    });
+    file_close(out);
+    return done;
+}
+
+// `content` as the file `path`, in place of one that is there.
+export function ftp_put(Ftp* f, const string path, const string content) -> FtpResult<bool> {
+    _ftp_path(path)!;
+    size_t sent = 0;
+    size_t* at = &sent;
+    const string* from = &content;
+    return _ftp_send(f, "STOR " + path, path, closure(u8* buf, size_t cap) -> FtpResult<size_t> {
+        const size_t left = len(*from) - *at;
+        const size_t n = left < cap ? left : cap;
+        memcpy(buf, data(*from) +@ *at, n);
+        *at += n;
+        return FtpResult<size_t>::ok(n);
+    });
+}
+
+// The file `local` of this machine as the file `path`, in place of one that is there.
+export function ftp_upload(Ftp* f, const string local, const string path) -> FtpResult<bool> {
+    _ftp_path(path)!;
+    File in_ = file_open(local, "rb");
+    if (in_.tag == File::error) { return FtpResult<bool>::error(_ftp_about(local, in_.error)); }
+    const FtpResult<bool> done = _ftp_send(f, "STOR " + path, path, closure(u8* buf, size_t cap) -> FtpResult<size_t> {
+        const FileRW r = file_read(in_, buf, cap);
+        if (r.tag == FileRW::error) { return FtpResult<size_t>::error(_ftp_about(local, r.error)); }
+        return FtpResult<size_t>::ok(size_t(r.bytes));
+    });
+    file_close(in_);
+    return done;
+}
+
+// The file or directory `from` called `to` from now on, which may be in another directory.
+export function ftp_rename(Ftp* f, const string from, const string to) -> FtpResult<bool> {
+    _ftp_path(from)!;
+    _ftp_path(to)!;
+    _ftp_expect(_ftp_ask(f, "RNFR " + from)!, 3, from)!;
+    return _ftp_expect(_ftp_ask(f, "RNTO " + to)!, 2, to);
+}
+
+export function ftp_delete(Ftp* f, const string path) -> FtpResult<bool> {
+    _ftp_path(path)!;
+    return _ftp_expect(_ftp_ask(f, "DELE " + path)!, 2, path);
+}

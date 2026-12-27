@@ -1,0 +1,402 @@
+// ftp_selftest.phorm -- the ftp module against a server written here, in memory, one conversation
+// each, that can be a present-day one, an old one (no FEAT, EPSV or MLSD, and a PASV that names an
+// address it is not at), one over TLS, a silent one and a hostile one:
+//   * a file listed, fetched, stored, renamed, deleted, whole and with every byte as it was, through
+//     memory and through files, in the clear and over TLS from the start or turned to it;
+//   * over TLS nothing goes before it but AUTH, and a file's connection offers the login's session;
+//   * an error the server answers with leaves the conversation usable; a silence, a cut file or a
+//     refused login says so, without the password;
+//   * bytes sent in the clear with the reply to AUTH, a certificate nobody trusts and a path with a
+//     line's end in it are refused.
+// Its lines of a list are read apart from a server too. Self-tests run from the repository root.
+import array;
+import datetime;
+import fs;
+import ftp;
+import io;
+import optional;
+import string;
+import testkit;
+import thread;
+import tls;
+import tls_testkit;
+import umap;
+
+const string PASSWORD = "open sesame";
+const int SERVER_WAIT_MS = 10000;
+
+struct Kind {
+    FtpProtocol protocol;
+    bool old;           // no FEAT, EPSV or MLSD
+    string injected;    // sent in the clear with the reply to AUTH
+    string silent_at;   // a command that is never answered
+    bool cut;           // half a file, and then an error
+    bool reset;         // half a file, its connection reset, and then that all is well
+};
+
+umap<string, string> g_files;
+string[] g_heard;             // the commands, in order
+string g_server_error = "";
+size_t g_files_secure = 0;    // connections for files that were TLS
+size_t g_files_resumed = 0;   // and those that went on with the login's session
+int g_port = 0;
+i64 g_thread = 0;
+
+// ============================================================================
+// The server
+// ============================================================================
+
+struct Talk {
+    Socket sock;
+    TlsConnection tls;
+    bool secure;
+    string unread;
+};
+
+function hang_up(Talk* t) -> void {
+    if (t.secure) { tls_close(&t.tls); }
+    close_socket(t.sock);
+}
+
+function say(Talk* t, const string text) -> void {
+    const string line = text + "\r\n";
+    tls_or_plain_write(t.sock, t.secure ? &t.tls : null, data(line), len(line));
+}
+
+function hear(Talk* t) -> string? {
+    while (true) {
+        const size_t end = find(t.unread, '\n');
+        if (end != NPOS) {
+            const string line = trim_right(substr(t.unread, 0, end));
+            t.unread = substr(t.unread, end + 1);
+            return string?::value(line);
+        }
+        u8<4096> buf;
+        const SocketRW r = tls_or_plain_read(t.sock, t.secure ? &t.tls : null, begin(buf), len(buf), SERVER_WAIT_MS);
+        if (r.tag != SocketRW::bytes || r.bytes <= 0) { return string?::none(); }
+        append(&t.unread, begin(buf), size_t(r.bytes));
+    }
+}
+
+function secure(Talk* t, TlsServer* srv) -> bool {
+    TlsResult<TlsConnection> made = tls_accept(srv, t.sock);
+    if (made.tag == TlsResult<TlsConnection>::error) { return false; }
+    t.tls = move(made.ok);
+    t.secure = true;
+    return true;
+}
+
+// The client's connection for a file or a list, accepted once the reply 150 is on its way.
+function files_connection(Talk* t, Socket* listening, TlsServer* srv, Talk* d) -> bool {
+    say(t, "150 here it comes");
+    d.sock = accept(*listening);
+    close_socket(*listening);
+    if (!t.secure) { return true; }
+    if (!secure(d, srv)) { g_server_error = "a file's connection did not shake hands"; return false; }
+    ++g_files_secure;
+    if (tls_resumed(&d.tls)) { ++g_files_resumed; }    return true;
+}
+
+function send_all(Talk* t, Socket* listening, TlsServer* srv, const string bytes, const Kind* k) -> void {
+    Talk d;
+    if (!files_connection(t, listening, srv, &d)) { return; }
+    tls_or_plain_write(d.sock, d.secure ? &d.tls : null, data(bytes), k.cut || k.reset ? len(bytes) / 2 : len(bytes));
+    if (k.reset) { set_linger_zero(d.sock); }
+    hang_up(&d);
+    say(t, k.cut ? "426 the disk failed" : "226 done");
+}
+
+function receive_all(Talk* t, Socket* listening, TlsServer* srv) -> string {
+    Talk d;
+    string got;
+    if (!files_connection(t, listening, srv, &d)) { return got; }
+    u8<4096> buf;
+    while (true) {
+        const SocketRW r = tls_or_plain_read(d.sock, d.secure ? &d.tls : null, begin(buf), len(buf), SERVER_WAIT_MS);
+        if (r.tag != SocketRW::bytes || r.bytes <= 0) { break; }
+        append(&got, begin(buf), size_t(r.bytes));
+    }
+    hang_up(&d);
+    return got;
+}
+
+function exact_list() -> string {
+    string out = "type=cdir;modify=20261224100000; .\r\n";
+    for g_files : name, content { out << "type=file;size=" << len(content) << ";modify=20261224103005.250; " << name << "\r\n"; }
+    return out + "Type=dir;Modify=20250101000000; old ones\r\nType=OS.unix=slink:/there;  latest\r\n";
+}
+
+function plain_list() -> string {
+    string out = "total 12\r\ndrwxr-xr-x   2 me us     4096 Dec 24 10:00 .\r\n";
+    for g_files : name, content { out << "-rw-r--r--   1 me us  " << len(content) << " Dec 24 10:30 " << name << "\r\n"; }
+    return out;
+}
+
+enum Verb : u8 { auth, user, pass, feat, setting, passive, extended, list, exact, get, put, from, to, remove, quit };
+const umap<string, Verb> VERBS = {
+    "AUTH": Verb::auth, "USER": Verb::user, "PASS": Verb::pass, "FEAT": Verb::feat, "OPTS": Verb::setting,
+    "TYPE": Verb::setting, "PBSZ": Verb::setting, "PROT": Verb::setting, "PASV": Verb::passive, "EPSV": Verb::extended,
+    "LIST": Verb::list, "MLSD": Verb::exact, "RETR": Verb::get, "STOR": Verb::put, "RNFR": Verb::from, "RNTO": Verb::to,
+    "DELE": Verb::remove, "QUIT": Verb::quit
+};
+
+function serve_one(const Kind k, Socket listening) -> void {
+    TlsResult<TlsServer> made = tls_server(tls_test_files());
+    if (made.tag == TlsResult<TlsServer>::error) { g_server_error = made.error; close_socket(listening); return; }
+    TlsServer srv = move(made.ok);
+    Talk t;
+    t.sock = accept(listening);
+    close_socket(listening);
+    if (k.protocol == FtpProtocol::ftps_implicit && !secure(&t, &srv)) { return; }
+    say(&t, "220-Welcome.\r\n 220 is not the end of this\r\n220 ready");
+
+    Socket files = Socket::error("none");
+    string renamed;
+    while (true) {
+        const string? heard = hear(&t);
+        if (heard.tag == string?::none) { break; }
+        const string line = heard.value;
+        push(g_heard, line);
+        const size_t space = find(line, ' ');
+        const string word = substr(line, 0, space);
+        const string rest = space == NPOS ? string() : substr(line, space + 1);
+        if (word == k.silent_at) { continue; }
+        const Verb* verb = umap.lookup(VERBS, word);
+        if (verb ==@ null) { say(&t, "500 what?"); continue; }
+        switch (*verb) {
+            case Verb::auth:
+                say(&t, "234 go on" + (empty(k.injected) ? string() : "\r\n" + k.injected));
+                if (!empty(k.injected)) { continue; }
+                if (!secure(&t, &srv)) { return; }
+            case Verb::user: say(&t, "331 and the password?");
+            case Verb::pass: say(&t, rest == PASSWORD ? "230 come in" : "530 no");
+            case Verb::feat: say(&t, k.old ? "502 no" : "211-Features:\r\n MLST type*;size*;modify*;\r\n UTF8\r\n211 End");
+            case Verb::setting: say(&t, "200 so be it");
+            case Verb::passive, Verb::extended:
+                if (*verb == Verb::extended && k.old) { say(&t, "500 what?"); continue; }
+                files = listen_on("127.0.0.1", 0);
+                const int port = local_port(files);
+                say(&t, *verb == Verb::extended ? `229 over there (|||{port}|)` : `227 over there (10,9,8,7,{port / 256},{port % 256}).`);
+            case Verb::exact: send_all(&t, &files, &srv, exact_list(), &k);
+            case Verb::list: send_all(&t, &files, &srv, plain_list(), &k);
+            case Verb::get:
+                const string* content = umap.lookup(g_files, rest);
+                if (content ==@ null) { close_socket(files); say(&t, "550 there is no such file"); continue; }
+                send_all(&t, &files, &srv, *content, &k);
+            case Verb::put:
+                set(g_files, rest, receive_all(&t, &files, &srv));
+                say(&t, "226 done");
+            case Verb::from:
+                renamed = rest;
+                say(&t, contains(g_files, rest) ? "350 to what?" : "550 there is no such file");
+            case Verb::to:
+                const string moved = get(g_files, renamed);
+                remove(g_files, renamed);
+                set(g_files, rest, moved);
+                say(&t, "250 done");
+            case Verb::remove:
+                say(&t, contains(g_files, rest) ? "250 gone" : "550 there is no such file");
+                remove(g_files, rest);
+            case Verb::quit: say(&t, "221 goodbye");
+        }
+    }
+    hang_up(&t);
+}
+
+// ============================================================================
+// The checks
+// ============================================================================
+
+// A server of the kind `k` with one file, and a login to it.
+function begin_with(const Kind k, const string password, bool trusted) -> FtpResult<Ftp> {
+    clear(g_files);
+    clear(g_heard);
+    g_server_error = "";
+    g_files_secure = 0;
+    g_files_resumed = 0;
+    set(g_files, "today.csv", "tenor,rate\r\n2,3.5\n");
+    Socket l = listen_on("127.0.0.1", 0);
+    g_port = local_port(l);
+    const Kind kind = k;
+    g_thread = spawn_thread(closure() -> void { serve_one(kind, l); }).ok;
+
+    FtpServer s = FtpServer(k.protocol, "localhost");
+    s.port = g_port;
+    s.timeout_ms = empty(k.silent_at) ? 10000 : 300;
+    if (trusted) { s.trust_pem = TLS_TEST_CERT_PEM; }
+    return ftp_connect_to(s, ftp_login("me", password));
+}
+
+// The server's side is over: what it says went wrong there.
+function ended(const string label) -> int {
+    join(g_thread);
+    return eq_s(label + ": nothing went wrong at the server", g_server_error, "");
+}
+
+function text_of(const FtpResult<string> r) -> string { return r.tag == FtpResult<string>::ok ? r.ok : "(" + r.error + ")"; }
+function said(const FtpResult<bool> r) -> string { return r.tag == FtpResult<bool>::ok ? string("done") : r.error; }
+
+function named(const FtpEntry[] all, const string name) -> FtpEntry {
+    for all : const e { if (e.name == name) { return *e; } }
+    FtpEntry none;
+    return none;
+}
+
+// Every byte there is, in an order that no 64 KB of it repeats at the same place.
+function every_byte() -> string {
+    string out;
+    for 0..300007 : i { push_back(&out, char((i * 7 + i / 256) % 256)); }
+    return out;
+}
+
+function works(const string label, const Kind k) -> int {
+    int fails = 0;
+    FtpResult<Ftp> made = begin_with(k, PASSWORD, k.protocol != FtpProtocol::ftp);
+    if (made.tag == FtpResult<Ftp>::error) { return ok(label + ": " + made.error, false) + ended(label); }
+    {
+        Ftp f = move(made.ok);
+        fails += eq_s(label + ": a file", text_of(ftp_get(&f, "today.csv")), "tenor,rate\r\n2,3.5\n");
+        fails += eq_s(label + ": one that is not there", text_of(ftp_get(&f, "none.csv")), "(none.csv: 550 there is no such file)");
+
+        const string big = every_byte();
+        fails += eq_s(label + ": stored", said(ftp_put(&f, "a name.bin", big)), "done");
+        fails += ok(label + ": as it was", get(g_files, "a name.bin") == big);
+        const FtpResult<string> back = ftp_get(&f, "a name.bin");
+        fails += ok(label + ": and back", back.tag == FtpResult<string>::ok && back.ok == big);
+        fails += eq_s(label + ": an empty one", said(ftp_put(&f, "empty", "")), "done");
+        fails += eq_s(label + ": is empty", text_of(ftp_get(&f, "empty")), "");
+
+        const string here = fs.join(temp_dir(), `phorm_ftp_{g_port}.bin`);
+        fails += eq_s(label + ": to a file here", said(ftp_download(&f, "a name.bin", here)), "done");
+        fails += eq_s(label + ": from that file", said(ftp_upload(&f, here, "copy.bin")), "done");
+        fails += ok(label + ": the same", get(g_files, "copy.bin") == big);
+        must(fs.remove(here));
+        fails += has_s(label + ": from no file", said(ftp_upload(&f, here, "copy.bin")), here);
+
+        fails += eq_s(label + ": renamed", said(ftp_rename(&f, "copy.bin", "older.bin")), "done");
+        fails += eq_s(label + ": deleted", said(ftp_delete(&f, "older.bin")), "done");
+        fails += eq_s(label + ": deleted again", said(ftp_delete(&f, "older.bin")), "older.bin: 550 there is no such file");
+        fails += eq_s(label + ": two commands in a path", said(ftp_delete(&f, "x\r\nDELE today.csv")),
+                      "a path cannot have the end of a line in it");
+
+        const FtpResult<FtpEntry[]> listed = ftp_list(&f, "");
+        if (listed.tag == FtpResult<FtpEntry[]>::error) { fails += ok(label + ": " + listed.error, false); }
+        else {
+            fails += eq_z(label + ": listed", len(listed.ok), k.old ? 3 : 5);
+            const FtpEntry e = named(listed.ok, "a name.bin");
+            fails += ok(label + ": one of them", e.kind == FtpKind::file && (e.size ?? i64(0)) == 300007
+                        && (e.modified.tag == Instant?::none) == k.old);
+        }
+        ftp_close(&f);
+        fails += eq_s(label + ": closed", text_of(ftp_get(&f, "today.csv")), "(not connected: it was closed)");
+    }
+    fails += ended(label);
+    if (k.protocol == FtpProtocol::ftps) { fails += eq_s(label + ": TLS before anything else", g_heard[0], "AUTH TLS"); }
+    if (k.protocol != FtpProtocol::ftp) {
+        fails += ok(`{label}: files go by TLS, on with the login's session ({g_files_resumed} of {g_files_secure})`,
+                    g_files_secure == 8 && g_files_resumed == g_files_secure);
+    }
+    return fails;
+}
+
+function refused(const string label, const Kind k, const string password, bool trusted, const string why) -> int {
+    int fails = 0;
+    {
+        const FtpResult<Ftp> made = begin_with(k, password, trusted);
+        const string error = made.tag == FtpResult<Ftp>::error ? made.error : string("(it was let in)");
+        fails += has_s(label, error, why);
+        fails += ok(label + ": the password is not in it", !contains(error, password));
+    }
+    return fails + ended(label);
+}
+
+function half_a_file(const string label, const Kind k, const string why) -> int {
+    int fails = 0;
+    {
+        FtpResult<Ftp> made = begin_with(k, PASSWORD, false);
+        if (made.tag == FtpResult<Ftp>::error) { return ok(label + ": " + made.error, false) + ended(label); }
+        Ftp f = move(made.ok);
+        fails += has_s(label, text_of(ftp_get(&f, "today.csv")), why);
+        fails += eq_s(label + ": and it goes on", said(ftp_delete(&f, "today.csv")), "done");
+    }
+    return fails + ended(label);
+}
+
+function entry(const string line, bool exact) -> string {
+    FtpEntry e;
+    const FtpResult<bool> r = exact ? _ftp_exact_entry(line, &e) : _ftp_listed_entry(line, &e);
+    if (r.tag == FtpResult<bool>::error) { return "error"; }
+    if (!r.ok) { return "none"; }
+    string kind;
+    switch (e.kind) {
+        case FtpKind::file: kind = "file";
+        case FtpKind::directory: kind = "directory";
+        case FtpKind::link: kind = "link";
+        case FtpKind::other: kind = "other";
+    }
+    return `{kind} [{e.name}] {e.size ?? i64(-1)}`;
+}
+
+function lines() -> int {
+    int fails = 0;
+    fails += eq_s("a file as ls has it", entry("-rw-r--r--   1 owner group     1234 Dec 24 10:00 a  name", false), "file [a  name] 1234");
+    fails += eq_s("with a year, and a space first", entry("-rw-r--r-- 1 owner 77 Mar  3  2019  x", false), "file [ x] 77");
+    fails += eq_s("a directory", entry("drwxr-xr-x+ 2 me us 4096 May 24 10:00 data", false), "directory [data] -1");
+    fails += eq_s("a link", entry("lrwxrwxrwx 1 me us 9 Dec 24 10:00 now -> today.csv", false), "link [now] -1");
+    fails += eq_s("a month in a group's name", entry("-rw-r--r-- 1 me may 5 Jun 24 10:00 x", false), "file [x] 5");
+    fails += eq_s("the directory itself", entry("drwxr-xr-x 2 me us 4096 Dec 24 10:00 .", false), "none");
+    fails += eq_s("a total", entry("total 8", false), "none");
+    fails += eq_s("Windows' file", entry("12-24-26  10:00AM                 1234 a name.csv", false), "file [a name.csv] 1234");
+    fails += eq_s("Windows' directory", entry("12-24-26  10:00AM       <DIR>          data", false), "directory [data] -1");
+    fails += eq_s("no entry at all", entry("what is this", false), "error");
+    fails += eq_s("an exact one", entry("size=12;type=file; a; b", true), "file [a; b] 12");
+    fails += eq_s("no facts", entry(" x", true), "other [x] -1");
+    fails += eq_s("no name", entry("type=file;", true), "error");
+
+    FtpEntry e;
+    must(_ftp_exact_entry("modify=20261224103005.250; x", &e));
+    fails += ok("its time", e.modified.tag == Instant?::value && e.modified.value == to_instant(datetime(2026, 12, 24, 10, 30, 5)));
+    FtpEntry wrong;
+    must(_ftp_exact_entry("modify=20261324103005; x", &wrong));
+    fails += ok("no such month", wrong.modified.tag == Instant?::none);
+    return fails;
+}
+
+function main() -> int {
+    expect_checks(113);
+    int fails = lines();
+
+    Kind k;
+    fails += works("ftp", k);
+    Kind old;
+    old.old = true;
+    fails += works("an old server", old);
+    size_t asked = 0;
+    for g_heard : const line { if (line == "EPSV") { ++asked; } }
+    fails += eq_z("... asked for EPSV once", asked, 1);
+    Kind turned;
+    turned.protocol = FtpProtocol::ftps;
+    fails += works("ftps", turned);
+    Kind implicit;
+    implicit.protocol = FtpProtocol::ftps_implicit;
+    fails += works("ftps from the start", implicit);
+
+    fails += refused("a wrong password", k, "guess", false, "the login was refused: 530 no");
+    fails += refused("a certificate nobody trusts", turned, PASSWORD, false, "localhost: ");
+    Kind hostile = turned;
+    hostile.injected = "230 already in";
+    fails += refused("more said before TLS", hostile, PASSWORD, true, "said more before TLS began");
+    Kind silent;
+    silent.silent_at = "TYPE";
+    fails += refused("a silent server", silent, PASSWORD, false, "the server was silent for 300 ms");
+
+    Kind cut;
+    cut.cut = true;
+    fails += half_a_file("half a file", cut, "(today.csv: 426 the disk failed)");
+    Kind reset;
+    reset.reset = true;
+    fails += half_a_file("half a file, and called whole", reset, "(today.csv: ");
+
+    if (fails == 0) { print("[OK] ftp"); }
+    return fails;
+}

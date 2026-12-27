@@ -171,6 +171,19 @@ export #inline operator postfix ! (SocketRW r) -> int {
 // OS socket (phorm_listen returns the platform backend's SOCKET / fd unchanged).
 #from #if (PLATFORM == "Windows") "ws2_32" #else "libc.so.6" #endif {
     extern function getsockname(i64 s, u8* name, int* namelen) -> int as _c_getsockname;
+    extern function getpeername(i64 s, u8* name, int* namelen) -> int as _c_getpeername;
+}
+
+// The numeric IPv4 address a connected socket's other end is at, or "" when it has none. A host's
+// name can stand for several machines: a second connection meant for the same one goes here.
+export function peer_address(Socket s) -> string {
+    string out;
+    u8<128> addr;
+    int addrlen = 128;
+    if (s.tag == Socket::error || _c_getpeername(s.handle, &addr[0], &addrlen) != 0) { return out; }
+    // sockaddr_in: the family and the port, two bytes each, then the address.
+    out << addr[4] << "." << addr[5] << "." << addr[6] << "." << addr[7];
+    return out;
 }
 
 // The local port a socket is bound to, or -1. `listen(0)` lets the OS choose a free

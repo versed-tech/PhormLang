@@ -11,10 +11,10 @@ import array;
 import string;
 import result;
 import io;
+import foreign_handle;  // HCertStore, HSsl
 #if (PLATFORM == "Windows")
 import encoding;   // base64_decode: a trusted certificate's PEM body to the DER SChannel reports
 import wstring;    // PFXImportCertStore takes its password as UTF-16
-import foreign_handle;  // HCertStore
 #endif
 #if (PLATFORM == "Linux")
 import thread;     // SpinLock / SpinGuard: the shared client contexts' table
@@ -62,6 +62,9 @@ const int ASC_REQ_FLAGS = 98588;
 const int SCH_CRED_PINNED_FLAGS = 6168;
 const int ISC_REQ_FLAGS_PINNED = 33052;   // ISC_REQ_FLAGS less ISC_REQ_MUTUAL_AUTH
 const int SECPKG_ATTR_REMOTE_CERT_CONTEXT = 83;
+const int SECPKG_ATTR_SESSION_INFO = 93;
+const u32 SSL_SESSION_RECONNECT = 1;
+const u32 SCHANNEL_SHUTDOWN = 1;
 const int SCH_CREDENTIALS_VERSION = 5;
 const int CERT_ENCODING_X509_PKCS7 = 65537;   // X509_ASN_ENCODING | PKCS_7_ASN_ENCODING
 const int CERT_FIND_ANY = 0;
@@ -89,6 +92,7 @@ const int PFX_IMPORT_FLAGS = 544;
     extern function DeleteSecurityContext(void* ctxHandle) -> int as _DeleteSecCtx;
     extern function FreeCredentialsHandle(void* credHandle) -> int as _FreeCredHandle;
     extern function QueryContextAttributesA(void* ctxHandle, int attr, void* buffer) -> int as _QueryCtxAttr;
+    extern function ApplyControlToken(void* ctxHandle, void* inputDesc) -> int as _ApplyControlToken;
     extern function EncryptMessage(void* ctxHandle, int qop, void* message, int seqNo) -> int as _EncryptMsg;
     extern function DecryptMessage(void* ctxHandle, void* message, int seqNo, int* qop) -> int as _DecryptMsg;
     extern function AcceptSecurityContext(void* credHandle, void* ctxHandle, void* inputDesc,
@@ -143,6 +147,13 @@ struct SchCredentials {
     u8* p_tls_params;
 };
 
+// SecPkgContext_SessionInfo: whether the handshake resumed an earlier session, and its id.
+struct SessionInfo {
+    u32 flags;
+    u32 id_len;
+    u8<32> id;
+};
+
 // CERT_CONTEXT's head: the encoding type, then the certificate's DER bytes.
 struct CertContextHead {
     i32 encoding;
@@ -170,9 +181,11 @@ struct SecBufferDesc {
 // RAII types
 // ============================================================================
 
+// `borrowed`: the handle is another connection's (tls_connect_on_resuming), which frees it.
 export struct TlsCred {
     u8* handle;
     u8* expiry;
+    bool borrowed;
 };
 
 function TlsCred() -> TlsCred {
@@ -186,8 +199,10 @@ function TlsCred() -> TlsCred {
 
 destructor TlsCred {
     if (this.handle !=@ null) {
-        _FreeCredHandle(this.handle);
-        free(this.handle);
+        if (!this.borrowed) {
+            _FreeCredHandle(this.handle);
+            free(this.handle);
+        }
         this.handle =@ null;
     }
     if (this.expiry !=@ null) {
@@ -200,6 +215,7 @@ function TlsCred(TlsCred&& s) -> TlsCred {
     TlsCred result;
     result.handle =@ s.handle;
     result.expiry =@ s.expiry;
+    result.borrowed = s.borrowed;
     s.handle =@ null;
     s.expiry =@ null;
     return result;
@@ -279,6 +295,11 @@ function TlsServer(TlsServer&& s) -> TlsServer {
 
 #if (PLATFORM != "Windows")
 
+// A session (SSL*): a handle the program only hands back, so a connection holding one points into
+// none of what it was made from (foreign_handle).
+export struct SslKind {};
+export using HSsl = ForeignHandle<SslKind>;
+
 // ONE C API, OpenSSL's on Linux and LibreSSL's on macOS, declared once. A symbol is resolved at its
 // first call, so one a platform never calls costs nothing there.
 //
@@ -306,8 +327,8 @@ function TlsServer(TlsServer&& s) -> TlsServer {
     extern function SSL_CTX_new(void* method) -> void* as _SSL_CTX_new;
     extern function SSL_CTX_free(void* ctx) -> void as _SSL_CTX_free;
     extern function SSL_CTX_up_ref(void* ctx) -> int as _SSL_CTX_up_ref;
-    extern function SSL_new(void* ctx) -> void* as _SSL_new;
-    extern function SSL_set_read_ahead(void* ssl, int yes) -> void as _SSL_set_read_ahead;
+    extern function SSL_new(void* ctx) -> HSsl as _SSL_new;
+    extern function SSL_set_read_ahead(HSsl ssl, int yes) -> void as _SSL_set_read_ahead;
     // Certificate verification. OpenSSL defaults to SSL_VERIFY_NONE and loads
     // no trust store, so without these four the handshake completes against a
     // self-signed, expired or wrong-host certificate (all three are ACCEPTED).
@@ -315,26 +336,31 @@ function TlsServer(TlsServer&& s) -> TlsServer {
     // is a header macro rather than an exported symbol.
     extern function SSL_CTX_set_verify(void* ctx, int mode, void* cb) -> void as _SSL_CTX_set_verify;
     extern function SSL_CTX_set_default_verify_paths(void* ctx) -> int as _SSL_CTX_set_default_verify_paths;
-    extern function SSL_set1_host(void* ssl, char* host) -> int as _SSL_set1_host;
-    extern function SSL_ctrl(void* ssl, int cmd, i64 larg, char* parg) -> i64 as _SSL_ctrl;
-    extern function SSL_free(void* ssl) -> void as _SSL_free;
-    extern function SSL_set_fd(void* ssl, int fd) -> int as _SSL_set_fd;
-    extern function SSL_connect(void* ssl) -> int as _SSL_connect;
-    extern function SSL_write(void* ssl, const void* buf, int num) -> int as _SSL_write;
-    extern function SSL_read(void* ssl, void* buf, int num) -> int as _SSL_read;
-    extern function SSL_shutdown(void* ssl) -> int as _SSL_shutdown;
-    extern function SSL_get_error(void* ssl, int ret) -> int as _SSL_get_error;
+    extern function SSL_set1_host(HSsl ssl, char* host) -> int as _SSL_set1_host;
+    extern function SSL_ctrl(HSsl ssl, int cmd, i64 larg, char* parg) -> i64 as _SSL_ctrl;
+    extern function SSL_free(HSsl ssl) -> void as _SSL_free;
+    extern function SSL_set_fd(HSsl ssl, int fd) -> int as _SSL_set_fd;
+    extern function SSL_connect(HSsl ssl) -> int as _SSL_connect;
+    extern function SSL_write(HSsl ssl, const void* buf, int num) -> int as _SSL_write;
+    extern function SSL_read(HSsl ssl, void* buf, int num) -> int as _SSL_read;
+    extern function SSL_shutdown(HSsl ssl) -> int as _SSL_shutdown;
+    extern function SSL_get_error(HSsl ssl, int ret) -> int as _SSL_get_error;
+    // Resuming another connection's session (tls_connect_on_resuming).
+    extern function SSL_get1_session(HSsl ssl) -> void* as _SSL_get1_session;
+    extern function SSL_set_session(HSsl ssl, void* session) -> int as _SSL_set_session;
+    extern function SSL_SESSION_free(void* session) -> void as _SSL_SESSION_free;
+    extern function SSL_session_reused(HSsl ssl) -> int as _SSL_session_reused;
     // The server side: a context holding the certificate chain and its key (PEM files), and the
     // handshake on an accepted socket.
     extern function TLS_server_method() -> void* as _TLS_server_method;
     extern function SSL_CTX_use_certificate_chain_file(void* ctx, char* file) -> int as _SSL_CTX_use_chain_file;
     extern function SSL_CTX_use_PrivateKey_file(void* ctx, char* file, int type) -> int as _SSL_CTX_use_key_file;
     extern function SSL_CTX_check_private_key(void* ctx) -> int as _SSL_CTX_check_private_key;
-    extern function SSL_accept(void* ssl) -> int as _SSL_accept;
+    extern function SSL_accept(HSsl ssl) -> int as _SSL_accept;
     // A client trusting one more certificate than the system's (tls_connect_trusting).
     extern function SSL_CTX_load_verify_locations(void* ctx, char* caFile, char* caPath) -> int as _SSL_CTX_load_verify_locations;
     // The session's BIO (Linux: _tls_attach_socket).
-    extern function SSL_set_bio(void* ssl, void* rbio, void* wbio) -> void as _SSL_set_bio;
+    extern function SSL_set_bio(HSsl ssl, void* rbio, void* wbio) -> void as _SSL_set_bio;
 }
 
 #endif
@@ -410,7 +436,7 @@ function TlsCred(TlsCred&& s) -> TlsCred {
 // `io`: what the session's BIO reads from and writes to, a _TlsBio (_tls_io), the SSL's while it
 // lives. Untyped because the struct is exported and _TlsBio is not.
 export struct TlsCtx {
-    void* ssl;
+    HSsl ssl;
     u8* io;
 };
 
@@ -420,15 +446,15 @@ function TlsCtx() -> TlsCtx {
 }
 
 destructor TlsCtx {
-    if (this.ssl !=@ null) { _SSL_shutdown(this.ssl); _SSL_free(this.ssl); this.ssl =@ null; }
+    if (!is_null(this.ssl)) { _SSL_shutdown(this.ssl); _SSL_free(this.ssl); this.ssl.v = 0; }
     _tls_free_io(&this.io);
 }
 
 function TlsCtx(TlsCtx&& s) -> TlsCtx {
     TlsCtx result;
-    result.ssl =@ s.ssl;
+    result.ssl = s.ssl;
     result.io =@ s.io;
-    s.ssl =@ null;
+    s.ssl.v = 0;
     s.io =@ null;
     return result;
 }
@@ -479,10 +505,10 @@ function TlsCred() -> TlsCred { TlsCred result; _SSL_library_init(); result.ssl_
 destructor TlsCred { if (this.ssl_ctx !=@ null) { _SSL_CTX_free(this.ssl_ctx); this.ssl_ctx =@ null; } }
 function TlsCred(TlsCred&& s) -> TlsCred { TlsCred result; result.ssl_ctx =@ s.ssl_ctx; s.ssl_ctx =@ null; return result; }
 
-export struct TlsCtx { void* ssl; };   // the SSL reads and writes its blocking socket itself
+export struct TlsCtx { HSsl ssl; };   // the SSL reads and writes its blocking socket itself
 function TlsCtx() -> TlsCtx { TlsCtx result; return result; }
-destructor TlsCtx { if (this.ssl !=@ null) { _SSL_shutdown(this.ssl); _SSL_free(this.ssl); this.ssl =@ null; } }
-function TlsCtx(TlsCtx&& s) -> TlsCtx { TlsCtx result; result.ssl =@ s.ssl; s.ssl =@ null; return result; }
+destructor TlsCtx { if (!is_null(this.ssl)) { _SSL_shutdown(this.ssl); _SSL_free(this.ssl); this.ssl.v = 0; } }
+function TlsCtx(TlsCtx&& s) -> TlsCtx { TlsCtx result; result.ssl = s.ssl; s.ssl.v = 0; return result; }
 
 // No server side on macOS yet: tls_server refuses.
 export struct TlsServer { void* ssl_ctx; };
@@ -658,22 +684,30 @@ function _tls_check_pinned(TlsConnection* conn, const string der) -> TlsResult<b
 // The host as a view, which any text binds to; the handshake hands it to C, so it is copied
 // into a NUL-terminated string once here. `trust_pem`, when given, is the one certificate the
 // server may present (pinned: SChannel's own validation is off, and the bytes must match);
-// otherwise the system validates it.
-function _tls_handshake_on(Socket sock, string_view host, string_view trust_pem) -> TlsResult<TlsConnection> {
+// otherwise the system validates it. `of`, when not null, is the connection whose session this
+// one resumes: SChannel offers a session again to the same host on the same credential.
+function _tls_handshake_on(Socket sock, string_view host, string_view trust_pem, TlsConnection* of)
+        -> TlsResult<TlsConnection> {
     TlsConnection conn = TlsConnection();
     conn.socket = sock;
     const bool pinned = len(trust_pem) > 0;
     string der = "";
     if (pinned) { der = _tls_pem_der(trust_pem)!; }
 
-    // The system's validation, unless pinned: then the credential validates nothing and the
-    // certificate is compared after the handshake.
-    SchCredentials sc;
-    sc.version = SCH_CREDENTIALS_VERSION;
-    sc.flags = SCH_CRED_PINNED_FLAGS;
-    int rc = _AcquireCredentials(null, "Microsoft Unified Security Protocol Provider",
-        SECPKG_CRED_OUTBOUND, null, pinned ? u8*(&sc) : null, null, null, conn.cred.handle, conn.cred.expiry);
-    if (rc != SEC_E_OK) { return TlsResult<TlsConnection>::error(string("AcquireCredentials failed")); }
+    if (of !=@ null) {
+        free(conn.cred.handle);
+        conn.cred.handle =@ of.cred.handle;
+        conn.cred.borrowed = true;
+    } else {
+        // The system's validation, unless pinned: then the credential validates nothing and the
+        // certificate is compared after the handshake.
+        SchCredentials sc;
+        sc.version = SCH_CREDENTIALS_VERSION;
+        sc.flags = SCH_CRED_PINNED_FLAGS;
+        const int rc = _AcquireCredentials(null, "Microsoft Unified Security Protocol Provider",
+            SECPKG_CRED_OUTBOUND, null, pinned ? u8*(&sc) : null, null, null, conn.cred.handle, conn.cred.expiry);
+        if (rc != SEC_E_OK) { return TlsResult<TlsConnection>::error(string("AcquireCredentials failed")); }
+    }
 
     _do_handshake(&conn, host, pinned ? ISC_REQ_FLAGS_PINNED : ISC_REQ_FLAGS)!;
     if (pinned) { _tls_check_pinned(&conn, der)!; }
@@ -849,6 +883,11 @@ function _tls_post_handshake(TlsConnection* conn, u8* buf, int* have, SecBuffer*
     return true;
 }
 
+// More ciphertext from the socket, waiting for it at most `timeoutMs` (0 or less: until it comes).
+function _tls_more(TlsConnection* conn, u8* buf, size_t cap, int timeoutMs) -> SocketRW {
+    return timeoutMs > 0 ? io_read_tmo(conn.socket, buf, cap, timeoutMs) : io_read(conn.socket, buf, cap);
+}
+
 // One read of what the peer sent, decrypted -- every whole record that came with it -- waiting for
 // it at most `timeoutMs` (0 or less: until it comes or the socket is cancelled).
 function _tls_read_records(TlsConnection* conn, int timeoutMs) -> TlsRead {
@@ -871,8 +910,7 @@ function _tls_read_records(TlsConnection* conn, int timeoutMs) -> TlsRead {
         recv_len = carried;
         clear(&conn.pending);
     } else {
-        SocketRW rd0 = timeoutMs > 0 ? io_read_tmo(conn.socket, recv_buf, buf_size, timeoutMs)
-                                     : io_read(conn.socket, recv_buf, buf_size);
+        SocketRW rd0 = _tls_more(conn, recv_buf, buf_size, timeoutMs);
         if (rd0.tag == SocketRW::timeout) { free(recv_buf); return TlsRead::timeout(); }
         if (rd0.tag == SocketRW::error || rd0.bytes <= 0) { free(recv_buf); return TlsRead::closed(); }
         recv_len = rd0.bytes;
@@ -893,7 +931,16 @@ function _tls_read_records(TlsConnection* conn, int timeoutMs) -> TlsRead {
         int rc = _DecryptMsg(ctx, &sdesc, 0, &qop);
 
         if (rc == SEC_E_INCOMPLETE_MESSAGE) {
-            SocketRW rd2 = io_read(conn.socket, recv_buf +@ recv_len, size_t(buf_size - recv_len));
+            // Part of a record: what came whole before it is answered now, and otherwise the rest is
+            // waited for as long as the caller said. Either way the part is the next read's.
+            SocketRW rd2 = SocketRW::timeout();
+            if (len(result_) == 0) { rd2 = _tls_more(conn, recv_buf +@ recv_len, size_t(buf_size - recv_len), timeoutMs); }
+            if (rd2.tag == SocketRW::timeout) {
+                conn.pending = string(recv_buf, size_t(recv_len));
+                free(recv_buf);
+                if (len(result_) == 0) { return TlsRead::timeout(); }
+                return TlsRead::bytes(result_);
+            }
             if (rd2.tag == SocketRW::error || rd2.bytes <= 0) { break; }
             recv_len += rd2.bytes;
             continue;
@@ -905,7 +952,8 @@ function _tls_read_records(TlsConnection* conn, int timeoutMs) -> TlsRead {
             if (conn.cred.handle ==@ null || !_tls_post_handshake(conn, recv_buf, &recv_len, &sbs[0])) { break; }
             if (recv_len == 0) {
                 if (len(result_) > 0) { break; }
-                SocketRW rd3 = io_read(conn.socket, recv_buf, size_t(buf_size));
+                SocketRW rd3 = _tls_more(conn, recv_buf, buf_size, timeoutMs);
+                if (rd3.tag == SocketRW::timeout) { free(recv_buf); return TlsRead::timeout(); }
                 if (rd3.tag == SocketRW::error || rd3.bytes <= 0) { break; }
                 recv_len = rd3.bytes;
             }
@@ -930,7 +978,8 @@ function _tls_read_records(TlsConnection* conn, int timeoutMs) -> TlsRead {
         if (has_extra) { continue; }
         if (len(result_) > 0) { break; }
         // A record that carried no data: the next one has the data.
-        SocketRW rd4 = io_read(conn.socket, recv_buf, size_t(buf_size));
+        SocketRW rd4 = _tls_more(conn, recv_buf, buf_size, timeoutMs);
+        if (rd4.tag == SocketRW::timeout) { free(recv_buf); return TlsRead::timeout(); }
         if (rd4.tag == SocketRW::error || rd4.bytes <= 0) { break; }
         recv_len = rd4.bytes;
     }
@@ -1015,9 +1064,35 @@ function _tls_feed(TlsConnection* conn, const u8* bytes, size_t n) -> TlsRead {
     return TlsRead::bytes(out);
 }
 
-// The security context deleted. No close_notify is sent: SChannel's takes a shutdown token and a
-// handshake round of its own, and a closing TCP connection ends an HTTP or WebSocket exchange
-// already.
+// The close_notify: the context is told to shut down, and what it then has to say is it.
+function _tls_end_writing(TlsConnection* conn) -> bool {
+    u32<1> token = [SCHANNEL_SHUTDOWN];
+    SecBuffer<1> in_sb;
+    in_sb[0] = SecBuffer{4, SECBUFFER_TOKEN, &token};
+    SecBufferDesc in_desc = SecBufferDesc{0, 1, begin(in_sb)};
+    if (_ApplyControlToken(conn.ctx.handle, &in_desc) != SEC_E_OK) { return false; }
+    SecBuffer<1> out_sb;
+    out_sb[0] = SecBuffer{0, SECBUFFER_TOKEN, null};
+    SecBufferDesc out_desc = SecBufferDesc{0, 1, begin(out_sb)};
+    int ctx_attr = 0;
+    u8<16> expiry;
+    _InitSecCtx(conn.cred.handle, conn.ctx.handle, null, ISC_REQ_FLAGS_PINNED, 0,
+        SECURITY_NATIVE_DREP, null, 0, null, &out_desc, &ctx_attr, &expiry);
+    if (int(out_sb[0].cb) == 0 || out_sb[0].pv ==@ null) { return false; }
+    const bool sent = io_write_all(conn.socket, out_sb[0].pv, out_sb[0].cb).tag == SocketRW::bytes;
+    _FreeCtxBuf(out_sb[0].pv);
+    return sent;
+}
+
+function _tls_resumed(TlsConnection* conn) -> bool {
+    SessionInfo info;
+    return _QueryCtxAttr(conn.ctx.handle, SECPKG_ATTR_SESSION_INFO, &info) == SEC_E_OK
+        && (info.flags & SSL_SESSION_RECONNECT) != 0;
+}
+
+// The security context deleted. No close_notify is sent (tls_end_writing sends one): SChannel's
+// takes a shutdown token and a handshake round of its own, and a closing TCP connection ends an
+// HTTP or WebSocket exchange already.
 function _tls_close(TlsConnection* conn) -> void {
     if (conn.ctx.handle ==@ null) { return; }
     _DeleteSecCtx(conn.ctx.handle);
@@ -1046,8 +1121,8 @@ function _tls_discard(TlsConnection* conn) -> void { _tls_close(conn); }
 // 5-byte header and then its body -- on a socket, a whole extra read() per message (on beast:
 // 2.02 reads per HTTPS request against 1.01, 2026-12-14). With it one read takes whatever has
 // arrived, and SSL_read serves what is left over from its buffer.
-function _tls_ssl_new(void* ctx) -> void* {
-    void* ssl = _SSL_new(ctx);
+function _tls_ssl_new(void* ctx) -> HSsl {
+    const HSsl ssl = _SSL_new(ctx);
     _SSL_set_read_ahead(ssl, 1);
     return ssl;
 }
@@ -1055,7 +1130,7 @@ function _tls_ssl_new(void* ctx) -> void* {
 function _tls_openssl_new(Socket sock) -> TlsConnection {
     TlsConnection conn = TlsConnection();
     conn.socket = sock;
-    conn.ctx.ssl =@ _tls_ssl_new(conn.cred.ssl_ctx);
+    conn.ctx.ssl = _tls_ssl_new(conn.cred.ssl_ctx);
     return move(conn);
 }
 
@@ -1090,17 +1165,21 @@ function _tls_read_into(TlsConnection* conn, u8* buf, size_t cap, int timeoutMs)
     return SocketRW::bytes(0);   // close_notify, the connection's end, or a failure: the end
 }
 
+function _tls_end_writing(TlsConnection* conn) -> bool { return _SSL_shutdown(conn.ctx.ssl) >= 0; }
+
+function _tls_resumed(TlsConnection* conn) -> bool { return _SSL_session_reused(conn.ctx.ssl) == 1; }
+
 function _tls_close(TlsConnection* conn) -> void {
-    if (conn.ctx.ssl ==@ null) { return; }
+    if (is_null(conn.ctx.ssl)) { return; }
     _SSL_shutdown(conn.ctx.ssl);   // the close_notify, written through the BIO now
     _tls_discard(conn);
 }
 
 // The session freed without a word to the peer: SSL_free alone writes nothing.
 function _tls_discard(TlsConnection* conn) -> void {
-    if (conn.ctx.ssl ==@ null) { return; }
+    if (is_null(conn.ctx.ssl)) { return; }
     _SSL_free(conn.ctx.ssl);
-    conn.ctx.ssl =@ null;
+    conn.ctx.ssl.v = 0;
     _tls_drop_io(conn);
 }
 
@@ -1159,12 +1238,14 @@ function TlsConnection() -> TlsConnection {
 
 // The host as a view; OpenSSL takes it NUL-terminated, so it is copied into a string once here.
 // `trust_pem`, when given, is one more certificate the server's chain may end at, beside the
-// system's (tls_connect_trusting).
-function _tls_handshake_on(Socket sock, string_view host, string_view trust_pem) -> TlsResult<TlsConnection> {
+// system's (tls_connect_trusting). `of`, when not null, is the connection whose session this one
+// resumes: the one it has now, which with TLS 1.3 is the last ticket the server sent it.
+function _tls_handshake_on(Socket sock, string_view host, string_view trust_pem, TlsConnection* of)
+        -> TlsResult<TlsConnection> {
     TlsConnection conn;
     conn.cred.ssl_ctx =@ _tls_client_ctx(trust_pem)!;
     conn.socket = sock;
-    conn.ctx.ssl =@ _tls_ssl_new(conn.cred.ssl_ctx);
+    conn.ctx.ssl = _tls_ssl_new(conn.cred.ssl_ctx);
     // Chain verification alone does not check WHO the certificate is for:
     // set1_host makes a valid certificate for another name a handshake
     // failure. The SSL_ctrl call is SNI -- without it a virtual-hosted server
@@ -1172,6 +1253,13 @@ function _tls_handshake_on(Socket sock, string_view host, string_view trust_pem)
     string host_z = host;
     _SSL_set1_host(conn.ctx.ssl, data(host_z));
     _SSL_ctrl(conn.ctx.ssl, SSL_CTRL_SET_TLSEXT_HOSTNAME, TLSEXT_NAMETYPE_host_name, data(host_z));
+    if (of !=@ null) {
+        void* session = _SSL_get1_session(of.ctx.ssl);
+        if (session !=@ null) {
+            _SSL_set_session(conn.ctx.ssl, session);   // takes a reference of its own
+            _SSL_SESSION_free(session);
+        }
+    }
     _tls_openssl_connect(&conn)!;
     return TlsResult<TlsConnection>::ok(move(conn));
 }
@@ -1201,7 +1289,7 @@ function _tls_server_load(const TlsServerFiles* files) -> TlsResult<TlsServer> {
 function _tls_accept_on(TlsServer* server, Socket sock) -> TlsResult<TlsConnection> {
     TlsConnection conn;   // no context of its own: its SSL references the server's
     conn.socket = sock;
-    conn.ctx.ssl =@ _tls_ssl_new(server.ssl_ctx);
+    conn.ctx.ssl = _tls_ssl_new(server.ssl_ctx);
     _tls_attach_socket(&conn);
     const int rc = _SSL_accept(conn.ctx.ssl);
     if (rc != 1) {
@@ -1341,7 +1429,8 @@ function TlsConnection() -> TlsConnection {
     return result;
 }
 
-function _tls_handshake_on(Socket sock, string_view host, string_view trust_pem) -> TlsResult<TlsConnection> {
+function _tls_handshake_on(Socket sock, string_view host, string_view trust_pem, TlsConnection* of)
+        -> TlsResult<TlsConnection> {
     if (len(trust_pem) > 0) {
         return TlsResult<TlsConnection>::error(string("trusting a certificate is not available on macOS"));
     }
@@ -1393,10 +1482,27 @@ export function tls_connect(string_view host, int port) -> TlsResult<TlsConnecti
 // benchmarks' localhost one (scripts/testdata/tls). Empty: the system's trust alone.
 export function tls_connect_on_trusting(Socket sock, string_view host, string_view trust_pem)
         -> TlsResult<TlsConnection> {
-    TlsResult<TlsConnection> made = _tls_handshake_on(sock, host, trust_pem);
+    return tls_connect_on_resuming(sock, host, trust_pem, null);
+}
+
+// The same, offering the server the session of `of`, an open connection to the same host with the
+// same `trust_pem`, so that it can see both are one client: an FTP server over TLS often refuses a
+// file's connection that is not the login's again. The server decides (tls_resumed tells). `of`
+// must stay open for as long as this one is.
+export function tls_connect_on_resuming(Socket sock, string_view host, string_view trust_pem, TlsConnection* of)
+        -> TlsResult<TlsConnection> {
+    TlsResult<TlsConnection> made = _tls_handshake_on(sock, host, trust_pem, of);
     if (made.tag == TlsResult<TlsConnection>::error) { close_socket(sock); }
     return made;
 }
+
+// Whether the handshake resumed an earlier session.
+export function tls_resumed(TlsConnection* conn) -> bool { return _tls_resumed(conn); }
+
+// Tells the peer that nothing more is written to it (close_notify), so it can tell the end of what
+// it was sent from a connection cut short; reading goes on. False when it could not be sent. For a
+// client's connection: a server's has no credential to say it with on Windows, where it is false.
+export function tls_end_writing(TlsConnection* conn) -> bool { return _tls_end_writing(conn); }
 
 export function tls_connect_trusting(string_view host, int port, string_view trust_pem)
         -> TlsResult<TlsConnection> {
