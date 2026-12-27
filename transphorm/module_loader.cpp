@@ -1898,7 +1898,11 @@ void ModuleLoader::setOptLevel(int level) {
 }
 int ModuleLoader::getOptLevel() { return optLevel_.load(std::memory_order_relaxed); }
 
+// A directory already on the list stays where it is. Every module a thread compiles adds its own
+// directory, and each lookup visits the whole list, which is also the lookup caches' key: with
+// repeats kept, each module's lookups cost more than the last's and no cached answer was found.
 void ModuleLoader::addSearchPath(const std::filesystem::path& path) {
+    if (std::find(searchPaths_.begin(), searchPaths_.end(), path) != searchPaths_.end()) return;
     searchPaths_.push_back(path);
 }
 
@@ -2357,7 +2361,8 @@ std::vector<ISymbol> ModuleLoader::scanSourceImportsFromString(const std::string
 }
 
 bool ModuleLoader::importResolves(ISymbol moduleName, const std::filesystem::path& relativeTo) {
-    return !findModule(moduleName, relativeTo).empty() || !findSource(moduleName, relativeTo).empty();
+    // The source first: a found source is cached, a pmod not built yet is looked for every time.
+    return !findSource(moduleName, relativeTo).empty() || !findModule(moduleName, relativeTo).empty();
 }
 
 static Flag kModuleCacheDir{"module-cache-dir", FlagTier::Stable, CacheImpact::RuntimeOnly, "",

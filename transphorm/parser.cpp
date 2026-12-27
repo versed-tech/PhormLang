@@ -7684,7 +7684,11 @@ bool Parser::parseImportPreamble(Program* program) {
             directImports.reserve(pendingImports.size());
             bool missingImport = false;
             for (const auto& node : pendingImports) {
-                if (ModuleLoader::importResolves(node->importDecl.modulePath, sourcePath_)) {
+                static compile_timing::Probe probeResolve("parser.importResolves");
+                bool resolves;
+                { compile_timing::ProbeScope s(probeResolve);
+                  resolves = ModuleLoader::importResolves(node->importDecl.modulePath, sourcePath_); }
+                if (resolves) {
                     directImports.push_back(node->importDecl.modulePath);
                     continue;
                 }
@@ -7726,6 +7730,8 @@ void Parser::flushPendingGraftTypeDecls(Program* program) {
 // later `#literal` registers lexes differently here, and only names are taken from it).
 void Parser::prescanGenericFunctionNames() {
     PROFILE("Parser::prescanGenerics");
+    static compile_timing::Probe probe("parser.prescanGenerics");
+    compile_timing::ProbeScope probeScope(probe);
     const ParserCheckpoint saved = checkpoint();
     const auto mark = diag.mark();
     try {
@@ -7840,6 +7846,8 @@ void Parser::recordNamedConstant(const Node& decl) {
 // arm. Runs after the imports, whose constants an initializer may name.
 void Parser::prescanNamedConstants() {
     PROFILE("Parser::prescanConstants");
+    static compile_timing::Probe probe("parser.prescanConstants");
+    compile_timing::ProbeScope probeScope(probe);
     const ParserCheckpoint saved = checkpoint();
     const bool savedPanic = panicMode;
     const auto mark = diag.mark();
