@@ -418,6 +418,10 @@ extern "C" int64_t phorm_actor_budgets_kept() {
     return g_preemptExpiryStats.kept.load(std::memory_order_relaxed);
 }
 
+extern "C" int64_t phorm_actor_budgets_ended_for_maintenance() {
+    return g_preemptExpiryStats.refused[4].load(std::memory_order_relaxed);
+}
+
 ActorRuntime::ActorRuntime() {
     // IoBackend is a direct member, no initialization needed here
 }

@@ -1066,8 +1066,9 @@ public:
     // Actors waiting in the run queues, from the shards' lock-free size hints (approximate).
     int runnableApprox() const;
     // Whether `self`, whose budget is spent, keeps its worker: no actor is queued, the runtime
-    // is not stopping, and `self` is still Running (a kill marks it Dead in place). Counted
-    // (phorm_actor_budgets_kept) when it does. Both engines' spent-budget paths ask this.
+    // is not stopping, `self` is still Running (a kill marks it Dead in place) and the worker's
+    // maintenance is not due. Counted either way (phorm_actor_budgets_kept,
+    // phorm_actor_budgets_ended_for_maintenance). Both engines' spent-budget paths ask this.
     bool keepsWorkerAfterSpentBudget(const RuntimeActor* self);
 
     // Pending deadlines, sorted ascending by deadline_ms. Multimap
@@ -1249,6 +1250,9 @@ int      phorm_actor_preemption_count(int64_t actorId);
 
 // Spent budgets re-armed in place, process-wide, because nothing else was runnable (for testing).
 int64_t  phorm_actor_budgets_kept();
+// Spent budgets that gave the worker up, process-wide, because its maintenance was due: a deadline
+// had passed, or no worker was polling and this one had not ticked for kTickMs (for testing).
+int64_t  phorm_actor_budgets_ended_for_maintenance();
 
 // Get the process-global ActorRuntime* (nullptr if not started).
 // Used by runActorFromRuntime for receive/send on the runtime's mailbox.

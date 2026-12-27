@@ -21,6 +21,7 @@
 #include <conphorm/catch.hpp>
 #include <conphorm/tools.h>
 
+#include <chrono>
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
@@ -2733,7 +2734,8 @@ TEST_CASE("Actor - a spawn from main is served while the only awake worker is bu
 // A spent budget with nothing else runnable keeps the worker: the budget re-arms in place with
 // no switch. Switching anyway costs a fiber round trip and a scheduler pass per budget, 8-10% of
 // an undersubscribed training run at budget 35000. A lone busy actor, main spinning outside the actor runtime: every budget
-// it spends is kept.
+// it spends is kept, except where the worker's maintenance is due. That happens when the polling
+// worker is off its CPU, as on a loaded machine, and at most once per kTickMs.
 TEST_CASE("Actor - a lone busy actor keeps its worker when its budget runs out", "[actors][preemption][exec]") {
     const std::string source = withCount(R"(
         int iterations = 0;
@@ -2750,12 +2752,19 @@ TEST_CASE("Actor - a lone busy actor keeps its worker when its budget runs out",
         }
     )", 10000 * budgetScale());
     const int64_t keptBefore = phorm_actor_budgets_kept();
+    const int64_t maintenanceBefore = phorm_actor_budgets_ended_for_maintenance();
+    const auto start = std::chrono::steady_clock::now();
     auto result = Runtime().run(Strng(source.c_str()), g_testOptLevel);
+    const int64_t elapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now() - start).count();
     const int64_t kept = phorm_actor_budgets_kept() - keptBefore;
+    const int64_t maintenance = phorm_actor_budgets_ended_for_maintenance() - maintenanceBefore;
     REQUIRE(result.has_value());
-    INFO("budgets spent " << result.value() << ", kept " << kept);
+    INFO("budgets spent " << result.value() << ", kept " << kept << ", ended for maintenance "
+         << maintenance << " in " << elapsedMs << " ms");
     REQUIRE(result.value() >= 10);
-    CHECK(kept == result.value());
+    CHECK(kept + maintenance == result.value());
+    CHECK(maintenance <= elapsedMs / ActorRuntime::kTickMs + 1);
 }
 
 // The other half: a spent budget with another actor runnable still gives the worker up. More
