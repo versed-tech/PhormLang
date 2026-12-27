@@ -10860,13 +10860,14 @@ static bool unrollSlot(CFG& cfg, AnalysisManager& am, SsaUnrollRecord& u, PassId
         static const int unrollFlag = kUnroll.asInt();
         int unrollMode = unrollFlag >= 0 ? unrollFlag                     // forced U (override)
                                          : (u.runLoopUnroll ? 0 : -1);    // auto at O2, else disabled
+        bool prepared = false;
         size_t n = unrollLoops(cfg, am, unrollMode,
                                static_cast<int>(u.kGpr), static_cast<int>(u.kXmm),
-                               only, innermostOut, full, earlyExit);
+                               only, innermostOut, full, earlyExit, prepared);
         // CFG-structure change (new blocks/edges) -> funnel invalidates + re-warms
         // from the registry's Cfg changeKind.
         if (n) u.didUnroll = true;
-        return n != 0;
+        return n != 0 || prepared;
     });
     // The EARLY-EXIT unroll emits a guard (`nmain = bound - (U-1)`) into the
     // loop's preheader, and for a NESTED loop that preheader lives inside the

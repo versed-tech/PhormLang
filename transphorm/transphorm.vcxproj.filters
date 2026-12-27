@@ -250,6 +250,9 @@
     <ClCompile Include="cfg\pipeline.cpp">
       <Filter>cfg</Filter>
     </ClCompile>
+    <ClCompile Include="cfg\pass_outcome.cpp">
+      <Filter>cfg</Filter>
+    </ClCompile>
     <ClCompile Include="cfg\pass_registry.cpp">
       <Filter>cfg</Filter>
     </ClCompile>
@@ -931,6 +934,9 @@
       <Filter>Header Files</Filter>
     </ClInclude>
     <ClInclude Include="cfg\analysis.h">
+      <Filter>cfg</Filter>
+    </ClInclude>
+    <ClInclude Include="cfg\pass_outcome.h">
       <Filter>cfg</Filter>
     </ClInclude>
     <ClInclude Include="cfg\bitvector.h">

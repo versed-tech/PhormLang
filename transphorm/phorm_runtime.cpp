@@ -42,6 +42,7 @@
 #include <transphorm/work_stealing_pool.h>  // compilePoolDispatch (Loop A on the WS pool)
 
 #include <transphorm/cfg/drop_callees.h>   // dropImpliedCallees
+#include <transphorm/cfg/pass_outcome.h>   // printPassOutcomes
 #include <transphorm/cfg/pipeline.h>
 #include <transphorm/cfg/transforms/super_instr_fuse.h>
 
@@ -538,6 +539,7 @@ void printBackendJobs(const std::vector<compile_timing::JobRecord>& recs) {
         fprintf(stderr, "  --- backend CFG passes, whole compile (ms) ---\n");
         printPassMap(passTotals, "      ", SIZE_MAX);
     }
+    printPassOutcomes();
 
     // The same breakdown, PER FUNCTION. The whole-compile table above cannot answer
     // "which function is this pass slow in?", which matters as soon as more than one

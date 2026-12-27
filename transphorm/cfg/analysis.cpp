@@ -4,10 +4,26 @@
 #include <transphorm/cfg_pass_timer.h>   // currentScope ([INVAL] attribution)
 #include <transphorm/phorm_flags.h>      // kLivenessTrace
 
+#include <transphorm/cfg/pass_outcome.h>   // AnalysisOutcomeScope
+
+#include <any>
 #include <cstdio>
+#include <utility>
 
 AnalysisManager::AnalysisManager(CallableRegistry& callables)
     : callables_(callables), types_(callables.types()) {}
+
+std::any& AnalysisManager::ensureCached(AnalysisId id, CFG& cfg) {
+    auto it = cache_.find(id);
+    if (it != cache_.end()) return it->second.result;
+    AnalysisOutcomeScope outcome;
+    const AnalysisDesc& d = analysisDesc(id);
+    std::any r = d.compute(cfg, *this);   // deps then the analysis; may insert into cache_
+    CacheEntry& entry = cache_[id];        // insert AFTER compute, so the ref is stable
+    entry.result = std::move(r);
+    entry.affectedBy = d.affectedBy;
+    return entry.result;
+}
 
 void AnalysisManager::invalidateKeeping(uint32_t changed, const AnalysisId* keep) {
     // Attribute each liveness-affecting invalidation to the CFG pass that
