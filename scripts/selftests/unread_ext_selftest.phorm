@@ -36,6 +36,40 @@ import testkit;
 }
 // The signed byte against an int.
 #noinline function below(const i8* p, int limit) -> bool { return *p < limit; }
+// The index is a byte or 16-bit op's result, which has the upper bytes its operands had: neither
+// operand's extension is unread, whichever one the result is written over.
+#noinline function look_up_xor(const i64* table, int x, int y) -> i64 { return table[u8(x) ^ u8(y)]; }
+#noinline function look_up_or(const i64* table, int x, int y) -> i64 { return table[u8(x) | u8(y)]; }
+#noinline function look_up_half(const i64* table, int x, int y) -> i64 { return table[u16(x) ^ u16(y)]; }
+#noinline function look_up_loaded(const i64* table, const i8* p, u8 mask) -> i64 {
+    const u8 d = u8(*p) ^ mask;
+    return table[d];
+}
+#noinline function look_up_loaded_right(const i64* table, const i8* p, u8 mask) -> i64 {
+    const u8 d = mask ^ u8(*p);
+    return table[d];
+}
+// The same with the result carried to the next trip.
+#noinline function look_up_carried(const i64* table, int x, int trips) -> i64 {
+    i64 sum = 0;
+    int h = x;
+    for 0..trips : k {
+        const u8 d = u8(h) ^ u8(k);
+        sum += table[d];
+        h = h * 3 + d;
+    }
+    return sum;
+}
+function carried_expected(const i64* table, int x, int trips) -> i64 {
+    i64 sum = 0;
+    int h = x;
+    for 0..trips : k {
+        const int d = (h & 255) ^ (k & 255);
+        sum += table[d];
+        h = h * 3 + d;
+    }
+    return sum;
+}
 
 // v's low `bits` bits as a signed value.
 function wrapped(i64 v, i64 bits) -> i64 {
@@ -50,6 +84,9 @@ function main() -> int {
     int signs = 0;
     int indexed = 0;
     int compared = 0;
+    int combined = 0;
+    int combined_loaded = 0;
+    int carried = 0;
     i64<256> table;
     for i64(0)..i64(256) : v { table[v] = v * 3 + 1; }
     for i64(0)..i64(256) : v {
@@ -63,6 +100,14 @@ function main() -> int {
         if (both_signs(&start) != wrapped(v, 8) * 1000 + v) { ++signs; }
         if (look_up(table.begin(), &start) != v * 3 + 1) { ++indexed; }
         if (below(&start, -5) != (wrapped(v, 8) < -5)) { ++compared; }
+        // Bits above the byte, and above the 16-bit value, that an index must not see.
+        const int x = int(v) + 0x1200, y = 0x3435, wide = int(v) + 0x120000;
+        if (look_up_xor(table.begin(), x, y) != (v ^ 0x35) * 3 + 1) { ++combined; }
+        if (look_up_or(table.begin(), x, y) != (v | 0x35) * 3 + 1) { ++combined; }
+        if (look_up_half(table.begin(), wide, 0x340035) != (v ^ 0x35) * 3 + 1) { ++combined; }
+        if (look_up_loaded(table.begin(), &start, 0x35) != (v ^ 0x35) * 3 + 1) { ++combined_loaded; }
+        if (look_up_loaded_right(table.begin(), &start, 0x35) != (v ^ 0x35) * 3 + 1) { ++combined_loaded; }
+        if (look_up_carried(table.begin(), x, 9) != carried_expected(table.begin(), x, 9)) { ++carried; }
     }
     int halves = 0;
     for (i64 v = 0; v < 65536; v += 37) {
@@ -75,6 +120,9 @@ function main() -> int {
     fails += eq_i("a byte read signed and unsigned", signs, 0);
     fails += eq_i("a byte as an index", indexed, 0);
     fails += eq_i("a signed byte against an int", compared, 0);
+    fails += eq_i("two narrowed values combined into an index", combined, 0);
+    fails += eq_i("a loaded byte combined into an index", combined_loaded, 0);
+    fails += eq_i("a combined byte carried around a loop", carried, 0);
     fails += eq_i("a 16-bit value shifted in place", halves, 0);
     if (fails == 0) { print("[OK] unread_ext"); }
     return fails;

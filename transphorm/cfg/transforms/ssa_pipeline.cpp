@@ -4591,8 +4591,10 @@ static bool isNarrowRewirableOp(Op op) {
 }
 
 // Every instruction reading each vreg, a user once a read.
-static VRegMap<std::vector<const Instruction*>> readersOf(const CFG& cfg) {
-    VRegMap<std::vector<const Instruction*>> readers;
+using ReaderMap = VRegMap<std::vector<const Instruction*>>;
+
+static ReaderMap readersOf(const CFG& cfg) {
+    ReaderMap readers;
     for (auto& blk : cfg.blocks) {
         if (!blk->reachable || !blk->irBlock) continue;
         for (const Instruction& in : blk->irBlock->instructions) {
@@ -4620,6 +4622,37 @@ static bool readsOnlyLowBytes(const Instruction& u, VReg v, uint8_t w) {
     }
 }
 
+// The first instruction that may read a byte of `v` above its low `w`, null for none.
+//
+// An instruction that reads only the low bytes can still pass the others on. A full-width copy
+// does, and so does a 1- or 2-byte ALU op: x86 writes that much of the destination register and
+// leaves the rest as the operand tied to it had it, either one, since the allocator may commute.
+// IRGen relies on that: `t[a ^ b]` of two u8s indexes by the xor with no extension of its own,
+// its inputs being extended. So the bytes are unread only if they are unread in the result too.
+static const Instruction* firstWideRead(VReg v, uint8_t w, const ReaderMap& readers) {
+    VRegSet seen;
+    VRegList work;
+    auto follow = [&](VReg r) { if (seen.insert(r).second) work.push_back(r); };
+    follow(v);
+    while (!work.empty()) {
+        const VReg at = work.back();
+        work.pop_back();
+        const auto it = readers.find(at);
+        if (it == readers.end()) continue;
+        for (const Instruction* u : it->second) {
+            const bool copy = isForwardingRegCopy(u);
+            if (!copy && !readsOnlyLowBytes(*u, at, w)) return u;
+            const bool keepsUpper = copy || (u->size < 4 && u->op != Op::MOVX_RR);
+            const VReg result = keepsUpper ? InstrAccess::getDef(*u) : NO_REG;
+            if (result == NO_REG) continue;
+            // A physical register is an argument or the return value: its reader names no operand.
+            if (!x64::isVirtualReg(result)) return u;
+            follow(result);
+        }
+    }
+    return nullptr;
+}
+
 Flag kUnreadExtensions{"unread-extensions", FlagTier::Internal, CacheImpact::ModuleOutput, true,
                        "SSA: an extension whose every use reads only the bytes it extends is a copy of its source, and a 1- or 2-byte load zero-extends where a zero extension of it follows; =0 keeps both extensions"};
 
@@ -4641,13 +4674,8 @@ static size_t dropUnreadExtensions(CFG& cfg) {
         in.clearFlag(FLAG_SIGNED);
         ++n;
     };
-    const auto readers = readersOf(cfg);
-    auto allReadLow = [&](VReg v, uint8_t w) {
-        const auto it = readers.find(v);
-        return it != readers.end() && std::all_of(it->second.begin(), it->second.end(), [&](const Instruction* u) {
-                   return readsOnlyLowBytes(*u, v, w);
-               });
-    };
+    const ReaderMap readers = readersOf(cfg);
+    auto allReadLow = [&](VReg v, uint8_t w) { return readers.count(v) && !firstWideRead(v, w, readers); };
     // Loads first: an extension made a copy below no longer reads by its size.
     VRegMap<uint8_t> zeroedFrom;   // a load made zero-extending -> its bytes
     for (auto& blk : cfg.blocks) {
@@ -4690,27 +4718,24 @@ static size_t dropUnreadExtensions(CFG& cfg) {
 // list, the width rule narrowUsesSkipExtension relies on -- and a store reads `size`
 // bytes of its VALUE operand, rs1. So does a load fused into an ALU op or a compare
 // (`imul edi, dword [rdx + rbx*4]`): rs1 is its register operand and it reads `size`
-// bytes of it, while rs2/rs3 are the address. Anything else (a copy, a phi, a call
-// argument, an address term) may read the upper half, and declines. Only a 4-byte
+// bytes of it, while rs2/rs3 are the address. A copy, or an op of 1 or 2 bytes, passes the
+// upper half on, so its result's uses decide too (firstWideRead). Anything else (a phi, a
+// call argument, an address term) may read the upper half, and declines. Only a 4-byte
 // source: a plain 1- or 2-byte load would merge into the register's old upper bits.
 //
 // Runs LAST among the SSA optimizations, because the rule holds for the uses that exist
 // when it runs: a later pass adding a 64-bit use would read a zero-extended value as if
 // it were sign-extended. producesFullWidthValue already refuses a 4-byte MOV_RM.
 static size_t narrowWideLoads(CFG& cfg) {
-    const auto userOf = readersOf(cfg);
+    const ReaderMap readers = readersOf(cfg);
     size_t narrowed = 0;
     for (auto& blk : cfg.blocks) {
         if (!blk->reachable || !blk->irBlock) continue;
         for (Instruction& ld : blk->irBlock->instructions) {
             if (ld.op != Op::MOVX_RM || ld.size != 4 || !ld.hasFlag(FLAG_SIGNED)) continue;
             if (ld.isRdFP() || !x64::isVirtualReg(ld.rd)) continue;
-            auto it = userOf.find(ld.rd);
-            if (it == userOf.end()) continue;
-            const Instruction* wide = nullptr;
-            for (const Instruction* u : it->second)
-                if (!readsOnlyLowBytes(*u, ld.rd, 4)) { wide = u; break; }
-            if (wide) {
+            if (!readers.count(ld.rd)) continue;
+            if (const Instruction* wide = firstWideRead(ld.rd, 4, readers)) {
                 CFG_DEBUG_PRINT("NarrowWideLoads", "  keep %s: %s may read the upper half\n",
                                 renderInstr(ld).c_str(), renderInstr(*wide).c_str());
                 continue;
@@ -4866,6 +4891,9 @@ static size_t narrowUsesSkipExtension(CFG& cfg) {
     size_t seen = 0, notLoop = 0, noExt = 0, tooWide = 0, notPhi = 0;
     // Strict SSA, so exactly one def per vreg.
     const DefInstrMap defOf = buildDefInstrMap(cfg);
+    // Built for the first 1- or 2-byte use. A rewire below leaves it naming the extension's
+    // reader as before, which can only find more wide reads.
+    std::optional<ReaderMap> readers;
     size_t n = 0;
     for (auto& blk : cfg.blocks) {
         if (!blk->reachable || !blk->irBlock) continue;
@@ -4908,6 +4936,11 @@ static size_t narrowUsesSkipExtension(CFG& cfg) {
                 const bool carried = !phiInHeader && carriedOn && I.rd != NO_REG &&
                                      feedsLoopCarriedValue(L, I.rd);
                 if (!phiInHeader && !carried) { ++notPhi; continue; }
+                // The bytes the extension filled go on into a 1- or 2-byte op's result.
+                if (useW < 4 && I.rd != NO_REG) {
+                    if (!readers) readers = readersOf(cfg);
+                    if (firstWideRead(I.rd, static_cast<uint8_t>(useW), *readers)) { ++tooWide; continue; }
+                }
                 CFG_DEBUG_PRINT("NarrowSkipExt",
                     "  %s: %s reads v%d instead of widened v%d (%u-byte use, %s)\n",
                     cfg.function ? cfg.function->name.c_str() : "?",
