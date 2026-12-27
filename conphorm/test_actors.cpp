@@ -1499,25 +1499,25 @@ TEST_CASE("Actor - receive with timeout: deadline expires returns false",
 
 TEST_CASE("Actor - receive with timeout: zero timeout polls without blocking",
           "[actors][receive-timeout][exec]") {
-    // timeout == 0 is a non-blocking poll — empty mailbox returns false
-    // immediately. We can verify by sending after a deliberate sleep_ms;
-    // the actor's first poll must miss it.
+    // timeout == 0 is a non-blocking poll: an empty mailbox returns false at once. The one message
+    // is sent only after that poll has answered. Sent on a delay instead, a late actor's poll took
+    // it, its receive() waited for another, and the shutdown waited for the actor for good.
     Runtime rt;
     auto result = rt.run(R"(
+        import atomic;
         int first  = -999;
         int second = -999;
         actor poller() receives int {
             int got = 0;
             // 1st poll with mailbox empty — must return false.
-            if (receive(&got, 0)) { first = 1; } else { first = 0; }
+            atomic_store_at(&first, receive(&got, 0) ? 1 : 0);
             // Now block for the message that main is about to send.
             int v = receive();
             second = v;
         }
         function main() -> int {
             actor<poller>* h = spawn(poller);
-            // Give the actor a moment to land on its first receive(...,0).
-            sleep_ms(50);
+            while (atomic_load_at(&first) == -999) { sleep_ms(1); }
             send(h, 7);
             wait_for_actor(h, 5000);
             return first * 100 + second;
