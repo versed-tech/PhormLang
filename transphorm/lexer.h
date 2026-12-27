@@ -180,6 +180,19 @@ public:
     Token scanNoPrefixSigilBody(char open, char close, bool nestable,
                                 int startLine, int startCol);
 
+    // The declarations the parser reads before the parse proper, over the whole source: a scan
+    // of its bytes that builds and interns no token. A site's column may be off after a block
+    // comment, as every token's is.
+    struct ConstantSite {
+        LexerState at;           // at the `const` keyword
+        bool topLevelComma;      // a comma outside every bracket: it may declare several names
+    };
+    struct DeclarationSites {
+        std::vector<LexerState> generics;     // at the `<` of each `function<`
+        std::vector<ConstantSite> constants;  // each `const` outside braces, parentheses and #if
+    };
+    DeclarationSites findDeclarations();
+
     // For infinite loop detection in parser
     size_t currentPosition() const { return pos; }
 
@@ -245,6 +258,12 @@ private:
     // by scanNoPrefixSigilBody (where the open was consumed as an operator).
     Token scanSigilBodyAndSuffix(ISymbol prefix, char open, char close,
                                  bool nestable, int startLine, int startCol);
+
+    // From just after a sigil's open delimiter to past its close; the body's length.
+    size_t skipSigilBody(char open, char close, bool nestable);
+    size_t skipSigilSuffix();
+    // Past a registered sigil literal whose prefix, `prefix`, was just read, if one opens here.
+    bool skipSigilAfter(std::string_view prefix);
 
     static size_t measureNumberLength(std::string_view view);
 };

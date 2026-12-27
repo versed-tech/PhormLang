@@ -23,8 +23,15 @@ Diagnostic& DiagnosticEngine::at(size_t i) {
     return diagnostics[i];
 }
 
+const std::vector<Strng>& DiagnosticEngine::linesOf(const Buffer& buffer) {
+    static std::mutex mtx;   // a module's buffer is shared by every thread that reports in it
+    std::lock_guard<std::mutex> lk(mtx);
+    if (buffer.lines.empty()) buffer.lines = splitIntoLines(buffer.code);
+    return buffer.lines;
+}
+
 // Split source code into lines for display
-std::vector<Strng> DiagnosticEngine::splitIntoLines(const Strng& code) const {
+std::vector<Strng> DiagnosticEngine::splitIntoLines(const Strng& code) {
     // Slice the source into line-shaped substrings in one pass: cache the size
     // once (code.size() is a strlen for heap-mode Strngs, O(N^2) in a loop
     // condition), walk the bytes via raw pointer, find each '\n' with
@@ -137,7 +144,6 @@ const DiagnosticEngine::Buffer* DiagnosticEngine::resolveBuffer(int sourceId) co
                 std::string code;
                 readWholeFile(path.c_str(), /*textMode=*/false, code);   // unreadable: no lines
                 slot->code = Strng(code.data(), code.size());
-                slot->lines = splitIntoLines(slot->code);
             }
         }
         return slot.get();
@@ -148,7 +154,7 @@ const DiagnosticEngine::Buffer* DiagnosticEngine::resolveBuffer(int sourceId) co
 
 const std::vector<Strng>* DiagnosticEngine::sourceLines(int sourceId) const {
     const Buffer* b = resolveBuffer(sourceId);
-    return b ? &b->lines : nullptr;
+    return b ? &linesOf(*b) : nullptr;
 }
 
 // Render a single diagnostic with source code snippet
@@ -192,13 +198,15 @@ void DiagnosticEngine::renderSourceSnippet(std::ostream& os, const Diagnostic& d
     }
     os << loc.startLine << ":" << loc.startColumn << "\n";
 
-    if (!buffer || loc.startLine > static_cast<int>(buffer->lines.size())) return;
+    if (!buffer) return;
+    const std::vector<Strng>& lines = linesOf(*buffer);
+    if (loc.startLine > static_cast<int>(lines.size())) return;
 
     os << "   |\n";
     if (loc.isSingleLine()) {
-        renderSingleLineSnippet(os, diag, buffer->lines, useColor);
+        renderSingleLineSnippet(os, diag, lines, useColor);
     } else {
-        renderMultiLineSnippet(os, diag, buffer->lines, useColor);
+        renderMultiLineSnippet(os, diag, lines, useColor);
     }
     os << "   |\n";
 }

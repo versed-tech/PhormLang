@@ -247,6 +247,9 @@
     <ClCompile Include="use_tally.cpp">
       <Filter>Source Files</Filter>
     </ClCompile>
+    <ClCompile Include="value_keys.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
     <ClCompile Include="ast_ser_des.cpp">
       <Filter>Source Files</Filter>
     </ClCompile>
@@ -688,6 +691,9 @@
       <Filter>Header Files</Filter>
     </ClInclude>
     <ClInclude Include="use_tally.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="value_keys.h">
       <Filter>Header Files</Filter>
     </ClInclude>
     <ClInclude Include="jit_compiler.h">

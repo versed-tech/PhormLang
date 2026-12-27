@@ -30,6 +30,7 @@
 #include <transphorm/target_isa.h>        // targetIsa().level: #asm's AVX-512 registers need v4
 #include <transphorm/type_registry.h>
 #include <transphorm/use_tally.h>          // import-use: mark instantiated templates / selected operators
+#include <transphorm/value_keys.h>         // the inline price's value numbering
 
 #include <algorithm>   // std::any_of (a borrow finding said once)
 #include <array>
@@ -2853,15 +2854,29 @@ struct InlineCostRun {
     // "ld(<address>)", pure arithmetic "<op>(<a>,<b>)", a local aggregate "L<n>" and its
     // address "&L<n>", an unbound local "l:<name>", a global "g:<name>"; "?<n>" equals nothing
     // else. Keys are values, so rebinding a name invalidates nothing already computed.
-    std::unordered_map<ISymbol, std::string> vals{};
+    ValueKeyPool pool{};
+    // What each name is bound to, by the name's slot: copied at every branch, so an array of
+    // keys. The empty key: not bound.
+    using Bindings = std::vector<ValueKey>;
+    std::unordered_map<ISymbol, size_t> slots{};
+    Bindings vals{};
+    size_t slotOf(ISymbol name) { return slots.try_emplace(name, slots.size()).first->second; }
+    ValueKey boundIn(const Bindings& b, ISymbol name) const {
+        const auto it = slots.find(name);
+        return it == slots.end() || it->second >= b.size() ? ValueKey{} : b[it->second];
+    }
+    void bind(ISymbol name, ValueKey k) {
+        const size_t slot = slotOf(name);
+        if (slot >= vals.size()) vals.resize(slot + 1);
+        vals[slot] = k;
+    }
     int freshCount = 0;
-    std::string fresh() { return std::string("?") + std::to_string(freshCount++); }
-    // The fresh keys that are string literals: a constant the site passes, as a "#" literal is
-    // (the fast-path limit's second hint; constantKey).
-    std::unordered_set<std::string> literalKeys{};
+    ValueKey fresh() { return pool.make("?", freshCount++); }
+    // A constant the site passes: a "#" literal, or a fresh key that is a string literal (the
+    // fast-path limit's second hint).
     // Null is no constant here: IRGen's siteArgConstant folds integers and string literals only.
-    bool constantKey(const std::string& k) const {
-        return (!k.empty() && k[0] == '#' && k != "#null") || literalKeys.count(k);
+    bool constantKey(ValueKey k) const {
+        return (k.at(0) == '#' && !k.is("#null")) || (!k.empty() && k.node()->stringLiteral);
     }
     // HASH-CONSED ONE LEVEL DEEP. A compound key embedded as an operand of another is replaced
     // by a handle "$<n>" naming its text, so a key is its own shape over its operands' handles.
@@ -2869,22 +2884,21 @@ struct InlineCostRun {
     // where each value combines earlier ones), which is exponential: a 2,000-statement
     // function runs out of memory building one. Equal keys get equal handles, so equality is unchanged; the
     // two readers that take an operand back out of a key (splitGep, the `!(x)` fold) resolve it.
-    std::unordered_map<std::string, size_t> handleIds{};
-    std::vector<std::string> handleText{};
-    std::string opnd(const std::string& k) {
-        if (k.find('(') == std::string::npos) return k;
-        auto [it, inserted] = handleIds.try_emplace(k, handleText.size());
-        if (inserted) handleText.push_back(k);
-        return "$" + std::to_string(it->second);
+    int handleCount = 0;
+    ValueKey opnd(ValueKey k) {
+        if (!k.empty() && k.node()->handle) return ValueKey{k.node()->handle};
+        if (k.text().find('(') == std::string::npos) return k;
+        const ValueKey handle = pool.make("$", handleCount++);
+        pool.facts(handle).names = k.node();
+        pool.facts(k).handle = handle.node();
+        return handle;
     }
-    std::string unhandle(const std::string& k) {
-        if (k.size() < 2 || k[0] != '$') return k;
-        return handleText.at(std::stoul(k.substr(1)));
+    ValueKey unhandle(ValueKey k) {
+        return !k.empty() && k.node()->names ? ValueKey{k.node()->names} : k;
     }
-    std::string valOf(ISymbol name) {
-        auto it = vals.find(name);
-        if (it != vals.end()) return it->second;
-        return std::string(isLocal(name) ? "l:" : "g:") + name.c_str();
+    ValueKey valOf(ISymbol name) {
+        if (const ValueKey k = boundIn(vals, name); !k.empty()) return k;
+        return pool.make(isLocal(name) ? "l:" : "g:", name.c_str());
     }
     // Names bound to an ADDRESS: a by-address parameter, of this body or of a callee walked in
     // place. Its key is the address itself -- forwarded unchanged, and accessed as the memory it
@@ -2897,7 +2911,8 @@ struct InlineCostRun {
     }
     // The SROA parameter a value IS, or -1: the parameter itself, or (address binding) a
     // constant-offset address inside it -- ".field" and "[#literal]" steps only.
-    int sroaOfKey(const std::string& k) {
+    int sroaOfKey(ValueKey key) {
+        const std::string& k = key.text();
         if (k.size() < 2 || k[0] != 'p') return -1;
         size_t i = 0;
         size_t c = 1;
@@ -2913,16 +2928,17 @@ struct InlineCostRun {
         }
         return i < sroaParam.size() && sroaParam[i] ? static_cast<int>(i) : -1;
     }
-    bool isLocalAddrKey(const std::string& k) { return k.size() > 1 && k[0] == '&' && k[1] == 'L'; }
-    bool isLocalKey(const std::string& k) { return k.size() > 1 && k[0] == 'L' && k[1] >= '0' && k[1] <= '9'; }
-    bool isParamKey(const std::string& k) { return k.size() > 1 && k[0] == 'p' && k[1] >= '0' && k[1] <= '9'; }
-    bool isGlobalKey(const std::string& k) { return k.rfind("g:", 0) == 0; }
+    static bool isDigit(char c) { return c >= '0' && c <= '9'; }
+    bool isLocalAddrKey(ValueKey k) { return k.at(0) == '&' && k.at(1) == 'L'; }
+    bool isLocalKey(ValueKey k) { return k.at(0) == 'L' && isDigit(k.at(1)); }
+    bool isParamKey(ValueKey k) { return k.at(0) == 'p' && isDigit(k.at(1)); }
+    bool isGlobalKey(ValueKey k) { return k.startsWith("g:"); }
     // The address of a named aggregate as a pointer value: a by-address parameter's key already
     // IS its address; a local's is "&L<n>".
-    std::string addressOf(ISymbol name) {
-        const std::string k = valOf(name);
+    ValueKey addressOf(ISymbol name) {
+        const ValueKey k = valOf(name);
         if (addrBound.count(name)) return k;
-        return isParamKey(k) ? k : "&" + k;
+        return isParamKey(k) ? k : pool.make("&", k);
     }
 
     // KNOWN CONTENTS of memory and of SSA-promoted local fields. A store forgets what it may
@@ -2931,12 +2947,11 @@ struct InlineCostRun {
     // is disjoint only along constant paths that differ -- a variable index makes an access
     // range unbounded. SSA fields are never aliased by memory, and a call forgets memory only.
     struct Addr {
-        std::string base;
-        std::vector<std::string> steps;      // ".field", "[#literal]", "[<value key>]", "*"
-        std::vector<long long> offsets;      // per step: a field's byte offset, else -1
+        ValueKey base;
+        const AccessPath* path = nullptr;
         TypeInfo::ConstPointer type = nullptr;
         bool ssa = false;
-        std::string value;
+        ValueKey value;
         // The same bytes at the same width: GVN forwards across a qualifier, so a field read
         // through a `const` view of the object is the one a mutable view stored.
         bool sameAddress(const Addr& o) const {
@@ -2944,14 +2959,16 @@ struct InlineCostRun {
             const bool sameType = byWidth
                 ? (type == o.type || (type && o.type && type->size == o.type->size))
                 : type == o.type;
-            return base == o.base && steps == o.steps && sameType && ssa == o.ssa;
-        }
-        std::string key() const {
-            std::string k = base;
-            for (const auto& s : steps) k += s;
-            return k;
+            return base == o.base && path->sameSteps == o.path->sameSteps && sameType && ssa == o.ssa;
         }
     };
+    // The address as one key: the base and its steps.
+    ValueKey keyOf(const Addr& a) {
+        if (a.path->steps.empty()) return a.base;
+        std::string k = a.base.text();
+        for (ValueKey s : a.path->steps) k += s.text();
+        return pool.intern(k);
+    }
     std::vector<Addr> known{};
     // A loop's dry run records what its body clobbers (see loopRegion).
     struct Clobbers { std::vector<Addr> stores; bool allMemory = false; };
@@ -2981,21 +2998,21 @@ struct InlineCostRun {
                      callee->isInline ? 1 : 0, standalone + sroaSaved, sroaSaved, callsite,
                      standalone - callsite, threshold, expands ? "EXPAND" : "call");
     }
-    void disableSroa(int p, const std::string& why) {
+    void disableSroa(int p, ValueKey why) {
         if (p < 0 || sroaOff[static_cast<size_t>(p)]) return;
         sroaOff[static_cast<size_t>(p)] = true;
-        opTrace("sroa-off", why, 0, p);
+        opTrace("sroa-off", why.text(), 0, p);
     }
     // A value used where an SROA parameter's address would ESCAPE: passed, stored, combined
     // arithmetically, compared against anything but null.
-    std::string escape(const std::string& k) { disableSroa(sroaOfKey(k), k); return k; }
+    ValueKey escape(ValueKey k) { disableSroa(sroaOfKey(k), k); return k; }
     // What an access was charged to, so a transform that merges it can refund it: -2 nothing
-    // (an SSA field), -1 the body's cost, p >= 0 SROA parameter p. Keyed by load value.
+    // (an SSA field), -1 the body's cost, p >= 0 SROA parameter p. A load's value keeps it
+    // (ValueKeyNode::loadCharge).
     void refund(int how) {
         if (how == -1) e.cost -= instr;
         else if (how >= 0) e.sroaByParam[static_cast<size_t>(how)] -= instr;
     }
-    std::unordered_map<std::string, int> loadCharge{};
     // The last store on this path with no memory access after it: two paths reaching a join
     // with a store to one address each become one store there
     // (InstCombine::mergeStoreIntoSuccessor).
@@ -3005,7 +3022,7 @@ struct InlineCostRun {
     // Zero stores to adjacent fields of one base, which MemCpyOpt turns into ONE memset once
     // the run is profitable -- 4+ stores or 16+ bytes (isProfitableToUseMemset).
     struct ZeroRun {
-        std::string base;
+        ValueKey base;
         long long lo = 0;
         long long hi = 0;
         int stores = 0;
@@ -3021,8 +3038,8 @@ struct InlineCostRun {
     }
     // Is any step from `from` on a variable index?
     bool variablyIndexedFrom(const Addr& a, size_t from) {
-        for (size_t k = from; k < a.steps.size(); ++k) {
-            const auto& s = a.steps[k];
+        for (size_t k = from; k < a.path->steps.size(); ++k) {
+            const std::string& s = a.path->steps[k].text();
             for (size_t i = 0; i + 1 < s.size(); ++i)
                 if (s[i] == '[' && s[i + 1] != '#') return true;
         }
@@ -3030,48 +3047,56 @@ struct InlineCostRun {
     }
     // A pointer key as (root, constant byte offset): "gep@(R,#o)" is R + o bytes, anything
     // else is itself + 0. Offsets are combined into one, so `(p + 16) - 16` is `p` again.
-    void splitGep(const std::string& k, std::string& root, long long& off) {
-        root = k;
+    void splitGep(ValueKey key, ValueKey& root, long long& off) {
+        root = key;
         off = 0;
-        if (k.rfind("gep@(", 0) != 0 || k.back() != ')') return;
+        if (!key.startsWith("gep@(")) return;
+        const std::string& k = key.text();
+        if (k.back() != ')') return;
         const size_t comma = k.rfind(",#");
         if (comma == std::string::npos || comma < 5) return;
-        root = unhandle(k.substr(5, comma - 5));
+        root = unhandle(pool.intern(std::string_view(k).substr(5, comma - 5)));
         off = std::strtoll(k.c_str() + comma + 2, nullptr, 10);
     }
-    // Results of malloc / alloc / realloc: a noalias block no pointer that predates it names.
-    std::unordered_set<std::string> freshAllocs{};
+    // The result of malloc / alloc / realloc: a noalias block no pointer that predates it names.
+    bool isFreshAlloc(ValueKey k) { return !k.empty() && k.node()->freshAlloc; }
     bool mayAlias(const Addr& x, const Addr& y) {
         if (x.ssa != y.ssa) return false;
         if (threading && x.base != y.base && !x.ssa) {
             // BasicAA: a noalias call result against an argument, and one object's constant
             // byte ranges that do not overlap.
-            std::string rx, ry;
+            ValueKey rx, ry;
             long long ox = 0, oy = 0;
             splitGep(x.base, rx, ox);
             splitGep(y.base, ry, oy);
-            if ((freshAllocs.count(rx) && isParamKey(ry)) || (freshAllocs.count(ry) && isParamKey(rx)))
+            if ((isFreshAlloc(rx) && isParamKey(ry)) || (isFreshAlloc(ry) && isParamKey(rx)))
                 return false;
-            const bool plainDeref = x.steps.size() == 1 && x.steps[0] == "*" && y.steps == x.steps;
+            const bool plainDeref = x.path->steps.size() == 1 && x.path->steps[0].is("*") &&
+                                    y.path->sameSteps == x.path->sameSteps;
             if (rx == ry && plainDeref && x.type && y.type && x.type->size && y.type->size &&
                 (ox + static_cast<long long>(x.type->size) <= oy ||
                  oy + static_cast<long long>(y.type->size) <= ox))
                 return false;
         }
         if (x.base != y.base) return !x.ssa;
-        for (size_t i = 0; i < x.steps.size() && i < y.steps.size(); ++i) {
-            if (x.steps[i] == y.steps[i]) continue;
-            if (x.steps[i][0] == '.' && y.steps[i][0] == '.') {
+        if (x.path->sameSteps == y.path->sameSteps) return true;
+        const std::vector<ValueKey>& xs = x.path->steps;
+        const std::vector<ValueKey>& ys = y.path->steps;
+        for (size_t i = 0; i < xs.size() && i < ys.size(); ++i) {
+            if (xs[i] == ys[i]) continue;
+            if (xs[i].at(0) == '.' && ys[i].at(0) == '.') {
                 // Sibling fields. A variable index below one reaches only fields at or above
                 // its start -- the GEP is inbounds nuw -- so only there can it meet the other.
                 auto reaches = [&](const Addr& a, const Addr& b) {
                     if (!variablyIndexedFrom(a, i + 1)) return false;
-                    return a.offsets[i] < 0 || b.offsets[i] < 0 || b.offsets[i] >= a.offsets[i];
+                    const long long ao = a.path->offsets[i];
+                    const long long bo = b.path->offsets[i];
+                    return ao < 0 || bo < 0 || bo >= ao;
                 };
                 return reaches(x, y) || reaches(y, x);
             }
             // Indices: distinct literals are disjoint; anything variable may meet.
-            return !(x.steps[i][1] == '#' && y.steps[i][1] == '#');
+            return !(xs[i].at(1) == '#' && ys[i].at(1) == '#');
         }
         return true;
     }
@@ -3082,23 +3107,24 @@ struct InlineCostRun {
         endStoreMerges();
     }
     // Pure operations already computed on this path: GVN's CSE. One bit per distinct
-    // operation key, interned once in `pureIds`: the set is copied at every branch and met
+    // operation key (ValueKeyNode::pureId): the set is copied at every branch and met
     // at every join, and as a vector of key strings both would be linear in the function's
     // length, making this estimate quadratic in it -- 5.2 of a 4,000-statement function's
     // 7.1 s compile.
     using PureBits = std::vector<uint64_t>;
-    std::unordered_map<std::string, size_t> pureIds{};
+    int pureCount = 0;
     PureBits pure{};
     bool pureHas(const PureBits& s, size_t id) {
         return id / 64 < s.size() && ((s[id / 64] >> (id % 64)) & 1u) != 0;
     }
-    std::string pureOp(const std::string& key) {
-        const size_t id = pureIds.emplace(key, pureIds.size()).first->second;
+    ValueKey pureOp(ValueKey key) {
+        if (key.node()->pureId < 0) pool.facts(key).pureId = pureCount++;
+        const size_t id = static_cast<size_t>(key.node()->pureId);
         if (!pureHas(pure, id)) {
             e.cost += instr;
             if (pure.size() <= id / 64) pure.resize(id / 64 + 1, 0);
             pure[id / 64] |= uint64_t(1) << (id % 64);
-            opTrace("op", key, instr, -1);
+            opTrace("op", key.text(), instr, -1);
         }
         return key;
     }
@@ -3108,42 +3134,42 @@ struct InlineCostRun {
     // genCastIntToInt share widenFromSource). An integer widening or an int <-> float conversion
     // is one instruction (TCC_Basic on x86); a no-op or truncating one is free, and so is a
     // constant, which becomes an immediate of the target's width.
-    std::string converted(const std::string& k, TypeInfo::ConstPointer from, TypeInfo::ConstPointer to) {
-        if (!from || !to || (!k.empty() && k[0] == '#')) return k;
+    ValueKey converted(ValueKey k, TypeInfo::ConstPointer from, TypeInfo::ConstPointer to) {
+        if (!from || !to || k.at(0) == '#') return k;
         const auto numeric = [&](TypeInfo::ConstPointer t) { return types.isIntegral(t) || types.isFloatingPoint(t); };
         if (!numeric(from) || !numeric(to)) return k;
         const TypeInfo* f = TypeRegistry::withoutConst(from);
         const TypeInfo* t = TypeRegistry::withoutConst(to);
         const bool costly = types.isFloatingPoint(t) != types.isFloatingPoint(f) ||
             (types.isIntegral(t) && types.isIntegral(f) && t->size > f->size);
-        return costly ? pureOp(std::string("cast:") + t->name.c_str() + "(" + opnd(k) + ")") : k;
+        return costly ? pureOp(pool.make("cast:", t->name.c_str(), "(", opnd(k), ")")) : k;
     }
-    std::string converted(const std::string& k, const Node* value, TypeInfo::ConstPointer to) {
+    ValueKey converted(ValueKey k, const Node* value, TypeInfo::ConstPointer to) {
         return value ? converted(k, exprInferredType(*value, types), to) : k;
     }
     // The return type of the body being walked: this function's, or a callee's walked in place.
     TypeInfo::ConstPointer retType = fd.type && !fd.type->fields.types.empty() ? fd.type->fields.types[0] : nullptr;
     // DECIDED CONDITIONS on this path: a condition value an enclosing `if` arm fixed. A later
     // branch on the same value is folded (GVN propagateEquality / CorrelatedValuePropagation).
-    std::vector<std::pair<std::string, bool>> decided{};
-    // 1 / 0 when `k` is known on this path, else -1. A != test is the negation of its ==.
-    int decidedValue(const std::string& k) {
-        if (k == "#0" || k == "#false") return 0;
-        if (k == "#1" || k == "#true") return 1;
-        auto lookup = [&](const std::string& q) -> int {
+    std::vector<std::pair<ValueKey, bool>> decided{};
+    // 1 / 0 when `key` is known on this path, else -1. A != test is the negation of its ==.
+    int decidedValue(ValueKey key) {
+        if (key.is("#0") || key.is("#false")) return 0;
+        if (key.is("#1") || key.is("#true")) return 1;
+        if (decided.empty()) return -1;
+        auto lookup = [&](ValueKey q) -> int {
             for (const auto& [dk, dv] : decided) if (dk == q) return dv ? 1 : 0;
             return -1;
         };
-        const int d = lookup(k);
+        const int d = lookup(key);
         if (d >= 0) return d;
-        for (const char* ne : {"!=@(", "!=("}) {
-            const std::string n = ne;
-            if (k.rfind(n, 0) != 0) continue;
-            const int eq = lookup("==" + k.substr(2));
+        const std::string_view k = key.text();
+        if (key.startsWith("!=@(") || key.startsWith("!=(")) {
+            const int eq = lookup(pool.make("==", k.substr(2)));
             if (eq >= 0) return 1 - eq;
         }
-        if (k.rfind("!(", 0) == 0 && k.back() == ')') {
-            const int inner = lookup(unhandle(k.substr(2, k.size() - 3)));
+        if (key.startsWith("!(") && k.back() == ')') {
+            const int inner = lookup(unhandle(pool.intern(k.substr(2, k.size() - 3))));
             if (inner >= 0) return 1 - inner;
         }
         return -1;
@@ -3153,16 +3179,16 @@ struct InlineCostRun {
     struct State {
         std::vector<Addr> mem;
         PureBits pure;
-        std::unordered_map<ISymbol, std::string> vals;
+        Bindings vals;
         bool hasPending = false;
         Addr pending;
         int pendingHow = -2;
-        std::vector<std::pair<std::string, bool>> decided;
-        std::string ret;
+        std::vector<std::pair<ValueKey, bool>> decided;
+        ValueKey ret;
     };
     State save() {
         e.stateCopied += static_cast<long long>(known.size() + vals.size());
-        return State{known, pure, vals, hasPending, pending, pendingHow, decided, std::string()};
+        return State{known, pure, vals, hasPending, pending, pendingHow, decided, ValueKey{}};
     }
     void restore(const State& s) {
         known = s.mem;
@@ -3209,12 +3235,10 @@ struct InlineCostRun {
         }
         vals = paths[0].vals;
         for (size_t j = 1; j < paths.size(); ++j) {
-            for (const auto& [name, v] : paths[j].vals) {
-                auto it = vals.find(name);
-                if (it == vals.end() || it->second != v) vals[name] = fresh();
-            }
-            for (auto& [name, v] : vals)
-                if (!paths[j].vals.count(name)) v = fresh();
+            const Bindings& other = paths[j].vals;
+            if (vals.size() < other.size()) vals.resize(other.size());
+            for (size_t slot = 0; slot < vals.size(); ++slot)
+                if (vals[slot] != (slot < other.size() ? other[slot] : ValueKey{})) vals[slot] = fresh();
         }
         if (paths.size() == 2 && paths[0].hasPending && paths[1].hasPending &&
             paths[0].pending.sameAddress(paths[1].pending)) {
@@ -3231,7 +3255,7 @@ struct InlineCostRun {
     }
 
     // A pointer an access goes THROUGH, as a value: naming it there is not an escape.
-    std::string pointerValue(const Node& p) {
+    ValueKey pointerValue(const Node& p) {
         return p.kind == NodeKind::IDENTIFIER ? valOf(p.identifier.name) : rv(p);
     }
 
@@ -3241,14 +3265,14 @@ struct InlineCostRun {
     struct Access { Addr addr; int param = -1; };
     Access access(const Node& n) {
         Access a;
-        std::vector<std::string> steps;
+        std::vector<ValueKey> steps;
         std::vector<long long> offsets;
         bool constOffset = true;
         const Node* c = &n;
         const Node* ptr = nullptr;
         for (;;) {
             if (c->kind == NodeKind::MEMBER_ACCESS && c->memberAccess.object) {
-                steps.push_back(std::string(".") + c->memberAccess.member.c_str());
+                steps.push_back(pool.make(".", c->memberAccess.member.c_str()));
                 const Node& o = *c->memberAccess.object;
                 offsets.push_back(-1);
                 if (auto ot = exprInferredType(o, types)) {
@@ -3271,19 +3295,19 @@ struct InlineCostRun {
                         constOffset = false;
                         // A signed index under 64 bits is sign-extended (widenSignedIndex); an
                         // unsigned one is trusted to be zero-extended already.
-                        std::string ik = ix ? rv(*ix) : fresh();
+                        ValueKey ik = ix ? rv(*ix) : fresh();
                         const auto it = ix ? exprInferredType(*ix, types) : nullptr;
                         if (it && types.isIntegral(it) && types.isSigned(it))
                             ik = converted(ik, it, types.builtins().t_i64);
-                        k += "[" + opnd(ik) + "]";
+                        k += "[" + opnd(ik).text() + "]";
                     }
                 }
-                steps.push_back(k);
+                steps.push_back(pool.intern(k));
                 const Node& o = *c->index.array;
                 if (isPtr(o)) { ptr = &o; break; }
                 c = &o;
             } else if (c->kind == NodeKind::UNARY && c->unary.lexeme == sym::OP_STAR && c->unary.operand) {
-                steps.push_back("*");
+                steps.push_back(pool.intern("*"));
                 offsets.push_back(-1);
                 ptr = c->unary.operand.get();
                 break;
@@ -3293,7 +3317,7 @@ struct InlineCostRun {
         }
         std::reverse(steps.begin(), steps.end());
         std::reverse(offsets.begin(), offsets.end());
-        std::string base;
+        ValueKey base;
         bool local;   // a local aggregate's storage, which SROA splits unless indexed variably
         if (ptr) {
             base = pointerValue(*ptr);
@@ -3303,7 +3327,7 @@ struct InlineCostRun {
             // storage, which is the local itself.
             base = valOf(c->identifier.name);
             local = isLocalAddrKey(base);
-            if (local) base = base.substr(1);
+            if (local) base = pool.intern(std::string_view(base.text()).substr(1));
         } else if (c->kind == NodeKind::IDENTIFIER) {
             base = valOf(c->identifier.name);
             // A by-address parameter is memory; any other named aggregate -- a local, or a
@@ -3319,8 +3343,7 @@ struct InlineCostRun {
             if (constOffset) a.param = p; else disableSroa(p, base);
         }
         a.addr.base = base;
-        a.addr.steps = std::move(steps);
-        a.addr.offsets = std::move(offsets);
+        a.addr.path = pool.path(std::move(steps), std::move(offsets));
         a.addr.type = exprInferredType(n, types);
         a.addr.ssa = local && constOffset;
         return a;
@@ -3330,8 +3353,7 @@ struct InlineCostRun {
     Access derefAccess(const Node& p) {
         Access a;
         a.addr.base = pointerValue(p);
-        a.addr.steps = {"*"};
-        a.addr.offsets = {-1};
+        a.addr.path = pool.path({pool.intern("*")}, {-1});
         auto t = exprInferredType(p, types);
         a.addr.type = t ? t->unwrap()->base : nullptr;
         a.addr.ssa = isLocalAddrKey(a.addr.base);
@@ -3340,17 +3362,13 @@ struct InlineCostRun {
     }
     // Charges one access; returns what it was charged to (see refund).
     int charge(const Access& a) {
-        if (a.addr.ssa) { opTrace("mem-ssa", a.addr.key(), 0, -2); return -2; }
-        if (a.param >= 0) {
-            e.sroaByParam[static_cast<size_t>(a.param)] += instr;
-            opTrace("mem", a.addr.key(), instr, a.param);
-            return a.param;
-        }
-        e.cost += instr;
-        opTrace("mem", a.addr.key(), instr, -1);
-        return -1;
+        const int how = a.addr.ssa ? -2 : a.param >= 0 ? a.param : -1;
+        if (how >= 0) e.sroaByParam[static_cast<size_t>(how)] += instr;
+        else if (how == -1) e.cost += instr;
+        if (probeOps) opTrace(how == -2 ? "mem-ssa" : "mem", keyOf(a.addr).text(), how == -2 ? 0 : instr, how);
+        return how;
     }
-    std::string loadAt(const Access& a) {
+    ValueKey loadAt(const Access& a) {
         e.knownScanned += static_cast<long long>(known.size());
         if (static_cast<int>(known.size()) > e.knownMax) e.knownMax = static_cast<int>(known.size());
         for (const auto& k : known) if (k.sameAddress(a.addr)) return k.value;
@@ -3358,23 +3376,24 @@ struct InlineCostRun {
         if (how != -2) endStoreMerges();
         Addr rec = a.addr;
         // Numbered: the same address loaded again after a clobber is a different value.
-        rec.value = "ld" + std::to_string(freshCount++) + "(" + opnd(a.addr.key()) + ")";
-        loadCharge[rec.value] = how;
+        const int number = freshCount++;
+        rec.value = pool.make("ld", number, "(", opnd(keyOf(a.addr)), ")");
+        pool.facts(rec.value).loadCharge = how;
         known.push_back(rec);
         return rec.value;
     }
     // The byte range a store covers from its base, when its path is constant fields only.
     bool fieldRange(const Addr& a, long long& lo, long long& hi) {
         lo = 0;
-        for (size_t i = 0; i < a.steps.size(); ++i) {
-            if (a.steps[i][0] != '.' || a.offsets[i] < 0) return false;
-            lo += a.offsets[i];
+        for (size_t i = 0; i < a.path->steps.size(); ++i) {
+            if (a.path->steps[i].at(0) != '.' || a.path->offsets[i] < 0) return false;
+            lo += a.path->offsets[i];
         }
         if (!a.type || a.type->size == 0) return false;
         hi = lo + static_cast<long long>(a.type->size);
         return true;
     }
-    void storeAt(const Access& a, const std::string& v) {
+    void storeAt(const Access& a, ValueKey v) {
         escape(v);
         const int how = charge(a);
         if (!dry.empty()) dry.back().stores.push_back(a.addr);
@@ -3392,7 +3411,7 @@ struct InlineCostRun {
 
         long long lo = 0;
         long long hi = 0;
-        const bool zero = v == "#0" || v == "#null" || v == "#false";
+        const bool zero = v.is("#0") || v.is("#null") || v.is("#false");
         if (!zero || !fieldRange(a.addr, lo, hi)) { zeroRun.active = false; return; }
         const bool extends = zeroRun.active && zeroRun.base == a.addr.base && zeroRun.how == how &&
                              (lo == zeroRun.hi || hi == zeroRun.lo);
@@ -3410,7 +3429,7 @@ struct InlineCostRun {
             zeroRun.merged = true;
         }
     }
-    std::string load(const Node& n) { return loadAt(access(n)); }
+    ValueKey load(const Node& n) { return loadAt(access(n)); }
 
     // Can control leave this statement at its end? Not after a jump or a divergence.
     bool fallsThrough(const Node& s) {
@@ -3436,8 +3455,7 @@ struct InlineCostRun {
     // A callee the bottom-up inliner expands, walked in place with its parameters bound to
     // the argument values. Recursion, or a chain deeper than any real one, charges the
     // callee's own estimate instead.
-    std::string expandInPlace(const CallableInfo* callee, const std::vector<std::string>& keys,
-                              int standalone) {
+    ValueKey expandInPlace(const CallableInfo* callee, const std::vector<ValueKey>& keys, int standalone) {
         const Node* decl = callee->declAst;
         const bool walkable = decl && decl->kind == NodeKind::FUNCTION_DECL &&
             decl->functionDecl.body && decl->functionDecl.body.get() != fd.body && chain.size() < 8 &&
@@ -3456,7 +3474,7 @@ struct InlineCostRun {
         const TypeInfo::ConstPointer savedRet = retType;
         retType = cfd.type && !cfd.type->fields.types.empty() ? cfd.type->fields.types[0] : nullptr;
         for (size_t i = 0; i < cfd.paramNames.size(); ++i) {
-            vals[cfd.paramNames[i]] = i < keys.size() ? keys[i] : fresh();
+            bind(cfd.paramNames[i], i < keys.size() ? keys[i] : fresh());
             if (byAddressParam(cfd.type, i)) addrBound.insert(cfd.paramNames[i]);
             else addrBound.erase(cfd.paramNames[i]);
         }
@@ -3473,13 +3491,13 @@ struct InlineCostRun {
         // `if (p ==@ null) { return 0; }` in an accessor -- are what JumpThreading duplicates
         // the caller's continuation across: the constant exit's copy folds, so what remains to
         // price is the continuation on the OTHER exit's state, with its condition decided.
-        std::string retKey;
+        ValueKey retKey;
         bool threaded = false;
         if (threading && paths.size() == 2) {
             for (int ci = 0; ci < 2 && !threaded; ++ci) {
                 const State& c = paths[static_cast<size_t>(ci)];
                 const State& o = paths[static_cast<size_t>(1 - ci)];
-                if (c.ret.size() < 2 || c.ret[0] != '#' || o.ret.empty()) continue;
+                if (c.ret.size() < 2 || c.ret.at(0) != '#' || o.ret.empty()) continue;
                 bool split = false;
                 for (const auto& [ck, cv] : c.decided)
                     for (const auto& [ok, ov] : o.decided)
@@ -3489,7 +3507,7 @@ struct InlineCostRun {
                 endStoreMerges();
                 retKey = o.ret;
                 threaded = true;
-                opTrace("thread", o.ret, 0, -1);
+                opTrace("thread", o.ret.text(), 0, -1);
             }
         }
         if (!threaded) {
@@ -3517,25 +3535,21 @@ struct InlineCostRun {
     // of 800 dd steps: 2.8 s; auto_inline_improvements.md 17). Swept when `known` has doubled
     // since the last sweep, so the sweep is amortized over the entries it removes.
     size_t sweptSize = 0;
-    void sweepUnreachableLocals(const std::string& retKey) {
+    void sweepUnreachableLocals(ValueKey retKey) {
         static const bool sweep = kInlineCostSweep.asBool();
         if (!sweep || known.size() < 64 || known.size() < 2 * sweptSize) return;
-        std::unordered_set<std::string> live;
-        auto note = [&](const std::string& v) {
-            if (v.empty()) return;
-            live.insert(v[0] == '&' ? v.substr(1) : v);
+        std::unordered_set<const ValueKeyNode*> live;
+        auto note = [&](ValueKey v) {
+            live.insert((v.at(0) == '&' ? pool.find(std::string_view(v.text()).substr(1)) : v).node());
         };
-        for (const auto& nv : vals) note(nv.second);
+        for (ValueKey v : vals) note(v);
         for (const auto& k : known) note(k.value);
         note(retKey);
         if (hasPending) note(pending.base);
         if (zeroRun.active) note(zeroRun.base);
-        auto isLocalStorage = [](const std::string& b) {
-            return b.size() > 1 && b[0] == 'L' && b[1] >= '0' && b[1] <= '9';
-        };
         known.erase(std::remove_if(known.begin(), known.end(),
                                    [&](const Addr& k) {
-                                       return k.ssa && isLocalStorage(k.base) && !live.count(k.base);
+                                       return k.ssa && isLocalKey(k.base) && !live.count(k.base.node());
                                    }),
                     known.end());
         sweptSize = known.size();
@@ -3548,8 +3562,7 @@ struct InlineCostRun {
     const CallableRegistry::Builtins& bi = callables.builtins();
     // `envArgs`: arguments the lowering adds that the source does not show (a closure's
     // environment), which an indirect call still sets up.
-    std::string callCost(const CallableInfo* callee, const std::vector<const Node*>& args,
-                         size_t envArgs) {
+    ValueKey callCost(const CallableInfo* callee, const std::vector<const Node*>& args, size_t envArgs) {
         const bool memIntrinsic = callee &&
             (callee == bi.mem_copy || callee == bi.mem_set || callee == bi.mem_move);
         if (callee && (callee->kind == CallableInfo::ImplKind::IR_OP || memIntrinsic)) {
@@ -3564,7 +3577,7 @@ struct InlineCostRun {
         // Argument values. A name, or a local passed by address, is bound without escaping;
         // whether it escapes depends on what the callee does with it.
         const TypeInfo::Signature* sig = callee ? &callee->signature : nullptr;
-        std::vector<std::string> keys(args.size());
+        std::vector<ValueKey> keys(args.size());
         for (size_t i = 0; i < args.size(); ++i) {
             const Node* a = args[i];
             if (!a) { keys[i] = fresh(); continue; }
@@ -3584,8 +3597,8 @@ struct InlineCostRun {
                 // constant path from a parameter stays that parameter's (sroaOfKey reads it),
                 // a local's field is "&L<n>...", anything else is memory reached by value.
                 const Access acc = access(*a);
-                const std::string k = acc.addr.key();
-                keys[i] = acc.addr.ssa || !isParamKey(k) ? "&" + k : k;
+                const ValueKey k = keyOf(acc.addr);
+                keys[i] = acc.addr.ssa || !isParamKey(k) ? pool.make("&", k) : k;
             } else {
                 keys[i] = converted(rv(*a), a, pt);
                 // An aggregate temporary (a call's result, "L<n>") passed by address is its
@@ -3593,7 +3606,7 @@ struct InlineCostRun {
                 // and a read of one through the parameter is no load (the result slot of
                 // `cross(u, v)` passed to `*` is SROA'd once both expand).
                 static const bool tempAddr = kInlineCostTempAddr.asBool();
-                if (tempAddr && addrBinding && byAddress && !isPtr(*a) && isLocalKey(keys[i])) keys[i] = "&" + keys[i];
+                if (tempAddr && addrBinding && byAddress && !isPtr(*a) && isLocalKey(keys[i])) keys[i] = pool.make("&", keys[i]);
             }
         }
         if (expandInlinable && callee && callee->inlineAtLoop.cost >= 0 && !tc.inInlineCycle(callee) &&
@@ -3612,7 +3625,7 @@ struct InlineCostRun {
             // The site's hints, as IRGen reads them (InlineSiteArgs).
             const bool fastPathCallee = callee->inlineFastPath != CallableInfo::FastPathShape::None;
             bool constantArg = false;
-            for (const std::string& k : keys) if (constantKey(k)) constantArg = true;
+            for (ValueKey k : keys) if (constantKey(k)) constantArg = true;
             auto expandsUnder = [&](bool outside, int standalone) {
                 if (callee->isInline) return true;
                 if (outside)
@@ -3644,11 +3657,13 @@ struct InlineCostRun {
             const int innerThreshold = here ? -1 : std::max(1, InlineCostUnits::threshold(callee->inlineAtLoop.singleBlock));
             nestedTrace(callee, standalone, saved, innerCallsite, innerThreshold, expands);
             if (expands) {
-                std::string bound;
-                for (const auto& k : keys) bound += (bound.empty() ? "" : ",") + k;
-                opTrace("expand", std::string(callee->name.c_str()) + "(" + bound + ")", 0, -1);
+                if (probeOps) {
+                    std::string bound;
+                    for (ValueKey k : keys) bound += (bound.empty() ? "" : ",") + k.text();
+                    opTrace("expand", std::string(callee->name.c_str()) + "(" + bound + ")", 0, -1);
+                }
                 const int before = e.cost;
-                std::string ret = expandInPlace(callee, keys, standalone);
+                const ValueKey ret = expandInPlace(callee, keys, standalone);
                 if (noteOutside) e.outsideLoopSavings += std::max(0, (e.cost - before) - outsideCharge);
                 return ret;
             }
@@ -3666,17 +3681,17 @@ struct InlineCostRun {
             : InlineCostUnits::callsiteCost(args.size());
         e.cost += site;
         opTrace("call", callee ? callee->name.c_str() : "<indirect>", site, -1);
-        for (const auto& k : keys) escape(k);
+        for (ValueKey k : keys) escape(k);
         forgetMemory();
-        const std::string result = fresh();
+        const ValueKey result = fresh();
         if (threading && callee &&
             (callee == bi.mem_alloc || callee == bi.mem_heap_alloc || callee == bi.mem_realloc))
-            freshAllocs.insert(result);
+            pool.facts(result).freshAlloc = true;
         return result;
     }
     bool isNull(const Node* n) { return n && n->kind == NodeKind::NULL_LITERAL; }
     // The value into a register.
-    std::string rv(const Node& n) {
+    ValueKey rv(const Node& n) {
         switch (n.kind) {
         case NodeKind::IDENTIFIER: {
             // A by-address object used as a value is READ from the memory it names: a load,
@@ -3686,12 +3701,12 @@ struct InlineCostRun {
             // A pointer used as a value -- passed, stored, returned, compared -- escapes.
             return escape(valOf(n.identifier.name));
         }
-        case NodeKind::LITERAL: return std::string("#") + n.literal.value.c_str();
-        case NodeKind::CHAR_LITERAL: return std::string("#") + n.charLiteral.value.c_str();
-        case NodeKind::NULL_LITERAL: return "#null";
+        case NodeKind::LITERAL: return pool.make("#", n.literal.value.c_str());
+        case NodeKind::CHAR_LITERAL: return pool.make("#", n.charLiteral.value.c_str());
+        case NodeKind::NULL_LITERAL: return pool.intern("#null");
         case NodeKind::STRING_LITERAL: {
-            std::string k = fresh();
-            literalKeys.insert(k);
+            const ValueKey k = fresh();
+            pool.facts(k).stringLiteral = true;
             return k;
         }
         case NodeKind::MEMBER_ACCESS:
@@ -3714,23 +3729,29 @@ struct InlineCostRun {
                 // (visitGetElementPtr -> SROAArgValues): its key is one sroaOfKey maps back,
                 // and what is an escape for the parameter disables through it.
                 static const bool fieldAddr = kInlineCostFieldAddr.asBool();
-                if (fieldAddr && a.param >= 0 && sroaOfKey(a.addr.key()) == a.param) return a.addr.key();
-                disableSroa(a.param, a.addr.key());
-                return "&" + a.addr.key();
+                const ValueKey k = keyOf(a.addr);
+                if (fieldAddr && a.param >= 0 && sroaOfKey(k) == a.param) return k;
+                disableSroa(a.param, k);
+                return pool.make("&", k);
             }
             if (n.unary.lexeme == sym::OP_STAR) return load(n);
             if (isCallOperator(n.unary.resolvedOp))
                 return callCost(n.unary.resolvedOp, {n.unary.operand.get()}, 0);
-            return pureOp(std::string(n.unary.lexeme.c_str()) + "(" +
-                          opnd(escape(n.unary.operand ? rv(*n.unary.operand) : fresh())) + ")");
+            return pureOp(pool.make(n.unary.lexeme.c_str(), "(",
+                                    opnd(escape(n.unary.operand ? rv(*n.unary.operand) : fresh())), ")"));
         case NodeKind::BINARY: {
             const Node* l = n.binary.left.get();
             const Node* r = n.binary.right.get();
             if (isCallOperator(n.binary.resolvedOp))
                 return callCost(n.binary.resolvedOp, {l, r}, 0);
-            const std::string op = n.binary.lexeme.c_str();
+            const std::string_view op = n.binary.lexeme;
+            // `op(a,b)`: the operation's key over its operands'.
+            const auto opKey = [&](ValueKey a, ValueKey b) {
+                const ValueKey ka = opnd(a);
+                return pool.make(op, "(", ka, ",", opnd(b), ")");
+            };
             if (sym::isAssignmentOp(n.binary.lexeme)) {
-                std::string v = r ? rv(*r) : fresh();
+                ValueKey v = r ? rv(*r) : fresh();
                 if (!l) return v;
                 if (n.binary.lexeme != sym::OP_ASSIGN && n.binary.lexeme != sym::OP_ASSIGN_AT) escape(v);
                 const bool rebind = n.binary.lexeme == sym::OP_ASSIGN_AT;
@@ -3743,24 +3764,24 @@ struct InlineCostRun {
                 }
                 if (!rebind && isPtr(*l)) {
                     const Access a = derefAccess(*l);
-                    if (compound) v = pureOp(op + "(" + opnd(loadAt(a)) + "," + opnd(v) + ")");
+                    if (compound) v = pureOp(opKey(loadAt(a), v));
                     storeAt(a, v);
                     return v;
                 }
                 if (l->kind == NodeKind::IDENTIFIER) {
-                    if (compound) v = pureOp(op + "(" + opnd(valOf(l->identifier.name)) + "," + opnd(v) + ")");
+                    if (compound) v = pureOp(opKey(valOf(l->identifier.name), v));
                     // A GLOBAL is memory: storing an address there escapes it. Neither a local
                     // nor bound (a parameter, of this body or a callee walked in place) is one.
                     const ISymbol name = l->identifier.name;
-                    if (globalsWritten.count(name) || (!isLocal(name) && !vals.count(name))) {
+                    if (globalsWritten.count(name) || (boundIn(vals, name).empty() && !isLocal(name))) {
                         globalsWritten.insert(name);
                         escape(v);
                     }
-                    vals[l->identifier.name] = v;
+                    bind(name, v);
                     return v;
                 }
                 const Access a = access(*l);
-                if (compound) v = pureOp(op + "(" + opnd(loadAt(a)) + "," + opnd(v) + ")");
+                if (compound) v = pureOp(opKey(loadAt(a), v));
                 storeAt(a, v);
                 return v;
             }
@@ -3768,25 +3789,26 @@ struct InlineCostRun {
                 // Pointer arithmetic is a GEP, free once it folds into the addressing mode
                 // (visitGetElementPtr / isGEPFree); a pointer DIFFERENCE is a sub and a shift.
                 if (r && isPtr(*r)) e.cost += 2 * instr;
-                const std::string kl = escape(l ? rv(*l) : fresh());
-                const std::string kr = escape(r ? rv(*r) : fresh());
+                const ValueKey kl = escape(l ? rv(*l) : fresh());
+                const ValueKey kr = escape(r ? rv(*r) : fresh());
                 // A constant step is a BYTE offset from the root, combined with any before it.
                 auto lt = l ? exprInferredType(*l, types) : nullptr;
                 if (lt) lt = lt->unwrap();
                 if (threading && r && !isPtr(*r) && lt && lt->isPointer() && lt->base &&
-                    lt->base->unwrap()->size > 0 && kr.size() > 1 && kr[0] == '#') {
+                    lt->base->unwrap()->size > 0 && kr.size() > 1 && kr.at(0) == '#') {
                     char* end = nullptr;
-                    const long long lit = std::strtoll(kr.c_str() + 1, &end, 10);
+                    const long long lit = std::strtoll(kr.text().c_str() + 1, &end, 10);
                     if (end && *end == '\0') {
-                        std::string root;
+                        ValueKey root;
                         long long off = 0;
                         splitGep(kl, root, off);
                         off += (n.binary.lexeme == sym::OP_PLUS_AT ? lit : -lit) *
                                static_cast<long long>(lt->base->unwrap()->size);
-                        return off == 0 ? root : "gep@(" + opnd(root) + ",#" + std::to_string(off) + ")";
+                        return off == 0 ? root : pool.make("gep@(", opnd(root), ",#", off, ")");
                     }
                 }
-                return "gep" + op + "(" + opnd(kl) + "," + opnd(kr) + ")";
+                const ValueKey ol = opnd(kl);
+                return pool.make("gep", op, "(", ol, ",", opnd(kr), ")");
             }
             if (n.binary.lexeme == sym::OP_AND || n.binary.lexeme == sym::OP_OR) {
                 e.singleBlock = false;   // short-circuit: a conditional branch
@@ -3803,17 +3825,17 @@ struct InlineCostRun {
                 if (isNull(other) && o->kind == NodeKind::IDENTIFIER) return valOf(o->identifier.name);
                 return rv(*o);
             };
-            const std::string kl = operand(l, r);
-            const std::string kr = operand(r, l);
+            const ValueKey kl = operand(l, r);
+            const ValueKey kr = operand(r, l);
             if (!isNull(l) && !isNull(r)) { escape(kl); escape(kr); }
             // A nonzero offset into an object is never null (InstSimplify, inbounds GEP), and
             // neither is a local's address.
-            if (threading && (op == "==@" || op == "!=@") && (kr == "#null" || kl == "#null")) {
-                const std::string p = kr == "#null" ? kl : kr;
-                std::string root;
+            if (threading && (op == "==@" || op == "!=@") && (kr.is("#null") || kl.is("#null"))) {
+                const ValueKey p = kr.is("#null") ? kl : kr;
+                ValueKey root;
                 long long off = 0;
                 splitGep(p, root, off);
-                if (off != 0 || isLocalAddrKey(p)) return op == "==@" ? "#0" : "#1";
+                if (off != 0 || isLocalAddrKey(p)) return pool.intern(op == "==@" ? "#0" : "#1");
             }
             // Each operand at the type the operation runs at (genBinaryNode): arithmetic at its
             // result type, a comparison at its operands' promoted type (intCompareType), or at
@@ -3823,14 +3845,15 @@ struct InlineCostRun {
             TypeInfo::ConstPointer at = nullptr;
             if (!sym::isValueComparisonOp(n.binary.lexeme)) {
                 at = exprInferredType(n, types);
-            } else if (lt && rt && kl.rfind('#', 0) != 0 && kr.rfind('#', 0) != 0) {
+            } else if (lt && rt && kl.at(0) != '#' && kr.at(0) != '#') {
                 const TypeInfo* a = TypeRegistry::withoutConst(lt);
                 const TypeInfo* b = TypeRegistry::withoutConst(rt);
                 const bool numeric = (types.isIntegral(a) || types.isFloatingPoint(a)) &&
                                      (types.isIntegral(b) || types.isFloatingPoint(b));
                 if (numeric) at = a == b ? a : types.promoteArithmetic(a, b);
             }
-            return pureOp(op + "(" + opnd(converted(kl, lt, at)) + "," + opnd(converted(kr, rt, at)) + ")");
+            const ValueKey cl = converted(kl, lt, at);
+            return pureOp(opKey(cl, converted(kr, rt, at)));
         }
         case NodeKind::PREFIX_INC_DEC: case NodeKind::SUFFIX_INC_DEC: {
             const bool prefix = n.kind == NodeKind::PREFIX_INC_DEC;
@@ -3840,18 +3863,18 @@ struct InlineCostRun {
             if (!t) return fresh();
             // `++x` is `x + 1`, spelled as the binary form so the two meet in the CSE.
             const ISymbol incOp = n.incDec.op;
-            const std::string arith = sym::isIncrementOp(incOp) ? "+" : "-";
+            const char* arith = sym::isIncrementOp(incOp) ? "+" : "-";
             // `++p` on a pointer steps the value it points at; `++@p` steps p.
             const bool throughPointer = !sym::isPointerIncDecOp(incOp) && isPtr(*t);
             if (t->kind == NodeKind::IDENTIFIER && !throughPointer) {
-                const std::string old = valOf(t->identifier.name);
-                const std::string nv = pureOp(arith + "(" + opnd(old) + ",#1)");
-                vals[t->identifier.name] = nv;
+                const ValueKey old = valOf(t->identifier.name);
+                const ValueKey nv = pureOp(pool.make(arith, "(", opnd(old), ",#1)"));
+                bind(t->identifier.name, nv);
                 return prefix ? nv : old;
             }
             const Access a = throughPointer ? derefAccess(*t) : access(*t);
-            const std::string old = loadAt(a);
-            const std::string nv = pureOp(arith + "(" + opnd(old) + ",#1)");
+            const ValueKey old = loadAt(a);
+            const ValueKey nv = pureOp(pool.make(arith, "(", opnd(old), ",#1)"));
             storeAt(a, nv);
             return prefix ? nv : old;
         }
@@ -3861,8 +3884,8 @@ struct InlineCostRun {
         case NodeKind::CALL: {
             if (callables.comptimeIntrinsicFor(n)) return fresh();   // folds to a constant
             if (CallableRegistry::isBitCastCall(n))                  // one register move
-                return pureOp(std::string("bits:") + n.call.callee->identifier.explicitTypeArgs[0]->name.c_str() +
-                              "(" + opnd(rv(*n.call.args[0])) + ")");
+                return pureOp(pool.make("bits:", n.call.callee->identifier.explicitTypeArgs[0]->name.c_str(),
+                                        "(", opnd(rv(*n.call.args[0])), ")"));
             std::vector<const Node*> args;
             for (const auto& a : n.call.args) args.push_back(a.get());
             size_t envArgs = 0;
@@ -3898,18 +3921,18 @@ struct InlineCostRun {
     // charged by rv. With `keyOut` (an `if`), the condition's value key is handed back and a
     // condition already decided on this path folds: free, and the result names the arm taken
     // (1 then, 0 else); -1 is a real branch.
-    int branch(const Node* c, std::string* keyOut) {
+    int branch(const Node* c, ValueKey* keyOut) {
         if (c && c->kind == NodeKind::LITERAL) return -1;
         if (threading && keyOut) {
             *keyOut = c ? rv(*c) : fresh();
             const int d = decidedValue(*keyOut);
             if (d >= 0) {
-                opTrace("branch-decided", *keyOut, 0, -1);
+                opTrace("branch-decided", keyOut->text(), 0, -1);
                 return d;
             }
             e.singleBlock = false;
             e.cost += instr;
-            opTrace("branch", *keyOut, instr, -1);
+            opTrace("branch", keyOut->text(), instr, -1);
             endStoreMerges();   // the block ends here
             return -1;
         }
@@ -3937,7 +3960,15 @@ struct InlineCostRun {
         n.forEachChild([&](const Node& c) { if (found == 0) found = firstUse(c, name); });
         return found;
     }
-    // The names a region assigns: their values vary across its iterations.
+    // The names a region assigns, each once: their values vary across its iterations.
+    std::vector<ISymbol> assignedIn(const Node& region) {
+        std::vector<ISymbol> all;
+        assigned(region, all);
+        std::unordered_set<ISymbol> seen;
+        std::vector<ISymbol> once;
+        for (ISymbol nm : all) if (seen.insert(nm).second) once.push_back(nm);
+        return once;
+    }
     void assigned(const Node& n, std::vector<ISymbol>& out) {
         if (n.kind == NodeKind::BINARY && sym::isAssignmentOp(n.binary.lexeme) &&
             n.binary.left && n.binary.left->kind == NodeKind::IDENTIFIER)
@@ -3948,9 +3979,6 @@ struct InlineCostRun {
         else if (n.kind == NodeKind::VAR_DECL) out.push_back(n.varDecl.name);
         else if (n.kind == NodeKind::RANGE_FOR_STMT) out.push_back(n.rangeForStmt.varName);
         n.forEachChild([&](const Node& c) { assigned(c, out); });
-        for (size_t i = 0; i < out.size(); ++i)
-            for (size_t j = out.size(); j-- > i + 1;)
-                if (out[j] == out[i]) out.erase(out.begin() + static_cast<std::ptrdiff_t>(j));
     }
     // The states a `break` / `continue` leaves, per enclosing loop (a switch takes `break` too).
     std::vector<std::vector<State>> breaks{};
@@ -3981,8 +4009,7 @@ struct InlineCostRun {
     // a name it assigns holds an unknown value after it, and what it computes is not available
     // after it. Pure values computed BEFORE it stay available inside: they dominate.
     void opaqueRegion(const Node& region, const std::function<void()>& walk) {
-        std::vector<ISymbol> names;
-        assigned(region, names);
+        const std::vector<ISymbol> names = assignedIn(region);
         const PureBits pureBefore = pure;
         known.clear();
         breaks.emplace_back();
@@ -3990,7 +4017,7 @@ struct InlineCostRun {
         walk();
         breaks.pop_back();
         breakLabels.pop_back();
-        for (ISymbol nm : names) vals[nm] = fresh();
+        for (ISymbol nm : names) bind(nm, fresh());
         known.clear();
         pure = pureBefore;
     }
@@ -4017,8 +4044,7 @@ struct InlineCostRun {
     }
     void loopRegionWalk(const Node& region, const std::function<void()>& head,
                         const std::function<void()>& body, bool exitsAtHead, bool exitsAtEnd) {
-        std::vector<ISymbol> names;
-        assigned(region, names);
+        const std::vector<ISymbol> names = assignedIn(region);
         const PureBits pureBefore = pure;
         const std::vector<Addr> entry = known;
 
@@ -4028,7 +4054,7 @@ struct InlineCostRun {
         const bool savedSingle = e.singleBlock;
         const State savedState = save();
         const size_t savedExits = exits.empty() ? 0 : exits.back().size();
-        for (ISymbol nm : names) vals[nm] = fresh();
+        for (ISymbol nm : names) bind(nm, fresh());
         dry.emplace_back();
         pushJumpFrames(region.loopLabelOf());
         head();
@@ -4059,14 +4085,13 @@ struct InlineCostRun {
                 refund(savedState.pendingHow);
             for (ISymbol nm : names) {
                 if (firstUse(region, nm) != 1) continue;   // dead at the head: no phi
-                auto in = savedState.vals.find(nm);
-                auto back = latch.vals.find(nm);
-                if (in == savedState.vals.end() || back == latch.vals.end()) continue;
-                auto inLoad = loadCharge.find(in->second);
-                auto backLoad = loadCharge.find(back->second);
-                if (inLoad != loadCharge.end() && backLoad != loadCharge.end() &&
-                    inLoad->second != -2 && backLoad->second != -2)
-                    refund(inLoad->second);
+                const ValueKey in = boundIn(savedState.vals, nm);
+                const ValueKey back = boundIn(latch.vals, nm);
+                if (in.empty() || back.empty()) continue;
+                const auto chargedLoad = [](ValueKey k) {
+                    return k.node()->loadCharge != ValueKeyNode::notALoad && k.node()->loadCharge != -2;
+                };
+                if (chargedLoad(in) && chargedLoad(back)) refund(in.node()->loadCharge);
             }
         }
 
@@ -4083,7 +4108,7 @@ struct InlineCostRun {
                 break;
             }
         }
-        for (ISymbol nm : names) vals[nm] = fresh();
+        for (ISymbol nm : names) bind(nm, fresh());
 
         pushJumpFrames(region.loopLabelOf());
         head();
@@ -4094,7 +4119,7 @@ struct InlineCostRun {
         for (auto& b : breaks.back()) outs.push_back(std::move(b));
         popJumpFrames();
         meet(outs);
-        for (ISymbol nm : names) vals[nm] = fresh();
+        for (ISymbol nm : names) bind(nm, fresh());
         pure = pureBefore;
     }
     // An iterator-protocol call the lowering makes, with no argument nodes of its own.
@@ -4127,15 +4152,15 @@ struct InlineCostRun {
         case NodeKind::VAR_DECL:
             traced(s, [&] {
                 const auto vt = s.varDecl.typeInfo;
-                std::string k = s.varDecl.init ? converted(rv(*s.varDecl.init), s.varDecl.init.get(), vt) : fresh();
+                ValueKey k = s.varDecl.init ? converted(rv(*s.varDecl.init), s.varDecl.init.get(), vt) : fresh();
                 if (vt && !vt->unwrap()->isPointer() && vt->isInlineComposite())
-                    k = "L" + std::to_string(freshCount++);   // an aggregate's own storage
-                vals[s.varDecl.name] = k;
+                    k = pool.make("L", freshCount++);   // an aggregate's own storage
+                bind(s.varDecl.name, k);
             });
             return;
         case NodeKind::EXPR_STMT: traced(s, [&] { if (s.exprStmt.expr) rv(*s.exprStmt.expr); }); return;
         case NodeKind::RETURN_STMT: {
-            std::string rk;
+            ValueKey rk;
             traced(s, [&] {
                 if (s.returnStmt.value)
                     rk = converted(rv(*s.returnStmt.value), s.returnStmt.value.get(), retType);
@@ -4143,7 +4168,7 @@ struct InlineCostRun {
             if (!exits.empty()) {
                 State st = save();
                 st.ret = rk;
-                exits.back().push_back(st);
+                exits.back().push_back(std::move(st));
             }
             return;
         }
@@ -4151,7 +4176,7 @@ struct InlineCostRun {
             // What is known after the `if` is what every arm that reaches the join knows;
             // an arm ending in a jump or a divergence does not reach it. Inside an arm its
             // condition is decided; a condition already decided walks only the arm taken.
-            std::string ck;
+            ValueKey ck;
             int taken = -1;
             traced(s, [&] { taken = branch(s.ifStmt.condition.get(), &ck); });
             const Node* arms[2] = {s.ifStmt.thenBranch.get(), s.ifStmt.elseBranch.get()};
@@ -4272,7 +4297,7 @@ struct InlineCostRun {
         }
         e.sroaByParam.assign(params.size(), 0);
         if (fd.body) declared(*fd.body);
-        for (size_t i = 0; i < params.size(); ++i) vals[params[i]] = "p" + std::to_string(i);
+        for (size_t i = 0; i < params.size(); ++i) bind(params[i], pool.make("p", static_cast<long long>(i)));
         for (size_t i = 0; i < params.size(); ++i)
             if (byAddressParam(fd.type, i)) addrBound.insert(params[i]);
 

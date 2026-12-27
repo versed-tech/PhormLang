@@ -264,6 +264,7 @@
     <ClCompile Include="ISymbolMtx.cpp" />
     <ClCompile Include="ast.cpp" />
     <ClCompile Include="use_tally.cpp" />
+    <ClCompile Include="value_keys.cpp" />
     <ClCompile Include="ast_ser_des.cpp" />
     <ClCompile Include="capture_analyzer.cpp" />
     <ClCompile Include="actor_stack_analysis.cpp" />
@@ -495,6 +496,7 @@
     <ClInclude Include="compile_trace.h" />
     <ClInclude Include="ast.h" />
     <ClInclude Include="use_tally.h" />
+    <ClInclude Include="value_keys.h" />
     <ClInclude Include="btree.h" />
     <ClInclude Include="map_subscript.h" />
     <ClInclude Include="builtin_enums.h" />

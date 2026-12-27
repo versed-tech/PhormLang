@@ -299,12 +299,11 @@ bool Parser::match(Token::Type type) {
 }
 
 bool Parser::matchKeyword(std::string_view kw) {
-    // Intern the keyword for O(1) comparison. Only a word token is a keyword: a directive
+    // Only a word token is a keyword: a directive
     // (`#else`) or a string literal carries the same lexeme, and matched by lexeme alone an
     // `#else` after an `if` with no else became that if's else, its dead arm then parsed.
-    ISymbol kwSym = ISymbol::intern(kw);
     const bool word = current.type == Token::Type::KEYWORD || current.type == Token::Type::IDENTIFIER;
-    if (word && current.lexeme == kwSym && KeywordRegistry::lookup(kw)) {
+    if (word && lexemeIs(kw) && KeywordRegistry::lookup(current.lexeme)) {
         advance();
         return true;
     }
@@ -333,12 +332,9 @@ bool Parser::matchPunct(std::string_view p) {
     if (current.type == Token::Type::STRING_LITERAL ||
         current.type == Token::Type::CHAR_LITERAL)
         return false;
-    ISymbol pSym = ISymbol::intern(p.data(), p.size());
-    if (current.lexeme == pSym) {
-        if (PunctuationRegistry::map().contains(pSym)) {
-            advance();
-            return true;
-        }
+    if (lexemeIs(p) && PunctuationRegistry::map().contains(current.lexeme)) {
+        advance();
+        return true;
     }
     return false;
 }
@@ -352,8 +348,7 @@ bool Parser::expectPunct(std::string_view p) {
 }
 
 bool Parser::matchOperator(std::string_view op) {
-    ISymbol opSym = ISymbol::intern(op);
-    if (current.isOperator() && current.lexeme == opSym) {
+    if (current.isOperator() && lexemeIs(op)) {
         advance();
         return true;
     }
@@ -7723,23 +7718,33 @@ void Parser::flushPendingGraftTypeDecls(Program* program) {
     pendingGraftTypeDecls_.clear();
 }
 
+// What the parse needs to know of declarations below it: the generic functions' names, and the
+// constants' values. Runs after the imports, whose constants an initializer may name, and
+// restores the parser, its diagnostics discarded: the real parse reports what it meets. (A
+// sigil a later `#literal` in this file registers is not known to it.)
+void Parser::prescanDeclarations() {
+    PROFILE("Parser::prescanDeclarations");
+    static compile_timing::Probe probe("parser.prescanDeclarations");
+    compile_timing::ProbeScope probeScope(probe);
+    Lexer::DeclarationSites found = lexer.findDeclarations();
+    const ParserCheckpoint saved = checkpoint();
+    const bool savedPanic = panicMode;
+    const auto mark = diag.mark();
+    prescanGenericFunctionNames(found.generics);
+    prescanNamedConstants(std::move(found.constants));
+    diag.rewind(mark);
+    panicMode = savedPanic;
+    rewind(saved);
+}
+
 // Every `function<...> NAME` in the source, into genericFuncNames_, before anything is parsed.
 // `name<` is read as template arguments only when `name` is a known generic, so a generic
 // used above its definition -- which an ordinary function may be -- would otherwise read
-// as a comparison. A token walk, restored afterwards, its diagnostics discarded (a sigil a
-// later `#literal` registers lexes differently here, and only names are taken from it).
-void Parser::prescanGenericFunctionNames() {
-    PROFILE("Parser::prescanGenerics");
-    static compile_timing::Probe probe("parser.prescanGenerics");
-    compile_timing::ProbeScope probeScope(probe);
-    const ParserCheckpoint saved = checkpoint();
-    const auto mark = diag.mark();
-    try {
-        while (current.type != Token::Type::END_OF_FILE) {
-            if (current.lexeme != sym::KW_FUNCTION) {
-                advance();
-                continue;
-            }
+// as a comparison.
+void Parser::prescanGenericFunctionNames(const std::vector<Lexer::LexerState>& sites) {
+    for (const Lexer::LexerState& site : sites) {
+        lexer.restore(site);
+        try {
             advance();
             if (current.lexeme != sym::OP_LT) continue;
             int depth = 0;
@@ -7750,12 +7755,10 @@ void Parser::prescanGenericFunctionNames() {
                 advance();
             } while (depth > 0 && current.type != Token::Type::END_OF_FILE);
             if (current.type == Token::Type::IDENTIFIER) genericFuncNames_.insert(current.lexeme);
+        } catch (const std::exception&) {
+            // A lexing error: the real parse reports it where it stands.
         }
-    } catch (const std::exception&) {
-        // A lexing error ends the walk; the real parse reports it where it stands.
     }
-    diag.rewind(mark);
-    rewind(saved);
 }
 
 bool Parser::namedConstantHere(ISymbol module, ISymbol name, int64_t& value, TypeInfo::ConstPointer& type) {
@@ -7843,60 +7846,61 @@ void Parser::recordNamedConstant(const Node& decl) {
 // Every unconditional top-level `const` before the parse, as a global may be used above its
 // declaration. Repeated until a pass folds nothing new, so a constant may be defined from one
 // declared below it. One inside an `#if` is left to the parse, which reaches only the taken
-// arm. Runs after the imports, whose constants an initializer may name.
-void Parser::prescanNamedConstants() {
-    PROFILE("Parser::prescanConstants");
-    static compile_timing::Probe probe("parser.prescanConstants");
-    compile_timing::ProbeScope probeScope(probe);
-    const ParserCheckpoint saved = checkpoint();
-    const bool savedPanic = panicMode;
-    const auto mark = diag.mark();
-    std::vector<ParserCheckpoint> sites;
-    try {
-        int braces = 0, parens = 0, conditionals = 0;
-        while (current.type != Token::Type::END_OF_FILE) {
-            if (current.type == Token::Type::LBRACE) ++braces;
-            else if (current.type == Token::Type::RBRACE) --braces;
-            else if (current.type == Token::Type::LPAREN) ++parens;
-            else if (current.type == Token::Type::RPAREN) --parens;
-            else if (braces == 0 && current.type == Token::Type::DIRECTIVE) {
-                if (current.lexeme == ISYM("if")) ++conditionals;
-                else if (current.lexeme == ISYM("endif")) --conditionals;
-            } else if (braces == 0 && parens == 0 && conditionals == 0 && current.lexeme == sym::KW_CONST) {
-                sites.push_back(checkpoint());
-            }
-            advance();
-        }
-    } catch (const std::exception&) {
-        // A lexing error ends the walk; the real parse reports it where it stands.
-    }
+// arm.
+void Parser::prescanNamedConstants(std::vector<Lexer::ConstantSite> sites) {
     // A buffer's length may itself be a constant declared below it, so buffers count as progress.
     auto& own = lexer.context().namedConstants[visibleHere().unit];
     auto& ownBuffers = lexer.context().namedBuffers[visibleHere().unit];
     for (size_t before = SIZE_MAX; own.size() + ownBuffers.size() != before && !sites.empty();) {
         before = own.size() + ownBuffers.size();
-        for (const ParserCheckpoint& site : sites) {
-            rewind(site);
+        std::vector<Lexer::ConstantSite> unsettled;
+        for (const Lexer::ConstantSite& site : sites) {
+            const size_t known = own.size() + ownBuffers.size();
+            bool settled = false;
             try {
-                parseGlobalVarDecl();   // records the constant when it folds
+                settled = prescanNamedConstant(site);
             } catch (const std::exception&) {
                 // Not foldable before the parse; the parse records it if it folds there.
             }
             pendingSiblingDecls_ = {};   // a pre-pass: the real parse makes the declarations
+            const bool recordedItsOne = !site.topLevelComma && own.size() + ownBuffers.size() != known;
+            if (!settled && !recordedItsOne) unsettled.push_back(site);
         }
+        sites = std::move(unsettled);
     }
-    diag.rewind(mark);
-    panicMode = savedPanic;
-    rewind(saved);
+}
+
+bool Parser::prescanNamedConstant(const Lexer::ConstantSite& site) {
+    lexer.restore(site.at);
+    advance();   // `const`
+    const ParserCheckpoint start = checkpoint();
+    advance();
+    // The type decides most of them without the initializer, which may be a table of thousands
+    // of elements: a buffer's type is all that is recorded of it, and only an integer folds.
+    if (!site.topLevelComma && !current.isKeyword(sym::KW_AUTO) && !current.isKeyword(sym::KW_THREADLOCAL)) {
+        const TypeInfo::ConstPointer type = parseType();
+        if (!type) return false;
+        if (TypeInfo::ConstPointer buf = CompileContext::concreteBuffer(type)) {
+            if (current.type != Token::Type::IDENTIFIER) return false;
+            const ISymbol name = current.lexeme;
+            advance();
+            if (current.lexeme != sym::OP_ASSIGN) return false;
+            lexer.context().namedBuffers[visibleHere().unit][name] = buf;
+            return true;
+        }
+        if (!type->isBuffer() && !types().isIntegral(type->unwrap())) return true;
+    }
+    rewind(start);
+    parseGlobalVarDecl();   // records the constant when it folds
+    return false;
 }
 
 std::unique_ptr<Program> Parser::parse() {
     PROFILE("Parser::parse");
     auto program = std::make_unique<Program>();
     program->module = moduleName_;
-    prescanGenericFunctionNames();
     if (!parseImportPreamble(program.get())) return program;
-    prescanNamedConstants();
+    prescanDeclarations();
 
     // Main top-level statement loop.
     PROFILE("Parser::stmtLoop");
@@ -8717,9 +8721,9 @@ void Parser::rejectBuiltinTypeName(ISymbol name, const Token& at, const char* wh
 }
 
 void Parser::checkOctalLiteral(const Token& tok) {
-    const std::string text = tok.lexeme.c_str();
-    if (text.size() < 2 || text[0] != '0' || !std::isdigit(static_cast<unsigned char>(text[1])))
-        return;
+    const char* spelling = tok.lexeme.c_str();
+    if (spelling[0] != '0' || !std::isdigit(static_cast<unsigned char>(spelling[1]))) return;
+    const std::string text = spelling;
     const SourceLocation loc(tok.line, tok.column, tok.sourceId);
     const size_t bad = text.find_first_of("89");
     if (bad != std::string::npos) {

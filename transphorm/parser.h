@@ -13,6 +13,7 @@ struct CompileContext;
 
 #include <memory>
 #include <string>
+#include <string_view>
 #include <vector>
 #include <unordered_map>
 #include <unordered_set>
@@ -309,6 +310,9 @@ public:
     // literal whose octal and decimal readings differ (`010`) warns, naming its value.
     void checkOctalLiteral(const Token& tok);
     bool match(Token::Type type);
+    // Is this the current token's text? Compared as text: a statement tries some twenty keywords
+    // in turn, and interning each one to compare symbols costs a hash and a probe a miss.
+    bool lexemeIs(std::string_view text) const { return std::string_view(current.lexeme) == text; }
     bool matchKeyword(std::string_view kw);
     void reportExpected(std::string_view what);   // "Expected 'what', got '<current>'"
     bool expectKeyword(std::string_view kw);
@@ -505,13 +509,16 @@ public:
     static bool isDeclMarker(const Token& t);
     bool parseMarkedDecl(const char* prefix, std::unique_ptr<Node>& decl);
     bool parseCallableGenericParams(const char* kind, std::vector<ISymbol>& typeParams, size_t& valueParamCount);
-    void prescanGenericFunctionNames();
+    void prescanDeclarations();
+    void prescanGenericFunctionNames(const std::vector<Lexer::LexerState>& sites);
     // Named integer constants (CompileContext::namedConstants): every unconditional top-level
     // `const` folded before the parse, so one is usable above its declaration; recorded as
     // each declaration is parsed; and substituted, as a literal, into a comptime expression.
     // A `const` global of concrete buffer type is recorded too (CompileContext::namedBuffers),
     // and a name of one gets its type there, so the buffer's `len` folds.
-    void prescanNamedConstants();
+    void prescanNamedConstants(std::vector<Lexer::ConstantSite> sites);
+    // One site: false when another pass may still record something there.
+    bool prescanNamedConstant(const Lexer::ConstantSite& site);
     void recordNamedConstant(const Node& decl);
     // The constant an identifier names here (module-qualified when `module` is set): false
     // when it names none, or a type or generic parameter in scope.

@@ -4,6 +4,7 @@
 
 #include <transphorm/callable_registry.h>   // writesParam: a callee's parameter types
 #include <transphorm/inline_debug.h>        // writesParam's [writes-param] trace
+#include <transphorm/phorm_flags.h>         // countLiveNode: the reports that read the count
 #include <transphorm/type_registry.h>   // exprInferredType: builtins for char/string literals
 #include <transphorm/use_tally.h>       // ~Node forgets a freed imported-AST root
 
@@ -117,7 +118,10 @@ void Node::takeChildren(std::vector<std::unique_ptr<Node>>& out) {
 static std::atomic<int64_t> s_liveNodes{0};
 
 void Node::countLiveNode(int64_t delta) {
-    s_liveNodes.fetch_add(delta, std::memory_order_relaxed);
+    // Counted only for the reports that print it: every parsing thread would write this one
+    // cache line twice a node.
+    static const bool reported = kMemReport.asBool() || kMemReportAfter.asInt() > 0 || kImportUse.asBool();
+    if (reported) s_liveNodes.fetch_add(delta, std::memory_order_relaxed);
 }
 
 int64_t Node::liveNodeCount() {

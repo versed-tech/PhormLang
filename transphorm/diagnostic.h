@@ -105,7 +105,6 @@ public:
     int registerSource(const Strng& code, const Strng& name) {
         Buffer buf;
         buf.code = code;
-        buf.lines = splitIntoLines(code);
         buf.name = name;
         int id = static_cast<int>(buffers_.size());
         buffers_.push_back(std::move(buf));
@@ -254,7 +253,7 @@ public:
     // helpers — DiagnosticEngine itself owns the storage.
     struct Buffer {
         Strng code;
-        std::vector<Strng> lines;
+        mutable std::vector<Strng> lines;   // `code`'s, once something asked for them (linesOf)
         Strng name;
     };
 
@@ -279,7 +278,9 @@ private:
     }
 
     // Helper methods (implemented in diagnostic.cpp)
-    std::vector<Strng> splitIntoLines(const Strng& code) const;
+    static std::vector<Strng> splitIntoLines(const Strng& code);
+    // The buffer's lines, split on first use: most sources compile without one being shown.
+    static const std::vector<Strng>& linesOf(const Buffer& buffer);
     // The buffer a sourceId names: one registered here, or a module's source
     // (read once per process). Null for an id that names neither.
     const Buffer* resolveBuffer(int sourceId) const;

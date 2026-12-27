@@ -1626,8 +1626,9 @@ struct Node {
 private:
     explicit Node(NodeKind k) : kind(k) { countLiveNode(1); }
 
-    // Process-wide live-node tally for `--flag mem-report`: every Node is built
-    // by the one ctor above and freed by `~Node`, so the pair is exact.
+    // Process-wide live-node tally for `--flag mem-report`, `mem-report-after` and
+    // `import-use`, zero without one of them: every Node is built by the one ctor
+    // above and freed by `~Node`, so the pair is exact.
     static void countLiveNode(int64_t delta);
 
 public:

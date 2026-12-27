@@ -380,13 +380,13 @@ size_t Lexer::measureNumberLength(std::string_view view) {
     // No leading sign: the parser handles unary operators
 
     while (i < view.size()) {
-        if (std::isdigit(view[i])) {
+        if (lexsimd::scalar::is_digit(static_cast<unsigned char>(view[i]))) {
             ++i;
             continue;
         }
         if (view[i] == '.') {
             if (hasDot || (i + 1 >= view.size())) break;
-            if (!std::isdigit(view[i + 1])) break;
+            if (!lexsimd::scalar::is_digit(static_cast<unsigned char>(view[i + 1]))) break;
             hasDot = true;
             ++i;
             continue;
@@ -396,7 +396,7 @@ size_t Lexer::measureNumberLength(std::string_view view) {
             ++i;  // consume 'e'/'E'
             hasDot = true;  // treat as float
             if (i < view.size() && (view[i] == '+' || view[i] == '-')) ++i;
-            while (i < view.size() && std::isdigit(view[i])) ++i;
+            while (i < view.size() && lexsimd::scalar::is_digit(static_cast<unsigned char>(view[i]))) ++i;
             // Optional trailing 'f' for float
             if (i < view.size() && (view[i] == 'f' || view[i] == 'F')) ++i;
             break;
@@ -845,18 +845,12 @@ Token Lexer::scanNoPrefixSigilBody(char open, char close, bool nestable,
     return scanSigilBodyAndSuffix(ISymbol(), open, close, nestable, startLine, startCol);
 }
 
-// Scan the body + suffix of a sigil literal, assuming `pos` is positioned
-// just AFTER the open delimiter. Shared by scanSigilLiteralBody (lexer-driven,
-// prefixed) and scanNoPrefixSigilBody (parser-driven, nud-position).
-Token Lexer::scanSigilBodyAndSuffix(ISymbol prefix, char open, char close,
-                                    bool nestable, int startLine, int startCol) {
-
+size_t Lexer::skipSigilBody(char open, char close, bool nestable) {
     // The lexer never mutates bytes — body is always a contiguous source
     // slice. For non-bracket pairs `\<close>` and `\\` are recognized
     // only to know NOT to terminate the body; both bytes stay in the
     // view, and the handler (regex engine, etc.) interprets the escape
     // on its own raw view.
-    const char* bodyBegin = source.data() + pos;
     size_t bodyLen = 0;
 
     // A line break in the body is counted by advance(), as everywhere else.
@@ -892,15 +886,29 @@ Token Lexer::scanSigilBodyAndSuffix(ISymbol prefix, char open, char close,
             advance();
         }
     }
+    return bodyLen;
+}
 
-    // Suffix: greedy [A-Za-z0-9]* immediately after CLOSE, no whitespace.
-    const char* suffixBegin = source.data() + pos;
+// Suffix: greedy [A-Za-z0-9]* immediately after CLOSE, no whitespace.
+size_t Lexer::skipSigilSuffix() {
     size_t suffixLen = 0;
     while (pos < sourceSize_ &&
            std::isalnum(static_cast<unsigned char>(source[pos]))) {
         suffixLen++;
         advance();
     }
+    return suffixLen;
+}
+
+// Scan the body + suffix of a sigil literal, assuming `pos` is positioned
+// just AFTER the open delimiter. Shared by scanSigilLiteralBody (lexer-driven,
+// prefixed) and scanNoPrefixSigilBody (parser-driven, nud-position).
+Token Lexer::scanSigilBodyAndSuffix(ISymbol prefix, char open, char close,
+                                    bool nestable, int startLine, int startCol) {
+    const char* bodyBegin = source.data() + pos;
+    const size_t bodyLen = skipSigilBody(open, close, nestable);
+    const char* suffixBegin = source.data() + pos;
+    const size_t suffixLen = skipSigilSuffix();
 
     Token tok;
     tok.type = Token::Type::SIGIL_LITERAL;
@@ -912,6 +920,98 @@ Token Lexer::scanSigilBodyAndSuffix(ISymbol prefix, char open, char close,
     tok.sigilBody = ISymbol::intern(bodyBegin, bodyLen);
     tok.sigilSuffix = ISymbol::intern(suffixBegin, suffixLen);
     return tok;
+}
+
+bool Lexer::skipSigilAfter(std::string_view prefix) {
+    const char open = peek();
+    for (const auto& lit : callables_.getRegisteredLiterals()) {
+        if (lit.open != open || prefix != lit.prefix.c_str()) continue;
+        advance();
+        skipSigilBody(open, lit.close, CallableRegistry::findMasterSigil(open)->nestable);
+        skipSigilSuffix();
+        return true;
+    }
+    return false;
+}
+
+Lexer::DeclarationSites Lexer::findDeclarations() {
+    const LexerState saved = save();
+    restore({0, 1, 1, 0});
+    DeclarationSites found;
+    int braces = 0, parens = 0, squares = 0, conditionals = 0;
+    bool inConst = false;   // between a recorded `const` and the `;` that ends its declaration
+    for (skipWhitespace(); pos < sourceSize_; skipWhitespace()) {
+        const char c = source[pos];
+        const std::string_view rest(source.data() + pos, sourceSize_ - pos);
+        switch (kFirstByteHandler[static_cast<unsigned char>(c)]) {
+        case FirstByteHandler::Identifier: {
+            const std::string_view word = rest.substr(0, measureIdentifierLength(rest));
+            const LexerState at = save();
+            advanceNoNewline(word.size());
+            if (word == "function") {
+                skipWhitespace();
+                if (peek() == '<') found.generics.push_back(save());
+            } else if (word == "const") {
+                if (braces == 0 && parens == 0 && conditionals == 0) {
+                    found.constants.push_back({at, false});
+                    inConst = true;
+                }
+            } else {
+                skipSigilAfter(word);
+            }
+            break;
+        }
+        case FirstByteHandler::Number:
+            advanceNoNewline(std::max<size_t>(1, measureNumberLength(rest)));
+            break;
+        case FirstByteHandler::CharLit:
+        case FirstByteHandler::StringLit:
+            advance();
+            skipRestOfLiteral(c);
+            break;
+        case FirstByteHandler::Backtick:
+            advance();
+            skipSigilBody('`', '`', false);
+            skipSigilSuffix();
+            break;
+        case FirstByteHandler::Directive: {
+            advance();
+            const std::string_view after = rest.substr(1);
+            const std::string_view word = after.substr(0, measureIdentifierLength(after));
+            advanceNoNewline(word.size());
+            if (braces == 0 && word == "if") ++conditionals;
+            else if (braces == 0 && word == "endif") --conditionals;
+            break;
+        }
+        case FirstByteHandler::Symbolic:
+            advanceNoNewline(1);
+            switch (c) {
+            case '{': ++braces; break;
+            case '}': --braces; break;
+            case '(': ++parens; break;
+            case ')': --parens; break;
+            case '[': ++squares; break;
+            case ']': --squares; break;
+            case ',':
+                if (inConst && braces == 0 && parens == 0 && squares == 0)
+                    found.constants.back().topLevelComma = true;
+                break;
+            case ';':
+                if (braces == 0 && parens == 0) inConst = false;
+                break;
+            case '.':
+                // `..` and `...` are ranges and packs; one dot may prefix a sigil (`.{ ... }`).
+                if (peek() == '.') { while (peek() == '.') advanceNoNewline(1); }
+                else skipSigilAfter(".");
+                break;
+            default: break;   // operators and anything unknown: one byte at a time
+            }
+            break;
+        default: throw std::logic_error("lexer: a first byte with no handler");
+        }
+    }
+    restore(saved);
+    return found;
 }
 
 Token Lexer::nextToken() {

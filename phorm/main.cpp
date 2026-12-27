@@ -21,6 +21,7 @@
 #include <transphorm/module_reader.h>         // dump-pmod
 #include <transphorm/phorm_flags.h>        // kDumpAllocs
 #include <transphorm/phorm_runtime.h>
+#include <transphorm/read_file.h>
 #include <transphorm/target_isa.h>
 #include <transphorm/type_registry.h>      // --list-keywords: the primitive types
 
@@ -28,8 +29,6 @@
 
 #include <new>
 #include <iostream>
-#include <fstream>
-#include <sstream>
 #include <filesystem>
 #include <cstring>
 #include <cstdio>
@@ -174,14 +173,11 @@ void printKeywords(std::ostream& out) {
 }
 
 Strng readFile(const char* filename) {
-    std::ifstream file(filename);
-    if (!file.is_open()) {
+    std::string text;
+    if (!readWholeFile(filename, /*textMode=*/true, text)) {
         throw std::runtime_error(std::string("Cannot open file: ") + filename);
     }
-
-    std::stringstream buffer;
-    buffer << file.rdbuf();
-    return Strng(buffer.str().c_str());
+    return Strng(text.c_str());
 }
 
 // `--aot`: write `output` as a `subsystem` executable instead of running main. A null

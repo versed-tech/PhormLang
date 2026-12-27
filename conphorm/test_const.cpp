@@ -1458,3 +1458,62 @@ TEST_CASE("Const - a struct field sized by len() of a const auto table of payloa
     REQUIRE(result.has_value());
     REQUIRE(*result == 0);
 }
+
+// Constants and generic functions are found by a scan of the source's bytes before the parse
+// (Lexer::findDeclarations). Brackets, quotes and `const` inside comments, strings, characters
+// and backtick literals are text to it, or every declaration below them is missed.
+TEST_CASE("Const - constants and generics used above their declaration, past misleading text", "[const][exec]") {
+    auto result = Runtime().run(R"PHORM(
+        import string;
+        // A brace in a comment { and a quote " and a const int NOT_ONE = 1;
+        /* { ( [ const int NOR_THIS = 2; */
+        const char OPEN = '{';
+        const char QUOTE = '\'';
+        const char* TEXT = "{ \" ( const int NOR_IN_TEXT = 3;";
+        function backtick() -> string { return `{{ ( {twice<int>(4)} "`; }
+
+        struct Row { int<WIDTH> cells; }
+        struct Table { int<len(PRIMES)> cells; }
+        const double RATIO = 1.5;
+        const int WIDTH = HALF + int(len(PRIMES));
+        const int<4> PRIMES = [2, 3, 5, 7];
+        const int HALF = 0x3;
+
+        function main() -> int {
+            int bad = 0;
+            if (sizeof<Row>() != size_t(28)) ++bad;
+            if (sizeof<Table>() != size_t(16)) ++bad;
+            if (twice<int>(21) != 42) ++bad;
+            if (first<int, long>(5) != 5) ++bad;
+            string s = backtick();
+            if (s != "{ ( 8 \"") ++bad;
+            if (OPEN != '{' || QUOTE != '\'' || RATIO != 1.5 || TEXT[0] != '{') ++bad;
+            return bad;
+        }
+        function<T> twice(T x) -> T { return x + x; }
+        function<A, B> first(A x) -> A { return x; }
+    )PHORM", g_testOptLevel);
+    REQUIRE(result.has_value());
+    REQUIRE(*result == 0);
+}
+
+// The leading imports are read before the scan, and the preamble ends inside the `#if`. Its
+// `#endif` was then counted without its `#if`, so no constant below it was usable above its
+// declaration: "Buffer size for 'cells' is not a compile-time constant".
+TEST_CASE("Const - an #if around the leading imports hides no constant below it", "[const][exec][regression]") {
+    auto result = Runtime().run(R"(
+        #if (sizeof<int>() == 4)
+        import hash;
+        const int INSIDE = 1;
+        #endif
+        struct Row { int<WIDTH> cells; }
+        const int WIDTH = 2 * HALF, SPARE = 7;
+        const int HALF = 3;
+        struct Extra { int<SPARE> cells; }
+        function main() -> int {
+            return int(sizeof<Row>()) - 24 + int(sizeof<Extra>()) - 28 + INSIDE - 1;
+        }
+    )", g_testOptLevel);
+    REQUIRE(result.has_value());
+    REQUIRE(*result == 0);
+}
