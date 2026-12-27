@@ -233,6 +233,22 @@ TEST_CASE("#module_dir imports a directory, and the DAG sees it", "[modules]") {
     std::filesystem::remove_all(dir);
 }
 
+// Every module a thread compiles adds its own directory to the search path. Kept once per module
+// instead of once, the list grew with the compile and so did every lookup.
+TEST_CASE("a directory is on the module search path once", "[modules]") {
+    const auto dir = testTempDir() / "phorm_search_path_once_test";
+    const size_t mark = ModuleLoader::searchPathMark();
+    ModuleLoader::addSearchPath(dir / "one");
+    ModuleLoader::addSearchPath(dir / "two");
+    ModuleLoader::addSearchPath(dir / "one");
+    const std::vector<std::filesystem::path> paths = ModuleLoader::searchPaths();
+    ModuleLoader::restoreSearchPaths(mark);
+
+    REQUIRE(paths.size() == mark + 2);
+    CHECK(paths[mark] == dir / "one");
+    CHECK(paths[mark + 1] == dir / "two");
+}
+
 // A module found in two places is an error naming every copy. The places it lists name the
 // importer's directory only when there is one: an importer named without a directory printed
 // "(from , the working directory and the module path)".

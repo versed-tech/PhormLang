@@ -360,6 +360,7 @@
     <ClCompile Include="cfg\cfg_debug.cpp" />
     <ClCompile Include="cfg\analysis_registry.cpp" />
     <ClCompile Include="cfg\pipeline.cpp" />
+    <ClCompile Include="cfg\pass_outcome.cpp" />
     <ClCompile Include="cfg\pass_registry.cpp" />
     <ClCompile Include="ir_access.cpp" />
     <ClCompile Include="cfg\cfg_access.cpp" />
@@ -530,6 +531,7 @@
     <ClInclude Include="cfg\analyses\memory_ssa.h" />
     <ClInclude Include="cfg\analyses\reachability.h" />
     <ClInclude Include="cfg\analysis.h" />
+    <ClInclude Include="cfg\pass_outcome.h" />
     <ClInclude Include="cfg\bitvector.h" />
     <ClInclude Include="cfg\bitvector.h" />
     <ClInclude Include="cfg\cfg.h" />

@@ -229,10 +229,12 @@ int computeUnrollFactor(CFG& cfg, const UnrollInfo& info, AnalysisManager& am, i
 // fully unrolled: such a loop becomes innermost only now, and a runtime-bound one is
 // never offered to the partial unroller here (the nested rounds take const trips only),
 // so the pipeline's late slot offers it once its body has been simplified.
+// `didPrepare` reports that the loops were rewritten for recognition. That happens before
+// any loop is chosen, so the IR can have changed when the count returned is 0.
 size_t unrollLoops(CFG& cfg, AnalysisManager& am, int forcedU, int kGpr, int kXmm,
                    const std::unordered_set<const BasicBlock*>* onlyHeaders,
                    std::unordered_set<const BasicBlock*>& madeInnermost,
-                   bool& didFullUnroll, bool& didEarlyExit);
+                   bool& didFullUnroll, bool& didEarlyExit, bool& didPrepare);
 
 // Post-unroll simplify: fold compile-time-constant conditional branches
 // (`CMP_RI const,imm ; Jcc ; JMP`) into an unconditional jump to the resolved arm,

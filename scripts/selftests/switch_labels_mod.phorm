@@ -1,0 +1,14 @@
+// switch_selftest's module: constants another module names as case labels, and a function
+// switching on them (one of them private) that an importer expands inline.
+export const i64 LABEL_ONE = 1;
+export const int LABEL_BELOW = -3;
+export const u8 LABEL_HIGH = 200;
+const i64 LABEL_PRIVATE = 7;
+
+export function label_name(i64 k) -> const char* {
+    switch (k) {
+        case LABEL_ONE: return "one";
+        case LABEL_PRIVATE: return "private";
+        default: return "other";
+    }
+}

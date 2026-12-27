@@ -99,7 +99,10 @@ test certificate described below.
   `not_found`, `bad_request`, `status(code, body)`.
 * **Middleware** wraps every route: `use(logging)`, `use(cors)`, `use(compression)` (gzip, when
   the client accepts it), `use(basic_auth)`, or a function of your own taking the request and the
-  next handler.
+  next handler. Static files, streams and WebSocket upgrades are behind it too: there the next
+  handler gives the head of the response (200, or the upgrade's 101), and a middleware that answers
+  something else has refused the connection. A server on `127.0.0.1` needs that: a browser lets any
+  page open a WebSocket to it, and only the request's `Origin` says whose page it is.
 * **Streaming**: a `stream` route sends its head at once and its body in pieces, each
   `stream_send` a chunk; that is how server-sent events and a model's tokens reach a client as
   they are made. `stream_send` returns false once the client has gone.

@@ -1128,6 +1128,11 @@ public:
     // as expandGraftAtIndex.
     bool expandDecoratorAtIndex(Program& program, size_t i);
 
+    // Leave `wrapper` unexpanded for good, its declaration registered as it was written: a use
+    // of its name is no second error. The wrapper stays, so that what is specialized over its
+    // type is still held back (typesAwaitingDecoration). Returns false, for the caller to.
+    bool failDecorator(Node& wrapper);
+
     // `using IDENT = #graft <expr>;` finalize. Called by
     // expandGraftAtIndex when the directive's `boundTypePlaceholder`
     // is set. Reads the comptime-eval'd Syntax (already cloned out of
@@ -1138,7 +1143,12 @@ public:
                              GraftDirectiveData& g,
                              Node& cloned);
 
-    // Comptime-evaluate a Syntax-typed expression (the operand of
+    // Check an expression that is to be comptime-evaluated to a Syntax; whether it is one.
+    // `refusal` says what had to be a Syntax, reported at `at` with the type there is instead.
+    // An operand left without a type by an error already reported draws no second one.
+    bool checkSyntaxOperand(Node& operand, const char* refusal, const SourceLocation& at);
+
+    // Comptime-evaluate an expression checkSyntaxOperand accepted (the operand of
     // `#graft`), returning the resulting arena handle. Moves the
     // prefix [0, prefixEnd) into
     // a temp Program, IR-gens it, runs the comptime interpreter on

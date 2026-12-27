@@ -5278,8 +5278,10 @@ const BasicBlock* enclosingHeader(const UnrollInfo& info) {
     return (L && L->parent && L->parent->header) ? L->parent->header->irBlock : nullptr;
 }
 
-// Everything that rewrites the CFG so recognition can see the loops.
-void unrollPrepare(CFG& cfg, AnalysisManager& am, bool dump) {
+// Everything that rewrites the CFG so recognition can see the loops. True when it changed
+// anything, each change having invalidated the analyses itself.
+bool unrollPrepare(CFG& cfg, AnalysisManager& am, bool dump) {
+    bool changed = false;
     // A.1.5: collapse straight-line pass-through body-block chains (inlined-leaf
     // inline.exit.N) into their loop header BEFORE recognition, so a single-work
     // reduction split across blocks becomes a single-block body the flat unroll
@@ -5290,6 +5292,7 @@ void unrollPrepare(CFG& cfg, AnalysisManager& am, bool dump) {
         const bool collapsed = [&]{ CFG_PASS_TIME("Unroll::ChainMerge");
                                     return collapseLoopBodyChains(cfg); }();
         if (collapsed) {
+            changed = true;
             cfg.rebuildEdges();
             am.invalidate();
             am.getResult<LoopAnalysis>(cfg);        // repopulate on the merged CFG
@@ -5301,6 +5304,7 @@ void unrollPrepare(CFG& cfg, AnalysisManager& am, bool dump) {
     const bool dedicated = [&]{ CFG_PASS_TIME("Unroll::DedicateLatchExits");
                                 return dedicateLatchExitEdges(cfg); }();
     if (dedicated) {
+        changed = true;
         am.invalidate();
         am.getResult<LoopAnalysis>(cfg);
     }
@@ -5309,6 +5313,7 @@ void unrollPrepare(CFG& cfg, AnalysisManager& am, bool dump) {
     const bool hoistedLiveOuts = [&]{ CFG_PASS_TIME("Unroll::HoistLiveOuts");
                                       return hoistInvariantLiveOuts(cfg); }();
     if (hoistedLiveOuts) {
+        changed = true;
         am.invalidate();
         am.getResult<LoopAnalysis>(cfg);
     }
@@ -5320,13 +5325,17 @@ void unrollPrepare(CFG& cfg, AnalysisManager& am, bool dump) {
         const bool closed = [&]{ CFG_PASS_TIME("Unroll::CloseLiveOuts");
                                  return closeLoopLiveOuts(cfg, clMinter); }();
         if (closed) {
+            changed = true;
             am.invalidate();
             am.getResult<LoopAnalysis>(cfg);
         }
     }
     {
         VRegMinter tailMinter(cfg);
-        if (prepareLoopTails(cfg, am, tailMinter)) am.getResult<LoopAnalysis>(cfg);
+        if (prepareLoopTails(cfg, am, tailMinter)) {
+            changed = true;
+            am.getResult<LoopAnalysis>(cfg);
+        }
     }
     static const bool offsetLatch = kUnrollOffsetLatch.asBool();
     if (offsetLatch) {
@@ -5337,6 +5346,7 @@ void unrollPrepare(CFG& cfg, AnalysisManager& am, bool dump) {
           for (auto& Lp : cfg.loops)
               if (Lp->children.empty()) canon += canonicalizeOffsetLatchCompare(cfg, Lp.get(), olMinter); }
         if (canon) {
+            changed = true;
             am.invalidate();
             am.getResult<LoopAnalysis>(cfg);
         }
@@ -5358,10 +5368,12 @@ void unrollPrepare(CFG& cfg, AnalysisManager& am, bool dump) {
             if (dump && cfgDebugFnMatches(cfg.function ? cfg.function->name.c_str() : "?"))
                 std::printf("[UNROLL-LIVEOUT] %s canonicalized %zu live-out exit phi(s)\n",
                             cfg.function ? cfg.function->name.c_str() : "?", added);
+            changed = true;
             am.invalidate();
             am.getResult<LoopAnalysis>(cfg);
         }
     }
+    return changed;
 }
 
 void UnrollRun::recognizeTargets() {
@@ -5787,16 +5799,17 @@ void UnrollRun::nestedRounds(VRegMinter& minter) {
 size_t unrollLoops(CFG& cfg, AnalysisManager& am, int forcedU, int kGpr, int kXmm,
                    const std::unordered_set<const BasicBlock*>* onlyHeaders,
                    std::unordered_set<const BasicBlock*>& madeInnermost,
-                   bool& didFullUnroll, bool& didEarlyExit) {
+                   bool& didFullUnroll, bool& didEarlyExit, bool& didPrepare) {
     didFullUnroll = false;
     didEarlyExit = false;
+    didPrepare = false;
     if (forcedU < 0) return 0;   // disabled
     static const std::string only = kUnrollOnly.asStr();
     if (!only.empty() && cfg.function &&
         std::string(cfg.function->name.c_str()).find(only) == std::string::npos)
         return 0;
     static const bool dump = kUnrollRecognize.asBool();
-    unrollPrepare(cfg, am, dump);
+    didPrepare = unrollPrepare(cfg, am, dump);
     // Full unroll of constant-trip loops is gated OFF by default. While off, a
     // const-trip loop stays eligible for the PARTIAL path -- only steal it into
     // the full-unroll list when the gate is on.

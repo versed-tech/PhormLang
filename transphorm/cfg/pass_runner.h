@@ -4,7 +4,8 @@
 
 #include <transphorm/cfg/analysis.h>                // AnalysisManager (invalidate / ensure) + AnalysisId
 #include <transphorm/cfg/cfg.h>                     // CFG::optLevel
-#include <transphorm/cfg/pass_registry.h>           // passDesc / passPreservesSsa / passRunsAt / PassDesc.changeKind
+#include <transphorm/cfg/pass_outcome.h>            // PassOutcomeScope (--flag pass-outcomes)
+#include <transphorm/cfg/pass_registry.h>          // passDesc / passPreservesSsa / passRunsAt / PassDesc.changeKind
 #include <transphorm/cfg/verify.h>                  // phorm_verify::checkStrictSsa
 
 // ============================================================================
@@ -45,7 +46,12 @@ bool runSsaPass(PassId id, CFG& cfg, AnalysisManager& am, Body&& body) {
     if (!passRunsAt(id, cfg.optLevel)) return false;
     const PassDesc& d = passDesc(id);
     cfg_pass_timer::Scope _timer(d.traceName);
-    bool modified = body();
+    bool modified;
+    {
+        PassOutcomeScope outcome(cfg, d.traceName);
+        modified = body();
+        outcome.finish(modified);
+    }
     if (modified) {
         cfg_pass_timer::Scope _rewarm("Pass::InvalidateRewarm");
         am.invalidate(d.changeKind);

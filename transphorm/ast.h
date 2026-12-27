@@ -797,6 +797,8 @@ struct StructDeclData {
 struct DecoratorDeclData {
     std::unique_ptr<Node> decoratorExpr;
     std::unique_ptr<Node> decoratedDecl;
+    // The checker could not expand it and has said why: it is not tried again.
+    bool failed = false;
 
     DecoratorDeclData(std::unique_ptr<Node> de, std::unique_ptr<Node> dd)
         : decoratorExpr(std::move(de)), decoratedDecl(std::move(dd)) {}

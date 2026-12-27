@@ -6536,6 +6536,8 @@ void TypeChecker::spliceIntoProgram(Program& program, size_t i, std::vector<std:
                               std::make_move_iterator(spliced.end()));
 }
 
+static const char* const kGraftRefusal = "#graft: operand must produce 'Syntax'";
+
 bool TypeChecker::expandGraftAtIndex(Program& program, size_t i) {
     PROFILE("TypeChecker::expandGraftAtIndex");
     compile_timing::TcScope _tc(compile_timing::TcPhase::Expansion);
@@ -6546,6 +6548,7 @@ bool TypeChecker::expandGraftAtIndex(Program& program, size_t i) {
         return false;
     }
 
+    if (!checkSyntaxOperand(*g.sourceExpr, kGraftRefusal, g.sourceExpr->getLocation())) return false;
     size_t prefixEnd = i;
     auto handleOpt = evaluateSyntaxOperand(*g.sourceExpr, program, prefixEnd, nullptr,
                                            graftNode.getLocation());
@@ -6575,6 +6578,24 @@ bool TypeChecker::expandGraftAtIndex(Program& program, size_t i) {
     if (!checkTopLevelSplice(spliced)) return false;
     spliceIntoProgram(program, i, spliced);
     return true;
+}
+
+// The name a decorator is written with, bare or called; null for any other expression.
+static const Node* decoratorName(const DecoratorDeclData& d) {
+    const Node* e = d.decoratorExpr.get();
+    if (e && e->kind == NodeKind::CALL) e = e->call.callee.get();
+    return e && e->kind == NodeKind::IDENTIFIER ? e : nullptr;
+}
+
+static Strng decoratorLabel(const DecoratorDeclData& d) {
+    const Node* name = decoratorName(d);
+    return name ? Strng("@") + name->identifier.name.c_str() : Strng("(unnamed decorator)");
+}
+
+bool TypeChecker::failDecorator(Node& wrapper) {
+    wrapper.decoratorDecl.failed = true;
+    registerDeclarations(*wrapper.decoratorDecl.decoratedDecl);
+    return false;
 }
 
 // Expand `@<expr> <decl>`. Comptime-evaluates the synthesized
@@ -6612,6 +6633,7 @@ bool TypeChecker::expandDecoratorAtIndex(Program& program, size_t i) {
     {
         auto& wrapper0 = *program.statements[i];
         auto& d0 = wrapper0.decoratorDecl;
+        if (d0.failed) return false;
         if (!d0.decoratorExpr || !d0.decoratedDecl) {
             diag.error("@<expr>: missing decorator expression or decorated decl",
                        wrapper0.getLocation(), "");
@@ -6638,6 +6660,7 @@ bool TypeChecker::expandDecoratorAtIndex(Program& program, size_t i) {
             program.statements[i]->decoratorDecl.decoratedDecl
                 = std::move(program.statements[i + 1]);
             program.statements.erase(program.statements.begin() + i + 1);
+            program.statements[i]->decoratorDecl.failed = true;   // the inner one registered the declaration
             return false;
         }
         if (i + 1 >= program.statements.size()) {
@@ -6661,16 +6684,7 @@ bool TypeChecker::expandDecoratorAtIndex(Program& program, size_t i) {
     // handler name resolves to nothing. Other shapes (member access,
     // computed expressions) fall through to the existing path.
     {
-        const Node* calleeNode = nullptr;
-        if (d.decoratorExpr) {
-            if (d.decoratorExpr->kind == NodeKind::IDENTIFIER) {
-                calleeNode = d.decoratorExpr.get();
-            } else if (d.decoratorExpr->kind == NodeKind::CALL &&
-                       d.decoratorExpr->call.callee &&
-                       d.decoratorExpr->call.callee->kind == NodeKind::IDENTIFIER) {
-                calleeNode = d.decoratorExpr->call.callee.get();
-            }
-        }
+        const Node* calleeNode = decoratorName(d);
         if (calleeNode && callables.overloadsIn(calleeNode->identifier.name, visibleHere()).empty()) {
             diag.error(
                 Strng("Decorator @") + Strng(calleeNode->identifier.name.c_str()) +
@@ -6678,7 +6692,7 @@ bool TypeChecker::expandDecoratorAtIndex(Program& program, size_t i) {
                 "must be exported by the current module or imported from another. "
                 "Check the spelling and `import` list.",
                 calleeNode->getLocation(), "");
-            return false;
+            return failDecorator(wrapper);
         }
     }
 
@@ -6724,19 +6738,22 @@ bool TypeChecker::expandDecoratorAtIndex(Program& program, size_t i) {
     g_currentDecoratee = decorateeHandle;
 
     size_t prefixEnd = i;
-    auto handleOpt = evaluateSyntaxOperand(*synthesized, program, prefixEnd, nullptr,
-                                           wrapper.getLocation());
+    std::optional<int> handleOpt;
+    const Strng refusal = Strng("Decorator ") + decoratorLabel(d) + " must return 'Syntax'";
+    if (checkSyntaxOperand(*synthesized, refusal.c_str(), wrapper.getLocation()))
+        handleOpt = evaluateSyntaxOperand(*synthesized, program, prefixEnd, nullptr,
+                                          wrapper.getLocation());
     i = prefixEnd;
 
     g_currentDecoratee = savedDecoratee;
 
-    if (!handleOpt) return false;
+    if (!handleOpt) return failDecorator(wrapper);
 
     auto cloned = syntaxArena_.cloneTemplate(*handleOpt);
     if (!cloned) {
         diag.error("@<expr>: invalid Syntax handle returned by decorator",
                    wrapper.getLocation(), "");
-        return false;
+        return failDecorator(wrapper);
     }
 
     // Hygiene: tag the cloned template with a fresh
@@ -6767,19 +6784,10 @@ bool TypeChecker::expandDecoratorAtIndex(Program& program, size_t i) {
         // error AND the `@<expr>` call that produced it. Best-effort:
         // we use the wrapper's stored location (set by the parser
         // from the `@` token).
-        Strng decoratorLabel = Strng("(unnamed decorator)");
-        if (d.decoratorExpr) {
-            if (d.decoratorExpr->kind == NodeKind::IDENTIFIER) {
-                decoratorLabel = Strng("@") + Strng(d.decoratorExpr->identifier.name.c_str());
-            } else if (d.decoratorExpr->kind == NodeKind::CALL &&
-                       d.decoratorExpr->call.callee &&
-                       d.decoratorExpr->call.callee->kind == NodeKind::IDENTIFIER) {
-                decoratorLabel = Strng("@") + Strng(d.decoratorExpr->call.callee->identifier.name.c_str());
-            }
-        }
         diag.note(Strng("error(s) above came from expanding decorator ") +
-                  decoratorLabel + " applied here",
+                  decoratorLabel(d) + " applied here",
                   wrapper.getLocation(), "");
+        d.failed = true;   // what it returned is registered, the declaration with it
         return false;
     }
     spliceIntoProgram(program, i, spliced);
@@ -6886,6 +6894,15 @@ bool TypeChecker::finalizeUsingGraft(Program& program, size_t i,
 
 size_t TypeChecker::failuresAccounted() const {
     return diag.numErrors() + skippedComptimeEvals_;
+}
+
+bool TypeChecker::checkSyntaxOperand(Node& operand, const char* refusal, const SourceLocation& at) {
+    const size_t failuresBefore = failuresAccounted();
+    auto type = checkExpr(operand, nullptr);
+    if (type == callables.types().builtins().t_syntax) return true;
+    if (type || failuresAccounted() == failuresBefore)
+        diag.error(Strng(refusal) + " (got " + (type ? type->name.c_str() : "<unresolved>") + ")", at, "");
+    return false;
 }
 
 // Macro kernel — comptime-eval a Syntax-typed expression (the operand of
@@ -7005,15 +7022,6 @@ std::optional<int> TypeChecker::evaluateSyntaxOperand(Node& sourceExpr,
                                                        size_t& prefixEnd,
                                                        TypeInfo::ConstPointer expectedType,
                                                        SourceLocation useSite) {
-    auto syntaxType = callables.types().builtins().t_syntax;
-    auto srcType = checkExpr(sourceExpr, nullptr);
-    if (srcType != syntaxType) {
-        diag.error(Strng("#graft: operand must produce 'Syntax' (got ")
-                       + (srcType ? srcType->name.c_str() : "<unresolved>")
-                       + ")",
-                   sourceExpr.getLocation(), "");
-        return std::nullopt;
-    }
     noteExpansionSite(sourceExpr, useSite);
 
     // Bail if there are already diagnostics — IRGenning a prefix that
@@ -10073,15 +10081,7 @@ TypeInfo::ConstPointer TypeChecker::checkExprGraftDirective(Node& expr, TypeInfo
         diag.error("#graft: missing operand", expr.getLocation(), "");
         return nullptr;
     }
-    auto opType = checkExpr(*g.sourceExpr, nullptr);
-    auto syntaxType = callables.types().builtins().t_syntax;
-    if (opType != syntaxType) {
-        diag.error(Strng("#graft: operand must produce 'Syntax' (got ")
-                       + (opType ? opType->name.c_str() : "<unresolved>")
-                       + ")",
-                   g.sourceExpr->getLocation(), "");
-        return nullptr;
-    }
+    if (!checkSyntaxOperand(*g.sourceExpr, kGraftRefusal, g.sourceExpr->getLocation())) return nullptr;
     if (!currentProgram_) {
         diag.error("#graft: comptime-eval needs a current program "
                    "(internal compiler error)",

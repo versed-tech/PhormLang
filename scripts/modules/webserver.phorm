@@ -39,6 +39,11 @@ import profile;   // gated: ProfileZone/report compile in only under --define=PR
 
 // Middleware: takes a request and a "next" closure, returns a response.
 // Can modify the request, call next to continue, or short-circuit.
+//
+// It stands in front of every route, whatever its kind. For a WebSocket route `next` gives the 101
+// that accepts the upgrade, for a streaming one the head of the response (200, chunked, no body
+// yet). Returned, with headers added or not, the connection is the route's; any other response is
+// sent in its place, and refuses it. A stream's handler runs after the chain, on the request as it came.
 export using Middleware = function_ptr(HttpRequestView, closure(HttpRequestView) -> HttpResponse) -> HttpResponse;
 
 // Route's handler is a tagged union over the things a route can resolve
@@ -840,16 +845,14 @@ function _build_ws_101(string client_key, string pmd_response) -> HttpResponse {
 }
 
 // If the request looks like a WebSocket upgrade attempt and a matching
-// ws() route exists, build and return a 101 response. Returning a
-// non-empty string body wouldn't make sense for 101 — the caller
-// distinguishes upgrade-vs-regular by `resp.status == 101`. Returns
+// ws() route exists, what the middleware and it answer: a 101, or the
+// response of a middleware that refused. The caller distinguishes
+// upgrade-vs-regular by `resp.status == 101`. Returns
 // status=0 (sentinel) when the request isn't a WS upgrade or no route
 // matches; the caller falls through to the regular HTTP dispatch.
-// On a successful upgrade match, *out_cfg and *out_handler are
-// overwritten and the returned HttpResponse has status=101. On no
-// match, both out-params are left untouched and the returned
-// HttpResponse has status=0 (sentinel). The user's upgrade handler
-// (binding.handler) is invoked here at match time — it returns a
+// With a 101, *out_cfg, *out_handler and *out_pmd_active are the
+// connection's; with anything else they are not to be read. The user's upgrade
+// handler (binding.handler) is the end of the middleware chain: it returns a
 // WsHandler describing per-frame dispatch, which ws_connection
 // snapshots for the connection's lifetime.
 function _try_ws_upgrade(Route[] routes, HttpRequestView* req,
@@ -875,7 +878,6 @@ function _try_ws_upgrade(Route[] routes, HttpRequestView* req,
                 out_cfg.idle_ping_ms = r.handler.Ws.config.idle_ping_ms;
                 out_cfg.pong_timeout_ms = r.handler.Ws.config.pong_timeout_ms;
                 out_cfg.pmd_enabled = r.handler.Ws.config.pmd_enabled;
-                *out_handler = r.handler.Ws.handler(*req);
                 // permessage-deflate negotiation: read what the client
                 // offered, hand it to websocket.phorm's negotiator with
                 // the per-route pmd_enabled flag, and reflect the
@@ -885,7 +887,10 @@ function _try_ws_upgrade(Route[] routes, HttpRequestView* req,
                 string pmd_resp = ws_pmd_negotiate(client_exts,
                                                     r.handler.Ws.config.pmd_enabled);
                 *out_pmd_active = !empty(pmd_resp);
-                return _build_ws_101(ws_key, pmd_resp);
+                return _through_middleware(*req, closure(HttpRequestView q) -> HttpResponse {
+                    *out_handler = r.handler.Ws.handler(q);
+                    return _build_ws_101(ws_key, pmd_resp);
+                });
             }
         }
         ++i;
@@ -920,6 +925,16 @@ function _match_stream_route(Route[] routes, HttpRequestView* req,
     return false;
 }
 
+// The head of a streamed response. Transfer-Encoding suppresses the auto Content-Length in
+// build_response_into: a message carrying both is the smuggling shape and the two framings disagree.
+function _stream_head(const string content_type) -> HttpResponse {
+    HttpResponse head;
+    head.status = 200;
+    set_header(&head, "Content-Type", content_type);
+    set_header(&head, "Transfer-Encoding", "chunked");
+    return head;
+}
+
 function _dispatch(Route[] routes, HttpRequestView* req) -> HttpResponse {
 #if (#defined(PROFILE_WEB))
     ProfileZone _pz = ProfileZone("http.dispatch");
@@ -950,7 +965,7 @@ function _dispatch(Route[] routes, HttpRequestView* req) -> HttpResponse {
         Route* r = &routes[i];
         if (r.handler.tag == RouteHandler::Static && starts_with(path, r.pattern)) {
             if (r.method == "*" || r.method == req.method) {
-                return _serve_static(r, *req);
+                return _through_middleware(*req, closure(HttpRequestView q) -> HttpResponse { return _serve_static(r, q); });
             }
         }
         ++i;
@@ -1328,17 +1343,18 @@ export function basic_auth(HttpRequestView req,
     return next(req);
 }
 
-// Apply middleware chain around a handler.
-// Builds the chain from last to first so middleware[0] runs outermost.
+// A handler behind the middleware chain; with none, called as it is, no closure made.
 function _apply_middleware(HttpRequestView req, function_ptr(HttpRequestView) -> HttpResponse handler) -> HttpResponse {
     if (_mw_count == 0) {
         return handler(req);
     }
+    return _through_middleware(req, closure(HttpRequestView r) -> HttpResponse { return handler(r); });
+}
 
-    // Wrap handler as closure (innermost link)
-    closure(HttpRequestView) -> HttpResponse current = closure(HttpRequestView r) -> HttpResponse {
-        return handler(r);
-    };
+// The middleware chain around `last`, its innermost link.
+// Builds the chain from last to first so middleware[0] runs outermost.
+function _through_middleware(HttpRequestView req, closure(HttpRequestView) -> HttpResponse last) -> HttpResponse {
+    closure(HttpRequestView) -> HttpResponse current = last;
 
     // Chain from last middleware to first
     int i = _mw_count - 1;
@@ -1499,16 +1515,18 @@ actor _connection(int clientSock, Route[]* routes, ServerConfig* cfg, TlsServer*
                     // alive after a stream would mean knowing where the body
                     // stopped, which is the buffering this avoids.
                     StreamBinding sb;
-                    if (_match_stream_route(*routes, &parsed.ok, &sb)) {
-                        HttpResponse head;
-                        head.status = 200;
-                        set_header(&head, "Content-Type", sb.content_type);
-                        // Transfer-Encoding suppresses the auto Content-Length
-                        // in build_response_into -- a message carrying both is
-                        // the smuggling shape and the two framings disagree.
-                        set_header(&head, "Transfer-Encoding", "chunked");
-                        set_header(&head, "Connection", "close");
-                        build_response_into(&head, &resp_buf);
+                    const bool streams = _match_stream_route(*routes, &parsed.ok, &sb);
+                    if (streams) {
+                        const string content_type = sb.content_type;
+                        resp = _through_middleware(parsed.ok, closure(HttpRequestView _) -> HttpResponse { return _stream_head(content_type); });
+                    } else {
+                        resp = _dispatch(*routes, &parsed.ok);
+                    }
+                    // Still the stream's head: a middleware that refuses answers without its framing.
+                    if (streams && contains(resp.headers, "Transfer-Encoding")) {
+                        resp.body = "";
+                        set_header(&resp, "Connection", "close");
+                        build_response_into(&resp, &resp_buf);
                         _peer_write_all(&peer, data(resp_buf), len(resp_buf));
 
                         // HEAD gets the head and no body, same rule as below.
@@ -1524,12 +1542,12 @@ actor _connection(int clientSock, Route[]* routes, ServerConfig* cfg, TlsServer*
                         }
                         break;
                     }
-                    resp = _dispatch(*routes, &parsed.ok);
                 } else {
                     // 101 Switching Protocols: don't keep-alive, don't
                     // touch the Connection header (which is "Upgrade" per
                     // RFC 6455). The connection actor writes the bytes
                     // and exits the request loop on the next iteration.
+                    // An upgrade refused closes too.
                     keep_alive = false;
                 }
             }

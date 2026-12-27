@@ -219,16 +219,7 @@ private:
     // copies out immediately, ensure() discards it. The descriptor's `compute`
     // runs the analysis's declared dependencies first (which recurse back through
     // this same path), so the whole analysis DAG is driven data-keyed.
-    std::any& ensureCached(AnalysisId id, CFG& cfg) {
-        auto it = cache_.find(id);
-        if (it != cache_.end()) return it->second.result;
-        const AnalysisDesc& d = analysisDesc(id);
-        std::any r = d.compute(cfg, *this);   // deps then the analysis; may insert into cache_
-        CacheEntry& entry = cache_[id];        // insert AFTER compute, so the ref is stable
-        entry.result = std::move(r);
-        entry.affectedBy = d.affectedBy;
-        return entry.result;
-    }
+    std::any& ensureCached(AnalysisId id, CFG& cfg);
 
     std::unordered_map<AnalysisId, CacheEntry> cache_;
     CallableRegistry& callables_;
