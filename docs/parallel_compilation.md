@@ -87,8 +87,11 @@ not a wait: nothing blocks a thread for it.
 
 ### One pool for modules, functions and the JIT
 
-The pool has one deque of tasks per thread (a Chase-Lev deque): a thread pushes and pops its
-own tasks at one end, and an idle thread steals from the other end of someone else's.
+Module stages and functions wait in one shared queue, ordered by how much work waits behind
+each: a function's rank is its own instructions plus the longest chain of its callers and of
+the modules importing its module. A free thread takes the highest. A pass that splits its own
+work uses the thread's deque of tasks (a Chase-Lev deque): the thread pushes and pops at one
+end, and an idle thread steals from the other end of someone else's.
 
 A thread that waits for tasks it started does not sleep. It runs other tasks, its own first,
 then stolen ones, until the tasks it waits for are done. This is what keeps nested
@@ -244,8 +247,8 @@ that happens in your program.
 | `--flag timings-dump=FILE` | Every task's record as JSON, for `scripts/gantt.phorm` (above). |
 | `--flag dump-dag=1` | The module graph: each module's imports and level, and the longest chain against the widest level. |
 | `--flag recompile-reason=1` | Why each module was recompiled instead of loaded. |
-| `--flag critpath-sched=1` | Of the modules ready to start, start first the one with the longest chain of dependents behind it, instead of taking them in the order they became ready. Off by default. |
-| `--flag rank-jobs=1` | Of every task ready to run, functions as well as module stages, take the one with the longest chain of work behind it. The compiled modules are the same bytes either way. Off by default. |
+| `--flag rank-jobs=0` | By default a free thread takes, of every task ready to run, functions as well as module stages, the one with the longest chain of work behind it. This turns that off: each thread takes its own newest task, then steals. The compiled modules are the same bytes either way. |
+| `--flag critpath-sched=1` | With `rank-jobs=0`: of the modules ready to start, start first the one with the longest chain of dependents behind it, instead of taking them in the order they became ready. Off by default. |
 
 The parallelism a program's compile can reach depends on its graph: a long chain of modules,
 each importing the last, compiles mostly in order however many threads there are, while the
