@@ -69,7 +69,9 @@ function main() -> int {
 #else
     const string other = "isa=v4";
 #endif
-    fails += eq_i("built for another level", run_program(there, ["--flag", other]).exitCode, 0);
+    // At 256 bits, the width both levels have: v3 refuses a run set to 512.
+    fails += eq_i("built for another level",
+                  run_program(there, ["--flag", other, "--flag", "vector-width=256"]).exitCode, 0);
     const string[] foreign = pmods_in(there);
     fails += eq_z("one file", len(foreign), 1);
     if (len(foreign) != 1) { return fails; }

@@ -11,6 +11,9 @@
 //   ui_pack   copy and move constructors synthesized for types nothing copies
 //   profile   an actor version of a callee whose facts say it needs none (thin_array's
 //             `reserve`, held by `string`'s image)
+//   string    at -O0: a fact its dependency's early interface gives a function and its final image
+//             does not (SysV: unicode_utf8's `utf8_decode_before`, pure until its result is
+//             returned in registers)
 //
 // ONE CONFIG: every check compares images child compiles wrote.
 // selftest-configs: jit-O2
@@ -20,12 +23,13 @@ import fs;
 import testkit;
 import test_env;
 
-// The image of `module` in `dir`; its name also carries the opt level and the build variant.
+// The image of `module` in `dir`; its name may also carry the opt level and the build variant.
 function image_of(const string dir, const char* module) -> string {
-    string suffix = `.{module}.pmod`;
+    string name = `{module}.pmod`;
+    string suffix = `.{name}`;
     DirEntry[] entries = must(list_dir(dir));
     for entries : e {
-        if (ends_with(e.name, suffix)) { return e.path; }
+        if (e.name == name || ends_with(e.name, suffix)) { return e.path; }
     }
     return "";
 }
@@ -38,40 +42,49 @@ function same_bytes(const u8[] a, const u8[] b) -> bool {
     return true;
 }
 
-function main() -> int {
-    const auto MODULES = ["io", "std", "ui_pack", "profile"];
-    expect_checks(1 + 2 * len(MODULES));
+// Compile `imports` at `level` over private copies of the module sources, so the images are this
+// test's own; then each of `modules` again over the others' images.
+function check_rebuilds(const char* level, const char* imports, const Array<const char*> modules) -> int {
     int fails = 0;
-
-    // Private copies of the module sources, so the images are this test's own.
-    string dir = scratch_dir("determinism_rebuild");
+    string dir = scratch_dir(`determinism_rebuild{level}`);
     DirEntry[] sources = must(list_dir(join(scripts_dir(), "modules")));
     for sources : s {
         if (s.is_file && ends_with(s.name, ".phorm")) { must(copy(s.path, join(dir, s.name))); }
     }
-    string program = join(scratch_dir("determinism_rebuild_program"), "program.phorm");
-    must(write_text(program, "import std;\nimport ui_pack;\nimport profile;\nfunction main() -> int { return 0; }\n"));
-    string[] compile = [string("-O2"), string("--norun"), string("--flag"), string("parallel-threads=4"),
+    string program = join(scratch_dir(`determinism_rebuild_program{level}`), "program.phorm");
+    must(write_text(program, `{imports}\nfunction main() -> int {{ return 0; }}\n`));
+    string[] compile = [string(level), string("--norun"), string("--flag"), string("parallel-threads=4"),
                         string("--flag"), `modules-path={dir}`, program];
 
     PhormRun cold = run_phorm(compile);
-    fails += ok("everything compiled together", cold.ran && cold.exitCode == 0);
+    fails += ok(`{level}: everything compiled together`, cold.ran && cold.exitCode == 0);
     if (cold.exitCode != 0) { print(cold.err); }
 
-    for MODULES : module {
+    for modules : module {
         string image = image_of(dir, *module);
         if (len(image) == 0) {
-            fails += ok(`{*module}: the first compile wrote an image`, false);
+            fails += ok(`{level} {*module}: the first compile wrote an image`, false);
             continue;
         }
         u8[] together = must(read_bytes(image));
         must(remove(image));
         PhormRun alone = run_phorm(compile);
         bool rebuilt = alone.ran && alone.exitCode == 0 && exists(image);
-        fails += ok(`{*module}: rebuilt over the other images`, rebuilt);
-        if (rebuilt) { fails += ok(`{*module}: the same image`, same_bytes(together, must(read_bytes(image)))); }
+        fails += ok(`{level} {*module}: rebuilt over the other images`, rebuilt);
+        if (rebuilt) {
+            fails += ok(`{level} {*module}: the same image`, same_bytes(together, must(read_bytes(image))));
+        }
     }
     must(remove_all(dir));
     must(remove_all(parent(program)));
+    return fails;
+}
+
+function main() -> int {
+    const Array<const char*> at_O2 = ["io", "std", "ui_pack", "profile"];
+    const Array<const char*> at_O0 = ["string"];
+    expect_checks(2 + 2 * (len(at_O2) + len(at_O0)));
+    int fails = check_rebuilds("-O2", "import std;\nimport ui_pack;\nimport profile;", at_O2);
+    fails += check_rebuilds("-O0", "import string;", at_O0);
     return fails;
 }
