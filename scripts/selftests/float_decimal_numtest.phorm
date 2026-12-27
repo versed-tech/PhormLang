@@ -1,6 +1,8 @@
 // float_decimal_numtest -- float_decimal_data, as committed, is what float_decimal_tables derives:
 // every 128-bit power of five recomputed and compared bit for bit, so the generated file
 // (tools/gen_f64_pow5.phorm) can never drift from its derivation.
+// COMPILED ONLY: deriving the table takes the interpreter 14 s at -O0.
+// selftest-configs: jit-O0 jit-O2
 import string;
 import float_decimal_data;
 import float_decimal_tables;

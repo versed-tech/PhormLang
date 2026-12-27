@@ -5,6 +5,9 @@
 // diagonals start as NaN, so a routine that reads padding, or uses the fill before zeroing it,
 // fails. Pivoting at every step, singular and non-positive-definite inputs at a known index,
 // the batched solve against each system solved alone (bit for bit), argument positions, f32.
+//
+// COMPILED ONLY: the dense reference solves take the interpreter over a minute.
+// selftest-configs: jit-O0 jit-O2
 import std;
 import rng;
 import blas;

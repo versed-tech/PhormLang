@@ -10,6 +10,9 @@
 //     gamma_n = n u / (1 - n u), u the accumulator's unit roundoff (a `ds` routine's products
 //     are exact in double, so only its summation contributes);
 //   * placement: the same values at every offset within a 64-byte line give the same bits.
+//
+// COMPILED ONLY: every stride and offset of every routine takes the interpreter two minutes.
+// selftest-configs: jit-O0 jit-O2
 import std;
 import rng;
 import blas;
