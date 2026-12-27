@@ -1,10 +1,22 @@
 // compile_schedule_model -- what a cold parallel compile would take under another release rule,
 // from one run's measured job times replayed over the module and call graphs.
 //
-//     phorm -O2 bench/compile_schedule_model.phorm DIR [--threads N]
+//     phorm -O2 bench/compile_schedule_model.phorm DIR [--threads N] [--order path|estimate|recorded]
+//     phorm -O2 bench/compile_schedule_model.phorm DIR --chain
+//
+// Which ready job goes first: `path`, the one with the longest path left, by measured times
+// (a compile cannot know them); `estimate`, the same by what a scheduler can know when it queues
+// a function: instruction counts within the module, source bytes for the modules after it;
+// `recorded`, the one the run started first. --chain replays nothing: it walks the run back from its last job, each step to the
+// dependency (today's rule) that finished last, and says how long each job ran and how long it
+// stood ready before a thread took it.
 //
 // DIR holds four tab-separated tables:
-//   jobs.tsv     kind, module, function, nanoseconds   (--flag timings-dump; kind is its "k")
+//   jobs.tsv     kind, module, function, own nanoseconds, start, end (nanoseconds from the
+//                run's first job), size                (--flag timings-dump; kind is its "k")
+//                module: the one that compiled the function (--flag compile-trace's BE-job lines;
+//                the dump names a specialization's home). size: a function's instructions at
+//                pipeline entry, a front end's source bytes, 0 for the rest
 //   calls.tsv    caller, callee                        (--flag dump-pmod, every module's bodies)
 //   facts.tsv    function, flags                       (the same dump's function lines)
 //   imports.tsv  module, imported module
@@ -32,7 +44,10 @@ enum Rule : u8 { Today, Early, PerFunction, Speculate, NoWait }
 const u32 FACT_BITS = 0x1070;   // purity, terminates, inert for actors (module_format.h FN_FACT_BITS)
 
 struct Job {
+    string name;
     i64 cost;
+    i64 start, end;  // as recorded; 0 for a job that is only a join
+    i64 size;
     int[] waits;     // must be done first
     int[] soft;      // should be done first (speculation)
     bool facts;      // has a fact a caller could read
@@ -44,9 +59,17 @@ struct Job {
 struct Model {
     Job[] jobs;
     umap<string, int> byFunction;   // home-qualified name -> its job
-    int[] moduleOf;                 // a function job's module, -1 for the others
-    int functions;
+    int[] moduleOf;
+    int functions;                  // the first jobs; then STAGES jobs a module
+    int modules;
+    i64[] sourceBytes;              // per module
+    Array<int[]> importers;         // per module
 };
+
+const int STAGES = 6;   // load, front end, schedule, serialize, published, tail
+const int SERIALIZE = 3;
+
+enum Order : u8 { Path, Estimate, Recorded }
 
 struct Outcome {
     i64 wall, busy;
@@ -66,9 +89,18 @@ function rows_of(const string path) -> Array<string[]> {
     return rows;
 }
 
-function add_job(Model* m, i64 cost, int module) -> int {
+// One recorded stage of a module, or one function.
+struct Span {
+    i64 cost, start, end, size;
+};
+
+function add_job(Model* m, string name, const Span s, int module) -> int {
     Job j;
-    j.cost = cost;
+    j.name = name;
+    j.cost = s.cost;
+    j.start = s.start;
+    j.end = s.end;
+    j.size = s.size;
     push(m.jobs, move(j));
     push(m.moduleOf, module);
     return int(len(m.jobs)) - 1;
@@ -124,25 +156,31 @@ function build(Rule rule, const string dir) -> Model {
     umap<string, int> modules;
     Array<string[]> jobRows = rows_of(join(dir, "jobs.tsv"));
     int[] load, front, schedule, published, tail, serialize;
-    i64[] stage;   // module * 4: load, front end, schedule, serialize
+    Span[] stage;   // module * 4: load, front end, schedule, serialize
+    string[] names;
     for jobRows : r {
         string name = r[1];
         if (!contains(modules, name)) {
             set(modules, name, int(len(modules)));
-            for 0..4 : _i { push(stage, i64(0)); }
+            push(names, name);
+            for 0..4 : _i { push(stage, Span()); }
         }
     }
     for jobRows : r {
         int mod = *get(modules, r[1]);
-        i64 cost = parse_i64(r[3]);
+        Span s;
+        s.cost = parse_i64(r[3]);
+        s.start = parse_i64(r[4]);
+        s.end = parse_i64(r[5]);
+        s.size = parse_i64(r[6]);
         switch (r[0][0]) {
-            case '8': { stage[mod * 4] += cost; }
-            case '1': { stage[mod * 4 + 1] += cost; }
-            case '9': { stage[mod * 4 + 2] += cost; }
-            case '4': { stage[mod * 4 + 3] += cost; }
+            case '8': { stage[mod * 4] = s; }
+            case '1': { stage[mod * 4 + 1] = s; }
+            case '9': { stage[mod * 4 + 2] = s; }
+            case '4': { stage[mod * 4 + 3] = s; }
             case '2': {
                 string f = r[2];
-                int j = add_job(m, cost, mod);
+                int j = add_job(m, f, s, mod);
                 if (!contains(m.byFunction, f)) { set(m.byFunction, f, j); }
                 ++m.functions;
             }
@@ -150,13 +188,18 @@ function build(Rule rule, const string dir) -> Model {
         }
     }
     int count = int(len(modules));
+    m.modules = count;
     for 0..count : mod {
-        push(load, add_job(m, stage[mod * 4], -1));
-        push(front, add_job(m, stage[mod * 4 + 1], -1));
-        push(schedule, add_job(m, stage[mod * 4 + 2], -1));
-        push(serialize, add_job(m, stage[mod * 4 + 3], -1));
-        push(published, add_job(m, 0, -1));
-        push(tail, add_job(m, 0, -1));
+        string name = names[mod];
+        push(load, add_job(m, `load {name}`, stage[mod * 4], mod));
+        push(front, add_job(m, `front end {name}`, stage[mod * 4 + 1], mod));
+        push(schedule, add_job(m, `schedule {name}`, stage[mod * 4 + 2], mod));
+        push(serialize, add_job(m, `serialize {name}`, stage[mod * 4 + 3], mod));
+        push(published, add_job(m, `published {name}`, Span(), mod));
+        push(tail, add_job(m, `tail {name}`, Span(), mod));
+        push(m.sourceBytes, stage[mod * 4 + 1].size);
+        int[] none;
+        push(m.importers, none);
         push(m.jobs[front[mod]].waits, load[mod]);
         push(m.jobs[schedule[mod]].waits, front[mod]);
         push(m.jobs[published[mod]].waits, rule == Rule::Today ? schedule[mod] : front[mod]);
@@ -168,7 +211,8 @@ function build(Rule rule, const string dir) -> Model {
         string who = r[0], what = r[1];
         if (!contains(modules, who) || !contains(modules, what)) { continue; }
         int mod = *get(modules, who), dep = *get(modules, what);
-        push(m.jobs[front[mod]].waits, published[dep]);
+        push(m.importers[dep], mod);
+        push(m.jobs[load[mod]].waits, published[dep]);
         push(m.jobs[serialize[mod]].waits, serialize[dep]);
         if (held) { push(m.jobs[schedule[mod]].waits, tail[dep]); }
     }
@@ -235,11 +279,97 @@ function ranks(const Model m) -> i64[] {
     return rank;
 }
 
-// The replay: at each moment the ready job with the longest path left takes a free thread, one
-// whose callees are all done before one that would speculate.
-function replay(Model* m, int threads) -> Outcome {
+// The longest of the chains that start at the modules importing `mod`.
+function chain_after(const Model m, const i64[] chain, int mod) -> i64 {
+    i64 after = 0;
+    for m.importers[mod] : d { if (chain[*d] > after) { after = chain[*d]; } }
+    return after;
+}
+
+// The same, by what a scheduler can know when it queues a function: instructions along the calls
+// of its own module, then the source bytes of the longest chain of modules importing that one,
+// as instructions at the program's average per byte.
+function estimated_ranks(const Model m) -> i64[] {
+    i64 instructions = 0, bytes = 0;
+    for 0..m.functions : f { instructions += m.jobs[f].size; }
+    for m.sourceBytes : b { bytes += *b; }
+    i64[] chain;   // per module: its own instructions, estimated from its source, and the chain's after it
+    resize(chain, size_t(m.modules));
+    for 0..m.modules : _pass {
+        for 0..m.modules : mod {
+            chain[mod] = m.sourceBytes[mod] * instructions / bytes + chain_after(m, chain, mod);
+        }
+    }
+    i64[] rank;
+    for m.jobs : j, i {
+        int mod = m.moduleOf[i];
+        if (int(i) < m.functions) {
+            push(rank, j.size + chain_after(m, chain, mod));
+        } else {
+            push(rank, (int(i) - m.functions) % STAGES == SERIALIZE ? i64(0) : chain[mod]);
+        }
+    }
+    // A callee stands before its callers: raise it above each until nothing changes.
+    bool changed = true;
+    while (changed) {
+        changed = false;
+        for 0..m.functions : f {
+            for m.jobs[f].waits : w {
+                if (*w >= m.functions || m.moduleOf[*w] != m.moduleOf[f]) { continue; }
+                i64 through = rank[f] + m.jobs[*w].size;
+                if (through > rank[*w]) { rank[*w] = through; changed = true; }
+            }
+        }
+    }
+    return rank;
+}
+
+// The recorded job among `j`'s waits, or behind a join it waits for, that finished last; -1 for none.
+function last_wait(const Model m, int j) -> int {
+    int last = -1;
+    for m.jobs[j].waits : w {
+        int at = m.jobs[*w].end > 0 ? *w : last_wait(m, *w);
+        if (at >= 0 && (last < 0 || m.jobs[at].end > m.jobs[last].end)) { last = at; }
+    }
+    return last;
+}
+
+function ms(i64 ns) -> i64 { return (ns + 500000) / 1000000; }
+
+// The recorded run, walked back from its last job.
+function print_chain(const Model m) -> void {
+    int at = 0;
+    for m.jobs : j, i { if (j.end > m.jobs[at].end) { at = int(i); } }
+    i64 wall = m.jobs[at].end, ran = 0, waited = 0;
+    string[] lines;
+    while (at >= 0) {
+        const Job* j = &m.jobs[at];
+        int before = last_wait(m, at);
+        i64 ready = before >= 0 ? m.jobs[before].end : 0;
+        i64 stood = j.start > ready ? j.start - ready : 0;
+        // A job that began before its last wait ended ran beside it: only the rest is the chain's.
+        i64 own = j.end - (j.start > ready ? j.start : ready);
+        ran += own;
+        waited += stood;
+        if (own + stood >= 5000000) {
+            push(lines, `  ends {ms(j.end)}: ran {ms(own)} ms, stood ready {ms(stood)} ms: {j.name}`);
+        }
+        at = before;
+    }
+    print(`chain of the recorded run, {ms(wall)} ms: running {ms(ran)}, ready but not started {ms(waited)}`);
+    for 0..len(lines) : i { print(lines[len(lines) - 1 - i]); }
+}
+
+// The replay: at each moment the first ready job by `order` takes a free thread, one whose callees
+// are all done before one that would speculate.
+function replay(Model* m, int threads, Order order) -> Outcome {
     Outcome o;
-    i64[] rank = ranks(m);
+    i64[] rank;
+    switch (order) {
+        case Order::Path: { rank = ranks(m); }
+        case Order::Estimate: { rank = estimated_ranks(m); }
+        case Order::Recorded: { for m.jobs : j { push(rank, -j.start); } }
+    }
     int[] active;
     i64[] ends;
     i64 now = 0;
@@ -290,24 +420,29 @@ function replay(Model* m, int threads) -> Outcome {
     return o;
 }
 
-function ms(i64 ns) -> i64 { return (ns + 500000) / 1000000; }
-
 function main(int argc, char** argv) -> int {
-    ArgSpec[] specs = [with_default(int_opt("threads", 0, "threads of the compile"), "8")];
+    ArgSpec[] specs = [
+        with_default(int_opt("threads", 0, "threads of the compile"), "8"),
+        with_default(with_choices(str_opt("order", 0, "which ready job goes first"), ["path", "estimate", "recorded"]), "path"),
+        flag("chain", 0, "walk the recorded run back from its last job")
+    ];
     ArgsResult<ArgResult> pa = parse_args(args_view(argc, argv), specs);
     if (pa.tag != ArgsResult<ArgResult>::ok) { print(pa.error); return 2; }
     ArgResult opts = pa.ok;
     if (len(opts.positional) != 1) { print(format_usage("compile_schedule_model DIR", specs)); return 2; }
     string dir = opts.positional[0];
     int threads = get_int_or(&opts, "threads", 8);
+    string_view named = get_str_or(&opts, "order", "path");
+    Order order = named == "recorded" ? Order::Recorded : named == "estimate" ? Order::Estimate : Order::Path;
+    if (get_flag(&opts, "chain")) { print_chain(build(Rule::Today, dir)); return 0; }
 
     const auto RULES = [Rule::Today, Rule::Early, Rule::PerFunction, Rule::Speculate, Rule::NoWait];
     const auto NAMES = ["today", "early", "function", "speculate", "none"];
     for RULES : rule, i {
         Model m = build(*rule, dir);
-        Outcome o = replay(m, threads);
+        Outcome o = replay(m, threads, order);
         Model wide = build(*rule, dir);
-        Outcome u = replay(wide, 1000);
+        Outcome u = replay(wide, 1000, order);
         print(`{NAMES[i]}: {ms(o.wall)} ms on {threads} threads, {ms(u.wall)} unlimited; work {ms(o.busy)} ms, {o.reruns} of {m.functions} functions compiled twice ({ms(o.rerunCost)} ms)`);
     }
     return 0;
