@@ -239,12 +239,17 @@ static void adoptFd(int fd) {
     s.forgetDrained();
 }
 
-// A socket an accept produced, made ready to serve: TCP_NODELAY (a small reply would otherwise
-// wait for the peer's ACK under Nagle) and adopted as the backend's. Every accept path's, sync,
-// actor and io_*_async alike.
-static int acceptedSocket(int client) {
+// TCP_NODELAY on every connection, accepted or made: a small message would otherwise wait for the
+// peer's ACK of the one before it under Nagle, and the peer holds that back about 40 ms.
+static void noDelay(int fd) {
     int nodelay = 1;
-    setsockopt(client, IPPROTO_TCP, TCP_NODELAY, &nodelay, sizeof(nodelay));
+    setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &nodelay, sizeof(nodelay));
+}
+
+// A socket an accept produced, made ready to serve and adopted as the backend's. Every accept
+// path's, sync, actor and io_*_async alike.
+static int acceptedSocket(int client) {
+    noDelay(client);
     adoptFd(client);
     return client;
 }
@@ -599,6 +604,7 @@ static PHORM_NOINLINE int64_t tryOtherNow(int fd, const ActorIoArgs& args) {
             if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &soErr, &len) == 0 && soErr != 0) return -static_cast<int64_t>(soErr);
             sockaddr_in addr = {};
             if (!resolveIpv4(args.host, args.port, addr)) return -static_cast<int64_t>(EINVAL);
+            noDelay(fd);
             if (::connect(fd, reinterpret_cast<const sockaddr*>(&addr), sizeof(addr)) == 0 || errno == EISCONN) return fd;
             if (errno == EINPROGRESS || errno == EALREADY || errno == EINTR) return -static_cast<int64_t>(EAGAIN);
             return -static_cast<int64_t>(errno);
@@ -882,6 +888,7 @@ SocketHandle IoBackend::doSyncConnect(const char* host, uint16_t port) {
         return INVALID_SOCKET_HANDLE;
     }
 
+    noDelay(sock);
     if (::connect(sock, (sockaddr*)&serverAddr, sizeof(serverAddr)) < 0) {
         lastError_ = errno;
         close(sock);

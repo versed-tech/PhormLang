@@ -214,8 +214,8 @@ DWORD IoBackend::bindIfUnbound(SOCKET sock) {
     return bindSocketToPort(sock);
 }
 
-// TCP_NODELAY on a socket an accept produced: a small reply would otherwise wait for the peer's
-// ACK under Nagle. Every accept path's, sync and overlapped alike.
+// TCP_NODELAY on every connection, accepted or made: a small message would otherwise wait for the
+// peer's ACK of the one before it under Nagle. Every path's, sync and overlapped alike.
 static void noDelay(SOCKET sock) {
     int nodelay = 1;
     setsockopt(sock, IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<const char*>(&nodelay), sizeof(nodelay));
@@ -645,6 +645,7 @@ ActorIoBegin IoBackend::doActorSubmit(ActorIoOp* op, const ActorIoArgs& args, in
                 return ActorIoBegin::Done;
             }
             refuseLoopbackAtOnce(op->sock, remoteAddr);
+            noDelay(op->sock);
             if (!connectExFn_) {
                 *result = -static_cast<int64_t>(WSAEOPNOTSUPP);
                 return ActorIoBegin::Done;
@@ -771,6 +772,7 @@ SocketHandle IoBackend::doSyncConnect(const char* host, uint16_t port) {
     }
 
     refuseLoopbackAtOnce(sock, remoteAddr);
+    noDelay(sock);
     if (::connect(sock, reinterpret_cast<const sockaddr*>(&remoteAddr),
                   static_cast<int>(sizeof(remoteAddr))) == SOCKET_ERROR) {
         lastError_ = WSAGetLastError();
