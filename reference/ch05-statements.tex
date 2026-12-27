@@ -107,7 +107,9 @@ function main() -> int {
     \item \textbf{Zero-initialization}: Uninitialized globals are automatically zero-filled
     \item \textbf{Const modifier}: \texttt{const} creates read-only globals
     \item \textbf{Multi-function access}: Globals accessible from any function
-    \item \textbf{Local shadowing}: Local variables shadow globals with the same name
+    \item \textbf{Local shadowing}: Local variables shadow globals with the same name. One that can be
+        called (a closure, a function pointer, a struct with \texttt{operator()}) shadows the functions of
+        its name as well; one that cannot leaves them: \texttt{const size\_t len = len(s);}
     \item \textbf{Pointer operations}: \texttt{\&globalVar} returns address in global memory
 \end{itemize}
 

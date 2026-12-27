@@ -43,6 +43,8 @@ operator [] (Big* arr, int i) -> Big { if (i == 0) { return Big{10, 20, 30}; } r
 operator [] (Color* c, int i) -> int { if (c.tag == Color::Green) { return 42; } return -1; }
 
 operator () (Adder a, int x)          -> int { return a.offset + x; }
+function call_const(const Adder a)     -> int { return a(1); }
+function call_pointee(const Adder* a)  -> int { return a(2); }
 operator () (Multiplier m, int x)     -> int { return m.factor * x; }
 operator () (LinComb lc, int x, int y) -> int { return lc.a * x + lc.b * y; }
 
@@ -123,6 +125,8 @@ function main() -> int {
     // --- operator() : functor / multi-call / 2-arg ---
     Adder add5 = Adder{5};
     fails += eq_i("call-op basic functor", add5(10), 15);
+    fails += eq_i("call-op on a const functor", call_const(add5), 6);
+    fails += eq_i("call-op through a const pointer", call_pointee(&add5), 7);
     Multiplier mul3 = Multiplier{3};
     fails += eq_i("call-op multiple calls", mul3(10) + mul3(20), 90);
     LinComb lc = LinComb{2, 3};

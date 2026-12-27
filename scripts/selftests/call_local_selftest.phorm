@@ -1,0 +1,63 @@
+// call_local_selftest.phorm -- a local variable or parameter that can be called hides the functions
+// of its name, this file's and an import's, as it does wherever it is read (reference ch. 5). One
+// that cannot be called hides none.
+
+import string;
+import testkit;
+
+function pick(int a) -> string { return "the function"; }
+function pick(int a, int b) -> int { return -1; }
+function twice(int a) -> int { return 2 * a; }
+function add_one(int a) -> int { return a + 1; }
+
+struct Adder { int by; };
+operator () (const Adder* a, int n) -> int { return a.by + n; }
+
+function by_closure(closure(int) -> int pick) -> int { return pick(3); }
+function by_const_closure(const closure(int) -> int pick) -> int { return pick(3); }
+function by_pointer(function_ptr(int) -> int pick) -> int { return pick(3); }
+function by_struct(const Adder pick) -> int { return pick(3); }
+function by_struct_pointer(const Adder* pick) -> int { return pick(3); }
+function<T> generic(closure(T) -> T pick, const T v) -> T { return pick(v); }
+
+#inline function spliced(closure(int) -> int twice) -> int { return twice(10); }
+
+// `trim` is the string module's, of the very type the closure has.
+function import_hidden(closure(string) -> string trim) -> string { return trim(" a "); }
+
+// Inside a closure the captured variable hides it too.
+function captured(closure(int) -> int pick) -> int {
+    const auto outer = closure(int n) -> int { return pick(n) + 1; };
+    return outer(3);
+}
+
+// The function is back where the variable ends.
+function ends() -> string {
+    {
+        const auto pick = closure(int n) -> int { return n; };
+        if (pick(3) != 3) { return "the inner one is not called"; }
+    }
+    return pick(3);
+}
+
+function main() -> int {
+    closure(int) -> int ten = closure(int n) -> int { return n + 10; };
+    int bad = eq_i("a closure", by_closure(ten), 13) + eq_i("a const closure", by_const_closure(ten), 13);
+    bad += eq_i("a function pointer", by_pointer(add_one), 4);
+    Adder five;
+    five.by = 5;
+    bad += eq_i("a struct", by_struct(five), 8) + eq_i("a pointer to one", by_struct_pointer(&five), 8);
+    bad += eq_i("in a generic", generic(ten, 3), 13);
+    // Spliced into a caller with a variable of its own of that name.
+    const auto twice = closure(int n) -> int { return n; };
+    bad += eq_i("spliced in", spliced(ten), 20) + eq_i("beside the caller's own", twice(7), 7);
+    bad += eq_s("an import's", import_hidden(closure(string s) -> string { return s + "!"; }), " a !");
+    bad += eq_i("captured", captured(ten), 14);
+    bad += eq_s("after its scope", ends(), "the function");
+    const string text = "four";
+    const size_t len = len(text);
+    bad += eq_z("a size called len", len, 4) + eq_z("and len still there", len("abc"), 3);
+    bad += eq_s("the file's own by its dot", .pick(1), "the function");
+    if (bad == 0) { print("[OK] call_local"); }
+    return bad;
+}
