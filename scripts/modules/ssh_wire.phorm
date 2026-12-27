@@ -1,0 +1,71 @@
+// ssh_wire.phorm -- how SSH and SFTP write numbers and texts in their messages (RFC 4251, 5), and
+// SSH's key files too: a number highest byte first, a text as its length and its bytes.
+
+import array;
+import string;
+
+export function put_u8(string* out, int v) -> void { push_back(out, char(v & 255)); }
+
+export function put_u32(string* out, u64 v) -> void {
+    for (int shift = 24; shift >= 0; shift -= 8) { push_back(out, char((v >> shift) & 255)); }
+}
+
+export function put_u64(string* out, u64 v) -> void {
+    put_u32(out, v >> 32);
+    put_u32(out, v & 0xffffffff);
+}
+
+export function put_text(string* out, string_view s) -> void {
+    put_u32(out, len(s));
+    append(out, s);
+}
+
+// A number that is not negative, its bytes highest first ("mpint"): no zeros before it but one that
+// keeps its top bit clear.
+export function put_number(string* out, const string bytes) -> void {
+    size_t from = 0;
+    while (from < len(bytes) && bytes[from] == '\0') { ++from; }
+    const bool high = from < len(bytes) && u8(bytes[from]) >= 128;
+    put_u32(out, len(bytes) - from + (high ? 1 : 0));
+    if (high) { put_u8(out, 0); }
+    append(out, substr(bytes, from));
+}
+
+// Takes a message apart from its start. Reading past its end gives zeros and empty texts, and leaves
+// `cut` set: a message is read whole, and then asked once whether it was all there.
+export struct SshReader {
+    string_view text;
+    size_t at;
+    bool cut;
+};
+
+export function ssh_reader(string_view text) -> SshReader {
+    SshReader r;
+    r.text = text;
+    return r;
+}
+
+export function left(const SshReader* r) -> size_t { return len(r.text) - r.at; }
+
+export function take(SshReader* r, size_t n) -> string_view {
+    if (n > left(r)) {
+        r.cut = true;
+        r.at = len(r.text);
+        return "";
+    }
+    const string_view out = substr(r.text, r.at, n);
+    r.at += n;
+    return out;
+}
+
+function _taken(SshReader* r, size_t n) -> u64 {
+    u64 v = 0;
+    const string_view bytes = take(r, n);
+    for 0..len(bytes) : i { v = (v << 8) | u8(bytes[i]); }
+    return v;
+}
+
+export function take_u8(SshReader* r) -> int { return int(_taken(r, 1)); }
+export function take_u32(SshReader* r) -> u32 { return u32(_taken(r, 4)); }
+export function take_u64(SshReader* r) -> u64 { return _taken(r, 8); }
+export function take_text(SshReader* r) -> string_view { return take(r, take_u32(r)); }

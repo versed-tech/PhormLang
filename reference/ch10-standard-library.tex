@@ -3400,6 +3400,8 @@ finding and minimisation \\
 \texttt{webserver} & an HTTP/1.1 server with routing and static files (\texttt{server\_sockets}) \\
 \texttt{websocket}, \texttt{ws\_client}, \texttt{ws\_server} & WebSockets (RFC 6455), with
 compression (\texttt{pmd}) \\
+\texttt{ftp} & files on another machine over FTP, FTPS or SFTP (\texttt{sftp}, \texttt{ssh},
+\texttt{ssh\_key}, \texttt{ssh\_wire}) \\
 \texttt{sse} & server-sent events \\
 \texttt{cdp} & a headless Chromium, Chrome or Edge, driven over the DevTools protocol \\
 \texttt{stackexchange} & the Stack Exchange API \\
@@ -3412,6 +3414,9 @@ compression (\texttt{pmd}) \\
 \texttt{gzip} & gzip compression through zlib \\
 \texttt{sha1}, \texttt{sha256} & hashes, in Phorm \\
 \texttt{argon2} & password hashing (Argon2id), through OpenSSL \\
+\texttt{os\_crypto} & hashes, HMAC, AES (GCM and CTR), key agreement, ECDSA and RSA signatures, from
+the operating system: CNG on Windows, OpenSSL elsewhere \\
+\texttt{ed25519} & Ed25519 signatures, in Phorm \\
 \end{tabular}
 
 \subsection*{Graphics and user interface}
@@ -3646,8 +3651,8 @@ on.
 \subsection{ftp Module}
 \label{sec:mod-ftp}
 
-Files on another machine: listed, fetched, stored, renamed and deleted, over FTP or FTP with TLS.
-The first argument says which; the calls after it are the same.
+Files on another machine: listed, fetched, stored, renamed and deleted, over FTP, FTP with TLS, or
+SFTP. The first argument says which; the calls after it are the same.
 
 \begin{lstlisting}
 import ftp;
@@ -3667,6 +3672,7 @@ The \texttt{!} lines sit in a function that returns an \texttt{FtpResult<T>}
 \texttt{FtpProtocol::ftp} & in the clear, the password too \\
 \texttt{FtpProtocol::ftps} & TLS begun on the same port, before the login \\
 \texttt{FtpProtocol::ftps\_implicit} & TLS from the start, on port 990 \\
+\texttt{FtpProtocol::sftp} & over SSH, on port 22 \\
 \end{tabular}
 
 \texttt{ftp\_get} and \texttt{ftp\_put} hold a file in memory; \texttt{ftp\_download} and
@@ -3678,9 +3684,33 @@ server says them exactly, a size and the time it was changed. A login with no us
 
 An error the server answers with, such as a file that is not there, leaves the connection usable.
 When the connection itself is lost, or the server is silent for \texttt{timeout\_ms}, every later
-call says so. Files come over passive connections only, always from the machine that was logged in
-to, whatever address the server names. There is no SFTP yet, which is a protocol of SSH and not of
-FTP.
+call says so. FTP's files come over passive connections only, always from the machine that was
+logged in to, whatever address the server names.
+
+\subsubsection{SFTP}
+
+SFTP takes a password or a key file, which \texttt{ftp\_key\_login} names with its passphrase
+(\texttt{""} for a key without one):
+
+\begin{lstlisting}
+Ftp f = ftp_connect(FtpProtocol::sftp, "files.example.com",
+                    ftp_key_login("me", "C:/Users/me/.ssh/id_ed25519", passphrase))!;
+\end{lstlisting}
+
+A key file is one that \texttt{ssh-keygen} writes, or an RSA key without a passphrase as OpenSSL
+writes it (\texttt{BEGIN RSA PRIVATE KEY}). PuTTY's have to be exported first.
+
+A server is known by its key, as to \texttt{ssh}: the key is looked up in
+\texttt{\textasciitilde/.ssh/known\_hosts}, or in the file \texttt{FtpServer} names in
+\texttt{known\_hosts}. A server that is not there is trusted this first time and added; one that is
+there with another key is refused. A program that must not trust a server it has not met gives a list
+that has the server's key in it, and checks that the server is there.
+
+Only what is safe today is spoken: keys agreed on with Curve25519 or P-256, AES-GCM, and servers'
+keys that are Ed25519, ECDSA, or RSA with SHA-2. A server without them is refused, with what it has
+instead. The modules underneath are \texttt{ssh} (the connection), \texttt{ssh\_key} (key files,
+signatures and known servers) and \texttt{sftp} (the files); there is no remote shell, no forwarding
+of ports and no server.
 
 \subsection{webserver Module}
 \label{sec:mod-webserver}

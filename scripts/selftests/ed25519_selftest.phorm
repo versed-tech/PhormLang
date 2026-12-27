@@ -1,0 +1,67 @@
+// ed25519_selftest.phorm -- Ed25519 against another library's keys and signatures
+// (scripts/testdata/crypto/ed25519.txt: `seed public message signature`, RFC 8032's first test and
+// 63 of Node's OpenSSL), and what must be refused.
+
+import array;
+import ed25519;
+import encoding;
+import fs;
+import os_crypto;
+import result;
+import string;
+import testkit;
+
+function flipped(const string s, size_t at) -> string {
+    string out = s;
+    out[at] = char(u8(out[at]) ^ 1);
+    return out;
+}
+
+// The signature with the group's order added to its second half: the same equation holds, and it is
+// another string of bytes, so it must be refused.
+function second_form(const string signature) -> string {
+    const string order = must(hex_decode("edd3f55c1a631258d69cf7a2def9de1400000000000000000000000000000010"));
+    string out = signature;
+    int carry = 0;
+    for 0..32 : i {
+        carry += u8(out[32 + i]) + u8(order[i]);
+        out[32 + i] = char(carry & 255);
+        carry >>= 8;
+    }
+    return out;
+}
+
+function main() -> int {
+    int bad = 0;
+    size_t rows = 0;
+    string key, message, signature;
+    for must(read_list("scripts/testdata/crypto/ed25519.txt")) : line {
+        const string_view[] parts = split(*line, ' ');
+        if (len(parts) != 4) { continue; }
+        const string seed = must(hex_decode(parts[0]));
+        key = must(hex_decode(parts[1]));
+        message = parts[2] == "-" ? "" : must(hex_decode(parts[2]));
+        signature = must(hex_decode(parts[3]));
+        bad += eq_s(`{rows}: public key`, hex_encode(must(ed25519_public(seed))), parts[1]);
+        bad += eq_s(`{rows}: signature`, hex_encode(must(ed25519_sign(seed, message))), parts[3]);
+        bad += ok(`{rows}: verifies`, ed25519_verify(key, message, signature));
+        bad += ok(`{rows}: changed`, !ed25519_verify(key, message, flipped(signature, rows)));
+        ++rows;
+    }
+    bad += eq_z("rows", rows, 64);
+    bad += ok("another message", !ed25519_verify(key, flipped(message, 3), signature));
+    bad += ok("a longer message", !ed25519_verify(key, message + "x", signature));
+    bad += ok("another key", !ed25519_verify(flipped(key, 0), message, signature));
+    string other = key;
+    other[31] = char(u8(other[31]) ^ 128);
+    bad += ok("the key's other sign", !ed25519_verify(other, message, signature));
+    bad += ok("the second form", !ed25519_verify(key, message, second_form(signature)));
+    bad += ok("half a signature", !ed25519_verify(key, message, substr(signature, 0, 32)));
+    bad += ok("no key", !ed25519_verify("", message, signature));
+    // y = 2 is no point of the curve.
+    string off = must(hex_decode("0200000000000000000000000000000000000000000000000000000000000000"));
+    bad += ok("no point", !ed25519_verify(off, message, signature));
+    bad += ok("a short seed", ed25519_public("123").tag == CryptoResult<string>::error);
+    if (bad == 0) { print("[OK] ed25519"); }
+    return bad;
+}

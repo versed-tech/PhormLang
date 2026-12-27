@@ -1,0 +1,177 @@
+// os_crypto_selftest.phorm -- the operating system's encryption, against values another library made
+// (scripts/testdata/crypto/vectors.txt: Node's OpenSSL), and each refusal of something changed.
+
+import array;
+import encoding;
+import fs;
+import os_crypto;
+import result;
+import string;
+import testkit;
+import umap;
+
+umap<string, string> known;
+
+function value(const char* name) -> string {
+    const string* v = umap.lookup(known, name);
+    if (v ==@ null) { panic(`no test value {name}`); }
+    return *v;
+}
+
+function named(const char* prefix, const char* rest) -> string {
+    string name = prefix;
+    name << rest;
+    return value(data(name));
+}
+
+function hex(const CryptoResult<string> r) -> string {
+    if (r.tag == CryptoResult<string>::error) { return r.error; }
+    return hex_encode(r.ok);
+}
+
+// `s` with one bit of byte `at` changed.
+function flipped(const string s, size_t at) -> string {
+    string out = s;
+    out[at] = char(u8(out[at]) ^ 1);
+    return out;
+}
+
+function hashes() -> int {
+    const string m = value("message");
+    int bad = eq_s("SHA-1", hex(digest(HashKind::sha1, m)), hex_encode(value("sha1")));
+    bad += eq_s("SHA-256", hex(digest(HashKind::sha256, m)), hex_encode(value("sha256")));
+    bad += eq_s("SHA-384", hex(digest(HashKind::sha384, m)), hex_encode(value("sha384")));
+    bad += eq_s("SHA-512", hex(digest(HashKind::sha512, m)), hex_encode(value("sha512")));
+    bad += eq_s("of nothing", hex(digest(HashKind::sha1, "")), "da39a3ee5e6b4b0d3255bfef95601890afd80709");
+    return bad;
+}
+
+function gcm(const char* bits) -> int {
+    const string nonce = value("nonce"), extra = value("extra"), message = value("message");
+    AesGcm g = must(aes_gcm(named(bits, "_key")));
+    string text = message, tag;
+    resize(&tag, 16, '\0');
+    int bad = 0;
+    for 0..2 : _ {    // a second message with the same key starts afresh
+        text = message;
+        bad += ok(`{bits} seals`, gcm_seal(&g, data(nonce), data(extra), len(extra), data(text), len(text), data(tag)));
+        bad += eq_s(`{bits} text`, hex_encode(text), hex_encode(named(bits, "_text")));
+        bad += eq_s(`{bits} tag`, hex_encode(tag), hex_encode(named(bits, "_tag")));
+    }
+    bad += ok(`{bits} opens`, gcm_open(&g, data(nonce), data(extra), len(extra), data(text), len(text), data(tag)));
+    bad += eq_s(`{bits} opened`, text, message);
+    const string sealed = named(bits, "_text");
+    text = flipped(sealed, 5);
+    bad += ok(`{bits} text changed`, !gcm_open(&g, data(nonce), data(extra), len(extra), data(text), len(text), data(tag)));
+    text = sealed;
+    const string other = flipped(extra, 3);
+    bad += ok(`{bits} extra changed`, !gcm_open(&g, data(nonce), data(other), len(other), data(text), len(text), data(tag)));
+    text = sealed;
+    const string wrong = flipped(tag, 15);
+    bad += ok(`{bits} tag changed`, !gcm_open(&g, data(nonce), data(extra), len(extra), data(text), len(text), data(wrong)));
+    text = sealed;
+    bad += ok(`{bits} opens after refusals`, gcm_open(&g, data(nonce), data(extra), len(extra), data(text), len(text), data(tag)));
+    return bad;
+}
+
+function counters() -> int {
+    const string counter = value("counter"), message = value("message");
+    const auto SIZES = ["ctr128", "ctr192", "ctr256"];
+    int bad = 0;
+    for SIZES : size {
+        bad += eq_s(*size, hex(aes_ctr(named(*size, "_key"), counter, message)), hex_encode(named(*size, "_text")));
+    }
+    bad += ok("a short counter", aes_ctr(value("ctr128_key"), "123", message).tag == CryptoResult<string>::error);
+    bad += ok("a short key", aes_ctr("123", counter, message).tag == CryptoResult<string>::error);
+    return bad;
+}
+
+function agreement(const char* name, Curve c) -> int {
+    const EcdhKey a = must(ecdh_key(c)), b = must(ecdh_key(c));
+    const string to_b = must(ecdh_public(&a)), to_a = must(ecdh_public(&b));
+    const string at_a = must(ecdh_shared(&a, to_a)), at_b = must(ecdh_shared(&b, to_b));
+    int bad = eq_s(`{name} agrees`, hex_encode(at_a), hex_encode(at_b));
+    bad += eq_z(`{name} secret's size`, len(at_a), curve_size(c));
+    bad += eq_z(`{name} public size`, len(to_b), c == Curve::x25519 ? 32 : 2 * curve_size(c) + 1);
+    bad += ok(`{name} keys differ`, to_a != to_b);
+    bad += ok(`{name} short key`, ecdh_shared(&a, "123").tag == CryptoResult<string>::error);
+    if (c != Curve::x25519) {
+        bad += ok(`{name} off the curve`, ecdh_shared(&a, flipped(to_a, len(to_a) - 1)).tag == CryptoResult<string>::error);
+    }
+    return bad;
+}
+
+// Two sides that both have the bytes the wrong way round agree as well. But X25519's secret is a
+// number below 2^255 with its lowest byte first, so the last byte never has its top bit set.
+function right_way_round() -> int {
+    int high = 0;
+    for 0..24 : _ {
+        const EcdhKey a = must(ecdh_key(Curve::x25519)), b = must(ecdh_key(Curve::x25519));
+        const string shared = must(ecdh_shared(&a, must(ecdh_public(&b))));
+        if (u8(shared[31]) >= 128) { ++high; }
+    }
+    return eq_i("X25519's lowest byte first", high, 0);
+}
+
+function ecdsa(const char* name, Curve c, HashKind h) -> int {
+    const string point = named(name, "_point"), signature = named(name, "_signature"), message = value("message");
+    int bad = ok(`{name} verifies`, ecdsa_verify(c, point, h, message, signature));
+    bad += ok(`{name} message changed`, !ecdsa_verify(c, point, h, flipped(message, 0), signature));
+    bad += ok(`{name} signature changed`, !ecdsa_verify(c, point, h, message, flipped(signature, 9)));
+    bad += ok(`{name} no signature`, !ecdsa_verify(c, point, h, message, ""));
+    bad += ok(`{name} no point`, !ecdsa_verify(c, flipped(point, 20), h, message, signature));
+    const string mine = must(ecdsa_sign(c, point, named(name, "_secret"), h, message));
+    bad += eq_z(`{name} signature's size`, len(mine), 2 * curve_size(c));
+    bad += ok(`{name} signs`, ecdsa_verify(c, point, h, message, mine));
+    return bad;
+}
+
+function rsa() -> int {
+    RsaKey k;
+    k.n = value("rsa_n");
+    k.e = value("rsa_e");
+    k.d = value("rsa_d");
+    k.p = value("rsa_p");
+    k.q = value("rsa_q");
+    const string message = value("message"), signature = value("rsa_sha256");
+    int bad = ok("RSA verifies", rsa_verify(&k, HashKind::sha256, message, signature));
+    bad += ok("RSA verifies SHA-512", rsa_verify(&k, HashKind::sha512, message, value("rsa_sha512")));
+    bad += ok("RSA, another hash", !rsa_verify(&k, HashKind::sha512, message, signature));
+    bad += ok("RSA message changed", !rsa_verify(&k, HashKind::sha256, flipped(message, 1), signature));
+    bad += ok("RSA signature changed", !rsa_verify(&k, HashKind::sha256, message, flipped(signature, 200)));
+    bad += ok("RSA no signature", !rsa_verify(&k, HashKind::sha256, message, ""));
+    // The padding has nothing random in it, so the signature is the other library's.
+    bad += eq_s("RSA signs", hex(rsa_sign(&k, HashKind::sha256, message)), hex_encode(signature));
+    string zero;
+    push_back(&zero, '\0');
+    k.n = zero + k.n;    // as SSH writes a number whose top bit is set
+    bad += ok("RSA, a leading zero", rsa_verify(&k, HashKind::sha256, message, signature));
+    bad += eq_s("RSA signs, a leading zero", hex(rsa_sign(&k, HashKind::sha512, message)), hex_encode(value("rsa_sha512")));
+    RsaKey none;
+    bad += ok("no RSA key", !rsa_verify(&none, HashKind::sha256, message, signature));
+    return bad;
+}
+
+function widths() -> int {
+    string n;
+    push_back(&n, '\0');
+    n << "ab";
+    int bad = eq_s("a number padded", hex_encode(fixed_width(n, 4)), "00006162");
+    bad += eq_s("a zero taken off", hex_encode(fixed_width(n, 2)), "6162");
+    bad += eq_s("too large", hex_encode(fixed_width(n, 1)), "");
+    return bad;
+}
+
+function main() -> int {
+    for must(read_list("scripts/testdata/crypto/vectors.txt")) : line {
+        const string_view[] parts = split(*line, ' ');
+        if (len(parts) == 2) { known[parts[0]] = must(hex_decode(parts[1])); }
+    }
+    int bad = hashes() + widths() + gcm("gcm128") + gcm("gcm256") + counters();
+    bad += agreement("X25519", Curve::x25519) + agreement("P-256", Curve::p256);
+    bad += right_way_round() + agreement("P-384", Curve::p384) + agreement("P-521", Curve::p521);
+    bad += ecdsa("p256", Curve::p256, HashKind::sha256) + ecdsa("p384", Curve::p384, HashKind::sha384);
+    bad += ecdsa("p521", Curve::p521, HashKind::sha512) + rsa();
+    if (bad == 0) { print("[OK] os_crypto"); }
+    return bad;
+}

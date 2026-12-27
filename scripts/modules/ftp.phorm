@@ -9,18 +9,21 @@
 //   ftp             in the clear: the password and every file can be read on the way
 //   ftps            the same port, turned to TLS before the login (AUTH TLS, RFC 4217)
 //   ftps_implicit   TLS from the first byte, on a port of its own (990)
-// A server's certificate is checked as a web server's is (tls).
+//   sftp            over SSH, another protocol altogether (sftp, ssh)
+// With TLS a server's certificate is checked as a web server's is (tls). Over SSH the server's key is
+// the one it is known by in ~/.ssh/known_hosts, or it is met for the first time and put there; the
+// login may be a key file (ftp_key_login) in place of a password.
 //
-// Another port, another wait or a certificate of the server's own: fill in an FtpServer, and
-// `ftp_connect_to` it.
+// Another port, another wait, a certificate of the server's own or another list of known servers:
+// fill in an FtpServer, and `ftp_connect_to` it.
 //
 // ftp_get and ftp_put hold a file in memory; ftp_download and ftp_upload go to and from a file on
 // this machine a piece at a time. Bytes arrive as they were sent (TYPE I): no line ending is changed.
 //
 // ONE THING AT A TIME: an Ftp is one conversation, so one actor or thread uses it. When it is lost
 // (the server closed it, or was silent for the wait) every later call says so; connect again. An
-// error the server answers with, a file that is not there, leaves it usable. In an actor, TLS needs
-// a larger stack than the default: spawn<128>.
+// error the server answers with, a file that is not there, leaves it usable. In an actor, TLS and SSH
+// need a larger stack than the default: spawn<128>.
 //
 // NOT HERE: active mode, in which the server connects back to this machine (a firewall stops that);
 // going through a web proxy; IPv6.
@@ -33,17 +36,22 @@ import io;
 import os;          // parse_int
 import datetime;
 import parsing;     // is_digit
+import sftp;
+import ssh;
 import tls;
 import umap;
 
 export using<T> FtpResult = Result<string, T>;
 
-export enum FtpProtocol : u8 { ftp, ftps, ftps_implicit };
+export enum FtpProtocol : u8 { ftp, ftps, ftps_implicit, sftp };
 
-// Who connects. An empty user is "anonymous", which a public server takes.
+// Who connects. An empty user is "anonymous", which a public server takes. A key file, and the
+// passphrase it may have, are for sftp alone; it is tried before a password.
 export struct FtpLogin {
     string user;
     string password;
+    string key_file;
+    string passphrase;
 };
 
 export function ftp_login(const string user, const string password) -> FtpLogin {
@@ -53,20 +61,31 @@ export function ftp_login(const string user, const string password) -> FtpLogin 
     return l;
 }
 
+export function ftp_key_login(const string user, const string key_file, const string passphrase) -> FtpLogin {
+    FtpLogin l;
+    l.user = user;
+    l.key_file = key_file;
+    l.passphrase = passphrase;
+    return l;
+}
+
 // Where to connect. `trust_pem`: a certificate (PEM file) trusted beside the system's, for a server
-// with one of its own (tls_connect_trusting). `timeout_ms`: how long the server may be silent.
+// with one of its own (tls_connect_trusting). `known_hosts`: the list of servers known by their SSH
+// key, "" for the user's own. `timeout_ms`: how long the server may be silent.
 export struct FtpServer {
     FtpProtocol protocol;
     string host;
     int port;
     int timeout_ms;
     string trust_pem;
+    string known_hosts;
 };
 
 export function ftp_default_port(FtpProtocol p) -> int {
     switch (p) {
         case FtpProtocol::ftp, FtpProtocol::ftps: return 21;
         case FtpProtocol::ftps_implicit: return 990;
+        case FtpProtocol::sftp: return 22;
     }
 }
 
@@ -100,6 +119,7 @@ export struct Ftp {
     bool lists_exactly;     // it has MLSD
     bool plain_passive;     // it refused EPSV: PASV from then on
     string lost;            // why the conversation is over, "" while it is not
+    Sftp sftp;              // the whole conversation, when that is the protocol
 };
 
 destructor Ftp { _ftp_hang_up(&this.control, &this.tls, this.secure); }
@@ -252,7 +272,31 @@ export function ftp_connect(FtpProtocol protocol, const string host, const FtpLo
     return ftp_connect_to(FtpServer(protocol, host), login);
 }
 
+function _is_sftp(const Ftp* f) -> bool { return f.server.protocol == FtpProtocol::sftp; }
+
+function _sftp_connect(const FtpServer server, const FtpLogin login) -> FtpResult<Ftp> {
+    if (empty(login.user)) { return FtpResult<Ftp>::error(server.host + ": sftp needs a user"); }
+    SshServer to = server.host;
+    to.port = server.port;
+    to.timeout_ms = server.timeout_ms;
+    to.known_hosts = server.known_hosts;
+    SshLogin who = ssh_login(login.user, login.password);
+    who.key_file = login.key_file;
+    who.passphrase = login.passphrase;
+    Ftp f;
+    f.server = server;
+    FtpResult<Sftp> made = sftp_connect(to, who);
+    if (made.tag == FtpResult<Sftp>::error) {
+        const bool named = contains(made.error, server.host);
+        return FtpResult<Ftp>::error(named ? made.error : _ftp_about(server.host, made.error));
+    }
+    f.sftp = move(made.ok);
+    return FtpResult<Ftp>::ok(move(f));
+}
+
 export function ftp_connect_to(const FtpServer server, const FtpLogin login) -> FtpResult<Ftp> {
+    if (server.protocol == FtpProtocol::sftp) { return _sftp_connect(server, login); }
+    if (!empty(login.key_file)) { return FtpResult<Ftp>::error("a key file is for sftp"); }
     _ftp_path(login.user)!;
     _ftp_path(login.password)!;
     Ftp f;
@@ -310,6 +354,10 @@ function _ftp_secure(Ftp* f) -> FtpResult<bool> {
 
 // Says goodbye and closes the connection. An Ftp that is dropped closes without a word.
 export function ftp_close(Ftp* f) -> void {
+    if (_is_sftp(f)) {
+        sftp_close(&f.sftp);
+        return;
+    }
     if (!empty(f.lost)) { return; }
     const FtpResult<_FtpReply> bye = _ftp_ask(f, "QUIT");
     if (bye.tag == FtpResult<_FtpReply>::ok) { _ftp_lose(f, "it was closed"); }
@@ -584,9 +632,33 @@ export function _ftp_listed_entry(const string line, FtpEntry* e) -> FtpResult<b
     return FtpResult<bool>::error(_ftp_about("a line of its list cannot be read", line));
 }
 
+// A file's kind, from its mode as Unix has it.
+function _sftp_kind(u32? mode) -> FtpKind {
+    switch ((mode ?? 0) & 61440) {
+        case 32768: return FtpKind::file;
+        case 16384: return FtpKind::directory;
+        case 40960: return FtpKind::link;
+        default: return FtpKind::other;
+    }
+}
+
+function _sftp_entries(Ftp* f, const string path) -> FtpResult<FtpEntry[]> {
+    FtpEntry[] out;
+    for sftp_list(&f.sftp, empty(path) ? string(".") : path)! : from {
+        FtpEntry e;
+        e.name = from.name;
+        e.kind = _sftp_kind(from.mode);
+        if (e.kind == FtpKind::file) { e.size = from.size; }
+        e.modified = from.modified;
+        push(out, e);
+    }
+    return FtpResult<FtpEntry[]>::ok(out);
+}
+
 // What is in the directory `path`, or with "" in the one the login starts in. In the server's order.
 export function ftp_list(Ftp* f, const string path) -> FtpResult<FtpEntry[]> {
     _ftp_path(path)!;
+    if (_is_sftp(f)) { return _sftp_entries(f, path); }
     const string verb = f.lists_exactly ? "MLSD" : "LIST";
     const string text = _ftp_text(f, empty(path) ? verb : verb + " " + path, empty(path) ? string("the directory") : path)!;
     FtpEntry[] out;
@@ -614,10 +686,26 @@ function _ftp_text(Ftp* f, const string command, const string what) -> FtpResult
     return FtpResult<string>::ok(out);
 }
 
+// The file `path`, each piece given to `take`.
+function _fetch(Ftp* f, const string path, closure(const u8*, size_t) -> FtpResult<bool> take) -> FtpResult<bool> {
+    return _is_sftp(f) ? sftp_receive(&f.sftp, path, take) : _ftp_receive(f, "RETR " + path, path, take);
+}
+
+// What `give` puts in the buffer it is handed, until it puts nothing, as the file `path`.
+function _store(Ftp* f, const string path, closure(u8*, size_t) -> FtpResult<size_t> give) -> FtpResult<bool> {
+    return _is_sftp(f) ? sftp_send(&f.sftp, path, give) : _ftp_send(f, "STOR " + path, path, give);
+}
+
 // The file `path`, whole.
 export function ftp_get(Ftp* f, const string path) -> FtpResult<string> {
     _ftp_path(path)!;
-    return _ftp_text(f, "RETR " + path, path);
+    string out;
+    string* into = &out;
+    _fetch(f, path, closure(const u8* bytes, size_t n) -> FtpResult<bool> {
+        append(into, bytes, n);
+        return FtpResult<bool>::ok(true);
+    })!;
+    return FtpResult<string>::ok(out);
 }
 
 // The file `path` into the file `local` of this machine. One that fails halfway leaves the part it
@@ -626,7 +714,7 @@ export function ftp_download(Ftp* f, const string path, const string local) -> F
     _ftp_path(path)!;
     File out = file_open(local, "wb");
     if (out.tag == File::error) { return FtpResult<bool>::error(_ftp_about(local, out.error)); }
-    const FtpResult<bool> done = _ftp_receive(f, "RETR " + path, path, closure(const u8* bytes, size_t n) -> FtpResult<bool> {
+    const FtpResult<bool> done = _fetch(f, path, closure(const u8* bytes, size_t n) -> FtpResult<bool> {
         const FileRW w = file_write(out, bytes, n);
         if (w.tag == FileRW::error) { return FtpResult<bool>::error(_ftp_about(local, w.error)); }
         if (size_t(w.bytes) != n) { return FtpResult<bool>::error(_ftp_about(local, "only part of it could be written")); }
@@ -642,7 +730,7 @@ export function ftp_put(Ftp* f, const string path, const string content) -> FtpR
     size_t sent = 0;
     size_t* at = &sent;
     const string* from = &content;
-    return _ftp_send(f, "STOR " + path, path, closure(u8* buf, size_t cap) -> FtpResult<size_t> {
+    return _store(f, path, closure(u8* buf, size_t cap) -> FtpResult<size_t> {
         const size_t left = len(*from) - *at;
         const size_t n = left < cap ? left : cap;
         memcpy(buf, data(*from) +@ *at, n);
@@ -656,7 +744,7 @@ export function ftp_upload(Ftp* f, const string local, const string path) -> Ftp
     _ftp_path(path)!;
     File in_ = file_open(local, "rb");
     if (in_.tag == File::error) { return FtpResult<bool>::error(_ftp_about(local, in_.error)); }
-    const FtpResult<bool> done = _ftp_send(f, "STOR " + path, path, closure(u8* buf, size_t cap) -> FtpResult<size_t> {
+    const FtpResult<bool> done = _store(f, path, closure(u8* buf, size_t cap) -> FtpResult<size_t> {
         const FileRW r = file_read(in_, buf, cap);
         if (r.tag == FileRW::error) { return FtpResult<size_t>::error(_ftp_about(local, r.error)); }
         return FtpResult<size_t>::ok(size_t(r.bytes));
@@ -669,11 +757,13 @@ export function ftp_upload(Ftp* f, const string local, const string path) -> Ftp
 export function ftp_rename(Ftp* f, const string from, const string to) -> FtpResult<bool> {
     _ftp_path(from)!;
     _ftp_path(to)!;
+    if (_is_sftp(f)) { return sftp_rename(&f.sftp, from, to); }
     _ftp_expect(_ftp_ask(f, "RNFR " + from)!, 3, from)!;
     return _ftp_expect(_ftp_ask(f, "RNTO " + to)!, 2, to);
 }
 
 export function ftp_delete(Ftp* f, const string path) -> FtpResult<bool> {
     _ftp_path(path)!;
+    if (_is_sftp(f)) { return sftp_delete(&f.sftp, path); }
     return _ftp_expect(_ftp_ask(f, "DELE " + path)!, 2, path);
 }

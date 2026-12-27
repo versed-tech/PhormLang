@@ -1,0 +1,106 @@
+// ssh_key_selftest.phorm -- key files, signatures and lists of known servers as OpenSSH's ssh-keygen
+// writes them (scripts/testdata/ssh, its keys made for this test alone).
+
+import array;
+import encoding;
+import fs;
+import os_crypto;
+import result;
+import ssh_key;
+import ssh_wire;
+import string;
+import testkit;
+
+function file(const string name) -> string { return must(read_text("scripts/testdata/ssh/" + name)); }
+
+// The blob in a public key file, "ssh-ed25519 AAAA... comment".
+function public_blob(const string name) -> string {
+    const string text = file(name + ".pub");
+    return must(base64_decode(split(text, ' ')[1]));
+}
+
+function refused(const char* what, const SshResult<SshKey> r, const char* why) -> int {
+    if (r.tag == SshResult<SshKey>::ok) { return ok(`{what}: refused`, false); }
+    return has_s(what, r.error, why);
+}
+
+// What `ssh-keygen -Y sign` signed: its own frame round the message's hash.
+function framed(const string message) -> string {
+    string out = "SSHSIG";
+    put_text(&out, "phorm");
+    put_text(&out, "");
+    put_text(&out, "sha512");
+    put_text(&out, must(digest(HashKind::sha512, message)));
+    return out;
+}
+
+function signature_of(const string name) -> string {
+    string body;
+    const string text = file(name + ".sig");
+    for split(text, '\n') : line { if (!starts_with(*line, "-----")) { body << trim(*line); } }
+    const string bytes = must(base64_decode(body));
+    SshReader r = ssh_reader(bytes);
+    take(&r, 6);
+    take_u32(&r);
+    for 0..4 : _ { take_text(&r); }    // the key, what it is for, nothing, the hash's name
+    return take_text(&r);
+}
+
+function key(const char* name, const char* passphrase) -> int {
+    const SshResult<SshKey> read = ssh_key_file("scripts/testdata/ssh/" + string(name), passphrase);
+    if (read.tag == SshResult<SshKey>::error) { return ok(`{name}: {read.error}`, false); }
+    const SshKey k = read.ok;
+    const string way = ssh_way_of(&k), message = "a message";
+    int bad = eq_s(`{name}: public key`, base64_encode(k.blob), base64_encode(public_blob(name)));
+    const SshKey theirs = must(ssh_public_key(public_blob(name)));
+    const string mine = must(ssh_sign(&k, way, message));
+    bad += ok(`{name}: signs`, ssh_verify(&theirs, way, message, mine));
+    bad += ok(`{name}: another message`, !ssh_verify(&theirs, way, message + ".", mine));
+    bad += ok(`{name}: another way`, !ssh_verify(&theirs, way == "ssh-ed25519" ? "rsa-sha2-512" : "ssh-ed25519", message, mine));
+    bad += ok(`{name}: cut`, !ssh_verify(&theirs, way, message, substr(mine, 0, len(mine) - 1)));
+    return bad;
+}
+
+function theirs(const char* name) -> int {
+    const SshKey k = must(ssh_public_key(public_blob(name)));
+    return ok(`{name}: ssh-keygen's signature`, ssh_verify(&k, ssh_way_of(&k), framed(file("message.txt")), signature_of(name)));
+}
+
+function known(const char* list) -> int {
+    const string text = file(list);
+    const string ed = public_blob("ed25519"), rsa = public_blob("rsa"), p256 = public_blob("p256");
+    const string plain = ssh_host_name("Files.Example.com", 22), other = ssh_host_name("files.example.com", 2222);
+    int bad = ok(`{list}: known`, ssh_known(text, plain, ed) == SshKnown::yes);
+    bad += ok(`{list}: its second name`, ssh_known(text, "10.0.0.7", ed) == SshKnown::yes);
+    bad += ok(`{list}: by another key`, ssh_known(text, plain, rsa) == SshKnown::other);
+    bad += ok(`{list}: another port`, ssh_known(text, other, rsa) == SshKnown::yes);
+    bad += ok(`{list}: the port's own key`, ssh_known(text, other, ed) == SshKnown::other);
+    bad += ok(`{list}: unknown`, ssh_known(text, "elsewhere.example.com", ed) == SshKnown::unknown);
+    bad += ok(`{list}: a pattern`, ssh_known(text, "a.wild.example.com", p256) == SshKnown::yes);
+    bad += ok(`{list}: not in the pattern`, ssh_known(text, "not.wild.example.com", p256) == SshKnown::unknown);
+    bad += ok(`{list}: revoked`, ssh_known(text, plain, public_blob("p521")) == SshKnown::revoked);
+    const string[] types = ssh_known_types(text, plain);
+    bad += ok(`{list}: its type`, len(types) == 1 && types[0] == "ssh-ed25519");
+    const string more = text + ssh_known_line("new.example.com", "ssh-rsa", rsa);
+    bad += ok(`{list}: added`, ssh_known(more, "new.example.com", rsa) == SshKnown::yes);
+    return bad;
+}
+
+function main() -> int {
+    int bad = key("ed25519", "") + key("p256", "") + key("p384", "") + key("p521", "") + key("rsa", "") + key("rsa_pem", "");
+    bad += key("ed25519_pass", "correct horse");
+    bad += theirs("ed25519") + theirs("p256") + theirs("p384") + theirs("p521") + theirs("rsa") + theirs("rsa_pem");
+    bad += refused("a wrong passphrase", ssh_key(file("ed25519_pass"), "correct horsf"), "the passphrase is wrong");
+    bad += refused("no passphrase", ssh_key(file("ed25519_pass"), ""), "the key has a passphrase");
+    bad += refused("a public key", ssh_key(file("ed25519.pub"), ""), "not a private key");
+    bad += refused("PuTTY's", ssh_key("PuTTY-User-Key-File-3: ssh-ed25519", ""), "PuTTYgen");
+    bad += refused("another kind", ssh_key("-----BEGIN PRIVATE KEY-----\nAAAA\n-----END PRIVATE KEY-----", ""), "ssh-keygen -p");
+    bad += refused("a file that is not there", ssh_key_file("scripts/testdata/ssh/none", ""), "none");
+    bad += eq_s("a fingerprint", ssh_fingerprint(public_blob("ed25519")), "SHA256:mFPA6UqXS5rOtIuy4ux9NNJOD8nFmKwnSbkI3kyVSoA");
+    bad += known("known_hosts") + known("known_hosts_hashed");
+    // RFC 4231's second test.
+    bad += eq_s("HMAC", hex_encode(must(hmac(HashKind::sha256, "Jefe", "what do ya want for nothing?"))),
+                "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843");
+    if (bad == 0) { print("[OK] ssh_key"); }
+    return bad;
+}

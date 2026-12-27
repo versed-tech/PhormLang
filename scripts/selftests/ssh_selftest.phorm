@@ -1,0 +1,753 @@
+// ssh_selftest.phorm -- the ssh and sftp modules, by way of ftp's calls, against an SSH server
+// written here, in memory, one conversation each:
+//   * every way to agree on keys, to encrypt and to log in that the client has, with each kind of
+//     server's key; new keys in the middle, asked for by either side;
+//   * files whole and with every byte as they were, when the server answers in another order, gives
+//     less than it was asked for, and takes little at a time;
+//   * a server that is met for the first time is written down, and one with another key is refused,
+//     as is one that does not have the key it shows, that has only old ways, that lets a message
+//     slip into the exchange of keys, or whose message was changed on its way;
+//   * an error with a file leaves the conversation usable; no message has the password in it.
+// The keys are ssh_key_selftest's (scripts/testdata/ssh). Self-tests run from the repository root.
+//
+// Compiled only: every conversation signs and checks with Ed25519 and one opens a key by its
+// passphrase, both Phorm's own arithmetic, over a minute in all in the interpreter at -O0. The
+// ed25519 and ssh_key tests run that arithmetic there.
+// selftest-configs: jit-O0, jit-O2
+
+import array;
+import fs;
+import ftp;
+import io;
+import optional;
+import os_crypto;
+import process;    // current_process_id
+import result;
+import sftp;
+import ssh;
+import ssh_key;
+import ssh_wire;
+import string;
+import testkit;
+import thread;
+import umap;
+
+const string PASSWORD = "open sesame";
+const string KEYS = "scripts/testdata/ssh/";
+const int SERVER_WAIT_MS = 10000;
+
+enum Fault : u8 {
+    none,
+    not_ssh,          // another protocol's greeting
+    old_ssh,          // SSH 1
+    bad_signature,    // not of this exchange, as one who only copied the key would have
+    slipped_in,       // a message in the middle of the first exchange of keys
+    nothing_secret,   // a public key of zeros
+    changed,          // one bit of a message, once logged in
+    silent,           // once logged in
+    leaves,           // says why, and goes
+    read_fails,       // a file's second half
+    write_fails
+};
+
+struct Kind {
+    string kex, ways, ciphers;    // what it offers, "" for all of today's
+    string host_key;              // a file of KEYS
+    string logins;
+    Fault fault;
+    size_t rekey_every;           // packets, 0 for never
+    size_t piece;                 // the most a read is answered with
+    bool backwards;               // answers what came together last first
+};
+
+function present_day() -> Kind {
+    Kind k;
+    k.host_key = "ed25519";
+    k.logins = "publickey,password";
+    k.piece = 65536;
+    return k;
+}
+
+umap<string, string> g_files;
+string g_server_error = "";
+string g_exchanges = "";     // each exchange of keys, as "kex way cipher;"
+size_t g_exchanged = 0;
+int g_port = 0, g_patience_ms = SERVER_WAIT_MS;    // the client's, short only for a silent server
+i64 g_thread = 0;
+
+// ============================================================================
+// The server
+// ============================================================================
+
+struct Half { AesGcm key; u8<12> nonce; };
+
+struct Peer {
+    Kind kind;
+    Socket sock;
+    Half in_, out;
+    bool sealed, logged_in, gone;
+    string unread, hello, session, user;
+    string[] waiting;
+    size_t packets;
+    u64 window;          // bytes the client still takes
+    string sftp;         // what came for sftp and is not yet a whole request
+    string[] replies;
+    bool listed;
+};
+
+function wrong(Peer* p, const string what) -> void {
+    if (empty(g_server_error)) { g_server_error = what; }
+    p.gone = true;
+}
+
+function count(Half* h) -> void {
+    for (int i = 11; i >= 4; --i) {
+        h.nonce[i] += 1;
+        if (h.nonce[i] != 0) { return; }
+    }
+}
+
+function more(Peer* p, size_t n) -> bool {
+    while (!p.gone && len(p.unread) < n) {
+        u8<16384> buf;
+        const SocketRW r = io_read_tmo(p.sock, begin(buf), len(buf), SERVER_WAIT_MS);
+        if (r.tag != SocketRW::bytes || r.bytes <= 0) { p.gone = true; }
+        else { append(&p.unread, begin(buf), size_t(r.bytes)); }
+    }
+    return !p.gone;
+}
+
+function send(Peer* p, const string message) -> void {
+    const size_t block = p.sealed ? 16 : 8, counted = len(message) + (p.sealed ? 1 : 5);
+    const size_t padding = 2 * block - counted % block;
+    string packet;
+    put_u32(&packet, len(message) + padding + 1);
+    put_u8(&packet, int(padding));
+    packet << message;
+    resize(&packet, len(packet) + padding, 'x');
+    if (p.sealed) {
+        const size_t whole = len(packet);
+        resize(&packet, whole + 16, '\0');
+        u8* b = data(packet);
+        gcm_seal(&p.out.key, begin(p.out.nonce), b, 4, b +@ 4, whole - 4, b +@ whole);
+        count(&p.out);
+        if (p.kind.fault == Fault::changed && p.logged_in) { b[20] ^= 1; }
+    }
+    io_write_all(p.sock, data(packet), len(packet));
+}
+
+function hear(Peer* p) -> string {
+    if (!more(p, 4)) { return ""; }
+    SshReader head = ssh_reader(p.unread);
+    const size_t n = take_u32(&head), whole = 4 + n + (p.sealed ? 16 : 0);
+    if (n > 40000) { wrong(p, "a packet that is too long"); }
+    if (!more(p, whole)) { return ""; }
+    u8* b = data(p.unread);
+    if (p.sealed) {
+        if (!gcm_open(&p.in_.key, begin(p.in_.nonce), b, 4, b +@ 4, n, b +@ (4 + n))) { wrong(p, "the client's message does not open"); }
+        count(&p.in_);
+    }
+    if ((n + (p.sealed ? 0 : 4)) % (p.sealed ? 16 : 8) != 0 || b[4] < 4) { wrong(p, "the client's padding"); }
+    const string message = string(b +@ 5, n - 1 - b[4]);
+    p.unread = substr(p.unread, whole);
+    ++p.packets;
+    return message;
+}
+
+function kind_of(const string message) -> int { return empty(message) ? 0 : int(u8(message[0])); }
+
+function start(int kind) -> string {
+    string out;
+    put_u8(&out, kind);
+    return out;
+}
+
+function either(const string wanted, const string all) -> string { return empty(wanted) ? all : wanted; }
+
+function first_common(const string theirs, const string mine) -> string {
+    for split(theirs, ',') : t {
+        for split(mine, ',') : m { if (*t == *m) { return *t; } }
+    }
+    return "";
+}
+
+function half(const string cipher, const string shared, const string h, const string session, char iv, char key) -> Half {
+    string a = shared + h, b = a;
+    push_back(&a, iv);
+    push_back(&b, key);
+    Half out;
+    const string nonce = must(digest(HashKind::sha256, a << session));
+    memcpy(&out.nonce, data(nonce), 12);
+    out.key = must(aes_gcm(substr(must(digest(HashKind::sha256, b << session)), 0, starts_with(cipher, "aes128") ? 16 : 32)));
+    return out;
+}
+
+// The other side of an exchange of keys. `theirs`: the client's KEXINIT when it has begun, else "".
+function agree(Peer* p, const string theirs) -> void {
+    const Kind* k = &p.kind;
+    const bool first = empty(p.session);
+    const string kex = either(k.kex, "ecdh-sha2-nistp256,curve25519-sha256") + (first ? ",kex-strict-s-v00@openssh.com" : "");
+    const SshKey key = must(ssh_key_file(KEYS + k.host_key, ""));
+    const string ways = either(k.ways, key.kind == SshKeyKind::rsa ? string("ssh-rsa,rsa-sha2-256,rsa-sha2-512") : key.type);
+    const string ciphers = either(k.ciphers, "aes128-ctr,aes128-gcm@openssh.com,aes256-gcm@openssh.com");
+    string mine = start(20);
+    mine << "sixteen bytes...";
+    put_text(&mine, kex);
+    put_text(&mine, ways);
+    put_text(&mine, ciphers);
+    put_text(&mine, ciphers);
+    for 0..2 : _ { put_text(&mine, "hmac-sha2-256"); }
+    for 0..2 : _ { put_text(&mine, "none,zlib@openssh.com"); }
+    for 0..2 : _ { put_text(&mine, ""); }
+    put_u8(&mine, 0);
+    put_u32(&mine, 0);
+    send(p, mine);
+    string init = theirs;
+    while (empty(init) && !p.gone) {
+        const string m = hear(p);
+        if (kind_of(m) == 20) { init = m; }
+        else { push(p.waiting, m); }
+    }
+    SshReader r = ssh_reader(init);
+    take(&r, 17);
+    const string their_kex = take_text(&r), their_ways = take_text(&r), their_ciphers = take_text(&r);
+    const string how = first_common(their_kex, kex), way = first_common(their_ways, ways);
+    const string cipher = first_common(their_ciphers, ciphers);
+    if (first && !contains(their_kex, "kex-strict-c-v00@openssh.com")) { wrong(p, "the client is not strict"); }
+    if (first && k.fault == Fault::slipped_in) { send(p, start(2) + "\0\0\0\0"); }
+    const string ask = hear(p);    // none when the client found nothing in common
+    if (kind_of(ask) != 30) { p.gone = true; return; }
+    SshReader a = ssh_reader(ask);
+    take_u8(&a);
+    const string their_public = take_text(&a);
+    const EcdhKey own = must(ecdh_key(how == "curve25519-sha256" ? Curve::x25519 : Curve::p256));
+    string own_public = must(ecdh_public(&own));
+    if (k.fault == Fault::nothing_secret) { own_public = ""; resize(&own_public, 32, '\0'); }
+    string shared, said;
+    put_number(&shared, must(ecdh_shared(&own, their_public)));
+    put_text(&said, p.hello);
+    put_text(&said, "SSH-2.0-Test");
+    put_text(&said, init);
+    put_text(&said, mine);
+    put_text(&said, key.blob);
+    put_text(&said, their_public);
+    put_text(&said, own_public);
+    const string h = must(digest(HashKind::sha256, said << shared));
+    string reply = start(31);
+    put_text(&reply, key.blob);
+    put_text(&reply, own_public);
+    put_text(&reply, must(ssh_sign(&key, way, k.fault == Fault::bad_signature ? string("another exchange") : h)));
+    send(p, reply);
+    send(p, start(21));
+    if (first) { p.session = h; }
+    Half out = half(cipher, shared, h, p.session, 'B', 'D'), in_ = half(cipher, shared, h, p.session, 'A', 'C');
+    while (!p.gone) {
+        const string m = hear(p);
+        if (kind_of(m) == 21) { break; }
+        if (first && !empty(m)) { wrong(p, "the client let a message slip in"); }
+        push(p.waiting, m);
+    }
+    p.out = move(out);
+    p.in_ = move(in_);
+    p.sealed = true;
+    p.packets = 0;
+    ++g_exchanged;
+    g_exchanges << how << " " << way << " " << cipher << ";";
+}
+
+function next(Peer* p) -> string {
+    if (p.kind.rekey_every > 0 && p.packets > p.kind.rekey_every) { agree(p, ""); }
+    while (!p.gone) {
+        const string m = len(p.waiting) > 0 ? erase(p.waiting, 0) : hear(p);
+        if (kind_of(m) != 20) { return m; }
+        agree(p, m);
+    }
+    return "";
+}
+
+// Whether the login `m` is let in; false when it was answered with a question.
+function log_in(Peer* p, const string m) -> bool {
+    const Kind* k = &p.kind;
+    SshReader r = ssh_reader(m);
+    const int kind = take_u8(&r);
+    if (kind == 61) {
+        const u32 count = take_u32(&r);
+        const string answer = take_text(&r);
+        if (count == 1 && answer == PASSWORD) {
+            string nothing = start(60);    // as PAM does: a last question that is none
+            for 0..3 : _ { put_text(&nothing, ""); }
+            put_u32(&nothing, 0);
+            send(p, nothing);
+            return false;
+        }
+        if (count == 0) { return true; }
+    } else {
+        p.user = take_text(&r);
+        take_text(&r);
+        const string how = take_text(&r);
+        if (how == "password" && contains(k.logins, "password")) {
+            take_u8(&r);
+            if (take_text(&r) == string_view(PASSWORD)) { return true; }
+        }
+        if (how == "publickey" && contains(k.logins, "publickey") && take_u8(&r) == 1) {
+            const string way = take_text(&r), blob = take_text(&r);
+            string signed;
+            put_text(&signed, p.session);
+            signed << substr(m, 0, r.at);
+            const string signature = take_text(&r);
+            const SshKey key = must(ssh_public_key(blob));
+            if (p.user == "ann" && ssh_verify(&key, way, signed, signature)) { return true; }
+        }
+        if (how == "keyboard-interactive" && contains(k.logins, "keyboard")) {
+            string ask = start(60);
+            for 0..3 : _ { put_text(&ask, ""); }
+            put_u32(&ask, 1);
+            put_text(&ask, "Password: ");
+            put_u8(&ask, 0);
+            send(p, ask);
+            return false;
+        }
+    }
+    string no = start(51);
+    put_text(&no, k.logins);
+    put_u8(&no, 0);
+    send(p, no);
+    return false;
+}
+
+// ----------------------------------------------------------------------------
+// Its files
+// ----------------------------------------------------------------------------
+
+function status(u32 id, int code, const string text) -> string {
+    string out = start(101);
+    put_u32(&out, id);
+    put_u32(&out, code);
+    put_text(&out, text);
+    put_text(&out, "");
+    return out;
+}
+
+function names(u32 id) -> string {
+    string out = start(104);
+    put_u32(&out, id);
+    put_u32(&out, len(g_files) + 2);
+    string[] all = [".", ".."];
+    for g_files : path, text { push(all, *path); }
+    for all : name {
+        const bool folder = starts_with(*name, ".");
+        put_text(&out, *name);
+        put_text(&out, "-rw-r--r-- as ls would say it");
+        put_u32(&out, 13);
+        put_u64(&out, folder ? 0 : len(g_files[*name]));
+        put_u32(&out, folder ? 16877 : 33188);
+        put_u32(&out, 1766571000);
+        put_u32(&out, 1766572200);
+    }
+    return out;
+}
+
+function answer(Peer* p, const string request) -> string {
+    SshReader r = ssh_reader(request);
+    const int kind = take_u8(&r);
+    const u32 id = take_u32(&r);
+    const string path = take_text(&r);    // or what an open file goes by: its path as well
+    switch (kind) {
+        case 1:
+            string hello = start(2);
+            put_u32(&hello, 3);
+            put_text(&hello, "posix-rename@openssh.com");
+            put_text(&hello, "1");
+            return hello;
+        case 3, 11:
+            const u32 how = kind == 3 ? take_u32(&r) : 1;
+            if (how == 26) { g_files[path] = ""; }
+            else if (kind == 3 && !contains(g_files, path)) { return status(id, 2, "No such file"); }
+            p.listed = false;
+            string open = start(102);
+            put_u32(&open, id);
+            put_text(&open, path);
+            return open;
+        case 4: return status(id, 0, "");
+        case 5:
+            const u64 at = take_u64(&r);
+            size_t n = take_u32(&r);
+            if (n > p.kind.piece) { n = p.kind.piece; }
+            const string* file = &g_files[path];
+            if (p.kind.fault == Fault::read_fails && at >= len(*file) / 2) { return status(id, 4, "the disk failed"); }
+            if (at >= len(*file)) { return status(id, 1, "End of file"); }
+            string some = start(103);
+            put_u32(&some, id);
+            put_text(&some, substr(string_view(*file), at, n));
+            return some;
+        case 6:
+            const u64 to = take_u64(&r);
+            const string_view piece = take_text(&r);
+            if (p.kind.fault == Fault::write_fails && to > 0) { return status(id, 4, "the disk is full"); }
+            string* into = &g_files[path];
+            if (len(*into) < to + len(piece)) { resize(into, to + len(piece), '?'); }
+            memcpy(data(*into) +@ to, data(piece), len(piece));
+            return status(id, 0, "");
+        case 12:
+            if (p.listed) { return status(id, 1, ""); }
+            p.listed = true;
+            return names(id);
+        case 13:
+            if (!contains(g_files, path)) { return status(id, 2, ""); }
+            remove(g_files, path);
+            return status(id, 0, "");
+        case 200:
+            const string from = take_text(&r), name = take_text(&r);
+            if (path != "posix-rename@openssh.com" || !contains(g_files, from)) { return status(id, 2, ""); }
+            const string moved = g_files[from];
+            remove(g_files, from);
+            g_files[name] = moved;
+            return status(id, 0, "");
+        default: return status(id, 8, "");
+    }
+}
+
+// What the client says on the channel.
+function channel(Peer* p, const string m) -> void {
+    SshReader r = ssh_reader(m);
+    const int kind = take_u8(&r);
+    take_u32(&r);
+    if (kind == 93) { p.window += take_u32(&r); }
+    if (kind == 94) {
+        const string_view text = take_text(&r);
+        if (len(text) > 9000) { wrong(p, "more in one message than the server takes"); }
+        append(&p.sftp, text);
+        string room = start(93);
+        put_u32(&room, 7);
+        put_u32(&room, len(text));
+        send(p, room);
+    }
+    if (kind == 1 || kind == 97) { p.gone = true; }
+}
+
+function reply_with(Peer* p, const string body) -> void {
+    string whole;
+    put_u32(&whole, len(body));
+    whole << body;
+    size_t sent = 0;
+    while (sent < len(whole) && !p.gone) {
+        size_t n = len(whole) - sent;
+        if (n > 32768) { n = 32768; }
+        if (n > p.window) { channel(p, next(p)); continue; }
+        string m = start(94);
+        put_u32(&m, 7);
+        put_text(&m, substr(string_view(whole), sent, n));
+        send(p, m);
+        p.window -= n;
+        sent += n;
+    }
+}
+
+// Answers the requests that are there whole, two of them at a time when it goes backwards.
+function serve_files(Peer* p) -> void {
+    while (len(p.sftp) >= 4 && !p.gone) {
+        SshReader r = ssh_reader(p.sftp);
+        const string request = take_text(&r);
+        if (r.cut) { break; }
+        p.sftp = substr(p.sftp, r.at);
+        push(p.replies, answer(p, request));
+        if (len(p.replies) > 1 || !p.kind.backwards) { reply_all(p); }
+    }
+    if (len(p.unread) == 0) { reply_all(p); }
+}
+
+function reply_all(Peer* p) -> void {
+    while (len(p.replies) > 0) { reply_with(p, pop(p.replies)); }
+}
+
+function converse(Peer* p) -> void {
+    const Fault fault = p.kind.fault;
+    const string hello = fault == Fault::not_ssh ? "HTTP/1.1 400 no\r\n" : fault == Fault::old_ssh ? "SSH-1.5-Test\r\n"
+        : "a line before it\r\nSSH-2.0-Test\r\n";
+    io_write_all(p.sock, data(hello), len(hello));
+    if (fault == Fault::not_ssh) { p.gone = true; return; }
+    while (!contains(p.unread, "\n") && !p.gone) { more(p, len(p.unread) + 1); }
+    const size_t end = find(p.unread, '\n');
+    if (p.gone) { return; }
+    p.hello = trim_right(substr(p.unread, 0, end));
+    p.unread = substr(p.unread, end + 1);
+    agree(p, "");
+    while (!p.gone) {
+        const string m = next(p);
+        SshReader r = ssh_reader(m);
+        switch (take_u8(&r)) {
+            case 5:
+                string yes = start(6);
+                put_text(&yes, "ssh-userauth");
+                send(p, yes);
+                string banner = start(53);
+                put_text(&banner, "be nice");
+                put_text(&banner, "");
+                send(p, banner);
+            case 50, 61:
+                if (log_in(p, m)) {
+                    send(p, start(52));
+                    p.logged_in = true;
+                    string alive = start(80);    // a question of its own, before anything is asked
+                    put_text(&alive, "keepalive@openssh.com");
+                    put_u8(&alive, 1);
+                    send(p, alive);
+                }
+            case 90:
+                if (fault == Fault::silent) {
+                    while (more(p, len(p.unread) + 1)) { }    // until the client has had enough
+                    return;
+                }
+                if (fault == Fault::leaves) {
+                    string bye = start(1);
+                    put_u32(&bye, 11);
+                    put_text(&bye, "closed for the night");
+                    put_text(&bye, "");
+                    send(p, bye);
+                    // Closed with something unread, the connection is reset, and that with it.
+                    while (more(p, len(p.unread) + 1)) { }
+                    return;
+                }
+                take_text(&r);
+                take_u32(&r);
+                p.window = take_u32(&r);
+                string opened = start(91);
+                put_u32(&opened, 0);
+                put_u32(&opened, 7);
+                put_u32(&opened, 50000);
+                put_u32(&opened, 9000);
+                send(p, opened);
+            case 98:
+                string ok = start(99);
+                put_u32(&ok, 0);
+                send(p, ok);
+            case 0, 82: continue;    // the client is gone; or its answer to that question
+            default:
+                channel(p, m);
+                serve_files(p);
+        }
+    }
+}
+
+function serve_one(const Kind k, Socket listening) -> void {
+    Peer p;
+    p.kind = k;
+    p.sock = accept(listening);
+    close_socket(listening);
+    converse(&p);
+    close_socket(p.sock);
+}
+
+function start_server(const Kind* k) -> void {
+    const Kind kind = *k;
+    Socket l = listen_on("127.0.0.1", 0);
+    g_port = local_port(l);
+    g_server_error = "";
+    g_exchanges = "";
+    g_exchanged = 0;
+    g_thread = spawn_thread(closure() -> void { serve_one(kind, l); }).ok;
+}
+
+// ============================================================================
+// The client
+// ============================================================================
+
+function list_path() -> string { return join(temp_dir(), `phorm_ssh_{current_process_id()}/known_hosts`); }
+
+function server(const string known) -> FtpServer {
+    FtpServer s = FtpServer(FtpProtocol::sftp, "127.0.0.1");
+    s.port = g_port;
+    s.timeout_ms = g_patience_ms;
+    s.known_hosts = known;
+    return s;
+}
+
+// More bytes than either side takes before it is told to go on, no two pieces of them alike.
+function big() -> string {
+    string out;
+    for 0..5000 : i {
+        put_u32(&out, i);
+        out << must(digest(HashKind::sha512, to_string(i)));
+        resize(&out, 1000 * (i + 1), 'x');
+    }
+    return out;
+}
+
+function files(const char* what, Ftp* f, const string text) -> int {
+    int bad = 0;
+    const FtpResult<bool> put = ftp_put(f, "big.bin", text);
+    bad += eq_s(`{what}: stored`, put.tag == FtpResult<bool>::error ? put.error : string(""), "");
+    bad += ok(`{what}: every byte stored`, contains(g_files, "big.bin") && g_files["big.bin"] == text);
+    const FtpResult<string> got = ftp_get(f, "big.bin");
+    bad += ok(`{what}: every byte fetched`, got.tag == FtpResult<string>::ok && got.ok == text);
+    bad += eq_s(`{what}: empty`, must(ftp_get(f, "empty.txt")), "");
+    const FtpEntry[] all = must(ftp_list(f, ""));
+    bad += eq_z(`{what}: listed`, len(all), 3);
+    for all : const e {
+        if (e.name == "small.txt") {
+            bad += ok(`{what}: its entry`, e.kind == FtpKind::file && (e.size ?? 0) == 6 && e.modified.value.secs == 1766572200);
+        }
+    }
+    const FtpResult<string> none = ftp_get(f, "none.txt");
+    bad += eq_s(`{what}: not there`, none.tag == FtpResult<string>::error ? none.error : string("it is"), "none.txt: No such file");
+    must(ftp_rename(f, "big.bin", "empty.txt"));
+    bad += ok(`{what}: renamed over another`, len(g_files) == 2 && g_files["empty.txt"] == text);
+    must(ftp_delete(f, "empty.txt"));
+    return bad + ok(`{what}: deleted`, len(g_files) == 1);
+}
+
+function works(const char* what, const Kind k, const FtpLogin login, const char* exchange) -> int {
+    clear(g_files);
+    g_files["small.txt"] = "small\n";
+    g_files["empty.txt"] = "";
+    start_server(&k);
+    FtpResult<Ftp> made = ftp_connect_to(server(list_path()), login);
+    int bad = eq_s(`{what}: let in`, made.tag == FtpResult<Ftp>::error ? made.error : string(""), "");
+    if (made.tag == FtpResult<Ftp>::ok) {
+        Ftp f = move(made.ok);
+        bad += files(what, &f, big());
+        ftp_close(&f);
+    }
+    join(g_thread);
+    bad += eq_s(`{what}: the server's view`, g_server_error, "");
+    bad += ok(`{what}: agreed on ({exchange}): {substr(g_exchanges, 0, 80)}`, starts_with(g_exchanges, exchange));
+    if (k.rekey_every > 0) { bad += ok(`{what}: new keys on the way`, g_exchanged > 3); }
+    return bad;
+}
+
+// A connection that has to fail, and say why.
+function refused(const char* what, const Kind k, const FtpLogin login, const string known, const char* why) -> int {
+    start_server(&k);
+    string said = "it was not refused";
+    {
+        FtpResult<Ftp> made = ftp_connect_to(server(known), login);
+        if (made.tag == FtpResult<Ftp>::error) { said = made.error; }
+    }
+    join(g_thread);
+    return has_s(what, said, why) + ok(`{what}: no password in it`, !contains(said, PASSWORD));
+}
+
+function faulty(const char* what, Fault fault, const char* why) -> int {
+    Kind k = present_day();
+    k.fault = fault;
+    return refused(what, k, ftp_login("ann", PASSWORD), list_path(), why);
+}
+
+// A file that fails halfway, and another after it.
+function halfway() -> int {
+    clear(g_files);
+    g_files["big.bin"] = big();
+    g_files["small.txt"] = "small\n";
+    const string here = join(parent(list_path()), "here.bin");
+    Kind k = present_day();
+    k.fault = Fault::read_fails;
+    start_server(&k);
+    int bad = 0;
+    {
+        Ftp f = must(ftp_connect_to(server(list_path()), ftp_login("ann", PASSWORD)));
+        const FtpResult<bool> half_of_it = ftp_download(&f, "big.bin", here);
+        bad += eq_s("half a file", half_of_it.tag == FtpResult<bool>::error ? half_of_it.error : string("all of it"), "big.bin: the disk failed");
+        const string part = must(read_text(here));
+        bad += ok("... is what is here, from its start", len(part) >= 2400000 && starts_with(g_files["big.bin"], part));
+        bad += eq_z("... and the next is a list", len(must(ftp_list(&f, ""))), 2);
+        ftp_close(&f);
+    }
+    join(g_thread);
+    k.fault = Fault::write_fails;
+    start_server(&k);
+    {
+        Ftp f = must(ftp_connect_to(server(list_path()), ftp_login("ann", PASSWORD)));
+        const FtpResult<bool> put = ftp_put(&f, "new.bin", big());
+        bad += eq_s("a full disk", put.tag == FtpResult<bool>::error ? put.error : string("it fits"), "new.bin: the disk is full");
+        bad += eq_s("... and the next is a file", must(ftp_get(&f, "small.txt")), "small\n");
+        ftp_close(&f);
+    }
+    join(g_thread);
+    return bad;
+}
+
+// New keys because the client wants them.
+function client_rekeys() -> int {
+    clear(g_files);
+    g_files["big.bin"] = big();
+    const Kind k = present_day();
+    start_server(&k);
+    SshServer s = "127.0.0.1";
+    s.port = g_port;
+    s.known_hosts = list_path();
+    s.rekey_after = 200000;
+    string got;
+    string* g = &got;
+    {
+        Sftp f = must(sftp_connect(s, ssh_login("ann", PASSWORD)));
+        must(sftp_receive(&f, "big.bin", closure(const u8* b, size_t n) -> SshResult<bool> {
+            append(g, b, n);
+            return SshResult<bool>::ok(true);
+        }));
+        sftp_close(&f);
+    }
+    join(g_thread);
+    // Fewer than the bytes would make it: what the server has already sent comes before its answer.
+    return ok(`new keys for the client: {g_exchanged}`, g_exchanged > 2) + ok("... and every byte", got == g_files["big.bin"])
+        + eq_s("... and the server's view", g_server_error, "");
+}
+
+function main() -> int {
+    expect_checks(88);
+    const string known = list_path(), folder = parent(known);
+    must(remove_all(folder));
+    const FtpLogin password = ftp_login("ann", PASSWORD);
+    Kind k = present_day();
+    int fails = works("by password", k, password, "curve25519-sha256 ssh-ed25519 aes256-gcm@openssh.com;");
+    const string first = must(read_text(known));
+    fails += eq_z("the server written down", len(split(trim(first), '\n')), 1);
+
+    // As the same server: every test's port is another, and so another line.
+    k.kex = "ecdh-sha2-nistp256";
+    k.ciphers = "aes128-gcm@openssh.com";
+    k.host_key = "p256";
+    fails += works("by key", k, ftp_key_login("ann", KEYS + "ed25519", ""), "ecdh-sha2-nistp256 ecdsa-sha2-nistp256 aes128-gcm@openssh.com;");
+    k = present_day();
+    k.host_key = "rsa";
+    k.backwards = true;
+    k.piece = 10000;
+    k.rekey_every = 100;
+    fails += works("by a key with a passphrase", k, ftp_key_login("ann", KEYS + "ed25519_pass", "correct horse"),
+                   "curve25519-sha256 rsa-sha2-512 aes256-gcm@openssh.com;");
+    k = present_day();
+    k.logins = "keyboard-interactive";
+    k.host_key = "p521";
+    fails += works("by a question", k, password, "curve25519-sha256 ecdsa-sha2-nistp521 ");
+    fails += halfway() + client_rekeys();
+
+    k = present_day();
+    fails += refused("a wrong password", k, ftp_login("ann", "guess"), known, "the login was refused; the server takes publickey,password");
+    fails += refused("a wrong passphrase", k, ftp_key_login("ann", KEYS + "ed25519_pass", "x"), known, "the passphrase is wrong");
+    fails += refused("nobody", k, ftp_key_login("bob", KEYS + "rsa", ""), known, "the login was refused");
+    // The same key as ever, but every address known by another.
+    const string changed = join(folder, "changed");
+    must(write_text(changed, "[127.0.0.1]:* " + must(read_text(KEYS + "ed25519_pass.pub"))));
+    fails += refused("a server with another key", k, password, changed, "is not the server it was");
+    k.ciphers = "aes256-cbc,3des-cbc";
+    fails += refused("old encryption", k, password, known, "the server has no AES-GCM, only aes256-cbc,3des-cbc");
+    k = present_day();
+    k.kex = "diffie-hellman-group1-sha1";
+    fails += refused("old keys", k, password, known, "no way to agree on keys that is safe, only diffie-hellman-group1-sha1");
+    k = present_day();
+    k.ways = "ssh-rsa,ssh-dss";
+    fails += refused("old signatures", k, password, known, "the server has no key that is safe, only ssh-rsa,ssh-dss");
+
+    fails += faulty("not SSH", Fault::not_ssh, "127.0.0.1: the server closed the connection");
+    fails += faulty("SSH 1", Fault::old_ssh, "the server has only the old SSH 1");
+    fails += faulty("a key it does not have", Fault::bad_signature,"the server does not have the key it shows");
+    fails += faulty("a message slipped in", Fault::slipped_in, "the server broke off agreeing on keys");
+    fails += faulty("nothing secret", Fault::nothing_secret, "127.0.0.1: ");
+    fails += faulty("a changed message", Fault::changed, "a message was changed on its way");
+    g_patience_ms = 1500;
+    fails += faulty("a silent server", Fault::silent, "the server was silent for 1500 ms");
+    g_patience_ms = SERVER_WAIT_MS;
+    fails += faulty("a server that leaves", Fault::leaves, "the server ended it: closed for the night");
+    must(remove_all(folder));
+    if (fails == 0) { print("[OK] ssh"); }
+    return fails;
+}
