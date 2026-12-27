@@ -42,7 +42,12 @@ static thread_local PassOutcomeScope* t_runningPass = nullptr;
 static thread_local bool t_inAnalysis = false;
 // Per pass, the digest of the IR it last left unchanged (pass-outcomes-check). Never cleared
 // between functions: a digest covers block addresses, so another function's does not match.
-static thread_local std::map<std::string, uint64_t> t_leftUnchanged;
+// Function-local, so built at its first use: a file-scope one with a constructor that allocates
+// runs in every thread that starts, one before the C runtime has its heap included.
+static std::map<std::string, uint64_t>& leftUnchanged() {
+    static thread_local std::map<std::string, uint64_t> digests;
+    return digests;
+}
 
 // Every field a pass can change: the blocks in order, their edges in order (phi inputs are
 // positional), and each instruction. Addresses stand for blocks and names, which is exact
@@ -122,7 +127,7 @@ void PassOutcomeScope::finish(bool modified) {
         o.unchangedAnalysisNs += analysisNs;
         if (cfg.loops.empty()) o.unchangedLoopFreeNs += ownNs;
         if (outcomesChecked()) {
-            uint64_t& last = t_leftUnchanged[pass];
+            uint64_t& last = leftUnchanged()[pass];
             if (last == digestBefore) o.unchangedRepeatNs += ownNs;
             last = digestBefore;
         }
