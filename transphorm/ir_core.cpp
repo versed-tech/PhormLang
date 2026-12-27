@@ -1551,7 +1551,8 @@ void finishSuspendFacts(Function& f, const CallableRegistry& callables) {
     f.set(Function::ActorFact::PipelinedMaySuspendInActor, inActor);
     // Inert for actors: its charging version could hold nothing this body lacks. A callee outside
     // f's call cycle is pipelined before it (the ordered flood), so its own verdict is final; one
-    // inside it makes f cyclic. A Phorm callee with no body here is unknown, so not inert.
+    // inside it makes f cyclic. A Phorm callee whose body is neither here nor in an
+    // image this compile imports is unknown, so not inert.
     const bool cycle = hasReachableCycle(f);
     bool inert = !may && !inActor && !f.callSccCyclic && !cycle;
     const char* why = may || inActor ? "suspends" : f.callSccCyclic ? "call-cycle" : cycle ? "back-edge" : "";
@@ -1572,9 +1573,10 @@ void finishSuspendFacts(Function& f, const CallableRegistry& callables) {
             // (retargetInertChargingCalls) has that version's verdict: the version is the callee
             // the drive pipelined before f, so its verdict is final, where the plain body's -- if
             // there is one here at all (a charging build renames them away) -- is another job's,
-            // set or not by thread timing. Otherwise the callee's own body decides, and a callee
-            // with no body here is not inert. Never the callable's `inertForActors`: another job's
-            // pipeline sets that too.
+            // set or not by thread timing. Otherwise the callee's own body decides, or for one with
+            // no body here the image that holds it: a specialization's verdict must be the same
+            // whichever module builds it, one that has the callee's body or one that has only an
+            // import's. Never the callable's `inertForActors`: another job's pipeline sets that too.
             bool calleeInert = false;
             bool fromVersion = false;
             if (!isChargingName(t->mangledName)) {
@@ -1585,7 +1587,8 @@ void finishSuspendFacts(Function& f, const CallableRegistry& callables) {
                               vb->has(Function::ActorFact::InertForActors);
                 calleeInert = fromVersion;
             }
-            if (!fromVersion) calleeInert = callee && callee->has(Function::ActorFact::InertForActors);
+            if (!fromVersion)
+                calleeInert = callee ? callee->has(Function::ActorFact::InertForActors) : t->inertInImage;
             if (callee == &f || !calleeInert) {
                 inert = false;
                 why = callee == &f ? "self-call" : !callee ? "callee-without-body" : "callee-not-inert";

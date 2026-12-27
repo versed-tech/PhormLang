@@ -208,7 +208,9 @@ export function listen_on(string address, int port) -> Socket {
 // web server closing WebSocket handles twice (server_sockets' header).
 export function socket_trace(const char* what, i64 handle) -> void {
 #if (#defined(SOCKET_TRACE))
-    print(`[socket] {what} {handle}`);
+    string line;
+    line << "[socket] " << what << " " << handle;
+    print(line);
 #endif
 }
 
@@ -231,7 +233,9 @@ export function connect_when_listening(int port, int timeout_ms) -> Socket {
         if (s.tag == Socket::handle) { return s; }
         sleep_ms(10);
     }
-    return Socket::error(`nothing listened on port {port} within {timeout_ms} ms`);
+    string m;
+    m << "nothing listened on port " << port << " within " << timeout_ms << " ms";
+    return Socket::error(m);
 }
 
 export function accept(Socket s) -> Socket {
@@ -569,7 +573,11 @@ export function io_poll(int timeout) -> Array<IoCompletion> {
             case IoCompletion::Connect:      { push(result, IoCompletion::Connect(sock)); }
             case IoCompletion::ConnectError: { push(result, IoCompletion::ConnectError()); }
             case IoCompletion::Close:        { push(result, IoCompletion::Close(sock)); }
-            default: { panic(`io_poll: the runtime reported completion tag {tag}, no IoCompletion variant`); }
+            default: {
+                string m;
+                m << "io_poll: the runtime reported completion tag " << tag << ", no IoCompletion variant";
+                panic(m);
+            }
         }
         ++i;
     }

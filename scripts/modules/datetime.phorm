@@ -805,18 +805,26 @@ export function parse_date(string_view text, const char* fmt) -> Result<string, 
             fits = at < text.len() && text[at] == '%';
             ++at;
         } else {
-            return Result<string, Date>::error(`parse_date: %{d} in {fmt} is not a directive it reads (%Y %m %d %B %b %%)`);
+            string m;
+            m << "parse_date: %" << d << " in " << fmt << " is not a directive it reads (%Y %m %d %B %b %%)";
+            return Result<string, Date>::error(m);
         }
         ++@f;
     }
     if (!fits || at != text.len()) {
-        return Result<string, Date>::error(`parse_date: "{text}" does not read as {fmt}`);
+        string m;
+        m << "parse_date: \"" << text << "\" does not read as " << fmt;
+        return Result<string, Date>::error(m);
     }
     if (year < 0 || month < 0 || day < 0) {
-        return Result<string, Date>::error(`parse_date: {fmt} does not give a year, a month and a day`);
+        string m;
+        m << "parse_date: " << fmt << " does not give a year, a month and a day";
+        return Result<string, Date>::error(m);
     }
     if (month < 1 || month > 12 || day < 1 || day > days_in_month(year, month)) {
-        return Result<string, Date>::error(`parse_date: "{text}" is no such day`);
+        string m;
+        m << "parse_date: \"" << text << "\" is no such day";
+        return Result<string, Date>::error(m);
     }
     return Result<string, Date>::ok(date(year, month, day));
 }

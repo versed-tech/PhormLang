@@ -297,9 +297,10 @@ bool IRGen::canExpandInlineImpl(const CallableInfo* callable,
     if (policy == CallableInfo::InlinePolicy::Never) {
         // The one Never that is not a verdict: eligible, but no body here to splice.
         if (callable && callable->inlineHotOnly && !callable->declAst)
-            INLINE_DECISION_PRINT("[price] in=%s callee=%s -> call (hot-only, no body AST)\n",
-                               currentFunc_ ? currentFunc_->name.c_str() : "<none>",
-                               callable->name.c_str());
+            INLINE_DECISION_PRINT("[price] unit=%s in=%s callee=%s -> call (hot-only, no body AST%s)\n",
+                               moduleName_.c_str(), currentFunc_ ? currentFunc_->name.c_str() : "<none>",
+                               callable->mangledName.c_str(),
+                               callable->pendingInlineAst ? ": its transported body is still parked" : "");
         return false;
     }
     // HOT-ONLY: expand only where the callsite runs per iteration. `loopStack_` is already the

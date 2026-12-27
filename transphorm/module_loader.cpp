@@ -1549,7 +1549,7 @@ void ModuleLoader::applyImportedFacts(CompileContext& ctx, ISymbol self) {
         if (b == it->second.bits.end()) continue;
         ci->purity = static_cast<CallableInfo::Purity>(purityFromFlags(b->second));
         ci->alwaysTerminates = terminatesFromFlags(b->second);
-        ci->inertForActors = (b->second & FN_INERT_FOR_ACTORS) != 0;
+        ci->inertForActors = ci->inertInImage = (b->second & FN_INERT_FOR_ACTORS) != 0;
     }
 }
 

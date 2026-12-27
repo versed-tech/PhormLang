@@ -2975,6 +2975,26 @@ struct ColourOccupancy {
     // names the one holder, so a value's blockers on a colour are read off its own points
     // instead of tested against every holder of the colour.
     std::vector<uint32_t> idXor;       // k * numPoints
+    // The vreg ids at each cell counted more than once: merged copies, whose ranges overlap
+    // without interfering. Few cells (1,160 of 19,554 in math.powf_rare).
+    FlatMap<uint32_t, std::vector<uint32_t>> shared;
+
+    void place(size_t cell, uint32_t vi) {
+        if (occ[cell] == 1u) shared[static_cast<uint32_t>(cell)] = { idXor[cell] - 1u, vi };
+        else if (occ[cell] > 1u) shared.at(static_cast<uint32_t>(cell)).push_back(vi);
+        if (occ[cell] != UINT16_MAX) ++occ[cell];
+        idXor[cell] ^= vi + 1u;
+    }
+    void remove(size_t cell, uint32_t vi) {
+        if (occ[cell] == 0u) return;
+        if (occ[cell] > 1u) {
+            std::vector<uint32_t>& ids = shared.at(static_cast<uint32_t>(cell));
+            ids.erase(std::find(ids.begin(), ids.end(), vi));
+            if (ids.size() == 1) shared.erase(static_cast<uint32_t>(cell));
+        }
+        --occ[cell];
+        idXor[cell] ^= vi + 1u;
+    }
 
     // A value's points, as a half-open CSR range.
     uint32_t begin(size_t vi) const { return vregOffset[vi]; }
@@ -2992,18 +3012,17 @@ struct ColourOccupancy {
         return false;
     }
 
-    // Calls f(vreg id) for the value holding c at each point where v is live or defined (an id
-    // can repeat). False, part way, when a point holds c more than once: its holders cannot be
-    // named, and the caller tests them instead.
+    // Calls f(vreg id) for each value holding c at a point where v is live or defined (an id
+    // can repeat). False when the map does not cover v or c.
     template <class F> bool forEachHolderAt(VReg v, int c, F&& f) const {
         const size_t vi = v.num();
         if (!usable || c < 0 || static_cast<uint32_t>(c) >= k || !inRange(vi)) return false;
         const size_t row = static_cast<size_t>(c) * numPoints;
         for (uint32_t i = begin(vi), e = end(vi); i < e; ++i) {
-            const uint16_t n = occ[row + points[i]];
-            if (n == 0u) continue;
-            if (n != 1u) return false;
-            f(idXor[row + points[i]] - 1u);
+            const size_t cell = row + points[i];
+            if (occ[cell] == 0u) continue;
+            if (occ[cell] == 1u) f(idXor[cell] - 1u);
+            else for (uint32_t id : shared.at(static_cast<uint32_t>(cell))) f(id);
         }
         return true;
     }
@@ -3015,19 +3034,12 @@ struct ColourOccupancy {
     void moved(VReg v, int oldC, int newC) {
         const size_t vi = v.num();
         if (!usable || !inRange(vi)) return;
-        const uint32_t id = static_cast<uint32_t>(vi) + 1u;
         for (uint32_t i = begin(vi), e = end(vi); i < e; ++i) {
             const uint32_t p = points[i];
-            if (oldC >= 0 && static_cast<uint32_t>(oldC) < k) {
-                const size_t cell = static_cast<size_t>(oldC) * numPoints + p;
-                if (occ[cell] != 0u) --occ[cell];
-                idXor[cell] ^= id;
-            }
-            if (newC >= 0 && static_cast<uint32_t>(newC) < k) {
-                const size_t cell = static_cast<size_t>(newC) * numPoints + p;
-                if (occ[cell] != UINT16_MAX) ++occ[cell];
-                idXor[cell] ^= id;
-            }
+            if (oldC >= 0 && static_cast<uint32_t>(oldC) < k)
+                remove(static_cast<size_t>(oldC) * numPoints + p, static_cast<uint32_t>(vi));
+            if (newC >= 0 && static_cast<uint32_t>(newC) < k)
+                place(static_cast<size_t>(newC) * numPoints + p, static_cast<uint32_t>(vi));
         }
     }
 };
@@ -3117,12 +3129,11 @@ static bool buildColourOccupancy(ColourOccupancy& o, const CFG& cfg,
         if (c < 0 || static_cast<uint32_t>(c) >= k) continue;
         if (!inClass(cfg.function->regOf(VRegId{static_cast<uint32_t>(vi)}))) continue;
         const size_t row = static_cast<size_t>(c) * o.numPoints;
-        for (uint32_t i = o.vregOffset[vi], e = o.vregOffset[vi + 1]; i < e; ++i) {
-            uint16_t& slot = o.occ[row + o.points[i]];
-            if (slot != UINT16_MAX) ++slot;
-            o.idXor[row + o.points[i]] ^= static_cast<uint32_t>(vi) + 1u;
-        }
+        for (uint32_t i = o.vregOffset[vi], e = o.vregOffset[vi + 1]; i < e; ++i)
+            o.place(row + o.points[i], static_cast<uint32_t>(vi));
     }
+    CFG_DEBUG_PRINT("BiasOccupancy", "  %s: points=%u colours=%u valuePoints=%zu sharedCells=%zu\n",
+                    cfg.function->name.c_str(), o.numPoints, k, o.points.size(), o.shared.size());
     o.usable = true;
     return true;
 }
@@ -3153,7 +3164,7 @@ struct BiasRepairStats {
     size_t distinctMoved = 0;
     size_t evicted = 0;       // repairs that moved a blocker first (bias-evict)
     size_t rotations = 0;     // chains re-seated at once (bias-rotate)
-    // The rotation's work: sets started, groups admitted to them, holders stepped over and
+    // The rotation's work: sets started, groups admitted to them, possible blockers tested and
     // interference queries asked, which is where its cost grows with the function.
     size_t rotSets = 0;
     size_t rotGroups = 0;
@@ -3161,9 +3172,9 @@ struct BiasRepairStats {
     size_t rotQueries = 0;
     size_t rotOccQueries = 0; // neighbour queries standing in for a holder scan
     size_t rotSkipped = 0;    // starts not retried: nothing they consulted had changed
-    size_t rotFreeSteps = 0;  // holder steps finding a free colour a set member holds
-    size_t rotStale = 0;      // of all holder steps, entries no longer holding the colour
-    size_t rotScans = 0;      // blocker scans over a wanted colour's holders
+    size_t rotFreeSteps = 0;  // the same, finding a free colour a set member holds
+    size_t rotScans = 0;      // blocker scans over a wanted colour
+    size_t rotUnnamed = 0;    // blocker lookups that could name none: every holder is tested
 };
 
 // Shared body for both biasRepairColors entry points.
@@ -3213,10 +3224,15 @@ static size_t biasRepairColorsCore(
     // tested twice. Measured at +1.9% interference queries against a 10x cut in
     // scan steps, which is why there is no dedupe here.
     std::vector<std::vector<VReg>> holdersOf(k);
+    // Where each value first appears in its colour's list: the order the rotation takes
+    // blockers in.
+    std::vector<uint32_t> holderPos(cs.colors.size(), 0u);
     for (size_t wi = 0; wi < cs.colors.size(); ++wi) {
         int c0 = static_cast<int>(cs.colors[wi]);
-        if (c0 >= 0 && static_cast<uint32_t>(c0) < k)
-            holdersOf[static_cast<size_t>(c0)].push_back(cfg.function->regOf(VRegId{static_cast<uint32_t>(wi)}));
+        if (c0 < 0 || static_cast<uint32_t>(c0) >= k) continue;
+        std::vector<VReg>& holders = holdersOf[static_cast<size_t>(c0)];
+        holderPos[wi] = static_cast<uint32_t>(holders.size());
+        holders.push_back(cfg.function->regOf(VRegId{static_cast<uint32_t>(wi)}));
     }
     std::vector<uint8_t> everMoved(cs.colors.size(), 0u);
     // Each colour's last change, counted in re-seats: a value entering or leaving it. The
@@ -3232,9 +3248,14 @@ static size_t biasRepairColorsCore(
         // which is the only way it stays in step with the colouring.
         if (occ) occ->moved(w, old, c);
         cs.colors[w.num()] = c;
-        if (c >= 0 && static_cast<uint32_t>(c) < k)
-            holdersOf[static_cast<size_t>(c)].push_back(w);
         const size_t wi = w.num();
+        if (c >= 0 && static_cast<uint32_t>(c) < k) {
+            std::vector<VReg>& holders = holdersOf[static_cast<size_t>(c)];
+            holders.push_back(w);
+            // A value that moved before may have an older entry here.
+            const auto first = everMoved[wi] ? std::find(holders.begin(), holders.end(), w) : holders.end() - 1;
+            holderPos[wi] = static_cast<uint32_t>(first - holders.begin());
+        }
         if (wi < everMoved.size()) {
             if (everMoved[wi]) ++st.reRepairs;
             else { everMoved[wi] = 1u; ++st.distinctMoved; }
@@ -3590,24 +3611,34 @@ static size_t biasRepairColorsCore(
             ++st.rotOccQueries;
             return anyNeighbourHasColorQ(m, c, holdersOf[static_cast<size_t>(c)]);
         };
-        // The holders of c that may meet a member of g, stamped with `candEpoch`; false when they
-        // cannot be named. A holder loop still walks c's holders in their order, so the sets come
-        // out as before, but tests only the stamped ones: harness_main's scans had met about 2300
-        // holders each, testing each against the group.
+        // The holders of c that may meet a member of g, each once, in holdersOf order, which
+        // decides the order blockers join a set in. Every holder of c when they cannot be named.
+        // Naming them matters: harness_main's scans had met about 2300 holders each, testing each
+        // against the group. Valid until the next call.
         std::vector<uint32_t> candStamp(cs.colors.size(), 0u);
         uint32_t candEpoch = 0;
-        auto markCandidates = [&](const std::vector<VReg>& g, int c) -> bool {
+        std::vector<VReg> candidates;
+        auto blockerCandidates = [&](const std::vector<VReg>& g, int c) -> const std::vector<VReg>& {
+            candidates.clear();
             if (++candEpoch == 0u) {
                 std::fill(candStamp.begin(), candStamp.end(), 0u);
                 candEpoch = 1u;
             }
-            for (VReg m : g) {
-                const bool named = blockersQ(m, c, [&](VReg w) {
-                    if (w.num() < candStamp.size()) candStamp[w.num()] = candEpoch;
-                });
-                if (!named) return false;
+            auto add = [&](VReg w) {
+                if (w.num() >= candStamp.size() || candStamp[w.num()] == candEpoch) return;
+                candStamp[w.num()] = candEpoch;
+                candidates.push_back(w);
+            };
+            bool named = true;
+            for (VReg m : g) named = named && blockersQ(m, c, add);
+            if (!named) {
+                ++st.rotUnnamed;
+                for (VReg w : holdersOf[static_cast<size_t>(c)])
+                    if (colorOf(w) == c) add(w);
             }
-            return true;
+            std::sort(candidates.begin(), candidates.end(),
+                      [&](VReg a, VReg b) { return holderPos[a.num()] < holderPos[b.num()]; });
+            return candidates;
         };
         // The set's unit: a value's whole group, or the value alone. Groups first: they keep the
         // copies a group already shares. Values second: moving one member out of its group breaks
@@ -3646,13 +3677,10 @@ static size_t biasRepairColorsCore(
                     for (VReg m : g)
                         if (outsideHolderMeets(m, c)) { ok = false; break; }
                 } else if (ok) {
-                    const bool named = markCandidates(g, c);
-                    for (VReg w : holdersOf[static_cast<size_t>(c)]) {
+                    for (VReg w : blockerCandidates(g, c)) {
                         if (!ok) break;
                         ++st.rotFreeSteps;
-                        if (colorOf(w) != c) { ++st.rotStale; continue; }
                         if (inSet[w.num()] >= 0) continue;
-                        if (named && candStamp[w.num()] != candEpoch) continue;
                         for (VReg m : g)
                             if (rq(m, w)) { ok = false; break; }
                     }
@@ -3721,12 +3749,9 @@ static size_t biasRepairColorsCore(
                     if (outsideHolderMeets(m, c)) { met = true; break; }
                 if (!met) continue;
                 ++st.rotScans;
-                const bool named = markCandidates(chain[i], c);
-                for (VReg w : holdersOf[static_cast<size_t>(c)]) {
+                for (VReg w : blockerCandidates(chain[i], c)) {
                     ++st.rotHolderSteps;
-                    if (colorOf(w) != c) { ++st.rotStale; continue; }
                     if (inSet[w.num()] >= 0) continue;
-                    if (named && candStamp[w.num()] != candEpoch) continue;
                     VReg hit = NO_REG;
                     for (VReg m : chain[i])
                         if (rq(m, w)) { hit = m; break; }
@@ -3981,11 +4006,11 @@ static void reportBiasRepairStats(const CFG& cfg, const char* path,
         path, cfg.function ? cfg.function->name.c_str() : "?",
         st.distinctMoved, st.reRepairs, st.evicted, st.rotations);
     CFG_DEBUG_PRINT("BiasRotateCost",
-        "  %s: sets=%zu skipped=%zu groups=%zu scans=%zu holderSteps=%zu freeSteps=%zu stale=%zu queries=%zu "
-        "neighbourQueries=%zu applied=%zu\n",
+        "  %s: sets=%zu skipped=%zu groups=%zu scans=%zu holderSteps=%zu freeSteps=%zu queries=%zu "
+        "neighbourQueries=%zu unnamed=%zu applied=%zu\n",
         cfg.function ? cfg.function->name.c_str() : "?",
-        st.rotSets, st.rotSkipped, st.rotGroups, st.rotScans, st.rotHolderSteps, st.rotFreeSteps, st.rotStale,
-        st.rotQueries, st.rotOccQueries, st.rotations);
+        st.rotSets, st.rotSkipped, st.rotGroups, st.rotScans, st.rotHolderSteps, st.rotFreeSteps,
+        st.rotQueries, st.rotOccQueries, st.rotUnnamed, st.rotations);
 }
 
 

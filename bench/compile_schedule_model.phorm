@@ -3,6 +3,12 @@
 //
 //     phorm -O2 bench/compile_schedule_model.phorm DIR [--threads N] [--order path|estimate|recorded]
 //     phorm -O2 bench/compile_schedule_model.phorm DIR --chain
+//     phorm -O2 bench/compile_schedule_model.phorm DIR --waits MS
+//
+// --waits lists the functions another module waited for: those that ran at least MS ms while a
+// module importing theirs had its front end done and its backend held. Beside each, how much
+// sooner the compile would end if that function cost nothing (today's rule, unlimited threads):
+// 0 where another function holds the same module as long.
 //
 // Which ready job goes first: `path`, the one with the longest path left, by measured times
 // (a compile cannot know them); `estimate`, the same by what a scheduler can know when it queues
@@ -358,6 +364,46 @@ function print_chain(const Model m) -> void {
     for 0..len(lines) : i { print(lines[len(lines) - 1 - i]); }
 }
 
+// The jobs `build` adds for each module, in this order, after the functions.
+const int STAGES = 6, FRONT_END = 1, SCHEDULE = 2;
+
+function stage_of(const Model m, int mod, int stage) -> int { return m.functions + mod * STAGES + stage; }
+
+// The end of the compile with a thread for every job.
+function longest_path(const Model m) -> i64 {
+    i64 longest = 0;
+    for ranks(m) : r { if (r > longest) { longest = *r; } }
+    return longest;
+}
+
+// The functions that ran `least` or longer while a module importing theirs waited for its backend.
+function print_waits(Model* m, i64 least) -> void {
+    const i64 whole = longest_path(m);
+    int[] held;
+    for 0..m.functions : f {
+        i64 most = 0;
+        int longest = -1, count = 0;
+        for m.importers[m.moduleOf[f]] : d {
+            const i64 ready = m.jobs[stage_of(m, *d, FRONT_END)].end;
+            const i64 began = m.jobs[stage_of(m, *d, SCHEDULE)].start;
+            const i64 from = m.jobs[f].start > ready ? m.jobs[f].start : ready;
+            const i64 to = m.jobs[f].end < began ? m.jobs[f].end : began;
+            if (to - from < least) { continue; }
+            ++count;
+            if (to - from > most) { most = to - from; longest = *d; }
+        }
+        if (count == 0) { continue; }
+        push(held, f);
+        const i64 cost = m.jobs[f].cost;
+        m.jobs[f].cost = 0;
+        const i64 without = longest_path(m);
+        m.jobs[f].cost = cost;
+        print(`{ms(most)}\t{ms(cost)}\t{count}\t{ms(whole - without)}\t{m.jobs[f].name}\t{m.jobs[stage_of(m, longest, FRONT_END)].name}`);
+    }
+    for held : f { m.jobs[*f].cost = 0; }
+    print(`all {len(held)} at no cost: {ms(whole)} -> {ms(longest_path(m))} ms, unlimited threads`);
+}
+
 // The replay: at each moment the first ready job by `order` takes a free thread, one whose callees
 // are all done before one that would speculate.
 function replay(Model* m, int threads, Order order) -> Outcome {
@@ -422,7 +468,8 @@ function main(int argc, char** argv) -> int {
     ArgSpec[] specs = [
         with_default(int_opt("threads", 0, "threads of the compile"), "8"),
         with_default(with_choices(str_opt("order", 0, "which ready job goes first"), ["path", "estimate", "recorded"]), "path"),
-        flag("chain", 0, "walk the recorded run back from its last job")
+        flag("chain", 0, "walk the recorded run back from its last job"),
+        with_default(int_opt("waits", 0, "list the functions other modules waited this many ms for"), "0")
     ];
     ArgsResult<ArgResult> pa = parse_args(args_view(argc, argv), specs);
     if (pa.tag != ArgsResult<ArgResult>::ok) { print(pa.error); return 2; }
@@ -433,6 +480,12 @@ function main(int argc, char** argv) -> int {
     string_view named = get_str_or(&opts, "order", "path");
     Order order = named == "recorded" ? Order::Recorded : named == "estimate" ? Order::Estimate : Order::Path;
     if (get_flag(&opts, "chain")) { print_chain(build(Rule::Today, dir)); return 0; }
+    const int least = get_int_or(&opts, "waits", 0);
+    if (least > 0) {
+        Model m = build(Rule::Today, dir);
+        print_waits(m, i64(least) * 1000000);
+        return 0;
+    }
 
     const auto RULES = [Rule::Today, Rule::Early, Rule::PerFunction, Rule::Speculate, Rule::NoWait];
     const auto NAMES = ["today", "early", "function", "speculate", "none"];

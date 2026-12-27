@@ -293,9 +293,7 @@ static VRegSet copyPropRetired(const CFG& cfg, const ReachingDefsResult& rda, bo
     // The one real definition of v, null for none (a parameter); false for more than one.
     auto onlyDef = [&](VReg v, const Definition*& def) {
         def = nullptr;
-        auto it = rda.varToDefs.find(v);
-        if (it == rda.varToDefs.end()) return true;
-        for (size_t id : it->second) {
+        for (size_t id : rda.defsOf(v)) {
             if (rda.allDefs[id].isEntryDef()) continue;
             if (def) return false;
             def = &rda.allDefs[id];

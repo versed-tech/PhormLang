@@ -31,17 +31,19 @@
 //
 // Dependencies: ReachabilityAnalysis, DominanceAnalysis
 
-#include <inphorm/vreg_map.h>
+#include <inphorm/vreg.h>
 
-#include <platphorm/flat_map.h>
+#include <platphorm/small_vector.h>
 
 #include <transphorm/cfg/analysis.h>
+#include <transphorm/cfg/bitvector.h>
 #include <transphorm/cfg/cfg.h>
 
+#include <cstddef>
 #include <cstdint>
-#include <vector>
 #include <memory>
-#include <utility>
+#include <span>
+#include <vector>
 
 
 // Represents a single definition point
@@ -65,35 +67,39 @@ struct Definition {
     bool isEntryDef() const { return instrIndex == ENTRY_DEF_INDEX; }
 };
 
+// The definitions a query answers with: one, nearly always.
+using DefinitionList = SmallVector<const Definition*, 4>;
+
 // Cached, queryable result. The per-variable def tables live here (not on the
 // analysis object) so the AnalysisManager can hand them back from getResult and
 // reuse them across passes.
 struct ReachingDefsResult {
     static constexpr uint32_t kNoSlot = UINT32_MAX;
 
+    struct Range { uint32_t begin = 0, end = 0; };
+
+    // The real definitions block by block, in instruction order, then the synthetic ones.
     std::vector<Definition> allDefs;
-    VRegMap<std::vector<size_t>> varToDefs;
-    // A variable's real definitions in one block are one run of varToDefs[var], in
-    // instruction order (the collection walks block by block): keyed by
-    // runKey(var, block id), the run's [begin, end) in that list.
-    FlatMap<uint64_t, std::pair<uint32_t, uint32_t>> blockRuns;
-    // A slotted variable's slots are contiguous, one per def in varToDefs order: its
-    // [begin, end). Every variable has an entry, empty when it is not slotted.
-    VRegMap<std::pair<uint32_t, uint32_t>> varSlots;
-    static uint64_t runKey(VReg var, size_t blockId) {
-        return (static_cast<uint64_t>(var.num()) << 32) |
-               static_cast<uint32_t>(blockId);
-    }
+    std::vector<Range> blockDefs;                 // by block id: its real definitions' defIds
+    uint32_t firstEntryDef = 0;                   // the synthetic ones: from here to the end
+    // By register number: where the variable's defIds, ascending, are in defsOfVars. Nearly
+    // every register has one definition, so the table is flat rather than a list each.
+    std::vector<Range> varDefs;
+    std::vector<uint32_t> defsOfVars;
+    std::span<const uint32_t> defsOf(VReg var) const;
 
     // Dense part: a definition of a multiply-defined variable has a slot, and
-    // denseReachIn[block id] holds the slots reaching that block's entry.
+    // denseReachIn[block id] holds the slots reaching that block's entry. A variable's
+    // slots are contiguous, one per def in defsOf order.
     std::vector<uint32_t> slotOf;                 // defId -> slot, or kNoSlot (sparse)
     std::vector<BitVector> denseReachIn;          // by block id
 
     // What the sparse rule reads, recorded at build time and indexed by block id.
     std::vector<uint32_t> domPre, domPost;
     std::vector<char> reachable;
-    std::vector<std::vector<size_t>> preds, succs;
+    std::vector<Range> preds, succs;              // where the neighbours' ids are in edgeIds
+    std::vector<uint32_t> edgeIds;
+    std::span<const uint32_t> edgesOf(const Range& r) const;
     // defId -> block id of its variable's real definition, for a synthetic entry
     // definition; kNoSlot for a real one, or an entry definition without a real one.
     std::vector<uint32_t> realBlockOf;
@@ -107,21 +113,17 @@ struct ReachingDefsResult {
     bool reachesBlockEntry(size_t defId, const CFGBlock* block) const;
 
     // Definitions that reach the entry of a block for a specific VReg.
-    std::vector<const Definition*> getReachingDefs(const CFGBlock* block, VReg varId) const;
+    DefinitionList getReachingDefs(const CFGBlock* block, VReg varId) const;
 
     // varId's last real definition in `block` before instruction `instrIndex`, or
-    // nullptr: a binary search of its run there.
+    // nullptr: a binary search of its definitions.
     const Definition* lastDefBefore(const CFGBlock* block, size_t instrIndex, VReg varId) const;
 
-    // Appends varId's definitions (`defs`, its varToDefs list) that reach `block`'s entry,
-    // in that list's order.
-    void appendDefsReachingEntry(const CFGBlock* block, VReg varId, const std::vector<size_t>& defs,
-                                 std::vector<const Definition*>& out) const;
+    // Appends varId's definitions that reach `block`'s entry, in defsOf order.
+    void appendDefsReachingEntry(const CFGBlock* block, VReg varId, DefinitionList& out) const;
 
     // Definitions that reach a specific use point within a block.
-    std::vector<const Definition*> getDefsReachingUse(const CFGBlock* block,
-                                                      size_t instrIndex,
-                                                      VReg varId) const;
+    DefinitionList getDefsReachingUse(const CFGBlock* block, size_t instrIndex, VReg varId) const;
 
     bool sparseReaches(const Definition& d, size_t b) const;
     const std::vector<char>& reachableFrom(size_t from) const;
@@ -137,4 +139,5 @@ public:
 
 private:
     void collectDefinitions(CFG& cfg, ReachingDefsResult& r);
+    void addEntryDefinitions(CFGBlock* entry, ReachingDefsResult& r);
 };

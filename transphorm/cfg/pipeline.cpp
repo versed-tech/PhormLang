@@ -4417,20 +4417,29 @@ void computeClobberMasks(Function& fn, CallableRegistry& callables, int depth) {
 }
 
 std::vector<Function*> directCallees(const Function& fn) {
-    std::vector<Function*> out;
+    std::vector<Function*> out, addressed;
+    auto add = [&fn](std::vector<Function*>& to, const CallableInfo* target) {
+        Function* c = linkedFunction(target);
+        if (c && c != &fn && std::find(to.begin(), to.end(), c) == to.end()) to.push_back(c);
+    };
+    bool indirect = false;
     for (const auto& blk : fn.blocks) {
         if (!blk) continue;
         for (const auto& in : blk->instructions) {
+            indirect = indirect || in.op == OpRegistry::CALL_INDIRECT;
             // TAIL_JMP too: its target's mask feeds this function's summary mask (see the
             // note in computeClobberMasks), so it has to be driven to completion alongside
             // the ordinary callees or the summary silently widens to the conservative set.
-            if ((in.op != OpRegistry::CALL && in.op != OpRegistry::TAIL_JMP) ||
-                !in.callTarget) continue;
-            Function* c = linkedFunction(in.callTarget);
-            if (!c || c == &fn) continue;
-            if (std::find(out.begin(), out.end(), c) == out.end()) out.push_back(c);
+            if (in.op == OpRegistry::CALL || in.op == OpRegistry::TAIL_JMP) add(out, in.callTarget);
+            if (in.op == OpRegistry::FUNC_ADDR && in.callTarget) {
+                add(addressed, in.callTarget);
+                add(addressed, in.callTarget->actorCharging);
+            }
         }
     }
+    // directKnownCalls turns a call through one of these addresses into a direct call, mid-pipeline.
+    if (indirect)
+        for (Function* c : addressed) add(out, c->callable);
     return out;
 }
 

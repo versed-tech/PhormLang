@@ -223,8 +223,9 @@ PipelineResult runPipelineOnFunction(CallableRegistry& callables, Function& func
 // callees and breaks recursive cycles conservatively.
 void computeClobberMasks(Function& fn, CallableRegistry& callables, int depth);
 
-// Direct, resolvable Phorm callees of `fn` (CALL and TAIL_JMP targets; deduplicated, in
-// first-appearance order). The one callgraph-edge definition: the SCC pass that orders the
+// The Phorm functions `fn` calls directly, now or once its pipeline has run: CALL and TAIL_JMP
+// targets, then, if it makes an indirect call, the functions whose address it takes. Deduplicated,
+// in first-appearance order. The one callgraph-edge definition: the SCC pass that orders the
 // backend flood and the mask summary must agree on what an edge is.
 std::vector<Function*> directCallees(const Function& fn);
 

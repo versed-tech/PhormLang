@@ -34,7 +34,7 @@ void applyCallableFacts(CallableInfo& ci, const ModuleInterface::FunctionSig& fn
     ci.alwaysTerminates = terminatesFromFlags(flags);
     ci.noReturn = noReturnFromFlags(flags);
     ci.noDiscard = (flags & FN_NO_DISCARD) != 0;
-    ci.inertForActors = (flags & FN_INERT_FOR_ACTORS) != 0;
+    ci.inertForActors = ci.inertInImage = (flags & FN_INERT_FOR_ACTORS) != 0;
     if (flags & FN_SYNTHESIZED) ci.synthesized = true;
     if (flags & FN_INSTANTIATION) ci.instantiation = true;
     if (flags & FN_MOVES_OWNING_ARGS) ci.movesOwningArgs = true;
@@ -1493,8 +1493,7 @@ void ModuleReader::registerConcreteInline(const GenericFunctionEntry& entry, ISy
             if (entry.flags & GFN_FLAG_HOT_ONLY) ci->inlineHotOnly = true;
             else ci->isInline = true;
             Node* parked = astNode.get();
-            callables_.ownAst(std::move(astNode));
-            ci->pendingInlineAst = parked;
+            callables_.parkInlineBody(ci, std::move(astNode));
             deferImportedBody(parked, bodyCtx, bodyBytes);
             loadedConcreteInlines.push_back(ci);
             INLINE_DEBUG_PRINT("[transport] attach %s -> %s\n", mangled.c_str(),

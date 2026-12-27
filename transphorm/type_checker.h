@@ -1840,4 +1840,7 @@ public:
     // once declAst is set). Triggered where a call / UFCS / operator / &f
     // resolves to such a callable.
     void recheckConcreteInline(CallableInfo* ci);
+    // The same for every imported constructor and destructor still parked: code is generated
+    // that calls them where no checked site names them.
+    void recheckParkedLifecycle();
 };

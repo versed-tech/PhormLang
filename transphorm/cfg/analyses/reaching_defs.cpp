@@ -13,6 +13,7 @@
 #include <transphorm/cfg/cfg_debug.h>
 
 #include <algorithm>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -27,8 +28,6 @@ std::vector<DependencyRunner> ReachingDefsAnalysis::dependencies() {
 // a slotted definition's kills are exactly the slotted definitions of its variable.
 static void solveDenseReachIn(CFG& cfg, const ReachingDefsResult& r,
                               const std::vector<uint32_t>& slotOf, size_t numSlots,
-                              const std::vector<std::vector<size_t>>& defsByBlock,
-                              const std::vector<size_t>& entryDefs,
                               std::vector<BitVector>& reachIn) {
     const size_t nb = cfg.numBlocks();
     reachIn.assign(nb, BitVector(numSlots));
@@ -39,14 +38,14 @@ static void solveDenseReachIn(CFG& cfg, const ReachingDefsResult& r,
 
     { CFG_PASS_TIME("ReachingDefs::Init");
     // A slotted variable's slots in THIS numbering (the result's, or the VERIFY check's
-    // own): every numbering gives a variable's defs consecutive slots in varToDefs order,
+    // own): every numbering gives a variable's defs consecutive slots in defsOf order,
     // so the range runs from its first def's slot through its last's. Checked, since the
     // kill below sets the whole range.
     VRegMap<std::pair<uint32_t, uint32_t>> rangeOf;
     auto slotRangeOf = [&](VReg v) {
         auto [it, fresh] = rangeOf.try_emplace(v);
         if (!fresh) return it->second;
-        const std::vector<size_t>& defs = r.varToDefs.at(v);
+        const std::span<const uint32_t> defs = r.defsOf(v);
         const uint32_t begin = slotOf[defs.front()];
         for (size_t k = 0; k < defs.size(); ++k)
             if (slotOf[defs[k]] != begin + k)
@@ -66,14 +65,15 @@ static void solveDenseReachIn(CFG& cfg, const ReachingDefsResult& r,
         // entry block leaves alone keeps its synthetic and gens it, which is what
         // carries "this value arrived from outside" into the dataflow.
         if (block->isEntry())
-            for (size_t defId : entryDefs)
+            for (size_t defId = r.firstEntryDef; defId < r.allDefs.size(); ++defId)
                 if (slotOf[defId] != ReachingDefsResult::kNoSlot && r.allDefs[defId].block == block.get())
                     lastDefInBlock[r.allDefs[defId].varId] = defId;
         // A def kills every other def of its variable: the variable's whole slot range.
         // The def itself in that range changes nothing, since the variable's last def here
         // is in gen and out = gen | (in - kill); walking the variable's defs per def instead
         // is quadratic on pre-SSA IR (a def per assignment).
-        for (size_t defId : defsByBlock[block->id]) {
+        const ReachingDefsResult::Range own = r.blockDefs[block->id];
+        for (size_t defId = own.begin; defId < own.end; ++defId) {
             if (slotOf[defId] == ReachingDefsResult::kNoSlot) continue;
             const VReg v = r.allDefs[defId].varId;
             const auto range = slotRangeOf(v);
@@ -111,19 +111,20 @@ ReachingDefsAnalysis::runAnalysis(CFG& cfg, AnalysisManager& am) {
     r.reachable.assign(nb, 0);
     r.preds.assign(nb, {});
     r.succs.assign(nb, {});
-    std::vector<std::vector<size_t>> defsByBlock(nb);
-    std::vector<size_t> entryDefs;
+    auto record = [&](const std::vector<CFGBlock*>& neighbours) {
+        ReachingDefsResult::Range edges;
+        edges.begin = static_cast<uint32_t>(r.edgeIds.size());
+        for (const CFGBlock* n : neighbours) r.edgeIds.push_back(static_cast<uint32_t>(n->id));
+        edges.end = static_cast<uint32_t>(r.edgeIds.size());
+        return edges;
+    };
     for (auto& block : cfg.blocks) {
         const size_t id = block->id;
         r.domPre[id] = block->domPre;
         r.domPost[id] = block->domPost;
         r.reachable[id] = block->reachable ? 1 : 0;
-        for (CFGBlock* p : block->predecessors) r.preds[id].push_back(p->id);
-        for (CFGBlock* s : block->successors) r.succs[id].push_back(s->id);
-    }
-    for (const Definition& d : r.allDefs) {
-        if (d.isEntryDef()) entryDefs.push_back(d.defId);
-        else defsByBlock[d.block->id].push_back(d.defId);
+        r.preds[id] = record(block->predecessors);
+        r.succs[id] = record(block->successors);
     }
 
     // A variable with two or more real definitions takes the dense dataflow.
@@ -131,14 +132,13 @@ ReachingDefsAnalysis::runAnalysis(CFG& cfg, AnalysisManager& am) {
     r.realBlockOf.assign(r.allDefs.size(), ReachingDefsResult::kNoSlot);
     r.reachFrom.assign(nb, {});
     // Each variable once, at its first def: its real defs counted in one walk, and a
-    // slotted variable's slots made contiguous, in varToDefs order (a per-def walk of the
+    // slotted variable's slots made contiguous, in defsOf order (a per-def walk of the
     // variable's defs is quadratic on pre-SSA IR). A synthetic entry def records the block
     // of its variable's last real def.
     uint32_t numSlots = 0;
-    r.varSlots.clear();
     for (const Definition& first : r.allDefs) {
-        if (r.varSlots.count(first.varId)) continue;
-        const std::vector<size_t>& defs = r.varToDefs.at(first.varId);
+        const std::span<const uint32_t> defs = r.defsOf(first.varId);
+        if (defs.front() != first.defId) continue;
         size_t real = 0;
         uint32_t lastRealBlock = ReachingDefsResult::kNoSlot;
         for (size_t id : defs) {
@@ -146,14 +146,12 @@ ReachingDefsAnalysis::runAnalysis(CFG& cfg, AnalysisManager& am) {
             ++real;
             lastRealBlock = static_cast<uint32_t>(r.allDefs[id].block->id);
         }
-        const uint32_t begin = numSlots;
         for (size_t id : defs) {
             if (r.allDefs[id].isEntryDef() && real > 0) r.realBlockOf[id] = lastRealBlock;
             if (real >= 2) r.slotOf[id] = numSlots++;
         }
-        r.varSlots.emplace(first.varId, std::make_pair(begin, numSlots));
     }
-    solveDenseReachIn(cfg, r, r.slotOf, numSlots, defsByBlock, entryDefs, r.denseReachIn);
+    solveDenseReachIn(cfg, r, r.slotOf, numSlots, r.denseReachIn);
 
     static const bool verify = kVerify.asBool();
     if (verify && !r.allDefs.empty()) {
@@ -184,10 +182,10 @@ ReachingDefsAnalysis::runAnalysis(CFG& cfg, AnalysisManager& am) {
         std::vector<uint32_t> denseSlot(r.allDefs.size(), ReachingDefsResult::kNoSlot);
         uint32_t numDense = 0;
         for (size_t id : checked)
-            for (size_t other : r.varToDefs.at(r.allDefs[id].varId))
+            for (size_t other : r.defsOf(r.allDefs[id].varId))
                 if (denseSlot[other] == ReachingDefsResult::kNoSlot) denseSlot[other] = numDense++;
         std::vector<BitVector> full;
-        solveDenseReachIn(cfg, r, denseSlot, numDense, defsByBlock, entryDefs, full);
+        solveDenseReachIn(cfg, r, denseSlot, numDense, full);
         for (auto& block : cfg.blocks) {
             for (size_t id : checked) {
                 if (r.reachesBlockEntry(id, block.get()) != full[block->id].test(denseSlot[id])) {
@@ -201,9 +199,18 @@ ReachingDefsAnalysis::runAnalysis(CFG& cfg, AnalysisManager& am) {
         }
     }
 
-    CFG_DEBUG_PRINT("ReachingDefs", "  %zu definitions across %zu variables, %u dense\n",
-                    r.allDefs.size(), r.varToDefs.size(), numSlots);
+    CFG_DEBUG_PRINT("ReachingDefs", "  %zu definitions, %u dense\n", r.allDefs.size(), numSlots);
     return result;
+}
+
+std::span<const uint32_t> ReachingDefsResult::defsOf(VReg var) const {
+    const size_t n = var.num();   // NO_REG and the sentinels read as numbers past any table
+    if (n >= varDefs.size()) return {};
+    return {defsOfVars.data() + varDefs[n].begin, defsOfVars.data() + varDefs[n].end};
+}
+
+std::span<const uint32_t> ReachingDefsResult::edgesOf(const Range& r) const {
+    return {edgeIds.data() + r.begin, edgeIds.data() + r.end};
 }
 
 const std::vector<char>& ReachingDefsResult::reachableFrom(size_t from) const {
@@ -212,11 +219,11 @@ const std::vector<char>& ReachingDefsResult::reachableFrom(size_t from) const {
     std::vector<char> seen(reachable.size(), 0);
     std::vector<size_t> stack;
     // Unreachable blocks never run in the dataflow, so they carry nothing onward.
-    for (size_t s : succs[from]) if (reachable[s] && !seen[s]) { seen[s] = 1; stack.push_back(s); }
+    for (size_t s : edgesOf(succs[from])) if (reachable[s] && !seen[s]) { seen[s] = 1; stack.push_back(s); }
     while (!stack.empty()) {
         const size_t b = stack.back();
         stack.pop_back();
-        for (size_t s : succs[b]) if (reachable[s] && !seen[s]) { seen[s] = 1; stack.push_back(s); }
+        for (size_t s : edgesOf(succs[b])) if (reachable[s] && !seen[s]) { seen[s] = 1; stack.push_back(s); }
     }
     reachFrom[from] = std::move(seen);
     return reachFrom[from];
@@ -235,12 +242,12 @@ bool ReachingDefsResult::sparseReaches(const Definition& d, size_t b) const {
         const uint32_t realBlock = realBlockOf[d.defId];
         if (realBlock == kNoSlot)
             throw std::logic_error("ReachingDefs: a synthetic entry definition without a real one");
-        for (size_t p : preds[b])
+        for (size_t p : edgesOf(preds[b]))
             if (reachable[p] && !dominates(realBlock, p)) return true;
         return false;
     }
     const size_t db = d.block->id;
-    for (size_t p : preds[b]) {
+    for (size_t p : edgesOf(preds[b])) {
         if (!reachable[p]) continue;
         if (p == db) return true;
         if (inTree(db) && inTree(p) && dominates(db, p)) return true;
@@ -255,39 +262,36 @@ bool ReachingDefsResult::reachesBlockEntry(size_t defId, const CFGBlock* block) 
     return sparseReaches(allDefs[defId], b);
 }
 
-std::vector<const Definition*> ReachingDefsResult::getReachingDefs(const CFGBlock* block, VReg varId) const {
-    std::vector<const Definition*> result;
-    auto it = varToDefs.find(varId);
-    if (it == varToDefs.end()) return result;
-    appendDefsReachingEntry(block, varId, it->second, result);
+DefinitionList ReachingDefsResult::getReachingDefs(const CFGBlock* block, VReg varId) const {
+    DefinitionList result;
+    appendDefsReachingEntry(block, varId, result);
     return result;
 }
 
 const Definition* ReachingDefsResult::lastDefBefore(const CFGBlock* block, size_t instrIndex,
                                                     VReg varId) const {
-    auto run = blockRuns.find(runKey(varId, block->id));
-    if (run == blockRuns.end()) return nullptr;
-    const std::vector<size_t>& ids = varToDefs.at(varId);
-    // The first of the run at or past instrIndex; the one before it is the answer.
-    auto first = ids.begin() + run->second.first;
-    auto pos = std::lower_bound(first, ids.begin() + run->second.second, instrIndex,
-                                [&](size_t defId, size_t idx) {
-                                    return allDefs[defId].instrIndex < idx;
-                                });
-    return pos == first ? nullptr : &allDefs[*(pos - 1)];
+    const std::span<const uint32_t> ids = defsOf(varId);
+    if (ids.empty() || block->id >= blockDefs.size()) return nullptr;
+    // DefIds ascend through the block's instructions, so the variable's definitions before
+    // the use are the ids below this block's plus its own before instrIndex. The last of
+    // them is the answer when it is this block's.
+    const Range own = blockDefs[block->id];
+    auto pos = std::partition_point(ids.begin(), ids.end(), [&](uint32_t defId) {
+        return defId < own.begin || (defId < own.end && allDefs[defId].instrIndex < instrIndex);
+    });
+    if (pos == ids.begin() || *(pos - 1) < own.begin) return nullptr;
+    return &allDefs[*(pos - 1)];
 }
 
-std::vector<const Definition*> ReachingDefsResult::getDefsReachingUse(
+DefinitionList ReachingDefsResult::getDefsReachingUse(
     const CFGBlock* block, size_t instrIndex, VReg varId) const
 {
-    std::vector<const Definition*> result;
-    auto it = varToDefs.find(varId);
-    if (it == varToDefs.end()) return result;
+    DefinitionList result;
 
     // A definition of varId earlier in the block kills every other one and gens
     // itself, so only the LAST such definition before the use matters, and the
     // definitions reaching the block entry matter only when there is none. Read off
-    // the variable's run of definitions in this block: rescanning the block up to
+    // the variable's own definitions by binary search: rescanning the block up to
     // the use is linear in the block per query, and once jump threading has merged
     // a function into one block, quadratic in the function (101M instructions
     // scanned for a 4,000-statement function in LateConstProp). Walking all the
@@ -297,21 +301,22 @@ std::vector<const Definition*> ReachingDefsResult::getDefsReachingUse(
         result.push_back(last);
         return result;
     }
-    appendDefsReachingEntry(block, varId, it->second, result);
+    appendDefsReachingEntry(block, varId, result);
     return result;
 }
 
 void ReachingDefsResult::appendDefsReachingEntry(const CFGBlock* block, VReg varId,
-                                                 const std::vector<size_t>& defs,
-                                                 std::vector<const Definition*>& out) const {
+                                                 DefinitionList& out) const {
+    const std::span<const uint32_t> defs = defsOf(varId);
+    if (defs.empty()) return;
     // A slotted variable: the block's reach-in bits over the variable's slot range, in
-    // slot order, which is varToDefs order. Testing each of the variable's defs instead is
+    // slot order, which is defsOf order. Testing each of the variable's defs instead is
     // quadratic on pre-SSA IR.
-    auto slots = varSlots.find(varId);
-    if (slots != varSlots.end() && slots->second.first != slots->second.second) {
+    const uint32_t begin = slotOf[defs.front()];
+    if (begin != kNoSlot) {
         const size_t b = block->id;
         if (b >= reachable.size() || !reachable[b]) return;
-        const auto [begin, end] = slots->second;
+        const uint32_t end = begin + static_cast<uint32_t>(defs.size());
         denseReachIn[b].forEachSetBitIn(begin, end, [&](size_t slot) {
             out.push_back(&allDefs[defs[slot - begin]]);
         });
@@ -322,34 +327,53 @@ void ReachingDefsResult::appendDefsReachingEntry(const CFGBlock* block, VReg var
 }
 
 void ReachingDefsAnalysis::collectDefinitions(CFG& cfg, ReachingDefsResult& r) {
-    r.allDefs.clear();
-    r.varToDefs.clear();
-    r.blockRuns.clear();
+    size_t numInstrs = 0;
+    for (const auto& block : cfg.blocks)
+        if (block->reachable) numInstrs += block->irBlock->instructions.size();
+    r.allDefs.reserve(numInstrs);
+    r.blockDefs.assign(cfg.numBlocks(), {});
 
     CFGBlock* entry = nullptr;
+    size_t numRegs = 0;   // one past the highest register number defined
     for (auto& block : cfg.blocks) {
         if (!block->reachable) continue;
         if (!entry && block->isEntry()) entry = block.get();
 
+        ReachingDefsResult::Range& own = r.blockDefs[block->id];
+        own.begin = static_cast<uint32_t>(r.allDefs.size());
         size_t instrIdx = 0;
         for (const Instruction& instr : block->irBlock->instructions) {
             VReg def = InstrAccess::getDef(instr);
             if (def != NO_REG) {
-                size_t defId = r.allDefs.size();
-                r.allDefs.push_back(Definition{defId, def, block.get(), instrIdx});
-                std::vector<size_t>& ids = r.varToDefs[def];
-                ids.push_back(defId);
-                // Blocks are walked one at a time, so this block's defs of `def` are
-                // the tail of its list: open the run, or extend it.
-                auto [run, opened] = r.blockRuns.try_emplace(
-                    ReachingDefsResult::runKey(def, block->id),
-                    static_cast<uint32_t>(ids.size() - 1), static_cast<uint32_t>(ids.size()));
-                if (!opened) run->second.second = static_cast<uint32_t>(ids.size());
+                if (def.num() > kVRegIdMask)
+                    throw std::logic_error("ReachingDefs: an instruction in " +
+                                           std::string(cfg.function->name.c_str()) +
+                                           " defines a register sentinel");
+                r.allDefs.push_back(Definition{r.allDefs.size(), def, block.get(), instrIdx});
+                numRegs = std::max<size_t>(numRegs, def.num() + 1);
             }
             ++instrIdx;
         }
+        own.end = static_cast<uint32_t>(r.allDefs.size());
     }
+    r.firstEntryDef = static_cast<uint32_t>(r.allDefs.size());
+    r.varDefs.assign(numRegs, {});
+    addEntryDefinitions(entry, r);
 
+    // Each variable's defIds, ascending: counted, given their place, then written in order.
+    for (const Definition& d : r.allDefs) ++r.varDefs[d.varId.num()].end;
+    uint32_t next = 0;
+    for (ReachingDefsResult::Range& v : r.varDefs) {
+        const uint32_t count = v.end;
+        v.begin = v.end = next;
+        next += count;
+    }
+    r.defsOfVars.resize(r.allDefs.size());
+    for (const Definition& d : r.allDefs)
+        r.defsOfVars[r.varDefs[d.varId.num()].end++] = static_cast<uint32_t>(d.defId);
+}
+
+void ReachingDefsAnalysis::addEntryDefinitions(CFGBlock* entry, ReachingDefsResult& r) {
     // A VALUE ARRIVING AT THE FUNCTION IS A DEFINITION, and it has no
     // instruction. Without one recorded, a parameter that is conditionally
     // reassigned looks like it has exactly ONE definition -- the conditional
@@ -375,30 +399,21 @@ void ReachingDefsAnalysis::collectDefinitions(CFG& cfg, ReachingDefsResult& r) {
     // arrive from outside, rather than one per virtual register.
     if (!entry) return;
 
-    VRegSet definedInEntry;
-    for (const Instruction& instr : entry->irBlock->instructions) {
-        VReg def = InstrAccess::getDef(instr);
-        if (def != NO_REG) definedInEntry.insert(def);
-    }
+    // By register number: the variable to give a definition, NO_REG where it needs none.
+    std::vector<VReg> needsEntryDef(r.varDefs.size(), NO_REG);
+    for (const Definition& d : r.allDefs) needsEntryDef[d.varId.num()] = d.varId;
+    const ReachingDefsResult::Range inEntry = r.blockDefs[entry->id];
+    for (uint32_t id = inEntry.begin; id < inEntry.end; ++id)
+        needsEntryDef[r.allDefs[id].varId.num()] = NO_REG;
 
-    std::vector<VReg> needsEntryDef;
-    needsEntryDef.reserve(r.varToDefs.size());
-    for (const auto& [var, defs] : r.varToDefs) {
-        (void)defs;
-        if (definedInEntry.count(var) == 0) needsEntryDef.push_back(var);
-    }
-    // Sorted so the synthetic defIds are stable run to run: these end up in
-    // BitVector positions, and an unordered_map's iteration order is not a
-    // thing to hang reproducible compiler output on.
-    std::sort(needsEntryDef.begin(), needsEntryDef.end());
-
+    // In register order, so the synthetic defIds, which end up in BitVector positions, are
+    // stable run to run.
     for (VReg var : needsEntryDef) {
-        size_t defId = r.allDefs.size();
+        if (var == NO_REG) continue;
         // ENTRY_DEF_INDEX rather than 0: it has no instruction, and an index shared
         // with a real one would read as a definition at that position in the entry
-        // block. `getDefsReachingUse` skips it as an in-block definition
-        // (isEntryDef) and reaches it only through the block-entry bits.
-        r.allDefs.push_back(Definition{defId, var, entry, ENTRY_DEF_INDEX});
-        r.varToDefs[var].push_back(defId);
+        // block. `getDefsReachingUse` never finds it as an in-block definition (its
+        // defId is past every block's) and reaches it only through the block-entry bits.
+        r.allDefs.push_back(Definition{r.allDefs.size(), var, entry, ENTRY_DEF_INDEX});
     }
 }

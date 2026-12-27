@@ -237,6 +237,10 @@ private:
     // hardening). Call after collectInternals, before the content sections serialize.
     void canonicalizeInternalStrings();
     void writeTypeSlice(std::vector<uint8_t>& buffer, size_t begin, size_t end);
+    // The trait bits an image stores for `type`. A const type's leave out what the type it wraps
+    // has: every reader looks through the const, and whether the wrapper got the bit as well
+    // depends on which functions this registry met.
+    uint64_t storedTypeFlags(const TypeInfo* type) const;
     // One type's table entry, its ids from getStringId/getTypeId. False (error_ set) for
     // a kind no table can hold.
     bool buildTypeEntry(const TypeInfo* type, const std::vector<uint8_t>* sizeExprBlob,

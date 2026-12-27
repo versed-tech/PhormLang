@@ -1185,7 +1185,7 @@ static std::string describeIndexChain(const CFGBlock* b, size_t i, VReg index,
     const CFGBlock* ub = b;
     size_t ui = i;
     for (int step = 0; step < 8 && v != NO_REG; ++step) {
-        const std::vector<const Definition*> defs = rd.getDefsReachingUse(ub, ui, v);
+        const DefinitionList defs = rd.getDefsReachingUse(ub, ui, v);
         s += " v" + std::to_string(v.num()) + " <-";
         if (defs.empty()) { s += " none"; break; }
         if (defs.size() > 1 || defs[0]->isEntryDef()) {

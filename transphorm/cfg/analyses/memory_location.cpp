@@ -292,7 +292,7 @@ static bool isLoadedFromExactly(const MemoryLocation& x, const MemoryLocation& y
 // an arriving value has no instruction to inspect.
 InstrAccess::AddrDef reachingAddrDef(VReg v, const InstrAccess::AddrDef& user,
                                      const ReachingDefsResult& rd) {
-    std::vector<const Definition*> defs = rd.getDefsReachingUse(user.blk, user.idx, v);
+    const DefinitionList defs = rd.getDefsReachingUse(user.blk, user.idx, v);
     if (defs.size() != 1 || defs[0]->isEntryDef()) return {};
     return {&defs[0]->block->irBlock->instructions[defs[0]->instrIndex],
             defs[0]->block, defs[0]->instrIndex};
@@ -302,7 +302,7 @@ static std::optional<int64_t> tryFoldToConst(
     VReg v, const CFGBlock* blk, size_t idx,
     const ReachingDefsResult& rd, int depth) {
     if (depth > 8 || v == NO_REG) return std::nullopt;
-    std::vector<const Definition*> defs = rd.getDefsReachingUse(blk, idx, v);
+    const DefinitionList defs = rd.getDefsReachingUse(blk, idx, v);
     if (defs.size() != 1) return std::nullopt;
     // A value that ARRIVES at the function has no instruction to walk back
     // into: the "non-constant leaf (param / unknown op)" named above. It has a
@@ -406,7 +406,7 @@ AddrWalkRun::Exit AddrWalkRun::walk() {
 }
 
 AddrWalkRun::Exit AddrWalkRun::step() {
-    std::vector<const Definition*> defs = rd.getDefsReachingUse(blk, idx, cur);
+    const DefinitionList defs = rd.getDefsReachingUse(blk, idx, cur);
     // No reaching def, or a value that ARRIVES at the function (a parameter's
     // synthetic entry definition) -> this is the root: there is nothing further
     // back to trace.

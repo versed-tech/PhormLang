@@ -85,7 +85,9 @@ bool CallableRegistry::typeHasTrait(TypeInfo::ConstPointer type, ISymbol trait, 
     if (bit == 0)
         throw std::runtime_error(std::string("Unknown trait name '") + trait.c_str() +
                                  "': no #trait here or in an imported module declares it");
-    if (type->flags & bit) return true;
+    // A const type answers as the type it wraps: a bit of its own says only which `begin` this
+    // registry has met.
+    if ((type->flags | type->unwrap()->flags) & bit) return true;
     if (bit & types_.builtinTraitMask()) return false;
 
     ensureDerivedOps(type->unwrap());

@@ -423,6 +423,10 @@ function main() -> int {
     // --- traits ---
     fails += ok("trait hasTrait NUMERIC int", hasTrait<int>("NUMERIC"));
     fails += ok("trait hasTrait NUMERIC struct false", !hasTrait<TPoint>("NUMERIC"));
+    fails += ok("trait of a const type: INTEGRAL", hasTrait<const int>("INTEGRAL"));
+    fails += ok("trait of a const type: ITERABLE", hasTrait<const int[]>("ITERABLE"));
+    fails += ok("trait of a const type: HAS_DESTRUCTOR", hasTrait<const string>("HAS_DESTRUCTOR"));
+    fails += ok("trait of a const type: not what it lacks", !hasTrait<const int>("ITERABLE"));
     fails += ok("trait user-defined Serializable on TPoint", hasTrait<TPoint>("Serializable"));
     fails += ok("trait not-added returns false (TVec3)", !hasTrait<TVec3>("Serializable"));
     { TPoint p = TPoint{1, 2}; TEmpty e = TEmpty{};

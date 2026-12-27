@@ -89,12 +89,17 @@ export function functions_of(string dump) -> umap<string, string> {
 }
 
 export function dump_of(string input, string[] flags) -> PhormRun {
+    return dump_of_file(join(join(scripts_dir(), "selftests"), input), flags);
+}
+
+// dump_of for a program anywhere, by its path.
+export function dump_of_file(string path, string[] flags) -> PhormRun {
     string[] a;
     a.push(string("-O2"));
     for flags : f { a.push(f); }
     a.push(string("--flag"));
     a.push(string("dump-code=asm"));
-    a.push(join(join(scripts_dir(), "selftests"), input));
+    a.push(path);
     return run_phorm(a);
 }
 

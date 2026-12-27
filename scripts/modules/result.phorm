@@ -81,6 +81,13 @@ export #inline operator<E, T> ?? (const Result<E, T> r, const T default_val) -> 
     return r.tag == Result<E, T>::ok ? r.ok : default_val;
 }
 
+// What `must` says of an error. Exported because an instantiation of `must` sees only exports.
+export function<E> must_failed(const E error) -> void {
+    string m;
+    m << "a call that cannot fail here failed: " << error;
+    panic(m);
+}
+
 // --- must: the value, where an error cannot happen ---
 //
 // The third way to take a Result apart, for a caller that knows the call cannot fail where it
@@ -89,13 +96,13 @@ export #inline operator<E, T> ?? (const Result<E, T> r, const T default_val) -> 
 // itself. An error there is a broken invariant, so it panics, naming the error -- where a
 // dropped Result would have let it vanish.
 export function<E, T> must(const Result<E, T> r) -> T {
-    if (r.tag != Result<E, T>::ok) { panic(`a call that cannot fail here failed: {r.error}`); }
+    if (r.tag != Result<E, T>::ok) { must_failed(r.error); }
     return r.ok;
 }
 
 // A temporary's value moved out, not copied: `must(json_parse(text))` copied the whole tree.
 export function<E, T> must(Result<E, T>&& r) -> T {
-    if (r.tag != Result<E, T>::ok) { panic(`a call that cannot fail here failed: {r.error}`); }
+    if (r.tag != Result<E, T>::ok) { must_failed(r.error); }
     #if (needs_cleanup<T>())
     return move(r.ok);
     #else

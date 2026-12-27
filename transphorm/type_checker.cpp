@@ -5892,6 +5892,8 @@ void TypeChecker::recheckConcreteInline(CallableInfo* ci) {
     cloned->functionDecl.mangledName = ci->mangledName;
     auto funcType = cloned->functionDecl.type;
     if (!funcType || !cloned->functionDecl.body) return;
+    INLINE_DEBUG_PRINT("[transport] unit=%s recheck %s.%s\n", unitModule_.c_str(), ci->module.c_str(),
+                       ci->mangledName.c_str());
 
     // Save contextual state so a recheck triggered mid-expression doesn't bleed
     // inline / #run / closure / block-expr context into the body (or vice versa).
@@ -5949,6 +5951,26 @@ void TypeChecker::recheckConcreteInline(CallableInfo* ci) {
     ci->pendingInlineAst = nullptr;         // rechecked; declAst now authoritative
     noteBorrowBody(ci, cloned.get());
     callables.ownAst(std::move(cloned));
+}
+
+// An imported lifecycle member's transported body is parked until a checker meets a site
+// that names it, and an implicit call is no such site. A constructor is called where a
+// declaration, argument, return or store converts a value (`dd e = 0.0;`), or default- or
+// copy-constructs one, and borrow inference needs the body's facts there: an #inline
+// constructor has no out-of-line body, so its module exports none. A destructor's call, a
+// DROP, exists only after IRGen (inline-drops: its templates need a body to expand). Recheck
+// every such parked member.
+//
+// Before any code is generated, a compile-time evaluation's included: the instances it builds
+// are published for every module, and the inliner calls a parked body where it would expand a
+// checked one.
+void TypeChecker::recheckParkedLifecycle() {
+    static const bool inlineDrops = kInlineDrops.asBool();
+    for (CallableInfo* ci : callables.takeParkedInlines()) {
+        const bool dtor = ci->name == sym::KW_DESTRUCTOR;
+        if ((dtor && inlineDrops) || (!dtor && CallableRegistry::classifyAsCtor(ci->name, ci->signature)))
+            recheckConcreteInline(ci);
+    }
 }
 
 // Rechecks a node's imported concrete inline body once its callee is FINAL. Every node kind
@@ -6234,22 +6256,7 @@ void TypeChecker::checkWithExpansion(Program& program) {
     // run, so nothing is held back any more.
     drainSpecializationsExcept({});
 
-    // An imported lifecycle member's transported body is parked until a checker meets a site
-    // that names it, and an implicit call is no such site. A constructor is called where a
-    // declaration, argument, return or store converts a value (`dd e = 0.0;`), or default- or
-    // copy-constructs one, and borrow inference needs the body's facts there: an #inline
-    // constructor has no out-of-line body, so its module exports none. A destructor's call, a
-    // DROP, exists only after IRGen (inline-drops: its templates need a body to expand). Recheck
-    // every such parked member.
-    static const bool inlineDrops = kInlineDrops.asBool();
-    std::vector<CallableInfo*> parkedLifecycle;
-    for (const auto& ci : callables.allCallables()) {
-        if (!ci || !ci->pendingInlineAst) continue;
-        const bool dtor = ci->name == sym::KW_DESTRUCTOR;
-        if ((dtor && inlineDrops) || (!dtor &&CallableRegistry::classifyAsCtor(ci->name, ci->signature)))
-            parkedLifecycle.push_back(ci.get());
-    }
-    for (CallableInfo* ci : parkedLifecycle) recheckConcreteInline(ci);
+    recheckParkedLifecycle();
 
     // Every function of the unit is registered: the #on_register hooks no trait query has run.
     if (!diag.hasErrors()) callables.runHooksForUnit(unitModule_);
@@ -7064,6 +7071,9 @@ std::optional<int> TypeChecker::evaluateSyntaxOperand(Node& sourceExpr,
     gr.module = currentModuleName_;
     gr.prefixStmts = static_cast<uint32_t>(prefixEnd);
     uint64_t tGraft = compile_timing::now_ns();
+
+    // Before the queue below is settled: a body checked here can add to it.
+    recheckParkedLifecycle();
 
     // Settle queued ctor/dtor specializations BEFORE any comptime lowering.
     //

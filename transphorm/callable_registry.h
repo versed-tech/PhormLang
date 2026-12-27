@@ -513,6 +513,9 @@ struct CallableInfo {
     // Its pipelined body is inert for actors (Function::ActorFact::InertForActors): actor code may
     // call it plain. A backend fact like purity, carried as FN_INERT_FOR_ACTORS.
     bool inertForActors = false;
+    // The same fact as a finished module's image states it, which no pipeline of this compile
+    // writes: what a caller may read for a callee whose body is not here.
+    bool inertInImage = false;
     // Has anything published a fact here yet? Distinguishes "inferred NEITHER"
     // from "never asked", which the values alone cannot -- both are the
     // conservative default, deliberately.
@@ -1575,6 +1578,11 @@ public:
     // (keeps declAst pointers valid for already-compiled specializations)
     void ownAst(std::unique_ptr<Node> ast);
 
+    // Give an imported concrete inlinable its transported body, owned here and not yet checked.
+    void parkInlineBody(CallableInfo* ci, std::unique_ptr<Node> body);
+    // The callables parked since the last call, in the order they were parked.
+    std::vector<CallableInfo*> takeParkedInlines();
+
     // Checked bodies whose borrow facts have not been inferred yet (borrow_infer.h). A check's
     // own pass infers its bodies and forgets them; one checked after that pass -- a
     // specialization a later stage asked for, or another checker of this Runtime -- stays
@@ -1778,6 +1786,9 @@ private:
 
     // Owned generic AST templates (raw pointers stored in CallableInfo::genericAst)
     std::vector<std::unique_ptr<Node>> ownedGenericAsts_;
+
+    // parkInlineBody's callables, until takeParkedInlines.
+    std::vector<CallableInfo*> parkedInlines_;
 
     // Specialized function ASTs ready for IRGen to compile
     std::vector<PendingSpecialization> pendingSpecializations_;

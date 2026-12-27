@@ -1,0 +1,73 @@
+// program_determinism_source_selftest.phorm -- a function's code does not depend on what the
+// source says beside it: a call written directly or through a value naming the same function, a
+// macro expanded elsewhere in the file (program_determinism_selftest has the cache-state checks,
+// program_determinism_threads_selftest the thread counts). One compile thread, so a wrong order
+// is wrong on every run.
+//
+// ONE CONFIG: every check compares the output of child compiles (program_determinism_selftest).
+// selftest-configs: jit-O2
+import string;
+import array;
+import umap;
+import fs;
+import testkit;
+import test_env;
+import determinism_kit;
+
+// The code of `name` in each of two programs: is it there, and the same?
+function same_function(const string what, const string dir, const string one, const string two, const string name) -> int {
+    int fails = 0;
+    string[] flags = [string("--flag"), string("parallel-threads=1")];
+    string path = join(dir, "program.phorm");
+    must(write_text(path, one));
+    PhormRun a = dump_of_file(path, flags);
+    must(write_text(path, two));
+    PhormRun b = dump_of_file(path, flags);
+    fails += ok(`{what}: both programs ran`, a.ran && b.ran && a.exitCode == 0 && b.exitCode == 0);
+    umap<string, string> in_a = functions_of(a.out);
+    umap<string, string> in_b = functions_of(b.out);
+    bool both = contains(in_a, name) && contains(in_b, name);
+    fails += ok(`{what}: both compiled {name}`, both);
+    fails += ok(`{what}: the same code`, both && *get(in_a, name) == *get(in_b, name));
+    return fails;
+}
+
+// FUNCTION VALUE. A function is allocated after the functions it calls, against the registers they
+// clobber. A call through a value known to be one function is made direct in the middle of the
+// pipeline: the order must have counted it before.
+function through_a_value(const string dir) -> int {
+    const string before = "struct Bits { u64 a, b; };\n" +
+                          string("#noinline function set_bit(Bits* s, u8 b) -> void { s.a = s.a | (u64(1) << b); }\n") +
+                          "#noinline function caller(Bits* s, u8 b, u64 x, u64 y) -> u64 {\n    ";
+    const string after = string("(s, b);\n    return x * y + u64(b);\n}\n") +
+                         "function main() -> int {\n    Bits s;\n" +
+                         "    return caller(s, 2, 3, 4) == 14 && s.a != 0 ? 0 : 1;\n}\n";
+    return same_function("function value", dir, before + "set_bit" + after,
+                         before + "function_ptr(Bits*, u8) -> void f = set_bit;\n    f" + after,
+                         "caller@Bits*@u8@u64@u64");
+}
+
+// MACRO. Expanding a macro generates code in the middle of the check. A copy constructor built
+// then inlines the constructors it calls as one built at the end does: umap's, whose keys are
+// strings, called `string`'s.
+function macro_in_file(const string dir) -> int {
+    const string before = "import result;\nimport string;\nimport umap;\n" +
+                          string("struct Uniforms { umap<string, int> locs; };\n") +
+                          "function describe(int n) -> string { return ";
+    const string after = string("; }\nfunction uniforms(int n) -> Result<string, Uniforms> {\n") +
+                         "    Uniforms u;\n    set(u.locs, describe(n), n);\n" +
+                         "    return Result<string, Uniforms>::ok(u);\n}\n" +
+                         "function main() -> int {\n    Result<string, Uniforms> r = uniforms(3);\n" +
+                         "    return r.tag == Result<string, Uniforms>::ok && len(r.ok.locs) == 1 ? 0 : 1;\n}\n";
+    return same_function("macro", dir, before + "`n={n}`" + after, before + "n > 0 ? \"n\" : \"\"" + after,
+                         "umap.umap@const umap<string.string,int>*");
+}
+
+function main() -> int {
+    expect_checks(6);
+    string dir = scratch_dir("program_determinism_source");
+    int fails = through_a_value(dir);
+    fails += macro_in_file(dir);
+    must(remove_all(dir));
+    return fails;
+}

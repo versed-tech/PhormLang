@@ -329,7 +329,7 @@ uint32_t ModuleWriter::addType(const TypeInfo* type) {
         uint32_t id = FIRST_CUSTOM_TYPE + dictId;
         // Before the check below: its rebuild reaches this type again through any cycle.
         typeToId_[type] = id;
-        if (!filledHere) typeDict_->mergeFlags(dictId, type->flags & builtinTraitMask_);
+        if (!filledHere) typeDict_->mergeFlags(dictId, storedTypeFlags(type));
         // (name, module) is a type's identity inside one registry; the dictionary spans every
         // registry in the session. The check makes a second definition under one key loud.
         static const bool verify = kPayloadTypeVerify.asBool();
@@ -1315,6 +1315,12 @@ void ModuleWriter::writeTypeSlice(std::vector<uint8_t>& buffer, size_t begin, si
     }
 }
 
+uint64_t ModuleWriter::storedTypeFlags(const TypeInfo* type) const {
+    uint64_t flags = type->flags & builtinTraitMask_;
+    if (type->kind == TypeInfo::Kind::CONST_) flags &= ~type->base->flags;
+    return flags;
+}
+
 bool ModuleWriter::buildTypeEntry(const TypeInfo* type, const std::vector<uint8_t>* sizeExprBlob,
                                   StoredTypeEntry& out) {
     {
@@ -1322,7 +1328,7 @@ bool ModuleWriter::buildTypeEntry(const TypeInfo* type, const std::vector<uint8_
         entry.nameStringId = getStringId(type->name);
         entry.sourceModuleStringId = getStringId(type->module);
         entry.tagSize = 0;
-        entry.flags = type->flags & builtinTraitMask_;
+        entry.flags = storedTypeFlags(type);
         entry.size = static_cast<uint32_t>(type->size);
         entry.alignment = static_cast<uint32_t>(type->alignment);
         entry.baseTypeId = type->base ? getTypeId(type->base) : 0;

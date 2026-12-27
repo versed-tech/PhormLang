@@ -34,6 +34,7 @@
 #include <cstring>
 #include <mutex>
 #include <stdexcept>
+#include <utility>
 
 extern Flag kInlineHintPercent;
 extern Flag kInlineCallsiteAbi;   // phorm_flags.cpp; read only here
@@ -1203,6 +1204,16 @@ const std::vector<CallableRegistry::PendingSpecialization>& CallableRegistry::ge
 
 void CallableRegistry::ownAst(std::unique_ptr<Node> ast) {
     ownedGenericAsts_.push_back(std::move(ast));
+}
+
+void CallableRegistry::parkInlineBody(CallableInfo* ci, std::unique_ptr<Node> body) {
+    ci->pendingInlineAst = body.get();
+    ownAst(std::move(body));
+    parkedInlines_.push_back(ci);
+}
+
+std::vector<CallableInfo*> CallableRegistry::takeParkedInlines() {
+    return std::exchange(parkedInlines_, {});
 }
 
 bool CallableRegistry::promoteOwnedToPending(const Node* declAst, ISymbol module) {
