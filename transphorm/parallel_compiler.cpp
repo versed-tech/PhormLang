@@ -386,7 +386,7 @@ void ParallelCompiler::runMaySuspendJob(ISymbol q, int optLevel) {
             throw std::runtime_error(std::string("ParallelCompiler: '") + q.c_str() +
                                      "' started its backend before its dependency '" + d.c_str() +
                                      "' finished its backend tail");
-    ModuleLoader::applyImportedFacts(rt->moduleCallables(), q);
+    ModuleLoader::applyImportedFacts(rt->ctx, q);
 
     // Whole-module facts (may-suspend, the actor split, early purity), complete before any of M's
     // per-function jobs exist.

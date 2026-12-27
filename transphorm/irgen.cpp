@@ -710,9 +710,24 @@ static std::string specEntryStateOf(ISymbol callName) {
            ", built by " + (by ? ISymbol::fromIndex(by).c_str() : "nobody");
 }
 
+bool IRGen::registerFromSpecEntry(ISymbol mangledName, ISymbol templateModule) {
+    const FunctionPayload* payload = awaitSpecPayload(mangledName, templateModule);
+    if (!payload) return false;
+    ISymbol owner;
+    std::unique_ptr<Function> fn;
+    if (payload->image) fn = decodeImageFunction(*payload, owner);
+    registerServedSignature(mangledName, *payload, fn, owner);
+    return true;
+}
+
 CallableInfo* IRGen::resolveOrServe(ISymbol mangledName, ISymbol module) {
     if (CallableInfo* ci = callables_.get(mangledName, module)) return ci;
-    if (!module.empty() && materializeFromSpecEntry(mangledName, module))
+    // The signature alone, as a registered callee has it here: the body is served on its own demand.
+    // Whether a callee is registered depends on how its module arrived (an image lists the
+    // specializations it holds, an interface published by this process does not), so serving the
+    // body here put more functions in a cold compile's module file than in a warm one's, and
+    // skipped materializeImportedFunction's record of the modules whose code ran at compile time.
+    if (!module.empty() && registerFromSpecEntry(mangledName, module))
         return callables_.get(mangledName, module);
     // A stub to `module`'s charging version in a body the program's link is linking: the demand for
     // its charging build, which runs now (once, at the link alone), and the version is served from it.
@@ -1337,6 +1352,74 @@ bool IRGen::consumeFunctionPayload(ISymbol mangledName, const FunctionPayload& e
     return consumePayloadFunction(mangledName, e, PayloadServe::Demand, rodata) != nullptr;
 }
 
+std::unique_ptr<Function> IRGen::decodeImageFunction(const FunctionPayload& e, ISymbol& owner) {
+    ModuleReader& reader = servedImage(e.image).reader;
+    std::unique_ptr<Function> fn = reader.loadIRFunction(e.imageFunction);
+    if (!fn)
+        throw std::runtime_error(std::string("decodeImageFunction: '") + e.imageFunction.c_str()
+            + "' does not decode from its image: " + reader.getError());
+    owner = reader.moduleName();
+    return fn;
+}
+
+// A payload's interface lists exactly the one function (collectInternals over a one-function IR);
+// an image's lists the whole module, so the image path registers the same one entry, built as
+// collectInternals builds it.
+void IRGen::registerServedSignature(ISymbol mangledName, const FunctionPayload& e,
+                                    std::unique_ptr<Function>& fn, ISymbol& owner) {
+    if (e.image) {
+        // The flags are the image's own entry's: the decoded Function has no callable bound,
+        // so flags read off it would be zero and wipe the facts its interface registered. A
+        // function the image lists no entry for (its `__phorm_init`) has no facts recorded,
+        // and none is the safe reading of that.
+        ModuleReader& imageReader = servedImage(e.image).reader;
+        const std::optional<uint16_t> flags = imageReader.functionFlagsOf(fn->mangledName());
+        // So is the name, for the same reason. A function with no entry is known by its mangled
+        // name alone, as `__phorm_init` is registered.
+        const ISymbol name = imageReader.functionNameOf(fn->mangledName()).value_or(fn->mangledName());
+        // A charging version actor code calls keeps no facts from its body (opaqueChargingCallee).
+        if (!opaqueChargingCallee(callables_.get(fn->mangledName(), fn->module)))
+            registerImportedCallable(callables_,
+                ModuleInterface::FunctionSig{name, fn->mangledName(),
+                                             fn->returnType, fn->params, flags ? *flags : uint16_t(0),
+                                             fn->module, imageReader.functionBorrowFactsOf(fn->mangledName()),
+                                             imageReader.functionStackSummaryOf(fn->mangledName())},
+                owner);
+    } else {
+        ModuleReader reader(ctx_);
+        std::unique_ptr<ModuleInterface> iface;
+        {
+            static compile_timing::Probe probe("payload.consume(decode)");
+            compile_timing::ProbeScope scope(probe);
+            // openView (no copy): `e` outlives this local reader, which is used synchronously below and
+            // yields a self-contained Function (loadIRFunction copies out of the bytes).
+            // A FINISHED payload that does not decode is a bug at its writer or here, never "not
+            // served": thrown with the decoder's reason, as decodeImageFunction does. A null
+            // would surface only as "the serve did not link it", which names neither.
+            auto undecodable = [&](const char* what) {
+                return std::runtime_error(std::string("registerServedSignature: the payload for '") +
+                                          mangledName.c_str() + "' " + what + ": " + reader.getError());
+            };
+            if (!reader.openView(e.body.data(), e.body.size())) throw undecodable("does not open");
+            iface = reader.loadInterface();
+            if (!iface) throw undecodable("has no readable interface");
+            fn = reader.loadSoleIRFunction();
+            if (!fn) throw undecodable("has no readable function");
+        }
+        owner = iface->name;
+        for (const auto& ifunc : iface->internalFunctions) {
+            // A charging version actor code calls keeps no facts from its body (opaqueChargingCallee).
+            if (opaqueChargingCallee(callables_.get(ifunc.mangledName,
+                                                    ifunc.sourceModule.empty() ? owner : ifunc.sourceModule)))
+                continue;
+            registerImportedCallable(callables_, ifunc, owner);
+        }
+    }
+    if (fn->mangledName() != mangledName)
+        throw std::runtime_error(std::string("registerServedSignature: payload for '") + mangledName.c_str()
+            + "' holds '" + fn->name.c_str() + "'");
+}
+
 Function* IRGen::consumePayloadFunction(ISymbol mangledName, const FunctionPayload& e,
                                         PayloadServe serve, RodataRemap& rodataRemap) {
     if (kMacroDebug) {
@@ -1351,13 +1434,8 @@ Function* IRGen::consumePayloadFunction(ISymbol mangledName, const FunctionPaylo
     ISymbol owner;
     FunctionPayload imageRefs;
     if (e.image) {
-        ServedImage& si = servedImage(e.image);
-        fn = si.reader.loadIRFunction(e.imageFunction);
-        if (!fn)
-            throw std::runtime_error(std::string("consumePayloadFunction: '") + e.imageFunction.c_str()
-                + "' does not decode from its image: " + si.reader.getError());
-        owner = si.reader.moduleName();
-        collectPayloadReferences(*fn, si.rodata, {}, owner, imageRefs);
+        fn = decodeImageFunction(e, owner);
+        collectPayloadReferences(*fn, servedImage(e.image).rodata, {}, owner, imageRefs);
         // Keyed by the entry's home: the recorded module, or the owner for a lifecycle body.
         dumpServedFunction(fn->module.empty() ? owner : fn->module, fn->mangledName(), owner, "IMAGE",
                            imageRefs, *fn);
@@ -1406,60 +1484,8 @@ Function* IRGen::consumePayloadFunction(ISymbol mangledName, const FunctionPaylo
     }
 
     // (C) Decode the body (a payload's) and register the served function's signature, so the body
-    // links; its callees materialize on their own later demand. A payload's interface lists exactly
-    // that one function (collectInternals over a one-function IR); an image's lists the whole
-    // module, so the image path registers the same one entry, built as collectInternals builds it.
-    if (e.image) {
-        // The flags are the image's own entry's: the decoded Function has no callable bound,
-        // so flags read off it would be zero and wipe the facts its interface registered. A
-        // function the image lists no entry for (its `__phorm_init`) has no facts recorded,
-        // and none is the safe reading of that.
-        ModuleReader& imageReader = servedImage(e.image).reader;
-        const std::optional<uint16_t> flags = imageReader.functionFlagsOf(fn->mangledName());
-        // So is the name, for the same reason. A function with no entry is known by its mangled
-        // name alone, as `__phorm_init` is registered.
-        const ISymbol name = imageReader.functionNameOf(fn->mangledName()).value_or(fn->mangledName());
-        // A charging version actor code calls keeps no facts from its body (opaqueChargingCallee).
-        if (!opaqueChargingCallee(callables_.get(fn->mangledName(), fn->module)))
-        registerImportedCallable(callables_,
-            ModuleInterface::FunctionSig{name, fn->mangledName(),
-                                         fn->returnType, fn->params, flags ? *flags : uint16_t(0),
-                                         fn->module, imageReader.functionBorrowFactsOf(fn->mangledName()),
-                                         imageReader.functionStackSummaryOf(fn->mangledName())},
-            owner);
-    } else {
-        ModuleReader reader(ctx_);
-        std::unique_ptr<ModuleInterface> iface;
-        {
-            static compile_timing::Probe probe("payload.consume(decode)");
-            compile_timing::ProbeScope scope(probe);
-            // openView (no copy): `e` outlives this local reader, which is used synchronously below and
-            // yields a self-contained Function (loadIRFunction copies out of the bytes).
-            // A FINISHED payload that does not decode is a bug at its writer or here, never "not
-            // served": thrown with the decoder's reason, as the image path above does. A null
-            // would surface only as "the serve did not link it", which names neither.
-            auto undecodable = [&](const char* what) {
-                return std::runtime_error(std::string("consumePayloadFunction: the payload for '") +
-                                          mangledName.c_str() + "' " + what + ": " + reader.getError());
-            };
-            if (!reader.openView(e.body.data(), e.body.size())) throw undecodable("does not open");
-            iface = reader.loadInterface();
-            if (!iface) throw undecodable("has no readable interface");
-            fn = reader.loadSoleIRFunction();
-            if (!fn) throw undecodable("has no readable function");
-        }
-        owner = iface->name;
-        for (const auto& ifunc : iface->internalFunctions) {
-            // A charging version actor code calls keeps no facts from its body (opaqueChargingCallee).
-            if (opaqueChargingCallee(callables_.get(ifunc.mangledName,
-                                                    ifunc.sourceModule.empty() ? owner : ifunc.sourceModule)))
-                continue;
-            registerImportedCallable(callables_, ifunc, owner);
-        }
-    }
-    if (fn->mangledName() != mangledName)
-        throw std::runtime_error(std::string("consumePayloadFunction: payload for '") + mangledName.c_str()
-            + "' holds '" + fn->name.c_str() + "'");
+    // links; its callees materialize on their own later demand.
+    registerServedSignature(mangledName, e, fn, owner);
     // Printed after the decode, so the shared-type lines the decode logged come first.
     static const bool sharedTypeTrace = kSharedTypeTrace.asBool();
     if (sharedTypeTrace)

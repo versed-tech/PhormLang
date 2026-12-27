@@ -617,7 +617,8 @@ void ModuleWriter::writeFunctionFacts(std::vector<uint8_t>& buffer) {
         e.mangledNameStringId = fn.mangledNameId;
         e.flags = bits;
         facts.push_back(e);
-        writtenFacts_.bits.emplace_back(stringAt(fn.mangledNameId), bits);
+        writtenFacts_.bits.push_back({fn.sourceModuleId ? stringAt(fn.sourceModuleId) : moduleName_,
+                                      stringAt(fn.mangledNameId), bits});
     }
     if (facts.empty()) return;   // no section: factsHash stays 0
     append(buffer, static_cast<uint32_t>(facts.size()));
@@ -634,7 +635,8 @@ void ModuleWriter::writeStackFacts(std::vector<uint8_t>& buffer) {
         e.bytes = fn.stack.bytes;
         e.unbounded = fn.stack.unbounded ? 1 : 0;
         entries.push_back(e);
-        writtenFacts_.stack.emplace_back(stringAt(fn.mangledNameId), fn.stack);
+        writtenFacts_.stack.push_back({fn.sourceModuleId ? stringAt(fn.sourceModuleId) : moduleName_,
+                                       stringAt(fn.mangledNameId), fn.stack});
     }
     if (entries.empty()) return;
     append(buffer, static_cast<uint32_t>(entries.size()));

@@ -13,6 +13,7 @@
 #include <transphorm/build_settings.h>       // the settings a pmod must have been built under
 #include <transphorm/callable_registry.h>    // CallableRegistry(TypeRegistry&) for the throwaway
 #include <transphorm/cfg_pass_timer.h>       // cfg_pass_timer::Scoped (per-module CFG-pass timing)
+#include <transphorm/compile_context.h>      // CompileContext: whose imports applyImportedFacts reads
 #include <transphorm/compile_timing.h>       // comptime serve-bucket attribution (beRun/help/consume)
 #include <transphorm/compile_trace.h>        // compileTrace (shared PHORM_COMPILE_TRACE emitter, per-thread)
 #include <transphorm/comptime_cond.h>        // ComptimeCondEval — shared #if condition evaluator (import-gate eval)
@@ -1512,26 +1513,34 @@ std::shared_ptr<const ModuleFacts> ModuleLoader::storeFacts(ISymbol module) {
     return (it == moduleStore_.end() || !it->second) ? nullptr : it->second->facts;
 }
 
-void ModuleLoader::applyImportedFacts(CallableRegistry& callables, ISymbol self) {
-    // Per module, its facts by mangled name; a module with none published is remembered too.
+void ModuleLoader::applyImportedFacts(CompileContext& ctx, ISymbol self) {
+    // The modules whose facts this compile may read: its callables' homes and its imports. Never
+    // every module of the process, whose facts are out or not by timing.
+    std::unordered_set<ISymbol> modules;
+    for (const auto& [mod, iface] : ctx.importedInterfaces) modules.insert(mod);
+    for (const auto& up : ctx.callables.allCallables())
+        if (up && !up->module.empty()) modules.insert(up->module);
+    modules.erase(self);
+
+    // Their facts, by home and mangled name.
     struct ByName {
         std::unordered_map<ISymbol, uint16_t> bits;
         std::unordered_map<ISymbol, StackSummary> stack;
     };
-    std::unordered_map<ISymbol, ByName> byModule;
-    std::unordered_set<ISymbol> none;
-    for (const auto& up : callables.allCallables()) {
+    std::unordered_map<ISymbol, ByName> byHome;
+    for (ISymbol mod : sortedByName(modules)) {
+        const std::shared_ptr<const ModuleFacts> f = storeFacts(mod);
+        if (!f) continue;
+        for (const ModuleFacts::Bits& b : f->bits) byHome[b.home].bits.emplace(b.mangledName, b.bits);
+        for (const ModuleFacts::Stack& s : f->stack) byHome[s.home].stack.emplace(s.mangledName, s.summary);
+    }
+
+    for (const auto& up : ctx.callables.allCallables()) {
         CallableInfo* ci = up.get();
-        if (!ci || ci->module.empty() || ci->module == self || none.count(ci->module)) continue;
-        auto it = byModule.find(ci->module);
-        if (it == byModule.end()) {
-            const std::shared_ptr<const ModuleFacts> f = storeFacts(ci->module);
-            if (!f) { none.insert(ci->module); continue; }
-            it = byModule.emplace(ci->module, ByName{}).first;
-            for (const auto& [name, bits] : f->bits) it->second.bits.emplace(name, bits);
-            for (const auto& [name, summary] : f->stack) it->second.stack.emplace(name, summary);
-        }
-        // Only a name the image lists, as a load ORs the facts in: a specialization built here
+        if (!ci || ci->module.empty() || ci->module == self) continue;
+        auto it = byHome.find(ci->module);
+        if (it == byHome.end()) continue;
+        // Only a name an image lists, as a load ORs the facts in: a specialization built here
         // under that module's name carries this compile's own inferred facts.
         auto s = it->second.stack.find(ci->mangledName);
         if (s != it->second.stack.end()) ci->stackSummary = s->second;
@@ -2909,9 +2918,14 @@ void ModuleLoader::applyImportedFunctionRegistrations(const ModuleInterface& ifa
         // scratch_file inlined `Array@const string<2>` cold and called it warm). Without the
         // stub both sides specialize from the template (cross_module_inline.md D7), and the
         // body is still served from the image rather than rebuilt.
+        // Nor a SYNTHESIZED one, for the same reason: registered here it fills the type's copy or
+        // move slot, and this compile's lifecycle sweep then builds a member nothing in it calls,
+        // which one that read the module's published interface does not. A compile that needs the
+        // member registers it from the type's fields.
         if (ctorStructType) {
+            if (ifunc.flags & FN_SYNTHESIZED) continue;
             const TypeRegistry::ConstructorFacts f = callables.types().constructorFacts(
-                ctorStructType, sig, /*deleted=*/false, (ifunc.flags & FN_SYNTHESIZED) != 0);
+                ctorStructType, sig, /*deleted=*/false, /*synthesized=*/false);
             if (!f.hasSlot && (f.flags & ~callables.types().bits().HAS_CONSTRUCTOR) == 0) continue;
         }
 

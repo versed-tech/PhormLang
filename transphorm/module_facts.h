@@ -4,16 +4,29 @@
 #include <transphorm/stack_summary.h>   // StackSummary (held by value)
 
 #include <cstdint>
-#include <utility>
 #include <vector>
 
 // The backend facts a module image records: each exported function's FN_FACT_BITS
-// (SECTION_FUNCTION_FACTS) and stack summary (SECTION_STACK_FACTS) by mangled name, and the facts
-// hash the image's header carries (0 for none). ModuleWriter reports what it wrote; the in-process
-// module store hands it to a dependent compiled before the image existed, so that dependent
-// consumes what loading the image would give it.
+// (SECTION_FUNCTION_FACTS) and stack summary (SECTION_STACK_FACTS), and the facts hash the image's
+// header carries (0 for none). ModuleWriter reports what it wrote; the in-process module store
+// hands it to a dependent compiled before the image existed, so that dependent consumes what
+// loading the image would give it.
+//
+// Each is known by its home and mangled name. The home is not always the recording module: an
+// image also lists the specializations it holds of other modules' templates (`string` lists
+// `reserve@ThinArray<char>`, homed at `thin_array`).
 struct ModuleFacts {
-    std::vector<std::pair<ISymbol, uint16_t>> bits;
-    std::vector<std::pair<ISymbol, StackSummary>> stack;
+    struct Bits {
+        ISymbol home;
+        ISymbol mangledName;
+        uint16_t bits;
+    };
+    struct Stack {
+        ISymbol home;
+        ISymbol mangledName;
+        StackSummary summary;
+    };
+    std::vector<Bits> bits;
+    std::vector<Stack> stack;
     uint64_t hash = 0;
 };

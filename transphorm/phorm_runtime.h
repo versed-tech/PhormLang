@@ -508,7 +508,6 @@ struct Runtime {
     // so compiledIR() serves this module's Functions to a recompiled consumer exactly as a live compile
     // would. The reconstructed IR carries the module's post-cc_lowering bodies + rodata + globals.
     void setCompileState(std::unique_ptr<ModuleCompileState> st) { compileState_ = std::move(st); }
-    CallableRegistry& moduleCallables() { return callables; }
 
     // Compile and execute source code (convenience method)
     // Debug output controlled by g_dump_ir and g_dump_trace globals

@@ -1,0 +1,314 @@
+// compile_schedule_model -- what a cold parallel compile would take under another release rule,
+// from one run's measured job times replayed over the module and call graphs.
+//
+//     phorm -O2 bench/compile_schedule_model.phorm DIR [--threads N]
+//
+// DIR holds four tab-separated tables:
+//   jobs.tsv     kind, module, function, nanoseconds   (--flag timings-dump; kind is its "k")
+//   calls.tsv    caller, callee                        (--flag dump-pmod, every module's bodies)
+//   facts.tsv    function, flags                       (the same dump's function lines)
+//   imports.tsv  module, imported module
+//
+// The rules:
+//   today        an interface is published once the module's dependencies' whole backends are
+//                done, and its own backend starts then too
+//   early        published when the front end ends; the backend still waits for those backends
+//   function     published early; a function waits only for the functions it calls
+//   speculate    published early; a function whose callees are not done compiles anyway when a
+//                thread is idle, and compiles again if one of those turns out to have a fact
+//   none         published early, no wait on another module (the bytes then follow timing)
+//
+// Limits: a call the optimizer removed is not in the final bodies, so its wait is not modelled;
+// steps before the flood that read imported facts are taken not to wait; what a rerun would
+// change in its own callers is counted only through their own facts.
+import string;
+import array;
+import umap;
+import fs;
+import args;
+
+enum Rule : u8 { Today, Early, PerFunction, Speculate, NoWait }
+
+const u32 FACT_BITS = 0x1070;   // purity, terminates, inert for actors (module_format.h FN_FACT_BITS)
+
+struct Job {
+    i64 cost;
+    int[] waits;     // must be done first
+    int[] soft;      // should be done first (speculation)
+    bool facts;      // has a fact a caller could read
+    bool isDone;
+    bool running;
+    int[] missing;   // soft waits not done when a speculative run started
+};
+
+struct Model {
+    Job[] jobs;
+    umap<string, int> byFunction;   // home-qualified name -> its job
+    int[] moduleOf;                 // a function job's module, -1 for the others
+    int functions;
+};
+
+struct Outcome {
+    i64 wall, busy;
+    int reruns;
+    i64 rerunCost;
+};
+
+function rows_of(const string path) -> Array<string[]> {
+    Array<string[]> rows;
+    string text = must(read_text(path));
+    for split(text, '\n') : line {
+        if (len(line) == 0) { continue; }
+        string[] row;
+        for split(*line, '\t') : field { push(row, string(*field)); }
+        push(rows, move(row));
+    }
+    return rows;
+}
+
+function add_job(Model* m, i64 cost, int module) -> int {
+    Job j;
+    j.cost = cost;
+    push(m.jobs, move(j));
+    push(m.moduleOf, module);
+    return int(len(m.jobs)) - 1;
+}
+
+function parse_i64(string_view digits) -> i64 {
+    i64 v = 0;
+    for 0..len(digits) : i { v = v * 10 + i64(digits[i] - '0'); }
+    return v;
+}
+
+function parse_hex(string_view text) -> u32 {
+    u32 v = 0;
+    for 2..len(text) : i {   // after "0x"
+        char c = text[i];
+        v = v * 16 + u32(c <= '9' ? c - '0' : c - 'a' + 10);
+    }
+    return v;
+}
+
+// The call graph without the edges that close a cycle: a recursive group is compiled together.
+function acyclic(const Array<int[]> edges) -> Array<int[]> {
+    Array<int[]> kept;
+    size_t n = len(edges);
+    resize(kept, n);
+    int[] state;
+    resize(state, n);   // 0 new, 1 on the path, 2 finished
+    size_t[] next;
+    resize(next, n);
+    for 0..n : root {
+        if (state[root] != 0) { continue; }
+        int[] path = [int(root)];
+        state[root] = 1;
+        while (len(path) > 0) {
+            int at = path[len(path) - 1];
+            if (next[at] == len(edges[at])) {
+                state[at] = 2;
+                pop(path);
+                continue;
+            }
+            int to = edges[at][next[at]];
+            ++next[at];
+            if (state[to] == 1) { continue; }
+            push(kept[at], to);
+            if (state[to] == 0) { state[to] = 1; push(path, to); }
+        }
+    }
+    return kept;
+}
+
+function build(Rule rule, const string dir) -> Model {
+    Model m;
+    umap<string, int> modules;
+    Array<string[]> jobRows = rows_of(join(dir, "jobs.tsv"));
+    int[] load, front, schedule, published, tail, serialize;
+    i64[] stage;   // module * 4: load, front end, schedule, serialize
+    for jobRows : r {
+        string name = r[1];
+        if (!contains(modules, name)) {
+            set(modules, name, int(len(modules)));
+            for 0..4 : _i { push(stage, i64(0)); }
+        }
+    }
+    for jobRows : r {
+        int mod = *get(modules, r[1]);
+        i64 cost = parse_i64(r[3]);
+        switch (r[0][0]) {
+            case '8': { stage[mod * 4] += cost; }
+            case '1': { stage[mod * 4 + 1] += cost; }
+            case '9': { stage[mod * 4 + 2] += cost; }
+            case '4': { stage[mod * 4 + 3] += cost; }
+            case '2': {
+                string f = r[2];
+                int j = add_job(m, cost, mod);
+                if (!contains(m.byFunction, f)) { set(m.byFunction, f, j); }
+                ++m.functions;
+            }
+            default: { }
+        }
+    }
+    int count = int(len(modules));
+    for 0..count : mod {
+        push(load, add_job(m, stage[mod * 4], -1));
+        push(front, add_job(m, stage[mod * 4 + 1], -1));
+        push(schedule, add_job(m, stage[mod * 4 + 2], -1));
+        push(serialize, add_job(m, stage[mod * 4 + 3], -1));
+        push(published, add_job(m, 0, -1));
+        push(tail, add_job(m, 0, -1));
+        push(m.jobs[front[mod]].waits, load[mod]);
+        push(m.jobs[schedule[mod]].waits, front[mod]);
+        push(m.jobs[published[mod]].waits, rule == Rule::Today ? schedule[mod] : front[mod]);
+        push(m.jobs[tail[mod]].waits, schedule[mod]);
+        push(m.jobs[serialize[mod]].waits, tail[mod]);
+    }
+    bool held = rule == Rule::Today || rule == Rule::Early;
+    for rows_of(join(dir, "imports.tsv")) : r {
+        string who = r[0], what = r[1];
+        if (!contains(modules, who) || !contains(modules, what)) { continue; }
+        int mod = *get(modules, who), dep = *get(modules, what);
+        push(m.jobs[front[mod]].waits, published[dep]);
+        push(m.jobs[serialize[mod]].waits, serialize[dep]);
+        if (held) { push(m.jobs[schedule[mod]].waits, tail[dep]); }
+    }
+
+    Array<int[]> calls;
+    resize(calls, size_t(m.functions));
+    for rows_of(join(dir, "calls.tsv")) : r {
+        int* caller = get(m.byFunction, r[0]);
+        int* callee = get(m.byFunction, r[1]);
+        if (caller ==@ null || callee ==@ null || *caller == *callee) { continue; }
+        push(calls[*caller], *callee);
+    }
+    for rows_of(join(dir, "facts.tsv")) : r {
+        int* f = get(m.byFunction, r[0]);
+        if (f !=@ null && (parse_hex(r[1]) & FACT_BITS) != 0) { m.jobs[*f].facts = true; }
+    }
+    Array<int[]> order = acyclic(calls);
+    for 0..m.functions : f {
+        push(m.jobs[f].waits, schedule[m.moduleOf[f]]);
+        push(m.jobs[tail[m.moduleOf[f]]].waits, f);
+        for order[f] : callee {
+            if (m.moduleOf[*callee] == m.moduleOf[f] || rule == Rule::PerFunction) {
+                push(m.jobs[f].waits, *callee);
+            } else if (rule == Rule::Speculate) {
+                push(m.jobs[f].soft, *callee);
+            }
+        }
+    }
+    return m;
+}
+
+function all_done(const Model m, const int[] waits) -> bool {
+    for waits : w { if (!m.jobs[*w].isDone) { return false; } }
+    return true;
+}
+
+// Each job's longest path to the end of the compile, its own time included.
+function ranks(const Model m) -> i64[] {
+    size_t n = len(m.jobs);
+    i64[] rank;
+    int[] dependents;   // jobs that name this one and have no rank of their own yet
+    resize(rank, n);
+    resize(dependents, n);
+    for m.jobs : j {
+        for j.waits : w { ++dependents[*w]; }
+        for j.soft : s { ++dependents[*s]; }
+    }
+    int[] ready;
+    for dependents : d, i { if (*d == 0) { push(ready, int(i)); } }
+    size_t seen = 0;
+    while (len(ready) > 0) {
+        int j = pop(ready);
+        ++seen;
+        rank[j] += m.jobs[j].cost;
+        int[] first = m.jobs[j].waits;
+        for m.jobs[j].soft : s { push(first, *s); }
+        for first : w {
+            if (rank[j] > rank[*w]) { rank[*w] = rank[j]; }
+            --dependents[*w];
+            if (dependents[*w] == 0) { push(ready, *w); }
+        }
+    }
+    if (seen != n) { panic("compile_schedule_model: a wait cycle"); }
+    return rank;
+}
+
+// The replay: at each moment the ready job with the longest path left takes a free thread, one
+// whose callees are all done before one that would speculate.
+function replay(Model* m, int threads) -> Outcome {
+    Outcome o;
+    i64[] rank = ranks(m);
+    int[] active;
+    i64[] ends;
+    i64 now = 0;
+    int left = int(len(m.jobs));
+    while (left > 0) {
+        bool started = true;
+        while (started && int(len(active)) < threads) {
+            started = false;
+            int sure = -1, guess = -1;
+            for 0..int(len(m.jobs)) : j {
+                if (m.jobs[j].isDone || m.jobs[j].running || !all_done(m, m.jobs[j].waits)) { continue; }
+                int* best = all_done(m, m.jobs[j].soft) ? &sure : &guess;
+                if (*best < 0 || rank[j] > rank[*best]) { *best = j; }
+            }
+            int pick = sure >= 0 ? sure : guess;
+            if (pick < 0) { break; }
+            for m.jobs[pick].soft : s { if (!m.jobs[*s].isDone) { push(m.jobs[pick].missing, *s); } }
+            m.jobs[pick].running = true;
+            push(active, pick);
+            push(ends, now + m.jobs[pick].cost);
+            o.busy += m.jobs[pick].cost;
+            started = true;
+        }
+        if (len(active) == 0) { panic("compile_schedule_model: a wait cycle, no job can start"); }
+        size_t first = 0;
+        for ends : e, i { if (*e < ends[first]) { first = i; } }
+        now = ends[first];
+        int j = active[first];
+        active[first] = active[len(active) - 1];
+        ends[first] = ends[len(ends) - 1];
+        pop(active);
+        pop(ends);
+        m.jobs[j].running = false;
+        int[] wrong;
+        for m.jobs[j].missing : s { if (m.jobs[*s].facts) { push(wrong, *s); } }
+        clear(m.jobs[j].missing);
+        if (len(wrong) > 0) {
+            ++o.reruns;
+            o.rerunCost += m.jobs[j].cost;
+            for wrong : s { push(m.jobs[j].waits, *s); }
+            clear(m.jobs[j].soft);
+            continue;
+        }
+        m.jobs[j].isDone = true;
+        --left;
+    }
+    o.wall = now;
+    return o;
+}
+
+function ms(i64 ns) -> i64 { return (ns + 500000) / 1000000; }
+
+function main(int argc, char** argv) -> int {
+    ArgSpec[] specs = [with_default(int_opt("threads", 0, "threads of the compile"), "8")];
+    ArgsResult<ArgResult> pa = parse_args(args_view(argc, argv), specs);
+    if (pa.tag != ArgsResult<ArgResult>::ok) { print(pa.error); return 2; }
+    ArgResult opts = pa.ok;
+    if (len(opts.positional) != 1) { print(format_usage("compile_schedule_model DIR", specs)); return 2; }
+    string dir = opts.positional[0];
+    int threads = get_int_or(&opts, "threads", 8);
+
+    const auto RULES = [Rule::Today, Rule::Early, Rule::PerFunction, Rule::Speculate, Rule::NoWait];
+    const auto NAMES = ["today", "early", "function", "speculate", "none"];
+    for RULES : rule, i {
+        Model m = build(*rule, dir);
+        Outcome o = replay(m, threads);
+        Model wide = build(*rule, dir);
+        Outcome u = replay(wide, 1000);
+        print(`{NAMES[i]}: {ms(o.wall)} ms on {threads} threads, {ms(u.wall)} unlimited; work {ms(o.busy)} ms, {o.reruns} of {m.functions} functions compiled twice ({ms(o.rerunCost)} ms)`);
+    }
+    return 0;
+}

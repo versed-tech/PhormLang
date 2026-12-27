@@ -1,0 +1,77 @@
+// program_determinism_rebuild_selftest.phorm -- a module's image is the same bytes when it is
+// compiled together with its dependencies as when it is compiled alone over their images
+// (program_determinism_selftest compares the programs' code, tools/determinism_gate.sh every
+// module). An image that says less when its dependencies were compiled beside it is also a
+// staleness bug: `io` once lacked the record that `array`'s code ran in its compile-time
+// evaluations, so an edit to that code would not have rebuilt it.
+//
+// One module per way the two compiles have differed:
+//   io        which modules' code ran at compile time
+//   std       bodies of constructors only named, never called
+//   ui_pack   copy and move constructors synthesized for types nothing copies
+//   profile   an actor version of a callee whose facts say it needs none (thin_array's
+//             `reserve`, held by `string`'s image)
+//
+// ONE CONFIG: every check compares images child compiles wrote.
+// selftest-configs: jit-O2
+import string;
+import array;
+import fs;
+import testkit;
+import test_env;
+
+// The image of `module` in `dir`; its name also carries the opt level and the build variant.
+function image_of(const string dir, const char* module) -> string {
+    string suffix = `.{module}.pmod`;
+    DirEntry[] entries = must(list_dir(dir));
+    for entries : e {
+        if (ends_with(e.name, suffix)) { return e.path; }
+    }
+    return "";
+}
+
+function same_bytes(const u8[] a, const u8[] b) -> bool {
+    if (len(a) != len(b)) { return false; }
+    for a : byte, i {
+        if (*byte != b[i]) { return false; }
+    }
+    return true;
+}
+
+function main() -> int {
+    const auto MODULES = ["io", "std", "ui_pack", "profile"];
+    expect_checks(1 + 2 * len(MODULES));
+    int fails = 0;
+
+    // Private copies of the module sources, so the images are this test's own.
+    string dir = scratch_dir("determinism_rebuild");
+    DirEntry[] sources = must(list_dir(join(scripts_dir(), "modules")));
+    for sources : s {
+        if (s.is_file && ends_with(s.name, ".phorm")) { must(copy(s.path, join(dir, s.name))); }
+    }
+    string program = join(scratch_dir("determinism_rebuild_program"), "program.phorm");
+    must(write_text(program, "import std;\nimport ui_pack;\nimport profile;\nfunction main() -> int { return 0; }\n"));
+    string[] compile = [string("-O2"), string("--norun"), string("--flag"), string("parallel-threads=4"),
+                        string("--flag"), `modules-path={dir}`, program];
+
+    PhormRun cold = run_phorm(compile);
+    fails += ok("everything compiled together", cold.ran && cold.exitCode == 0);
+    if (cold.exitCode != 0) { print(cold.err); }
+
+    for MODULES : module {
+        string image = image_of(dir, *module);
+        if (len(image) == 0) {
+            fails += ok(`{*module}: the first compile wrote an image`, false);
+            continue;
+        }
+        u8[] together = must(read_bytes(image));
+        must(remove(image));
+        PhormRun alone = run_phorm(compile);
+        bool rebuilt = alone.ran && alone.exitCode == 0 && exists(image);
+        fails += ok(`{*module}: rebuilt over the other images`, rebuilt);
+        if (rebuilt) { fails += ok(`{*module}: the same image`, same_bytes(together, must(read_bytes(image)))); }
+    }
+    must(remove_all(dir));
+    must(remove_all(parent(program)));
+    return fails;
+}

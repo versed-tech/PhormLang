@@ -920,8 +920,18 @@ public:
     // RODATA_ADDR/GLOBAL_ADDR disps remapped -- no owner rodata blob, no rodataBase/globalsBase.
     // Returns true iff served from the SpecEntry (caller then re-resolves the CallableInfo).
     bool materializeFromSpecEntry(ISymbol mangledName, ISymbol templateModule);
-    // The callable (mangledName, module) names, served from its owner's spec store when this
-    // registry has none yet (an owner-private function reached through an import). Null if neither.
+    // Register `mangledName`'s signature and facts from its SpecEntry, without its body. Returns true
+    // iff an entry had them.
+    bool registerFromSpecEntry(ISymbol mangledName, ISymbol templateModule);
+    // The function an image payload names, decoded from that image; `owner` gets the image's module.
+    std::unique_ptr<Function> decodeImageFunction(const struct FunctionPayload& e, ISymbol& owner);
+    // Register the callable of the function `e` holds. An image's function is passed in decoded
+    // (decodeImageFunction); any other payload's is decoded here into `fn`, its module into `owner`.
+    void registerServedSignature(ISymbol mangledName, const struct FunctionPayload& e,
+                                 std::unique_ptr<Function>& fn, ISymbol& owner);
+    // The callable (mangledName, module) names; when this registry has none yet (an owner-private
+    // function reached through an import), its signature is registered from its owner's spec store,
+    // and its body is left to the demand that needs it. Null if neither.
     CallableInfo* resolveOrServe(ISymbol mangledName, ISymbol module);
     // The same for a canonical name (qualifiedCallName).
     CallableInfo* resolveOrServeCallName(ISymbol name);

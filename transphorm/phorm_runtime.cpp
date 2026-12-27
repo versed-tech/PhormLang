@@ -1544,6 +1544,22 @@ bool synthesizedMember(const Function& f) {
     return f.callable && f.callable->synthesized;
 }
 
+// `ir`'s functions in the order an interface lists them: the module's own in source order, then
+// the specializations it holds, by name and home. Those land in `ir.functions` in the order they
+// were served, which follows the compile's threads and what the module cache held.
+static std::vector<const Function*> functionsInExportOrder(const IR& ir) {
+    std::vector<const Function*> order;
+    order.reserve(ir.functions.size());
+    for (const auto& func : ir.functions) order.push_back(func.get());
+    const auto served = std::stable_partition(order.begin(), order.end(),
+                                              [](const Function* f) { return f->homeSource; });
+    std::sort(served, order.end(), [](const Function* a, const Function* b) {
+        if (a->name != b->name) return symbolNameLess(a->name, b->name);
+        return symbolNameLess(a->module, b->module);
+    });
+    return order;
+}
+
 // Interface phase: the module's exported functions and operators, the private functions its
 // generic bodies name, and its foreign-pointer binding sites.
 void Runtime::exportFunctionsToWriter(ModuleWriter& writer, IR& ir, TypeChecker& checker,
@@ -1568,8 +1584,9 @@ void Runtime::exportFunctionsToWriter(ModuleWriter& writer, IR& ir, TypeChecker&
                                        exportBorrowFacts(&func), exportStackSummary(&func));
         }
     };
+    const std::vector<const Function*> exportable = functionsInExportOrder(ir);
     for (const auto& name : sortedByName(exports.callables)) {
-        for (const auto& func : ir.functions) {
+        for (const Function* func : exportable) {
             if (func->imported) continue;
             if (synthesizedMember(*func)) continue;
             if (CallableRegistry::mangledBaseIs(func->mangledName(), name))
@@ -1631,6 +1648,7 @@ void Runtime::exportStructsToWriter(ModuleWriter& writer, IR& ir, TypeChecker& c
     // equals `extractBaseTypeName(T)`, returnType equals the struct.
     // Destructors are `destructor T` — IR-function shortName equals
     // KW_DESTRUCTOR, first pointer param identifies the struct.
+    const std::vector<const Function*> exportable = functionsInExportOrder(ir);
     for (const auto& structName : sortedByName(exports.structs)) {
         auto structType = types.get(structName, moduleNameSym);
         if (structType) {
@@ -1639,26 +1657,26 @@ void Runtime::exportStructsToWriter(ModuleWriter& writer, IR& ir, TypeChecker& c
             ISymbol ctorBaseName = CallableRegistry::extractBaseTypeName(structType);
 
             if (types.hasConstructor(structType)) {
-                for (const auto& func : ir.functions) {
+                for (const Function* func : exportable) {
                     if (synthesizedMember(*func)) continue;   // see synthesizedMember above
                     if (CallableRegistry::mangledBaseIs(func->mangledName(), ctorBaseName) &&
                         func->returnType == structType) {
                         ISymbol ctorSrcMod = (func->module != moduleNameSym) ? func->module : ISymbol();
                         writer.addExportedFunction(ctorBaseName, func->mangledName(), func->returnType, func->params,
-                                                   exportCallableFlags(func.get()), ctorSrcMod,
-                                                   exportBorrowFacts(func.get()), exportStackSummary(func.get()));
+                                                   exportCallableFlags(func), ctorSrcMod,
+                                                   exportBorrowFacts(func), exportStackSummary(func));
                     }
                 }
             }
             if (types.hasDestructor(structType)) {
-                for (const auto& func : ir.functions) {
+                for (const Function* func : exportable) {
                     if (synthesizedMember(*func)) continue;   // exported from the registry below
                     if (CallableRegistry::mangledBaseIs(func->mangledName(), sym::KW_DESTRUCTOR) &&
                         !func->params.empty() && func->params[0].second == structPtrType) {
                         ISymbol dtorSrcMod = (func->module != moduleNameSym) ? func->module : ISymbol();
                         writer.addExportedFunction(sym::KW_DESTRUCTOR, func->mangledName(), func->returnType, func->params,
-                                                   exportCallableFlags(func.get()), dtorSrcMod,
-                                                   exportBorrowFacts(func.get()), exportStackSummary(func.get()));
+                                                   exportCallableFlags(func), dtorSrcMod,
+                                                   exportBorrowFacts(func), exportStackSummary(func));
                     }
                 }
             }
@@ -2559,7 +2577,7 @@ std::unique_ptr<Runtime> Runtime::chargingFrontEnd(ISymbol module, const std::fi
     // start takes them: every import's tail has run by the program link. Without them the callee
     // modules, the retargets and this build's pipeline read whatever facts happened to arrive
     // with a body. First, because which callee modules need a charging build depends on them.
-    ModuleLoader::applyImportedFacts(crt->moduleCallables(), module);
+    ModuleLoader::applyImportedFacts(crt->ctx, module);
     // The modules this one's charging versions call are its imports, so building them first
     // terminates; what each built decides which of these calls can be pointed at a charging version.
     callees = chargingCalleeModules(*crt->compileState()->ir, crt->callables, module);
@@ -3025,7 +3043,7 @@ void Runtime::beginModuleBackend(IR& ir, const PipelineConfig& config) {
         programGen_->lazyImportFinalProgram(ir);
         // The program's imports take the final facts of modules compiled in this process, as a
         // load of their images would give them (every module's tail has run by now).
-        ModuleLoader::applyImportedFacts(callables, sym::NO_MODULE);
+        ModuleLoader::applyImportedFacts(ctx, sym::NO_MODULE);
     }
 
     computeFunctionFacts(ir);
