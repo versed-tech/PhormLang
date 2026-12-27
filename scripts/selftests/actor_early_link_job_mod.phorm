@@ -1,0 +1,27 @@
+// Helper module for actor_early_link_selftest: a generic that hands its work to an actor, as pblas'
+// pgemm does. The actor reaches early_leaf_spin through this module's own generic, whose charging
+// version is served with a call to early_leaf_spin's.
+
+import atomic;
+import actor_early_link_leaf_mod;
+
+export struct<T> EarlyJob {
+    int n;
+    i64 sum, preemptions, done;
+    T scale;
+}
+
+#noinline function<T> run_part(EarlyJob<T>* j) -> void { j.sum = early_leaf_spin(j.n); }
+
+actor early_helper(EarlyJob<double>* j) {
+    run_part(j);
+    j.preemptions = actor_preemption_count(self());
+    atomic_store_at(&j.done, 1);
+}
+
+function spawn_helper(EarlyJob<double>* j) -> void { spawn(early_helper, j); }
+
+export #noinline function<T> run_early_job(EarlyJob<T>* j) -> void {
+    spawn_helper(j);
+    while (atomic_load_at(&j.done) == 0) { }
+}

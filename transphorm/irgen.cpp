@@ -1813,6 +1813,18 @@ void IRGen::lazyImportRoots(IR& forIR, const std::vector<const CallableInfo*>& r
     materializeReachableImports();
 }
 
+// Gives a CALL or TAIL_JMP the callable its name resolved to; with none, it keeps what it has.
+static void bindCall(Instruction& call, CallableInfo* target) {
+    if (target) call.callTarget = target;
+    if (call.callTarget && !call.callReturnType) call.callReturnType = call.callTarget->returnType();
+}
+
+// A call to a charging version that nothing has bound yet.
+static bool isOpenChargingCall(const Instruction& in) {
+    return (in.op == OpRegistry::CALL || in.op == OpRegistry::TAIL_JMP) && !in.callTarget &&
+           isChargingName(in.funcName);
+}
+
 void IRGen::materializeReachableImports() {
     PROFILE("IRGen::materializeReachableImports");
     if (kLazyIrDebug) {
@@ -1945,6 +1957,7 @@ void IRGen::materializeReachableImports() {
         if (!fn) continue;
         std::vector<const CallableInfo*> callTargets;
         std::vector<TypeInfo::ConstPointer> dropTypes;
+        std::vector<Instruction*> openCalls;
         // A drop template's blocks are spliced in later, so what they call needs a body too.
         std::vector<BasicBlock*> scanBlocks;
         for (auto& block : fn->blocks) scanBlocks.push_back(block.get());
@@ -1953,7 +1966,9 @@ void IRGen::materializeReachableImports() {
         for (BasicBlock* block : scanBlocks) {
             if (!block) continue;
             for (auto& instr : block->instructions) {
-                if (namesCallable(instr) || instr.op == Op::ASM_BLOCK) {
+                if (isOpenChargingCall(instr)) {
+                    openCalls.push_back(&instr);
+                } else if (namesCallable(instr) || instr.op == Op::ASM_BLOCK) {
                     namedCallees(*fn, instr, callables_, callTargets);
                 } else if (instr.op == OpRegistry::DROP) {
                     // BOTH the type as the instruction names it AND the object
@@ -1974,6 +1989,14 @@ void IRGen::materializeReachableImports() {
                     if (canon && canon != type) dropTypes.push_back(canon);
                 }
             }
+        }
+        // A charging stub cloned before the link window opened (a constant array's evaluation links
+        // what the program reaches so far, an actor's code included) has no target yet: its module's
+        // charging build is demanded only in the window, which this closure may be running in.
+        // The stub's body arrived pipelined, so no pipeline run moves these instructions.
+        for (Instruction* call : openCalls) {
+            bindCall(*call, resolveOrServeCallName(call->funcName));
+            if (call->callTarget) callTargets.push_back(call->callTarget);
         }
         // Safe to mutate now: no live `instr` reference into fn's blocks.
         // matTypeDtors serves the type's glue destructor on demand and recurses
@@ -2144,13 +2167,9 @@ Function* IRGen::cloneAndLinkImportedFunction(const Function* func, const Import
                         // store Runtime (serveDepInitFunctions) keeps a FOREIGN non-null ci, and one kept
                         // survives the reachability closure to run with foreign inner callTargets
                         // ("function body not linked").
-                        if (CallableInfo* resolved = resolveOrServeCallName(instr.funcName))
-                            instr.callTarget = resolved;
-                        if (instr.callTarget && !instr.callReturnType) {
-                            instr.callReturnType = instr.callTarget->returnType();
-                        }
-                        // Unresolved and not a charging stub (whose link below expects a later
-                        // failure, naming its build): nothing will ever bind this call, and
+                        bindCall(instr, resolveOrServeCallName(instr.funcName));
+                        // Unresolved and not a charging stub (materializeReachableImports binds
+                        // that one, in the link window): nothing will ever bind this call, and
                         // the JIT's lowering would throw far from here with only its name
                         // (2026-12-14, a beast gate: `array.push<string_view>`'s call to
                         // `memory.store_at<string_view>`). Said here, with the entry's state.
@@ -2162,8 +2181,8 @@ Function* IRGen::cloneAndLinkImportedFunction(const Function* func, const Import
                         if (!instr.callTarget) {
                             PMOD_LOG("cloneAndLink '" << qualFuncName.c_str()
                                      << "': CALL '" << instr.funcName.c_str() << "' UNRESOLVED");
-                            // A charging stub left unresolved fails later, at emit, with only its
-                            // name. Whether its module's charging build ran is that module's
+                            // A charging stub the link does not bind either fails at emit, with only
+                            // its name. Whether its module's charging build ran is that module's
                             // [ACTOR-CHARGE] / [ACTOR-DEMAND] line.
                             ISymbol stubModule, stubMangled;
                             if (actorChargeTraceOn() && isChargingName(instr.funcName) &&

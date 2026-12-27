@@ -630,14 +630,53 @@ function first_unrecorded(string src, int proj, Project[]* projects, uset<string
     return "";
 }
 
+// Prints what was found, `m`; with `apply`, deletes `paths` first and says so. False when one stays.
+function report_stale(string* m, const string[] paths, const char* what, bool apply) -> bool {
+    bool deleted = true;
+    if (apply) {
+        for paths : path {
+            const FsResult<bool> r = remove(*path);
+            if (r.tag == FsResult<bool>::ok || !exists(*path)) { continue; }
+            deleted = false;
+            m << "\ntracking: cannot delete " << *path << ": " << r.error;
+        }
+        if (deleted) { m << "; deleted " << what; }
+    }
+    print(m);
+    return deleted;
+}
+
+// Whether the log at `path` is there and says nothing.
+function empty_log(string path) -> bool {
+    string text;
+    return read_tlog(path, &text) && empty(tlog_line(text));
+}
+
+// A build stopped during a link leaves the linker's records of what it read and wrote empty, and
+// MSBuild takes that for "nothing changed": it never links that program again and still reports
+// success (2026-12-27: phorm.exe stayed two hours old through two builds). With no link record at
+// all, it links; one of them left behind is enough for it not to. False when one could not be deleted.
+function check_link_record(string root, string tdir, bool apply) -> bool {
+    if (!empty_log(tdir + "/link.read.1.tlog") && !empty_log(tdir + "/link.write.1.tlog")) { return true; }
+    string[] records;
+    for must(list_dir(tdir)) : e {
+        if (starts_with(e.name, "link") && ends_with(e.name, ".tlog")) { push(records, e.path); }
+    }
+    string m;
+    m << "tracking: " << rel(root, tdir) << ": an empty link record: the program would not be linked again";
+    return report_stale(&m, records, "its link records", apply);
+}
+
 // The units of `config` whose record is cut short, listed (their objects deleted when
-// `apply`); 0 when none, 1 when an object could not be deleted.
+// `apply`), and the programs whose link record is empty (their link records deleted); 0, or 1
+// when something could not be deleted.
 function check_tracking(string root, Project[]* projects, string config, bool apply) -> int {
     int units = 0;
     int cut = 0;
     for projects : p, pi {
         string tdir;
         tdir << p.dir << "/x64/" << config << "/" << p.name << ".tlog";
+        if (!check_link_record(root, tdir, apply)) { return 1; }
         string readLog;
         if (!read_tlog(tdir + "/CL.read.1.tlog", &readLog)) { continue; }   // not built in `config`
         string itemsLog;
@@ -656,16 +695,7 @@ function check_tracking(string root, Project[]* projects, string config, bool ap
             m << "tracking: " << rel(root, src) << ": its record lacks " << rel(root, missing);
             string obj;
             if (!try_get(objectOf, src, &obj)) { panic(`{src}: a record and no object in Cl.items.tlog`); }
-            if (apply) {
-                FsResult<bool> r = remove(obj);
-                if (r.tag == FsResult<bool>::error && exists(obj)) {
-                    print(m);
-                    print(`tracking: cannot delete {obj}: {r.error}`);
-                    return 1;
-                }
-                m << "; deleted its object";
-            }
-            print(m);
+            if (!report_stale(&m, [obj], "its object", apply)) { return 1; }
         }
     }
     string summary;
