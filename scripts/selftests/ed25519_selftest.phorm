@@ -1,6 +1,8 @@
 // ed25519_selftest.phorm -- Ed25519 against another library's keys and signatures
 // (scripts/testdata/crypto/ed25519.txt: `seed public message signature`, RFC 8032's first test and
 // 63 of Node's OpenSSL), and what must be refused.
+// COMPILED ONLY: the curve arithmetic of its signatures takes the interpreter minutes.
+// selftest-configs: jit-O0 jit-O2
 
 import array;
 import ed25519;

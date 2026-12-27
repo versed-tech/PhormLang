@@ -4,6 +4,8 @@
 // reference points (de la Vallee Poussin: then no polynomial of the degree does better than the
 // smallest of them), and a dense scan finds no larger error anywhere (then it is the minimax).
 // Q of degree 9 is fitted only in dd: a double evaluation of an error at 3.6e-18 is noise.
+// COMPILED ONLY: the fits and their dense scans take the interpreter 20 s.
+// selftest-configs: jit-O0 jit-O2
 
 import array;
 import string;

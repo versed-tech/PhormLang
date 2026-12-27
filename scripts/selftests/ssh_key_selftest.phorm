@@ -1,5 +1,7 @@
 // ssh_key_selftest.phorm -- key files, signatures and lists of known servers as OpenSSH's ssh-keygen
 // writes them (scripts/testdata/ssh, its keys made for this test alone).
+// COMPILED ONLY: the curve arithmetic of its signatures takes the interpreter over a minute.
+// selftest-configs: jit-O0 jit-O2
 
 import array;
 import encoding;
