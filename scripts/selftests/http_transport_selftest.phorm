@@ -21,7 +21,7 @@ function main() -> int {
     int fails = 0;
     // A port the OS chooses: a fixed one can be any other process's (on Linux one in
     // 32768-60999 can be a connection's local port).
-    Socket server = listen(0);
+    Socket server = listen_on("127.0.0.1", 0);
     if (server.tag == Socket::error) { return ok(`listen: {server.error}`, false); }
     const int port = local_port(server);
 

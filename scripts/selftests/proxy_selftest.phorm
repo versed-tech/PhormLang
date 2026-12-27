@@ -107,7 +107,7 @@ function serve_proxy(Socket listener, int count) -> void {
 
 function connection_checks() -> int {
     int fails = 0;
-    Socket listener = listen(0);
+    Socket listener = listen_on("127.0.0.1", 0);
     if (listener.tag == Socket::error) { return ok(`listen: {listener.error}`, false); }
     const int port = local_port(listener);
     const string proxy_url = `http://user:pw@127.0.0.1:{port}`;

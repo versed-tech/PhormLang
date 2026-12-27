@@ -34,7 +34,7 @@ function _answer_and_hold(Socket ls, const string reply) -> void {
 
 // The body http_get reads from a server answering `reply` and holding the connection.
 function _get_held(const string reply) -> string {
-    Socket ls = listen(0);
+    Socket ls = listen_on("127.0.0.1", 0);
     if (ls.tag == Socket::error) { return "listen failed"; }
     const int port = local_port(ls);
     Socket* lp = &ls;

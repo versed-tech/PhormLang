@@ -31,7 +31,7 @@ actor connector() receives Attempt* {
 }
 
 function closed_port() -> int {
-    Socket l = listen(0);
+    Socket l = listen_on("127.0.0.1", 0);
     int port = local_port(l);
     close_socket(l);
     return port;

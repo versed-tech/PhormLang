@@ -85,7 +85,7 @@ actor _acceptor(int listenSock, bool* shutdown) {
 }
 
 function run_actor_server(int port, bool* shutdown) -> void {
-    Socket ls = listen(port);
+    Socket ls = listen_on("127.0.0.1", port);
     if (ls.tag == Socket::error) {
         print(`server: listen failed: {ls.error}`);
         return;
@@ -102,7 +102,7 @@ function run_actor_server(int port, bool* shutdown) -> void {
 // conphorm C++ sync echo server (conphorm/test_io_backend.cpp, part 1) has
 // this exact shape, but as a correctness test with no throughput loop.
 function run_thread_server(int port, bool* shutdown) -> void {
-    Socket ls = listen(port);
+    Socket ls = listen_on("127.0.0.1", port);
     if (ls.tag == Socket::error) {
         print(`server: listen failed: {ls.error}`);
         return;
@@ -161,7 +161,7 @@ function _conn_buf(Conn[]* conns, Mutex* mu, int sock) -> u8* {
 }
 
 function run_poll_server(int port, bool* shutdown, int pollers) -> void {
-    Socket ls = listen(port);
+    Socket ls = listen_on("127.0.0.1", port);
     if (ls.tag == Socket::error) {
         print(`server: listen failed: {ls.error}`);
         return;

@@ -33,7 +33,7 @@ actor acceptor(int listenSock) {
 
 function main() -> int {
     int port = 9091;
-    Socket sock = listen(port);
+    Socket sock = listen_on("127.0.0.1", port);
     if (sock.tag == Socket::error) {
         print(`Failed to listen: {sock.error}`);
         return 1;

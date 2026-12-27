@@ -99,6 +99,7 @@ TEST_CASE("Webserver in spawn_thread: real request round-trip + clean shutdown",
             ];
             ServerConfig cfg;
             cfg.port = __PORT__;
+            cfg.bind_address = "127.0.0.1";
             serve(cfg, routes);
         }
 
@@ -152,6 +153,7 @@ TEST_CASE("Webserver in spawn_thread: clean /quit shutdown",
             Route[] routes = [get("/quit", handle_quit)];
             ServerConfig cfg;
             cfg.port = __PORT__;
+            cfg.bind_address = "127.0.0.1";
             serve(cfg, routes);
         }
 

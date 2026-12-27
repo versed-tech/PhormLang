@@ -113,7 +113,7 @@ actor _acceptor(int listenSock, bool* shutdown, TlsServer* tls) {
 }
 
 function run_actor_server(int port, bool* shutdown, TlsServer* tls) -> void {
-    Socket ls = listen(port);
+    Socket ls = listen_on("127.0.0.1", port);
     if (ls.tag == Socket::error) { print(`listen failed: {ls.error}`); return; }
     print(`listening on {port} (actors)`);
     actor<_acceptor>* acc = spawn(_acceptor, ls.handle, shutdown, tls);
@@ -124,7 +124,7 @@ function run_actor_server(int port, bool* shutdown, TlsServer* tls) -> void {
 // --- mode 1: one OS thread per connection, blocking ---
 
 function run_thread_server(int port, bool* shutdown, TlsServer* tls) -> void {
-    Socket ls = listen(port);
+    Socket ls = listen_on("127.0.0.1", port);
     if (ls.tag == Socket::error) { print(`listen failed: {ls.error}`); return; }
     print(`listening on {port} (threads)`);
 

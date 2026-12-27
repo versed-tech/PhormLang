@@ -85,7 +85,7 @@ function try_server(const string cert, const string key, const string dir) -> Se
     g_waitedS = 0;
     g_stillOpen = false;
     // A port the OS chooses, freed for the server: a fixed one can be any other process's.
-    Socket probe = listen(0);
+    Socket probe = listen_on("127.0.0.1", 0);
     if (probe.tag == Socket::error) {
         t.why = `listen: {probe.error}`;
         return t;

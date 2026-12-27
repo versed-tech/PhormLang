@@ -107,7 +107,7 @@ function main() -> int {
     for 0..PAIRS : p {
         // A port the OS chooses: a fixed one can be any other process's (Linux hands out
         // 32768-60999 as connections' local ports, and a test fixed at 47840 met one on beast).
-        Socket l = listen(0);
+        Socket l = listen_on("127.0.0.1", 0);
         const int port = local_port(l);
         if (port <= 0) {
             fails += ok(`listen on a free port: {l.tag == Socket::error ? l.error : string("no local port")}`, false);

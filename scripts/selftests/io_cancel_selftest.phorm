@@ -88,7 +88,7 @@ function wait_done(Probe* p, int ms) -> bool {
 // One case end to end; answers the failures.
 function run_case(string label, bool viaTransport) -> int {
     int fails = 0;
-    Socket listener = listen(0);
+    Socket listener = listen_on("127.0.0.1", 0);
     Probe p;
     p.port = local_port(listener);
     p.viaTransport = viaTransport;
@@ -122,7 +122,7 @@ function main() -> int {
 
     // A cancel requested before the owner attaches is not lost: the attach refuses.
     {
-        Socket listener = listen(0);
+        Socket listener = listen_on("127.0.0.1", 0);
         IoCancel slot;
         io_cancel_request(&slot);
         fails += ok("a request before attach makes the attach refuse",
