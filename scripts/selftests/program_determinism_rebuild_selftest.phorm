@@ -2,11 +2,11 @@
 // compiled together with its dependencies as when it is compiled alone over their images
 // (program_determinism_selftest compares the programs' code, tools/determinism_gate.sh every
 // module). An image that says less when its dependencies were compiled beside it is also a
-// staleness bug: `io` once lacked the record that `array`'s code ran in its compile-time
+// staleness bug: a module once lacked the record that `array`'s code ran in its compile-time
 // evaluations, so an edit to that code would not have rebuilt it.
 //
 // One module per way the two compiles have differed:
-//   io        which modules' code ran at compile time
+//   parsing   which modules' code ran at compile time (`array`'s)
 //   std       bodies of constructors only named, never called
 //   ui_pack   copy and move constructors synthesized for types nothing copies
 //   profile   an actor version of a callee whose facts say it needs none (thin_array's
@@ -81,7 +81,7 @@ function check_rebuilds(const char* level, const char* imports, const Array<cons
 }
 
 function main() -> int {
-    const Array<const char*> at_O2 = ["io", "std", "ui_pack", "profile"];
+    const Array<const char*> at_O2 = ["parsing", "std", "ui_pack", "profile"];
     const Array<const char*> at_O0 = ["string"];
     expect_checks(2 + 2 * (len(at_O2) + len(at_O0)));
     int fails = check_rebuilds("-O2", "import std;\nimport ui_pack;\nimport profile;", at_O2);
