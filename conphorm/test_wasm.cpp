@@ -1,5 +1,6 @@
-#include <transphorm/wasm.h>
+#include <transphorm/comptime_defines.h>
 #include <transphorm/module_format.h>
+#include <transphorm/wasm.h>
 
 #include <conphorm/catch.hpp>
 #include <conphorm/tools.h>
@@ -21,6 +22,7 @@ struct CodeShape {
     unsigned loops = 0;
     unsigned branches = 0;
     unsigned copies = 0;
+    unsigned fills = 0;
     unsigned dispatchLocals = 0;
 };
 
@@ -69,7 +71,8 @@ CodeShape codeShape(const std::string& bytes) {
                 } else if (op == 0xfc) {
                     auto sub = leb();
                     if (sub == 10) { ++shape.copies; leb(); }
-                    else if (sub != 11) throw std::runtime_error("unexpected bulk operation");
+                    else if (sub == 11) ++shape.fills;
+                    else throw std::runtime_error("unexpected bulk operation");
                     leb();
                 } else if (op != 0 && op != 11 && op != 15 && op != 26 && (op < 0x45 || op > 0xc1)) {
                     throw std::runtime_error("unknown Wasm opcode");
@@ -84,6 +87,38 @@ CodeShape codeShape(const std::string& bytes) {
 }
 
 } // namespace
+
+TEST_CASE("Wasm lowers dynamic byte operations to memory64 bulk instructions", "[wasm]") {
+    const auto source = testTempDir() / "wbulk.phorm";
+    const auto output = testTempDir() / "wbulk.wasm";
+    std::ofstream(source) << R"(
+        export function copyBytes(u8* dst, const u8* src, size_t n) -> void { memcpy(dst, src, n); }
+        export function moveBytes(u8* dst, const u8* src, size_t n) -> void { memmove(dst, src, n); }
+        export function fillBytes(u8* dst, int v, size_t n) -> void { memset(dst, v, n); }
+    )";
+    REQUIRE(compileWasmFile(source, output, g_testOptLevel));
+    const auto shape = codeShape(readWasmTestFile(output));
+    CHECK(shape.copies == 2);
+    CHECK(shape.fills == 1);
+}
+
+TEST_CASE("Wasm reserves a host buffer limit only for reachable heap calls", "[wasm]") {
+    const auto source = testTempDir() / "wheap.phorm";
+    const auto output = testTempDir() / "wheap.wasm";
+    std::ofstream(source) << "function unused() -> void { free(alloc(8)); }"
+                             "export function kernel() -> int { return 2; }";
+    REQUIRE(compileWasmFile(source, output, g_testOptLevel));
+    CHECK(readWasmTestFile(output).find("buffer_end") == std::string::npos);
+    const auto fixture = repoRoot() + "scripts/selftests/wasm/heap.phorm";
+    REQUIRE(compileWasmFile(fixture, output, g_testOptLevel));
+    const auto bytes = readWasmTestFile(output);
+    CHECK(bytes.find("buffer_end") != std::string::npos);
+    REQUIRE(compileWasmFile(fixture, output, g_testOptLevel));
+    CHECK(readWasmTestFile(output) == bytes);
+    std::ofstream(source) << "export function buffer_end(u8* p) -> void { free(p); }";
+    REQUIRE_THROWS_WITH(compileWasmFile(source, output, g_testOptLevel),
+                        Catch::Matchers::Contains("reserved export: buffer_end"));
+}
 
 TEST_CASE("Wasm lowers nested control directly and bounds large graphs", "[wasm]") {
     auto output = testTempDir() / "control.wasm";
@@ -142,6 +177,138 @@ TEST_CASE("Wasm rejects unsupported signatures before touching output", "[wasm]"
                         Catch::Matchers::Contains("unsupported return type"));
     CHECK(readWasmTestFile(output) == "original");
     REQUIRE_THROWS(compileWasmFile(source, source, g_testOptLevel));
+}
+
+TEST_CASE("Wasm selects target imports before discovery and restores native defines", "[wasm]") {
+    const auto dir = testTempDir() / "wasm_target";
+    std::filesystem::create_directories(dir);
+    const auto source = dir / "wtarget.phorm";
+    const auto output = dir / "wtarget.wasm";
+    auto& defs = ComptimeDefineRegistry::instance();
+    const auto platform = defs.get("PLATFORM")->s;
+    const bool hadArch = defs.contains("ARCH");
+    const bool hadX86 = defs.contains("X86_LEVEL");
+    std::ofstream(source) << R"(
+        #if (ARCH == "wasm64" && PLATFORM == "Wasm")
+            import wportable;
+        #else
+            import wnativeonly;
+        #endif
+        export function getValue() -> int { return helper(); }
+    )";
+    const auto dep = dir / "wportable.phorm";
+    std::ofstream(dep) << R"(
+        #if (#defined(X86_LEVEL) || #defined(VECTOR_WIDTH) || #defined(X86_HAS_AVXVNNI))
+            import wx86only;
+        #endif
+        export function helper() -> int { return 4; }
+    )";
+    REQUIRE(compileWasmFile(source, output, g_testOptLevel));
+    CHECK(defs.get("PLATFORM")->s == platform);
+    CHECK(defs.contains("ARCH") == hadArch);
+    CHECK(defs.contains("X86_LEVEL") == hadX86);
+    std::ofstream(dep) << "export function helper() -> int { return unknown_value; }";
+    CHECK_FALSE(compileWasmFile(source, output, g_testOptLevel));
+    CHECK(defs.get("PLATFORM")->s == platform);
+    CHECK(defs.contains("ARCH") == hadArch);
+    CHECK(defs.contains("X86_LEVEL") == hadX86);
+}
+
+TEST_CASE("Wasm relocates reachable literals by source module and emits them once", "[wasm]") {
+    const auto dir = testTempDir() / "wasm_literal";
+    std::filesystem::create_directories(dir);
+    const auto source = dir / "wliteral.phorm";
+    const auto output = dir / "wliteral.wasm";
+    std::ofstream(dir / "wliteraldep.phorm") << R"(
+        export #noinline function imported(int i) -> int {
+            const char* s = "second-literal";
+            return s[i];
+        }
+        export function unused(int i) -> int {
+            const char* s = "unused-literal";
+            return s[i];
+        }
+    )";
+    std::ofstream(source) << R"(
+        import wliteraldep;
+        #noinline function pick(const char* s, int i) -> int { return s[i]; }
+        export function first(int i) -> int { return pick("first-literal", i); }
+        export function both(int i) -> int { return pick("first-literal", i) + imported(i); }
+    )";
+    REQUIRE(compileWasmFile(source, output, g_testOptLevel));
+    const auto bytes = readWasmTestFile(output);
+    const auto first = bytes.find(std::string("first-literal\0", 14));
+    REQUIRE(first != std::string::npos);
+    CHECK(bytes.find("first-literal", first + 1) == std::string::npos);
+    CHECK(bytes.find(std::string("second-literal\0", 15)) != std::string::npos);
+    CHECK(bytes.find("unused-literal") == std::string::npos);
+    REQUIRE(compileWasmFile(source, output, g_testOptLevel));
+    CHECK(readWasmTestFile(output) == bytes);
+}
+
+TEST_CASE("Wasm global initial bytes are deterministic and unsupported initializers fail closed", "[wasm]") {
+    const auto dir = testTempDir() / "wasm_globals";
+    std::filesystem::create_directories(dir);
+    const auto source = dir / "wglobals.phorm";
+    const auto output = dir / "wglobals.wasm";
+    std::ofstream(source) << "int counter = 305419896; export function readCount() -> int { return counter; }";
+    REQUIRE(compileWasmFile(source, output, g_testOptLevel));
+    const auto bytes = readWasmTestFile(output);
+    CHECK(bytes.find("\x78\x56\x34\x12") != std::string::npos);
+    REQUIRE(compileWasmFile(source, output, g_testOptLevel));
+    CHECK(readWasmTestFile(output) == bytes);
+    std::ofstream(source) << "int base = 7;\n"
+                            "#noinline function bad(int* p) -> int* { return p; }\n"
+                            "int counter = *bad(&base); export function readCount() -> int { return counter; }";
+    REQUIRE_THROWS_WITH(compileWasmFile(source, output, g_testOptLevel),
+        Catch::Matchers::Contains("wglobals.phorm:2:") &&
+        Catch::Matchers::Contains("from initializer wglobals") &&
+        Catch::Matchers::Contains("unsupported return type"));
+    std::ofstream(source) << "threadlocal int counter; export function readCount() -> int { return counter; }";
+    REQUIRE_THROWS_WITH(compileWasmFile(source, output, g_testOptLevel),
+                        Catch::Matchers::Contains("thread-local storage"));
+    std::ofstream(source) << "int* ptr; export function value() -> int { return 0; }";
+    REQUIRE_THROWS_WITH(compileWasmFile(source, output, g_testOptLevel),
+                        Catch::Matchers::Contains("without pointers"));
+    CHECK(readWasmTestFile(output) == bytes);
+}
+
+TEST_CASE("Wasm diagnoses an imported function along its public call path", "[wasm]") {
+    const auto dir = testTempDir() / "wasm_diagnostic";
+    std::filesystem::create_directories(dir);
+    const auto source = dir / "wentry.phorm";
+    std::ofstream(dir / "whelper.phorm") <<
+        "\n#noinline function unsupported(int* p) -> int* { return p; }\n"
+        "export #noinline function middle(int* p) -> int { return *unsupported(p); }\n";
+    std::ofstream(source) <<
+        "import whelper;\nexport function outer(int* p) -> int { return middle(p); }\n";
+    REQUIRE_THROWS_WITH(compileWasmFile(source, dir / "wentry.wasm", g_testOptLevel),
+        Catch::Matchers::Contains("whelper.phorm:2:") &&
+        Catch::Matchers::Contains("unsupported return type") &&
+        Catch::Matchers::Contains("from export wentry.outer") &&
+        Catch::Matchers::Contains(" -> whelper.middle") &&
+        Catch::Matchers::Contains(" -> whelper.unsupported"));
+}
+
+TEST_CASE("Wasm publishes complete files without clobbering a temporary sibling", "[wasm]") {
+    const auto dir = testTempDir() / "wasm_publish";
+    std::filesystem::create_directories(dir);
+    const auto source = dir / "publish.phorm";
+    const auto output = dir / "publish.wasm";
+    const auto sibling = dir / "publish.wasm.0.tmp";
+    std::ofstream(source) << "export function value() -> int { return 42; }";
+    std::ofstream(sibling) << "other writer";
+    std::ofstream(output) << "previous";
+    REQUIRE(compileWasmFile(source, output, g_testOptLevel));
+    CHECK(readWasmTestFile(sibling) == "other writer");
+    CHECK(readWasmTestFile(output).substr(0, 4) == std::string("\0asm", 4));
+    const auto blocked = dir / "blocked.wasm";
+    std::filesystem::create_directories(blocked);
+    std::ofstream(blocked / "keep") << "untouched";
+    REQUIRE_THROWS_WITH(compileWasmFile(source, blocked, g_testOptLevel),
+                        Catch::Matchers::Contains("cannot publish"));
+    CHECK(readWasmTestFile(blocked / "keep") == "untouched");
+    CHECK_FALSE(std::filesystem::exists(dir / "blocked.wasm.0.tmp"));
 }
 
 TEST_CASE("Wasm preserves scalar widths in exported signatures", "[wasm]") {

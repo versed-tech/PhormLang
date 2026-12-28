@@ -35,7 +35,7 @@ export function wasm_host(const string name, const string dir, const string leve
 }
 
 export function wasm_build(const string name, const string dir, const string level) -> int {
-    string[] args_ = [level, "--wasm", wasm_fixture(name + ".phorm"), "-o", join(dir, "program.wasm")];
+    string[] args_ = [level, "--target", "wasm64", wasm_fixture(name + ".phorm"), "-o", join(dir, "program.wasm")];
     PhormRun built = run_phorm(args_);
     if (!built.ran) { return ok("compiler started", false); }
     int fails = eq_i(name + " compile " + level, built.exitCode, 0);

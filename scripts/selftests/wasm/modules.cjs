@@ -30,12 +30,129 @@ export function apply(int x) -> int { return twiceBumped(x) + leaf.times(x, 3) +
 export function product(double x, double y) -> double { return leaf.times(x, y); }`);
 fs.writeFileSync(file('wmain.phorm'), `import wroot;
 function main() -> int { return apply(5) - 67; }`);
+fs.writeFileSync(file('target.flags'), 'define=WASM_TEST_VALUE=42\n');
+fs.writeFileSync(file('configured.phorm'), `export function configured() -> int {
+    #if (WASM_TEST_VALUE == 42)
+        return 42;
+    #else
+        return 0;
+    #endif
+}`);
 
 const nativeCache = () => fs.readdirSync(dir).filter(x => x.endsWith('.pmod')).sort().map(name =>
     [name, fs.statSync(file(name)).mtimeMs, fs.readFileSync(file(name))]);
 const output = file('wroot.wasm');
+function checkStartup(level, withStack) {
+    fs.writeFileSync(file('winitleaf.phorm'), `int value = 11;
+export #noinline function advance(int n) -> int { value += n; return value; }
+int initial = advance(2);
+export function leafInitial() -> int { return initial; }`);
+    fs.writeFileSync(file('winitmiddle.phorm'), `import winitleaf;
+int middle = advance(3);
+export function readMiddle() -> int { return middle; }`);
+    fs.writeFileSync(file('winitroot.phorm'), `import winitmiddle;
+import winitleaf;
+int first = advance(4);
+int second = advance(5);
+export function snapshot() -> int {
+    return leafInitial() * 1000000 + readMiddle() * 10000 + first * 100 + second;
+}
+export function next() -> int { return advance(1); }
+${withStack ? `#noinline function bump(int* p) -> void { *p += 1; }
+#noinline function prepare() -> int { int x = advance(1); bump(&x); return x; }
+int prepared = prepare();
+export function ready() -> int { return prepared; }` : ''}`);
+    run([level, '--target', 'wasm64', file('winitroot.phorm'), '-o', file('winitroot.wasm')]);
+    const module = new WebAssembly.Module(fs.readFileSync(file('winitroot.wasm')));
+    const a = new WebAssembly.Instance(module).exports;
+    assert.equal(a.snapshot(), 13162025);
+    if (withStack) assert.equal(a.ready(), 27);
+    const first = withStack ? 27 : 26;
+    assert.equal(a.next(), first);
+    assert.equal(a.next(), first + 1);
+    const b = new WebAssembly.Instance(module).exports;
+    assert.equal(b.next(), first);
+    assert.equal(b.snapshot(), 13162025);
+    assert.equal(a.next(), first + 2);
+}
+
+function checkGlobals(level) {
+    fs.writeFileSync(file('wstate.phorm'), `int count = 11;
+export #noinline function change(int n) -> int { count += n; return count; }
+export function readOther() -> int { return count; }`);
+    fs.writeFileSync(file('counters.phorm'), `import wstate;
+int count = -3;
+int calls;
+double factor = 2.5;
+const int step = 2;
+#noinline function increment(int* p) -> void { *p += 1; }
+export function update(int n) -> int {
+    count += n;
+    increment(&calls);
+    return count + change(step * n) * 100;
+}
+export function visits() -> int { return calls; }
+export function other() -> int { return readOther(); }
+export function scale(double v) -> double { factor *= v; return factor; }
+export function letter(int i) -> int { const char* text = "abc"; return text[i]; }`);
+    run([level, '--target', 'wasm64', file('counters.phorm'), '-o', file('counters.wasm')]);
+    const module = new WebAssembly.Module(fs.readFileSync(file('counters.wasm')));
+    const a = new WebAssembly.Instance(module).exports;
+    const host = new Uint8Array(a.memory.buffer, Number(a.buffer_start.value));
+    host.fill(91);
+    assert.equal(a.visits(), 0);
+    assert.equal(a.other(), 11);
+    assert.equal(a.update(4), 1901);
+    assert.equal(a.other(), 19);
+    assert.equal(a.scale(-2), -5);
+    const b = new WebAssembly.Instance(module).exports;
+    assert.equal(b.visits(), 0);
+    assert.equal(b.other(), 11);
+    assert.equal(b.scale(1), 2.5);
+    assert.equal(b.update(0), 1097);
+    assert.equal(a.update(-1), 1700);
+    assert.equal(a.visits(), 2);
+    assert.equal(a.scale(3), -15);
+    assert.equal(a.letter(1), 98);
+    assert.ok(host.every(x => x === 91));
+}
+
+function checkLiterals(level) {
+    const longText = 'A'.repeat(65535) + 'BC';
+    fs.writeFileSync(file('wtext.phorm'), `export #noinline function fromDep(int i) -> int {
+        const char* s = "world";
+        return s[i];
+    }`);
+    fs.writeFileSync(file('wliterals.phorm'), `import wtext;
+    #noinline function pick(const char* s, int i) -> int { return s[i]; }
+    #noinline function addOne(int* p) -> void { *p += 1; }
+    export function sample(int i) -> int {
+        int value = pick("hello", i) + 256 * fromDep(i);
+        addOne(&value);
+        return value;
+    }
+    export function empty() -> int { return pick("", 0); }
+    export function large(int i) -> int { return pick("${longText}", i); }
+    export function host(const char* p, int i) -> int { return pick(p, i); }`);
+    run([level, '--target', 'wasm64', file('wliterals.phorm'), '-o', file('wliterals.wasm')]);
+    const module = new WebAssembly.Module(fs.readFileSync(file('wliterals.wasm')));
+    const w = new WebAssembly.Instance(module).exports;
+    const base = w.buffer_start.value;
+    assert.equal(base % 16n, 0n);
+    const host = new Uint8Array(w.memory.buffer, Number(base));
+    assert.ok(host.length >= 65536);
+    host.fill(37);
+    assert.equal(w.host(base, 0), 37);
+    assert.equal(w.empty(), 0);
+    for (let i = 0; i <= 5; ++i)
+        assert.equal(w.sample(i), 1 + 'hello\0'.charCodeAt(i) + 256 * 'world\0'.charCodeAt(i));
+    for (const i of [0, 65534, 65535, 65536, 65537])
+        assert.equal(w.large(i), (longText + '\0').charCodeAt(i));
+    assert.ok(host.every(x => x === 37));
+}
+
 function compile(level, delta) {
-    run([level, '--wasm', file('wroot.phorm'), '-o', output]);
+    run([level, '--target', 'wasm64', file('wroot.phorm'), '-o', output]);
     const bytes = fs.readFileSync(output);
     const mod = new WebAssembly.Module(bytes);
     assert.deepEqual(WebAssembly.Module.imports(mod), []);
@@ -49,6 +166,14 @@ function compile(level, delta) {
 }
 {
     const level = process.argv[3];
+    checkGlobals(level);
+    checkStartup(level, false);
+    checkStartup(level, true);
+    checkLiterals(level);
+    run([level, '--target', 'wasm64', '--config', file('target.flags'),
+         file('configured.phorm'), '-o', file('configured.wasm')]);
+    const configured = new WebAssembly.Module(fs.readFileSync(file('configured.wasm')));
+    assert.equal(new WebAssembly.Instance(configured).exports.configured(), 42);
     const before = nativeCache();
     const cold = compile(level, 7);
     assert.deepEqual(nativeCache(), before);
@@ -60,7 +185,7 @@ function compile(level, delta) {
     assert.notDeepEqual(compile(level, 8), cold);
     fs.writeFileSync(file('wleaf.phorm'), 'export function bad() -> int { return missing_value; }');
     const good = fs.readFileSync(output);
-    assert.match(run([level, '--wasm', file('wroot.phorm'), '-o', output], false), /missing_value/);
+    assert.match(run([level, '--target', 'wasm64', file('wroot.phorm'), '-o', output], false), /missing_value/);
     assert.deepEqual(fs.readFileSync(output), good);
     assert.deepEqual(nativeCache(), warm);
     fs.writeFileSync(file('wleaf.phorm'), leaf);

@@ -52,7 +52,7 @@ if (level === '-O2') {
         return answer;
     }`);
     fs.rmSync(file, {force: true});
-    execFileSync(process.argv[2], ['-O2', '--wasm', many, '-o', file], {timeout: 10000});
+    execFileSync(process.argv[2], ['-O2', '--target=wasm64', many, '-o', file], {timeout: 10000});
     const bytes = fs.readFileSync(file);
     const w = new WebAssembly.Instance(new WebAssembly.Module(bytes)).exports;
     for (let i = -1; i <= 260; ++i) assert.equal(w.many(i), i < 0 || i >= 260 ? 0 : i + 1);

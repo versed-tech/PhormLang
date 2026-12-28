@@ -7,8 +7,59 @@ assert.equal(expected.length, 5880);
 const mod = new WebAssembly.Module(fs.readFileSync(file));
 assert.deepEqual(WebAssembly.Module.imports(mod), []);
 const w = new WebAssembly.Instance(mod).exports;
+for (const x of [-2147483648, -47, 0, 47, 2147483647])
+    assert.equal(w.negate(x), (0 - x) | 0);
+for (const x of [-(1n << 63n), -47n, 0n, 1n << 40n, (1n << 63n) - 1n])
+    assert.equal(w.negate64(x), BigInt.asIntN(64, -x));
+for (let i = -1; i <= 10; ++i)
+    assert.equal(w.digit(i), i < 0 || i >= 10 ? -1 : 48 + i);
 const start = w.buffer_start.value;
 const buf = w.memory.buffer;
+{
+    const region = new Uint8Array(buf, Number(start), 640);
+    const initial = Uint8Array.from(region, (_, i) => (i * 43 + 7) & 255);
+    const ptr = i => start + BigInt(i);
+    for (const n of [0, 1, 7, 16, 31, 64, 96, 255]) {
+        for (const [d, s] of [[3, 321], [321, 3], [7, 7], [8, 7], [7, 8]]) {
+            region.set(initial);
+            w.moveBytes(ptr(d), ptr(s), BigInt(n));
+            const wanted = initial.slice().copyWithin(d, s, s + n);
+            assert.deepEqual(region, wanted);
+            if (Math.abs(d - s) >= n) {
+                region.set(initial);
+                w.copyBytes(ptr(d), ptr(s), BigInt(n));
+                assert.deepEqual(region, wanted);
+            }
+        }
+        for (const value of [0, -1, 0x1234]) {
+            region.set(initial);
+            w.fillBytes(ptr(3), value, BigInt(n));
+            assert.deepEqual(region, initial.slice().fill(value, 3, 3 + n));
+        }
+    }
+    region.set(initial);
+    w.copyBlock(ptr(3), ptr(321));
+    assert.deepEqual(region, initial.slice().copyWithin(3, 321, 417));
+    w.clearBlock(ptr(3));
+    assert.deepEqual(region, initial.slice().fill(0, 3, 99));
+    const end = BigInt(buf.byteLength);
+    w.fillBytes(end - 1n, 0x1aa, 1n);
+    assert.equal(new Uint8Array(buf).at(-1), 0xaa);
+    for (const op of [w.copyBytes, w.moveBytes]) {
+        op(0n, 0n, 0n);
+        assert.throws(() => op(start, 0n, 1n), WebAssembly.RuntimeError);
+        assert.throws(() => op(0n, start, 1n), WebAssembly.RuntimeError);
+        assert.throws(() => op(end - 1n, start, 2n), WebAssembly.RuntimeError);
+        assert.throws(() => op(start, end - 1n, 2n), WebAssembly.RuntimeError);
+        assert.throws(() => op(start, ptr(4), 1n << 32n), WebAssembly.RuntimeError);
+    }
+    w.fillBytes(0n, 77, 0n);
+    assert.throws(() => w.fillBytes(0n, 77, 1n), WebAssembly.RuntimeError);
+    assert.throws(() => w.fillBytes(start, 77, 1n << 32n), WebAssembly.RuntimeError);
+    assert.throws(() => w.fillBytes(end - 1n, 77, 2n), WebAssembly.RuntimeError);
+    assert.equal(new Uint8Array(buf).at(-1), 0xaa);
+    assert.deepEqual(region, initial.slice().fill(0, 3, 99));
+}
 const ints = new Int32Array(buf, Number(start), 48);
 let cursor = 0;
 for (let rows = 0; rows <= 4; ++rows) {

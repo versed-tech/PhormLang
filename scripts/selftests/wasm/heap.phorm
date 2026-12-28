@@ -1,0 +1,28 @@
+export function take(size_t n) -> u64 {
+    u8* p = alloc(n);
+    return bit_cast<u64>(p);
+}
+
+export function reserve_bytes(size_t n) -> u64 {
+    u8* p = malloc(n);
+    return bit_cast<u64>(p);
+}
+
+export function resize_bytes(u8* p, size_t n) -> u64 {
+    u8* result = realloc(p, n);
+    return bit_cast<u64>(result);
+}
+
+export function release_bytes(u8* p) -> void {
+    free(p);
+}
+
+export function work(size_t n) -> int {
+    u8* ptr = alloc(n);
+    int first = ptr[0];
+    ptr[0] = 17;
+    ptr =@ realloc(ptr, n + 1);
+    int result = first + ptr[0];
+    free(ptr);
+    return result;
+}

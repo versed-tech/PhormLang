@@ -48,3 +48,18 @@ export function wideadd(int x, i64 y) -> i64 { return x + y; }
 export function widecalc(int x, int y) -> i64 { return x - y; }
 export function wideindex(const int* data, int i) -> i64 { return data[i]; }
 export function unsignedwide(u32 x) -> u64 { return x; }
+
+export function copyBytes(u8* dst, const u8* src, size_t n) -> void { memcpy(dst, src, n); }
+export function moveBytes(u8* dst, const u8* src, size_t n) -> void { memmove(dst, src, n); }
+export function fillBytes(u8* dst, int value, size_t n) -> void { memset(dst, value, n); }
+export function clearBlock(u8* dst) -> void { memset(dst, 0, 96); }
+export function copyBlock(u8* dst, const u8* src) -> void { memcpy(dst, src, 96); }
+
+export function negate(int x) -> int { return -x; }
+export function negate64(i64 x) -> i64 { return -x; }
+export function digit(int index) -> int {
+    const char* digits = "0123456789";
+    if (index < 0) { return -1; }
+    if (index >= 10) { return -1; }
+    return digits[index];
+}

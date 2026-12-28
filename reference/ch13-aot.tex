@@ -10,6 +10,84 @@ programs. The code in it is the same code a JIT run produces, from the same pipe
 differs is where it lands (an object file, linked by the platform's linker) and what runtime
 it carries.
 
+\section{WebAssembly libraries}
+
+The experimental \texttt{wasm64} target writes a WebAssembly module directly.
+It needs a Phorm source module with exported functions and an output path.
+
+\begin{lstlisting}[language={}]
+phorm --target wasm64 kernels.phorm -o kernels.wasm
+\end{lstlisting}
+
+The compiler does not run the module. Load it in a WebAssembly engine with
+memory64 support. The module exports its linear memory and a
+\texttt{buffer\_start} global giving the first byte available for host buffers.
+Pointer arguments are 64-bit offsets in that memory. In JavaScript, pass
+these offsets as \texttt{BigInt} values.
+
+Modules that use \texttt{alloc}, \texttt{malloc}, \texttt{realloc} or
+\texttt{free} also export an immutable \texttt{buffer\_end}. Keep host
+buffers below this exclusive limit, even after memory grows. The heap
+starts at that boundary. Without this export the host may use the rest
+of linear memory. In JavaScript, recreate views from \texttt{memory.buffer}
+after calls that may grow memory.
+
+Each instance manages its own heap. \texttt{alloc} clears the requested
+bytes. \texttt{malloc} makes no such guarantee. Pass only live heap
+allocations or null to \texttt{free} and \texttt{realloc}. Growing an
+allocation preserves its contents but may change its address. Requests
+above the per-allocation limit (4 GiB by default) and failed memory growth
+trap. The module needs no host allocator.
+
+For bulk transfers use \texttt{memcpy}, \texttt{memmove} or \texttt{memset}.
+Lengths are byte counts. Zero-length operations accept null pointers.
+Use \texttt{memmove} for overlapping buffers.
+
+String literals and module globals occupy space below \texttt{buffer\_start}. Read this global
+from each instance before writing any input. Its value depends on the
+module's stack and static data. Writing below it can corrupt the module.
+Phorm functions can read a literal through a \texttt{const char*} or take
+a character buffer supplied by the host. For example, this function returns
+the ASCII code of a digit for indices 0 through 9.
+
+\begin{lstlisting}
+export function digit(int index) -> int {
+    const char* digits = "0123456789";
+    if (index < 0) { return -1; }
+    if (index >= 10) { return -1; }
+    return digits[index];
+}
+\end{lstlisting}
+
+Each instance has its own copy of the module globals. Plain numeric globals
+start at zero unless the source supplies a value. An initializer may call
+a function supported by the Wasm backend. Initialization runs once when
+the host creates the instance, with imported modules initialized before
+their importers. For example, the first two calls to \texttt{next()} on
+one instance return 11 and 12. The first call on a second instance returns 11.
+
+\begin{lstlisting}
+int count = 10;
+export function next() -> int {
+    count += 1;
+    return count;
+}
+\end{lstlisting}
+
+Access globals through exported functions. The backend rejects pointer
+globals, thread-local storage, module lifecycle hooks and values that
+require destruction.
+
+This target supports a subset of Phorm for scalar and buffer kernels.
+It compiles imported functions from source. Native assembly, actors and
+other services of the native runtime are unavailable. The Wasm compiler
+defines \texttt{ARCH} as \texttt{"wasm64"} and \texttt{PLATFORM} as
+\texttt{"Wasm"} before it scans imports.
+
+Omitting \texttt{-{}-target} selects \texttt{x86\_64}. The native
+\texttt{-{}-aot} options and x86 ISA and vector width settings apply
+only to that target.
+
 \section{Executables}
 
 \begin{lstlisting}[language={}]

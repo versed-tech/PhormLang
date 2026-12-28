@@ -330,6 +330,12 @@ std::vector<char*> FlagRegistry::init(int argc, char** argv) {
         if (!a.empty() && a[0] != '-') break;         // first operand -> stop
         if (a == "--config") { if (j + 1 < argc) kConfig.setFromString(argv[++j]); }
         else if (a.rfind("--config=", 0) == 0) kConfig.setFromString(a.substr(9));
+        else if (a.rfind("--", 0) == 0 && a.find('=') == std::string::npos) {
+            // Match the consuming walk below. In "--target wasm64 --config file"
+            // the target value is not the script operand.
+            const auto* f = find(a.substr(2));
+            if (a == "--flag" || a == "--flags" || a == "--define" || (f && !f->isBool())) ++j;
+        }
     }
     applyConfigLayer();
 

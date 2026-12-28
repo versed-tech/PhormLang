@@ -56,6 +56,12 @@
 #endif
 
 extern Flag kDumpCpu;   // phorm_flags.cpp: print the CPU's features and exit
+extern Flag kIsa;
+extern Flag kVectorWidth;
+
+// The driver selects the backend. Wasm never publishes native cache entries.
+static Flag kTarget{"target", FlagTier::Stable, CacheImpact::RuntimeOnly, "x86_64",
+                    "output architecture: x86_64 (default) or wasm64 (experimental library)"};
 
 // Replacement global allocation functions: the standard ones, plus the sampled
 // allocation-site record (`--flag alloc-sites=N`, platphorm/alloc_sites.h). The
@@ -129,7 +135,7 @@ void printUsage(std::ostream& out) {
         << "       phorm [options] --aot <script.phorm> -o <program> [--subsystem windows]\n"
         << "       phorm [options] --aot-static <module.phorm> -o <mod.lib|libmod.a> [--preempt]\n"
         << "       phorm [options] --aot-shared <module.phorm> -o <mod.dll|libmod.so>\n"
-        << "       phorm [options] --wasm <module.phorm> -o <module.wasm>\n"
+        << "       phorm [options] --target wasm64 <module.phorm> -o <module.wasm>\n"
         << "\nModes:\n"
         << "  <script.phorm>   Compile the script and run its main\n"
         << "  -e <code>        Run inline code: a whole program, or statements, which run as main's\n"
@@ -142,7 +148,7 @@ void printUsage(std::ostream& out) {
         << "                   into the library are preempted inside it\n"
         << "  --aot-shared     Build a module as a shared library for C callers: its exports, plus\n"
         << "                   <mod>_init and <mod>_shutdown\n"
-        << "  --wasm           Experimental memory64 library for scalar and buffer kernels.\n"
+        << "  --target ARCH    x86_64 (default) or wasm64 (emit a memory64 library with -o)\n"
         << "                   Source modules and concrete exports, no native optimization passes.\n"
         << "\nOptions:\n"
         << "  -O0              What correctness needs and nothing more (the default)\n"
@@ -150,7 +156,7 @@ void printUsage(std::ostream& out) {
         << "                   common subexpressions, CFG simplification, peephole\n"
         << "  -O2              Adds loop, memory and code-growing passes: hoisting, strength\n"
         << "                   reduction, unrolling, vectorization\n"
-        << "  -o <file>        Output file (with -c and the --aot modes)\n"
+        << "  -o <file>        Output file (with -c, --target wasm64 or the --aot modes)\n"
         << "  --norun          Compile everything, run nothing\n"
         << "  --expand-macros  Print the program after macro expansion and exit\n"
         << "  --flag NAME=VAL  Set a compiler flag; every flag can also be set as PHORM_<NAME> in the\n"
@@ -424,15 +430,27 @@ int main(int argc, char* argv[]) {
         return 0;
     }
 
-    // The target, resolved once (which freezes `isa` and `vector-width` against in-process
-    // overrides), then the typed comptime define registry: the target's defines, then the raw
-    // `define=` specs the flag layers collected.
-    try {
-        targetIsa();
-        ComptimeDefineRegistry::instance().rebuildFromFlags();
-    } catch (const std::exception& e) {
-        std::cerr << "phorm: " << e.what() << "\n";
+    const auto& target = kTarget.asStr();
+    const bool wasm64 = target == "wasm64";
+    if (!wasm64 && target != "x86_64") {
+        std::cerr << "phorm: unknown target '" << target << "' (expected x86_64 or wasm64)\n";
         return 1;
+    }
+    kTarget.freeze("the compilation target has already been selected");
+    if (wasm64) {
+        // compileWasmFile installs its own defines before import discovery.
+        if (!kIsa.isDefault() || !kVectorWidth.isDefault()) {
+            std::cerr << "phorm: isa and vector-width apply only to --target x86_64\n";
+            return 1;
+        }
+    } else {
+        try {
+            targetIsa();
+            ComptimeDefineRegistry::instance().rebuildFromFlags();
+        } catch (const std::exception& e) {
+            std::cerr << "phorm: " << e.what() << "\n";
+            return 1;
+        }
     }
 
     // Before anything compiles, so the compile's own allocations are sampled.
@@ -506,7 +524,6 @@ int main(int argc, char* argv[]) {
     // Once a script file or -e code is found, remaining args are user arguments.
     bool compileMode = false;
     bool aotMode = false;
-    bool wasmMode = false;
     bool aotStaticMode = false;
     bool aotSharedMode = false;
     bool preempt = false;
@@ -532,8 +549,6 @@ int main(int argc, char* argv[]) {
             aotMode = true;
         } else if (strcmp(argv[i], "--aot-static") == 0) {
             aotStaticMode = true;
-        } else if (strcmp(argv[i], "--wasm") == 0) {
-            wasmMode = true;
         } else if (strcmp(argv[i], "--aot-shared") == 0) {
             aotSharedMode = true;
         } else if (strcmp(argv[i], "--preempt") == 0) {
@@ -584,7 +599,7 @@ int main(int argc, char* argv[]) {
             norun = true;
         } else if (strcmp(argv[i], "--expand-macros") == 0) {
             g_expand_macros = true;
-        } else if ((aotMode || aotStaticMode || aotSharedMode || compileMode || wasmMode) &&
+        } else if ((aotMode || aotStaticMode || aotSharedMode || compileMode || wasm64) &&
                    strcmp(argv[i], "-o") == 0) {
             // `phorm --aot prog.phorm -o prog.exe`: nothing runs, so there are no user args
             // for -o to be mistaken for.
@@ -607,10 +622,14 @@ int main(int argc, char* argv[]) {
         g_norun = true;
     }
 
-    if (wasmMode) {
-        if (!inputFile || !outputFile || !userArgs.empty() || aotMode || aotStaticMode ||
-            aotSharedMode || compileMode || inlineCode || subsystemGiven || preempt || g_expand_macros) {
-            std::cerr << "Error: --wasm requires a single module.phorm -o module.wasm\n";
+    if (wasm64) {
+        if (aotMode || aotStaticMode || aotSharedMode || compileMode) {
+            std::cerr << "Error: --target wasm64 emits a module directly. Omit -c and native --aot options.\n";
+            return 1;
+        }
+        if (!inputFile || !outputFile || !userArgs.empty() || inlineCode ||
+            subsystemGiven || preempt || g_expand_macros) {
+            std::cerr << "Usage: phorm --target wasm64 module.phorm -o module.wasm\n";
             return 1;
         }
         try {

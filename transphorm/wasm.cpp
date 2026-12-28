@@ -5,29 +5,36 @@
 #include <inphorm/vreg.h>
 #include <inphorm/x64_regs.h>
 
-#include <transphorm/ISymbol.h>
+#include <platphorm/flag_registry.h>
+#include <platphorm/runtime_flags.h>
+
 #include <transphorm/ast.h>
 #include <transphorm/basic_block.h>
 #include <transphorm/callable_registry.h>
+#include <transphorm/comptime_defines.h>
 #include <transphorm/frame_slot.h>
 #include <transphorm/ir_core.h>
 #include <transphorm/ir_instruction.h>
 #include <transphorm/irgen.h>
+#include <transphorm/ISymbol.h>
 #include <transphorm/module_loader.h>
 #include <transphorm/op_registry.h>
 #include <transphorm/parallel_compiler.h>
 #include <transphorm/phorm_runtime.h>
+#include <transphorm/pmod_file.h>
 #include <transphorm/type_checker.h>
 #include <transphorm/type_info.h>
 #include <transphorm/type_registry.h>
 
 #include <algorithm>
+#include <cerrno>
 #include <cstdint>
+#include <cstdio>
 #include <filesystem>
-#include <fstream>
 #include <map>
 #include <stdexcept>
 #include <string>
+#include <system_error>
 #include <utility>
 #include <variant>
 #include <vector>
@@ -55,7 +62,7 @@ uint8_t scalar(const TypeRegistry& types, const TypeInfo* t) {
 bool plainElement(const TypeRegistry& types, const TypeInfo* element) {
     element = element->unwrap();
     const auto& b = types.builtins();
-    if (scalar(types, element) || element == b.t_i8 || element == b.t_u8 ||
+    if (scalar(types, element) || element == b.t_char || element == b.t_i8 || element == b.t_u8 ||
         element == b.t_i16 || element == b.t_u16) return true;
     if (!element->isStruct() || types.needsCleanup(element) || !types.isCopyable(element)) return false;
     for (auto* field : element->fields.types)
@@ -116,14 +123,40 @@ struct Bytes {
 
 using Indices = std::map<const Function*, size_t>;
 
+std::string location(const std::filesystem::path& path, const Node* node) {
+    auto text = path.string();
+    if (node && node->line > 0) {
+        text += ":" + std::to_string(node->line);
+        if (node->column > 0) text += ":" + std::to_string(node->column);
+    }
+    return text + ": ";
+}
+
 // An imported declaration is typed in the caller's registry. Its body is
 // typed in its own registry. Only the qualified symbol crosses that boundary.
 struct Sources {
     std::map<const Function*, IR*> owner;
     std::map<ISymbol, const Function*> definitions;
+    std::map<ISymbol, std::filesystem::path> paths;
+    std::map<ISymbol, const GlobalDataSegment*> globals;
+    std::vector<const Function*> initializers;
+    std::map<const Function*, ISymbol> initModules;
 
-    void add(Runtime::ModuleCompileState& unit) {
+    void add(Runtime::ModuleCompileState& unit, const std::filesystem::path& path) {
+        paths.emplace(unit.moduleNameSym, path);
+        globals.emplace(unit.moduleNameSym, &unit.ir->globals);
+        // Sources arrive leaves first, once per module. Synthetic init
+        // functions have no public callable and must keep their own IR.
+        if (auto* init = unit.ir->initFunction) {
+            if (!init->entryBlock || init->isPipelined() || !init->params.empty() ||
+                resultType(unit.ir->types, *init) != Void)
+                throw std::runtime_error(path.string() + ": unsupported Wasm initializer");
+            owner.emplace(init, unit.ir.get());
+            initializers.push_back(init);
+            initModules.emplace(init, unit.moduleNameSym);
+        }
         for (const auto& f : unit.ir->functions) {
+            if (f.get() == unit.ir->initFunction) continue;
             if (!f->callable || f->isPipelined()) continue;
             owner.emplace(f.get(), unit.ir.get());
             if (f->callable->module == unit.moduleNameSym)
@@ -212,11 +245,209 @@ struct Control {
     }
 };
 
+// Lay out only referenced entries, in emission order. Each source module
+// numbers its own literals from zero. Preserve identity within a segment
+// and rebase interior references relative to their containing entry.
+struct StaticData {
+    explicit StaticData(bool stack) : base(stack ? stackTop : lowGuard) {}
+
+    // Keep the producer's layout intact, including padding and interior
+    // addresses. An inlined caller may refer to another module's storage.
+    int64_t globalAddress(const Sources& sources, const OpndGlobal& ref) {
+        const auto found = sources.globals.find(ref.module);
+        if (found == sources.globals.end() || ref.offset < 0 ||
+            !found->second->containing(size_t(ref.offset)))
+            throw std::runtime_error("Wasm unresolved global in " + std::string(ref.module.c_str()));
+        const auto& segment = *found->second;
+        auto [it, inserted] = globalBases.emplace(ref.module, 0);
+        if (inserted) {
+            while (bytes.data.size() % 64) bytes.byte(0);
+            it->second = base + int64_t(bytes.data.size());
+            const auto& data = segment.initialData;
+            bytes.data.insert(bytes.data.end(), data.begin(), data.end());
+        }
+        return it->second + ref.offset;
+    }
+
+    int64_t address(const RodataSegment& segment, int32_t offset) {
+        const auto* entry = offset < 0 ? nullptr : segment.entryContaining(uint32_t(offset));
+        if (!entry || entry->mutableBytes || !entry->size || entry->offset > segment.data.size() ||
+            entry->size > segment.data.size() - entry->offset)
+            throw std::runtime_error("Wasm needs a fixed literal with valid storage");
+        auto [it, inserted] = offsets.emplace(entry, 0);
+        if (inserted) {
+            while (bytes.data.size() % 8) bytes.byte(0);
+            it->second = base + int64_t(bytes.data.size());
+            const auto start = segment.data.begin() + entry->offset;
+            bytes.data.insert(bytes.data.end(), start, start + entry->size);
+        }
+        return it->second + (int64_t(offset) - int64_t(entry->offset));
+    }
+
+    int64_t bufferStart() const {
+        return base + ((int64_t(bytes.data.size()) + 15) & ~int64_t(15));
+    }
+
+    void appendTo(Bytes& module) const {
+        if (bytes.data.empty()) return;
+        Bytes segment{{1, 0, 0x42}}; // one active segment in memory zero, i64.const
+        segment.literal(base);
+        segment.byte(0x0b);
+        segment.sized(bytes);
+        module.section(11, segment);
+    }
+
+    const int64_t base;
+    Bytes bytes;
+    std::map<const RodataEntry*, int64_t> offsets;
+    std::map<ISymbol, int64_t> globalBases;
+};
+
+enum class HeapOp { None, Alloc, Malloc, Resize, Free };
+
+HeapOp heapCall(IR& ir, const Instruction& in) {
+    const auto* callee = callTargetOf(in, ir.callables);
+    if (!callee) return HeapOp::None;
+    const auto& b = ir.callables.builtins();
+    if (callee == b.mem_heap_alloc) return HeapOp::Alloc;
+    if (callee == b.mem_alloc) return HeapOp::Malloc;
+    if (callee == b.mem_realloc) return HeapOp::Resize;
+    if (callee == b.mem_free) return HeapOp::Free;
+    return HeapOp::None;
+}
+
+// Private Wasm helper (old pointer, requested bytes, operation) -> pointer.
+// Each 16-byte header holds the aligned span including the header, then
+// requested bytes + 1 (zero marks a free block). No process addresses.
+// Global 1 is the host buffer limit and global 2 the end of the block list.
+struct HeapCode : Bytes {
+    enum Local { Old, Size, Action, Pos, Need, Span, End, Previous, Next };
+    void get(Local n) { local(0x20, n); }
+    void set(Local n) { local(0x21, n); }
+    void number(int64_t n) { byte(0x42); literal(n); }
+    void plus(int64_t n) { number(n); byte(0x7c); }
+    void read(Local base, uint8_t offset) { get(base); byte(0x29); byte(3); byte(offset); }
+    void store(uint8_t offset) { byte(0x37); byte(3); byte(offset); }
+    void frontier() { byte(0x23); byte(2); }
+    void when() { byte(0x04); byte(Void); }
+    void end() { byte(0x0b); }
+    void trapIf() { when(); byte(0x00); end(); }
+    void is(HeapOp op) { get(Action); constant(int32_t(op)); byte(0x46); }
+
+    void checkSpan(Local base) {
+        read(base, 0); number(32); byte(0x54); trapIf();
+        read(base, 0); number(15); byte(0x83); byte(0x50); byte(0x45); trapIf();
+        read(base, 0); frontier(); get(base); byte(0x7d); byte(0x56); trapIf();
+    }
+
+    void releaseOrResize() {
+        get(Old); byte(0x50); byte(0x45); when();
+            get(Old); number(15); byte(0x83); byte(0x50); byte(0x45); trapIf();
+            get(Old); byte(0x23); byte(1); plus(16); byte(0x54); trapIf(); // below heap
+            get(Old); frontier(); byte(0x5a); trapIf();
+            get(Old); plus(-16); set(Old);
+            checkSpan(Old);
+            read(Old, 8); byte(0x50); trapIf(); // already free
+            read(Old, 8); plus(-1); set(Previous);
+            get(Previous); read(Old, 0); plus(-16); byte(0x56); trapIf();
+            get(Size); byte(0x50); when();
+                get(Old); number(0); store(8);
+                number(0); byte(0x0f);
+            end();
+            get(Need); read(Old, 0); byte(0x58); when(); // fits in place
+                get(Old); get(Size); plus(1); store(8);
+                get(Old); plus(16); byte(0x0f);
+            end();
+        end();
+        is(HeapOp::Free); when(); // free(null)
+            number(0); byte(0x0f);
+        end();
+    }
+
+    void findSpace() {
+        byte(0x23); byte(1); set(Pos);
+        byte(0x02); byte(Void); // exit with Pos and Span chosen
+        byte(0x03); byte(Void);
+            get(Pos); frontier(); byte(0x51); when();
+                // Append. Publish the new frontier only after growth succeeds.
+                get(Pos); get(Need); byte(0x7c); set(End);
+                get(End); get(Pos); byte(0x54); trapIf();
+                get(End); plus(-1); number(16); byte(0x88); plus(1); set(Next);
+                get(Next); byte(0x3f); byte(0); byte(0x56); when();
+                    get(Next); byte(0x3f); byte(0); byte(0x7d);
+                    byte(0x40); byte(0); number(-1); byte(0x51); trapIf();
+                end();
+                get(End); byte(0x24); byte(2);
+                get(Need); set(Span);
+                byte(0x0c); byte(2);
+            end();
+            checkSpan(Pos);
+            read(Pos, 0); set(Span);
+            read(Pos, 8); byte(0x50); when();
+                // Merge consecutive free spans while searching for a fit.
+                get(Span); get(Need); byte(0x5a); byte(0x0d); byte(2);
+                get(Pos); get(Span); byte(0x7c); set(Next);
+                get(Next); frontier(); byte(0x54); when();
+                    read(Next, 8); byte(0x50); when();
+                        checkSpan(Next);
+                        get(Pos); get(Span); read(Next, 0); byte(0x7c); store(0);
+                        byte(0x0c); byte(3);
+                    end();
+                end();
+            end();
+            get(Pos); get(Span); byte(0x7c); set(Pos);
+            byte(0x0c); byte(0);
+        end(); end();
+    }
+
+    HeapCode() {
+        byte(1); byte(6); byte(I64); // six scratch locals
+        const int mb = kAllocLimitMb.asInt();
+        get(Size); number(mb > 0 ? int64_t(mb) << 20 : int64_t(1) << 32); byte(0x56); trapIf();
+        get(Size); plus(31); number(-16); byte(0x83); set(Need);
+        get(Size); byte(0x50); when(); number(32); set(Need); end();
+        releaseOrResize();
+        findSpace();
+        // Split a large free block if the tail can hold another allocation.
+        get(Span); get(Need); plus(32); byte(0x5a); when();
+            get(Pos); get(Need); byte(0x7c); set(Next);
+            get(Next); get(Span); get(Need); byte(0x7d); store(0);
+            get(Next); number(0); store(8);
+            get(Need); set(Span);
+        end();
+        get(Pos); get(Span); store(0);
+        get(Pos); get(Size); plus(1); store(8);
+        get(Pos); plus(16); set(Pos);
+        is(HeapOp::Alloc); when();
+            get(Pos); constant(0); get(Size); byte(0xfc); byte(11); byte(0);
+        end();
+        get(Old); byte(0x50); byte(0x45); when();
+            // Only growth that exceeded the old capacity reaches this path.
+            get(Pos); get(Old); plus(16); get(Previous);
+            byte(0xfc); byte(10); byte(0); byte(0);
+            get(Old); number(0); store(8);
+        end();
+        get(Pos); end();
+    }
+};
+
+enum class BulkOp { None, Copy, Fill };
+
+BulkOp bulkCall(IR& ir, const Instruction& in) {
+    const auto* callee = callTargetOf(in, ir.callables);
+    if (!callee) return BulkOp::None;
+    const auto& builtins = ir.callables.builtins();
+    if (callee == builtins.mem_copy || callee == builtins.mem_move) return BulkOp::Copy;
+    if (callee == builtins.mem_set) return BulkOp::Fill;
+    return BulkOp::None;
+}
+
 struct Body {
     IR& ir;
     const Function& fn;
     const Indices& indices;
     const Sources& sources;
+    StaticData& storage;
     Bytes code;
     std::map<VReg, size_t> locals;
     std::map<const BasicBlock*, int32_t> blocks;
@@ -226,8 +457,8 @@ struct Body {
     std::vector<const BasicBlock*> labels;
     const BasicBlock* next = nullptr;
 
-    Body(const Sources& units, const Function& f, const Indices& ids, bool withStack)
-        : ir(*units.owner.at(&f)), fn(f), indices(ids), sources(units),
+    Body(const Sources& units, const Function& f, const Indices& ids, bool withStack, StaticData& data)
+        : ir(*units.owner.at(&f)), fn(f), indices(ids), sources(units), storage(data),
           pc(f.params.size() + (withStack ? 1 : 0)), stack(withStack) {}
 
     [[noreturn]] void fail(const std::string& reason) const {
@@ -361,23 +592,55 @@ struct Body {
         if (conditional) code.byte(0x0b);
     }
 
+    void bulk(BulkOp op, VReg dst, VReg srcOrValue, VReg count, int64_t size) {
+        const bool copy = op == BulkOp::Copy;
+        if (count != NO_REG) {
+            // No bytes means no pointer access, even for a null buffer.
+            get(count, true);
+            code.byte(0x50); code.byte(0x45); // i64.eqz, i32.eqz
+            code.byte(0x04); code.byte(Void);
+        } else if (!size) {
+            return;
+        }
+        checkPointer(dst);
+        if (copy) checkPointer(srcOrValue);
+        get(dst, true);
+        if (srcOrValue == NO_REG) code.constant(0);
+        else get(srcOrValue, copy); // memory.fill takes the low byte of an i32
+        if (count != NO_REG) get(count, true);
+        else { code.byte(0x42); code.literal(size); }
+        code.byte(0xfc);
+        code.byte(copy ? 10 : 11); // memory.copy handles overlapping ranges
+        code.byte(0);
+        if (copy) code.byte(0);
+        if (count != NO_REG) code.byte(0x0b);
+    }
+
     void emit(const Instruction& in) {
         const Op op = in.op;
+        if (op == OpRegistry::GLOBAL_ADDR ||
+            (op == Op::MOV_RI && std::holds_alternative<OpndGlobal>(in.operand))) {
+            const auto* ref = std::get_if<OpndGlobal>(&in.operand);
+            if (!ref) fail("missing global offset");
+            code.byte(0x42);
+            code.literal(storage.globalAddress(sources, *ref));
+            put(in.rd, true);
+            return;
+        }
+        if (op == OpRegistry::RODATA_ADDR ||
+            (op == Op::MOV_RI && std::holds_alternative<OpndRodata>(in.operand))) {
+            const auto* ref = std::get_if<OpndRodata>(&in.operand);
+            if (!ref) fail("missing literal offset");
+            code.byte(0x42);
+            code.literal(storage.address(ir.rodata, ref->offset));
+            put(in.rd, true);
+            return;
+        }
         if (op == OpRegistry::MEM_ZERO || op == OpRegistry::MEM_COPY) {
             if (in.imm < 0) fail("invalid memory transfer size");
-            if (!in.imm) return;
             const bool copy = op == OpRegistry::MEM_COPY;
-            checkPointer(in.rs1);
-            if (copy) checkPointer(in.rs2);
-            get(in.rs1, true);
-            if (copy) get(in.rs2, true);
-            else code.constant(0);
-            code.byte(0x42); code.literal(in.imm);
-            code.byte(0xfc);
-            code.byte(copy ? 10 : 11); // memory.copy or memory.fill
-            code.byte(0);
-            if (copy) code.byte(0);
-            return;
+            return bulk(copy ? BulkOp::Copy : BulkOp::Fill, in.rs1,
+                        copy ? in.rs2 : NO_REG, NO_REG, in.imm);
         }
         if (op == OpRegistry::STACK_ALLOC) {
             if (in.callArgTypes.empty() || !in.callArgTypes[0] || ir.types.needsCleanup(in.callArgTypes[0]))
@@ -394,6 +657,25 @@ struct Body {
             (op == Op::LEA_R && d == x64::RBP && s == x64::RSP) ||
             (op == Op::MOV_RR && d == x64::RSP && s == x64::RBP)) return;
         if (op == OpRegistry::CALL) {
+            const auto heap = heapCall(ir, in);
+            if (heap != HeapOp::None) {
+                const bool resize = heap == HeapOp::Resize;
+                if (in.callArgs.size() != (resize ? 2u : 1u)) fail("invalid heap call");
+                if (resize || heap == HeapOp::Free) get(in.callArgs[0], true);
+                else { code.byte(0x42); code.literal(0); }
+                if (heap == HeapOp::Free) { code.byte(0x42); code.literal(0); }
+                else get(in.callArgs[resize ? 1 : 0], true);
+                code.constant(int32_t(heap));
+                code.byte(0x10); code.count(indices.size()); // first synthetic function
+                if (heap == HeapOp::Free || in.callResult == NO_REG) code.byte(0x1a);
+                else put(in.callResult, true);
+                return;
+            }
+            const auto operation = bulkCall(ir, in);
+            if (operation != BulkOp::None) {
+                if (in.callArgs.size() != 3) fail("invalid bulk memory call");
+                return bulk(operation, in.callArgs[0], in.callArgs[1], in.callArgs[2], 0);
+            }
             auto* target = sources.callee(ir, in);
             auto& types = sources.owner.at(target)->types;
             if (in.callArgs.size() != target->params.size()) fail("unsupported call ABI");
@@ -450,6 +732,16 @@ struct Body {
         case Op::SUBSD_RR: return floating(in, F64, 0xa1);
         case Op::MULSD_RR: return floating(in, F64, 0xa2);
         case Op::DIVSD_RR: return floating(in, F64, 0xa3);
+        case Op::NEG_R: {
+            if (in.size != 4 && in.size != 8) fail("unsupported negation width");
+            const bool wide = in.size == 8;
+            code.byte(wide ? 0x42 : 0x41);
+            code.literal(0);
+            get(in.rs1, wide);
+            code.byte(wide ? 0x7d : 0x6b); // 0 - value, wrapping at operand width
+            put(in.rd, wide);
+            return;
+        }
         case Op::ADD_RR: case Op::SUB_RR: case Op::IMUL_RR:
         case Op::ADD_RI: case Op::SUB_RI: case Op::IMUL_RI: case Op::SHL_RI: {
             if (in.size != 4 && in.size != 8) fail("unsupported arithmetic width");
@@ -606,10 +898,39 @@ Bytes encode(const Sources& sources, const Runtime::ModuleCompileState& root) {
         throw std::runtime_error("Wasm requires concrete exported functions");
     Indices ids;
     std::vector<const Function*> funcs;
-    auto add = [&](const Function* f) {
-        if (ids.emplace(f, funcs.size()).second) funcs.push_back(f);
+    // Breadth-first discovery starts at public entries and module initializers.
+    std::vector<size_t> callers;
+    auto add = [&](const Function* f, size_t caller) {
+        if (ids.emplace(f, funcs.size()).second) {
+            funcs.push_back(f);
+            callers.push_back(caller);
+        }
     };
-    for (auto& e : exports) add(e.second);
+    for (auto& e : exports) add(e.second, funcs.size());
+    for (auto* init : sources.initializers) add(init, funcs.size());
+    auto diagnostic = [&](size_t i, const std::runtime_error& error) {
+        const auto* ci = funcs[i]->callable;
+        const auto init = sources.initModules.find(funcs[i]);
+        const auto path = sources.paths.find(init == sources.initModules.end() ? ci->module : init->second);
+        std::string message;
+        if (path != sources.paths.end()) message = location(path->second, ci ? ci->declAst : nullptr);
+        message += error.what();
+        std::vector<size_t> chain;
+        for (;;) {
+            chain.push_back(i);
+            if (callers[i] == i) break;
+            i = callers[i];
+        }
+        message += sources.initModules.count(funcs[i]) ? "\n  from initializer " : "\n  from export ";
+        for (auto it = chain.rbegin(); it != chain.rend(); ++it) {
+            if (it != chain.rbegin()) message += " -> ";
+            const auto module = sources.initModules.find(funcs[*it]);
+            if (module != sources.initModules.end()) message += module->second.c_str();
+            else message += qualifiedCallName(funcs[*it]->callable).c_str();
+        }
+        return std::runtime_error(message);
+    };
+    bool heap = false;
     for (size_t i = 0; i < funcs.size(); ++i) {
         for (auto& b : funcs[i]->blocks) {
             // Match CFG::rebuildEdges before discovering callees or ordering
@@ -617,7 +938,15 @@ Bytes encode(const Sources& sources, const Runtime::ModuleCompileState& root) {
             auto& ins = b->instructions;
             for (size_t j = 0; j < ins.size(); ++j) {
                 const auto& in = ins[j];
-                if (in.op == OpRegistry::CALL) add(sources.callee(*sources.owner.at(funcs[i]), in));
+                if (in.op == OpRegistry::CALL && heapCall(*sources.owner.at(funcs[i]), in) != HeapOp::None) {
+                    heap = true;
+                } else if (in.op == OpRegistry::CALL && bulkCall(*sources.owner.at(funcs[i]), in) == BulkOp::None) {
+                    try {
+                        add(sources.callee(*sources.owner.at(funcs[i]), in), i);
+                    } catch (const std::runtime_error& e) {
+                        throw diagnostic(i, e);
+                    }
+                }
                 if (endsBlockUnconditionally(in.op)) {
                     ins.erase(ins.begin() + (j + 1), ins.end());
                     break;
@@ -628,12 +957,15 @@ Bytes encode(const Sources& sources, const Runtime::ModuleCompileState& root) {
 
     Bytes types, functions, bodies;
     const bool stack = std::any_of(funcs.begin(), funcs.end(), [](auto* f) { return f->stackSize != 0; });
-    size_t count = funcs.size() + (stack ? exports.size() : 0);
+    StaticData storage(stack);
+    const bool needsStart = !sources.initializers.empty();
+    if (heap && exports.count("buffer_end")) throw std::runtime_error("Wasm reserved export: buffer_end");
+    size_t count = funcs.size() + (stack ? exports.size() : 0) + (needsStart ? 1 : 0) + (heap ? 1 : 0);
     types.count(count);
     functions.count(count);
     bodies.count(count);
     auto signature = [&](const Function* f, bool internal) {
-        Body body(sources, *f, ids, stack);
+        Body body(sources, *f, ids, stack, storage);
         auto result = resultType(body.ir.types, *f);
         if (!result) body.fail("unsupported return type");
         types.byte(0x60);
@@ -648,20 +980,40 @@ Bytes encode(const Sources& sources, const Runtime::ModuleCompileState& root) {
         if (result != Void) types.byte(result);
     };
     for (auto* f : funcs) {
-        signature(f, stack);
-        functions.count(ids.at(f));
-        bodies.sized(Body(sources, *f, ids, stack).lower());
+        try {
+            signature(f, stack);
+            functions.count(ids.at(f));
+            bodies.sized(Body(sources, *f, ids, stack, storage).lower());
+        } catch (const std::runtime_error& e) {
+            throw diagnostic(ids.at(f), e);
+        }
     }
 
     Bytes module{{0, 'a', 's', 'm', 1, 0, 0, 0}};
-    Bytes globals{{1, I64, 0, 0x42}};
-    globals.literal(stack ? stackTop : lowGuard);
+    constexpr int64_t page = 65536;
+    const auto hostBytes = stack ? page : page - lowGuard;
+    const auto pages = (storage.bufferStart() + hostBytes + page - 1) / page;
+    Bytes globals;
+    globals.count(heap ? 3 : 1);
+    globals.byte(I64); globals.byte(0); globals.byte(0x42);
+    globals.literal(storage.bufferStart());
     globals.byte(0x0b);
     Bytes names;
-    names.count(exports.size() + 2);
+    names.count(exports.size() + (heap ? 3 : 2));
     names.name("memory"); names.byte(2); names.count(0);
     names.name("buffer_start"); names.byte(3); names.count(0);
     size_t wrapper = funcs.size();
+    if (heap) {
+        types.byte(0x60); types.count(3); types.byte(I64); types.byte(I64); types.byte(I32);
+        types.count(1); types.byte(I64);
+        functions.count(wrapper++);
+        bodies.sized(HeapCode());
+        for (uint8_t mut = 0; mut < 2; ++mut) {
+            globals.byte(I64); globals.byte(mut); globals.byte(0x42);
+            globals.literal(pages * page); globals.byte(0x0b);
+        }
+        names.name("buffer_end"); names.byte(3); names.count(1);
+    }
     for (auto& e : exports) {
         names.name(e.first);
         names.byte(0);
@@ -683,42 +1035,84 @@ Bytes encode(const Sources& sources, const Runtime::ModuleCompileState& root) {
         entry.byte(0x0b);
         bodies.sized(entry);
     }
+    Bytes start;
+    if (needsStart) {
+        // A Wasm start function runs once per instance, after active data
+        // segments are installed and before the host can call an export.
+        types.byte(0x60); types.count(0); types.count(0);
+        functions.count(wrapper);
+        start.count(wrapper);
+        Bytes entry;
+        entry.count(0);
+        for (auto* init : sources.initializers) {
+            if (stack) { entry.byte(0x42); entry.literal(stackTop); }
+            entry.byte(0x10);
+            entry.count(ids.at(init));
+        }
+        entry.byte(0x0b);
+        bodies.sized(entry);
+    }
     module.section(1, types);
     module.section(3, functions);
-    module.section(5, Bytes{{1, 4, uint8_t(stack ? 2 : 1)}});
+    Bytes memory{{1, 4}};
+    // Leave at least as much host buffer space as a module without static data.
+    memory.count(size_t(pages));
+    module.section(5, memory);
     module.section(6, globals);
     module.section(7, names);
+    if (needsStart) module.section(8, start);
     module.section(10, bodies);
+    storage.appendTo(module);
     return module;
 }
 
-void checkSource(const Node& node) {
+void checkSource(const Node& node, const std::filesystem::path& path) {
     if (node.kind == NodeKind::ASM_BLOCK)
-        throw std::runtime_error("Wasm cannot emit inline assembly");
-    node.forEachChild(checkSource);
+        throw std::runtime_error(location(path, &node) + "Wasm cannot emit inline assembly");
+    node.forEachChild([&](const Node& child) { checkSource(child, path); });
 }
 
 void finishSource(Runtime& rt, Sources& sources, bool root) {
     auto& state = *rt.compileState();
+    if (state.ir->thawFunction || !state.ir->freezeImages.empty())
+        throw std::runtime_error(rt.sourcePath.string() + ": Wasm cannot relocate frozen host images");
     for (const auto& stmt : state.program->statements) {
         const auto& decl = stmt->kind == NodeKind::EXPORT_DECL ? stmt->exportDecl.declaration : stmt;
         if (decl->kind == NodeKind::IMPORT_DECL) continue;
+        if (decl->kind == NodeKind::GLOBAL_VAR_DECL) {
+            const auto& var = decl->globalVarDecl;
+            auto reject = [&](const char* why) {
+                throw std::runtime_error(location(rt.sourcePath, decl.get()) +
+                    "Wasm global '" + var.name.c_str() + "': " + why);
+            };
+            if (var.isThreadlocal) reject("thread-local storage is unsupported");
+            const auto* gv = state.ir->globals.find(var.name);
+            if (!gv || !gv->module.empty()) reject("missing module storage");
+            if (!gv->type || !plainElement(state.ir->types, gv->type) || !gv->externInitName.empty())
+                reject("expected plain numeric storage without pointers");
+            if (gv->initFromData || (gv->needsRuntimeInit() && (!gv->initNode || !state.ir->initFunction)))
+                reject("missing a supported initializer body");
+            checkSource(*decl, rt.sourcePath);
+            continue;
+        }
         if (decl->kind == NodeKind::STRUCT_DECL) {
-            checkSource(*decl);
+            checkSource(*decl, rt.sourcePath);
             continue;
         }
         if (decl->kind != NodeKind::FUNCTION_DECL)
-            throw std::runtime_error("Wasm supports source imports, functions and plain structs in " +
-                                     rt.sourcePath.string());
+            throw std::runtime_error(location(rt.sourcePath, decl.get()) +
+                                     "Wasm supports source imports, functions, plain structs and static data");
         if (root && stmt->kind == NodeKind::EXPORT_DECL &&
             (!decl->functionDecl.typeParams.empty() || !decl->functionDecl.valueParams.empty()))
-            throw std::runtime_error("Wasm requires concrete exports. Wrap the generic in a typed function");
+            throw std::runtime_error(location(rt.sourcePath, decl.get()) +
+                                     "Wasm requires concrete exports. Wrap the generic in a typed function");
         if (decl->functionDecl.onEntry || decl->functionDecl.onExit)
-            throw std::runtime_error("Wasm does not support module lifecycle hooks");
-        checkSource(*decl);
+            throw std::runtime_error(location(rt.sourcePath, decl.get()) +
+                                     "Wasm does not support module lifecycle hooks");
+        checkSource(*decl, rt.sourcePath);
     }
     state.gen->settleDeferredSpecs(*state.ir);
-    sources.add(state);
+    sources.add(state, rt.sourcePath);
 }
 
 void loadInterface(Runtime& rt, ISymbol dep) {
@@ -745,6 +1139,56 @@ struct SourcePublications {
     }
 };
 
+// The preamble scanner and parser consult the same process-wide registry.
+// Install target defaults before either runs. Restore even on a failed
+// compile so an embedding caller can subsequently compile native code.
+struct WasmDefines {
+    ComptimeDefineRegistry saved;
+
+    WasmDefines() {
+        saved.defineOne("ARCH=wasm64");
+        saved.defineOne("PLATFORM=Wasm");
+        for (const auto& spec : FlagRegistry::instance().rawDefines()) saved.defineOne(spec);
+        std::swap(saved, ComptimeDefineRegistry::instance());
+    }
+
+    ~WasmDefines() { std::swap(saved, ComptimeDefineRegistry::instance()); }
+};
+
+// Create a sibling exclusively. A collision must never truncate a source
+// file or another compiler's in-progress output. Close before publishing
+// so even a deferred write failure leaves the previous artifact intact.
+void publishModule(const std::filesystem::path& output, const Bytes& module) {
+    std::filesystem::path temp;
+    std::FILE* file = nullptr;
+    for (unsigned i = 0; i < 128; ++i) {
+        temp = output;
+        temp += "." + std::to_string(i) + ".tmp";
+#ifdef _WIN32
+        const auto err = _wfopen_s(&file, temp.c_str(), L"wbx");
+#else
+        file = std::fopen(temp.c_str(), "wbx");
+        const auto err = errno;
+#endif
+        if (file) break;
+        if (err != EEXIST)
+            throw std::system_error(err, std::generic_category(), "cannot create " + temp.string());
+    }
+    if (!file) throw std::runtime_error("cannot reserve temporary output for " + output.string());
+    try {
+        const auto written = std::fwrite(module.data.data(), 1, module.data.size(), file);
+        if (std::fclose(file) != 0 || written != module.data.size())
+            throw std::runtime_error("cannot write " + output.string());
+        std::string why;
+        if (!publishPmodFile(temp, output, why))
+            throw std::runtime_error("cannot publish " + output.string() + ": " + why);
+    } catch (...) {
+        std::error_code ignored;
+        std::filesystem::remove(temp, ignored);
+        throw;
+    }
+}
+
 } // namespace
 
 bool compileWasmFile(const std::filesystem::path& source, const std::filesystem::path& output,
@@ -752,9 +1196,10 @@ bool compileWasmFile(const std::filesystem::path& source, const std::filesystem:
     auto protect = [&](const std::filesystem::path& path) {
         if (std::filesystem::exists(output) && std::filesystem::exists(path) &&
             std::filesystem::equivalent(path, output))
-            throw std::runtime_error("--wasm: output would overwrite " + path.string());
+            throw std::runtime_error("--target wasm64: output would overwrite " + path.string());
     };
     protect(source);
+    WasmDefines target;
     ModuleLoader::clear();
     CompileSession session;
     SourcePublications interfaces;
@@ -766,7 +1211,7 @@ bool compileWasmFile(const std::filesystem::path& source, const std::filesystem:
     std::vector<std::pair<ISymbol, std::filesystem::path>> roots;
     for (ISymbol dep : ModuleLoader::scanSourceImports(rt.sourcePath)) {
         if (ModuleLoader::findSource(dep, rt.sourcePath).empty())
-            throw std::runtime_error("--wasm requires module source for " + std::string(dep.c_str()));
+            throw std::runtime_error("--target wasm64 requires module source for " + std::string(dep.c_str()));
         roots.emplace_back(dep, rt.sourcePath);
     }
     if (!roots.empty()) {
@@ -805,10 +1250,6 @@ bool compileWasmFile(const std::filesystem::path& source, const std::filesystem:
     }
     if (!frontEnd(rt, level)) return false;
     finishSource(rt, sources, true);
-    auto module = encode(sources, *rt.compileState());
-    std::ofstream out(output, std::ios::binary);
-    out.write(reinterpret_cast<const char*>(module.data.data()), std::streamsize(module.data.size()));
-    out.close();
-    if (!out) throw std::runtime_error("cannot write " + output.string());
+    publishModule(output, encode(sources, *rt.compileState()));
     return true;
 }
