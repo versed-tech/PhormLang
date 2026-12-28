@@ -1,5 +1,6 @@
 // blas_low_bit_numtest.phorm -- packed and raw products against scalar block arithmetic.
 // Also run with --define=LOW_BIT_PLAIN to exercise the portable kernels.
+// selftest-configs: jit-O0 jit-O2
 import array;
 import string;
 import result;
@@ -14,6 +15,15 @@ function float_diffs(const float[] a, const float[] b) -> i64 {
     i64 n = 0;
     for a : v, i {
         if (f32_bits(*v) != f32_bits(b[i])) { ++n; }
+    }
+    return n;
+}
+
+function byte_diffs(const u8[] a, const u8[] b) -> i64 {
+    if (len(a) != len(b)) { return i64(len(a)) + i64(len(b)); }
+    i64 n = 0;
+    for a : v, i {
+        if (*v != b[i]) { ++n; }
     }
     return n;
 }
@@ -98,6 +108,81 @@ function inputs_of(LowBit kind, const float* x, i64 m, i64 k) -> u8[] {
     return out;
 }
 
+// One block of 256 for Q4_K or Q6_K weights, by llama.cpp's rule (quantize_row_q8_K): the first of the largest
+// magnitudes goes to -127, each number to the nearest whole one, a tie to the even one.
+function k_input_by_rule(const float* x) -> u8[] {
+    i64 at = 0;
+    for 1..i64(256) : i { if (fabs(x[i]) > fabs(x[at])) { at = i; } }
+    u8[] out;
+    resize(out, 292);
+    if (x[at] == 0.0f) { return out; }
+    const float f = -127.0f / x[at];
+    float* d = &out[0];
+    *d = 1.0f / f;
+    i16* sums = &out[260];
+    for 0..i64(256) : i {
+        const i32 q = i32(roundeven(f * x[i]));
+        out[4 + i] = u8(q & 0xFF);
+        sums[i / 16] = i16(i32(sums[i / 16]) + q);
+    }
+    return out;
+}
+
+// The compressed inputs against the rule, byte for byte, on numbers where a shortcut would show.
+function input_checks() -> int {
+    Rng g;
+    seed(&g, 20261228);
+    int fails = 0;
+    i64 wrong = 0, blocks = 0;
+    for 0..400 : _ {
+        float[] x = random_floats(&g, 256);
+        const float scale = float(pow(10.0, double(blocks % 13) - 6.0));
+        for x : v { *v *= scale; }
+        wrong += byte_diffs(inputs_of(LowBit::q4_k, &x[0], 1, 256), k_input_by_rule(&x[0]));
+        ++blocks;
+    }
+    fails += eq_i64("inputs: 400 random blocks, bytes unlike the rule's", wrong, 0);
+
+    // the largest magnitude at every place, alone, and again later with the other sign
+    wrong = 0;
+    for 0..i64(256) : at {
+        for [1.0f, -1.0f] : sign {
+            float[] x = random_floats(&g, 256);
+            float top = 0.0f;
+            for x : v { if (fabs(*v) > top) { top = fabs(*v); } }
+            x[at] = *sign * 1.5f * top;
+            wrong += byte_diffs(inputs_of(LowBit::q6_k, &x[0], 1, 256), k_input_by_rule(&x[0]));
+            x[(at + 100) % 256] = -x[at];
+            wrong += byte_diffs(inputs_of(LowBit::q6_k, &x[0], 1, 256), k_input_by_rule(&x[0]));
+        }
+    }
+    fails += eq_i64("inputs: the largest at each place, and twice with both signs", wrong, 0);
+
+    // ties: with 127 the largest, a number and its rounding are the same but for the sign
+    wrong = 0;
+    for [127.0f, -127.0f] : top {
+        float[] x;
+        resize(x, 256);
+        for x : v, i { *v = float(i) * 0.5f - 63.5f; }
+        x[255] = *top;
+        wrong += byte_diffs(inputs_of(LowBit::q4_k, &x[0], 1, 256), k_input_by_rule(&x[0]));
+    }
+    fails += eq_i64("inputs: halves go to the even number", wrong, 0);
+
+    float[] x;
+    resize(x, 768);         // zeros, a block of numbers, zeros of both signs
+    for 0..256 : i {
+        x[256 + i] = float(i) - 100.0f;
+        x[512 + i] = i % 2 == 0 ? -0.0f : 0.0f;
+    }
+    u8[] want;
+    for 0..i64(3) : b {
+        const u8[] one = k_input_by_rule(&x[b * 256]);
+        for one : v { push(want, *v); }
+    }
+    return fails + eq_i64("inputs: blocks of zeros beside another", byte_diffs(inputs_of(LowBit::q4_k, &x[0], 1, 768), want), 0);
+}
+
 // y + the reference's product, and y + the fast one's on the same inputs.
 function ref_of(LowBit kind, const u8[] xq, i64 m, const u8* w, i64 n, i64 k, const float[] y) -> float[] {
     float[] out = y;
@@ -110,7 +195,7 @@ i64 packed_products = 0, packed_wrong = 0;   // fast_of's, of the weights packed
 
 function fast_of(LowBit kind, const u8[] xq, i64 m, const u8* w, i64 n, i64 k, const float[] y) -> float[] {
     float[] out = y;
-    const bool! r = low_bit_mm(kind, &xq[0], m, w, n, k, &out[0]);
+    const bool! r = low_bit_mm(kind, &xq[0], m, w, n, k, &out[0], n);
     if (r.tag == Result<string, bool>::error) { panic("mm: " + r.error); }
 
     // The packed weights' product is the same again.
@@ -118,7 +203,7 @@ function fast_of(LowBit kind, const u8[] xq, i64 m, const u8* w, i64 n, i64 k, c
     resize(packed, size_t(n * must(low_bit_row_bytes(kind, k))));
     must(low_bit_pack(kind, w, n, k, &packed[0]));
     float[] again = y;
-    must(low_bit_mm_packed(kind, &xq[0], m, &packed[0], n, k, &again[0]));
+    must(low_bit_mm_packed(kind, &xq[0], m, &packed[0], n, k, &again[0], n));
     ++packed_products;
     packed_wrong += float_diffs(again, out);
     return out;
@@ -170,6 +255,41 @@ function shape_checks(LowBit kind) -> int {
         fails += eq_i64(label + ": products that left y alone", unchanged, 0);
     }
     return fails;
+}
+
+// The product in two pieces of W's rows, each writing its own columns of a Y whose rows lie n + 3 apart: every number
+// the reference's, and the three between two rows as they were.
+function pitch_checks(LowBit kind) -> int {
+    const i64 n = 27, first = 16, ldy = n + 3, most = 9;
+    const i64 k = 2 * low_bit_block_len(kind), row = must(low_bit_row_bytes(kind, k));
+    Rng g;
+    seed(&g, 20261229);
+    const u8[] w = random_blocks(&g, kind, 2 * n);
+    const float[] x = random_floats(&g, most * k);
+    const u8[] xq = inputs_of(kind, &x[0], most, k);
+    u8[] packed;
+    resize(packed, size_t(2 * n * row));
+    must(low_bit_pack(kind, &w[0], first, k, &packed[0]));
+    must(low_bit_pack(kind, &w[first * row], n - first, k, &packed[first * row]));
+    i64 wrong = 0;
+    for 1..=most : m {
+        const float[] y = random_floats(&g, m * ldy);
+        float[] tight;
+        for 0..m : i { for 0..n : r { push(tight, y[i * ldy + r]); } }
+        const float[] ref = ref_of(kind, xq, m, &w[0], n, k, tight);
+        float[] want = y;
+        for 0..m : i { for 0..n : r { want[i * ldy + r] = ref[i * n + r]; } }
+
+        float[] out = y;
+        must(low_bit_mm(kind, &xq[0], m, &w[0], first, k, &out[0], ldy));
+        must(low_bit_mm(kind, &xq[0], m, &w[first * row], n - first, k, &out[first], ldy));
+        wrong += float_diffs(out, want);
+        out = y;
+        must(low_bit_mm_packed(kind, &xq[0], m, &packed[0], first, k, &out[0], ldy));
+        must(low_bit_mm_packed(kind, &xq[0], m, &packed[first * row], n - first, k, &out[first], ldy));
+        wrong += float_diffs(out, want);
+    }
+    return eq_i64(`{low_bit_name(kind)}: two pieces of a wider y`, wrong, 0);
 }
 
 function extreme_checks(LowBit kind, u8 weight_byte, const string label) -> int {
@@ -270,9 +390,11 @@ function product_length_checks() -> int {
     fails += refused("inputs q4_k 300", low_bit_inputs(LowBit::q4_k, &x[0], 1, 300, &q[0]), "300");
     fails += refused("inputs of -1 rows", low_bit_inputs(LowBit::q8_0, &x[0], -1, 32, &q[0]), "-1");
     fails += refused("mm_ref q8_0 33", low_bit_mm_ref(LowBit::q8_0, &q[0], 1, &w[0], 1, 33, &y[0]), "33");
-    fails += refused("mm q4_k 255", low_bit_mm(LowBit::q4_k, &q[0], 1, &w[0], 1, 255, &y[0]), "255");
+    fails += refused("mm q4_k 255", low_bit_mm(LowBit::q4_k, &q[0], 1, &w[0], 1, 255, &y[0], 1), "255");
     fails += refused("mm_ref of -2 rows", low_bit_mm_ref(LowBit::q8_0, &q[0], 1, &w[0], -2, 32, &y[0]), "-2");
-    fails += refused("mm of -3 inputs", low_bit_mm(LowBit::q8_0, &q[0], -3, &w[0], 1, 32, &y[0]), "-3");
+    fails += refused("mm of -3 inputs", low_bit_mm(LowBit::q8_0, &q[0], -3, &w[0], 1, 32, &y[0], 1), "-3");
+    fails += refused("mm into rows too close", low_bit_mm(LowBit::q8_0, &q[0], 2, &w[0], 2, 32, &y[0], 1), "1 apart");
+    fails += refused("packed mm into rows too close", low_bit_mm_packed(LowBit::q8_0, &q[0], 2, &w[0], 2, 32, &y[0], 1), "1 apart");
     return fails;
 }
 
@@ -353,10 +475,11 @@ function weight16_checks(Weight16 kind) -> int {
 }
 
 function main() -> int {
-    int fails = half_checks() + format_length_checks() + product_length_checks();
+    int fails = half_checks() + format_length_checks() + product_length_checks() + input_checks();
     fails += weight16_checks(Weight16::fp16) + weight16_checks(Weight16::bf16);
     for [LowBit::q8_0, LowBit::q4_k, LowBit::q6_k] : kind {
         fails += shape_checks(*kind);
+        fails += pitch_checks(*kind);
         fails += pack_checks(*kind);
     }
     fails += extreme_checks(LowBit::q4_k, 0xFF, "q4_k extremes");

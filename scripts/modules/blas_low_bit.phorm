@@ -4,7 +4,9 @@
 // For Q4_K, Q6_K and Q8_0 quantize X once with low_bit_inputs and reuse it
 // across products of the same format.
 // low_bit_mm takes weights in file order. low_bit_mm_packed takes low_bit_pack's
-// output (same byte count), reusable across calls. Buffers must not overlap.
+// output (same byte count), reusable across calls. Buffers must not overlap. ldy is the distance
+// between two rows of Y, at least n: threads can then each take a range of W's rows (whole groups of
+// PACKED_ROWS where W is packed) and write its columns of one Y.
 //
 // In the quantized products a block
 // of an input for Q4_K or Q6_K is 292 bytes per 256 numbers, llama.cpp's Q8_K: d (float), 256 signed bytes q,
@@ -289,9 +291,8 @@ function encode_q8_input(const float* x, u8* out) -> bool! {
     return Result<string, bool>::ok(true);
 }
 
-// One block of 256 to Q8_K: v, the number of the largest magnitude (the first of several), goes to
-// -127.
-function encode_k_input(const float* x, u8* out) -> void {
+// The first of a block's 256 numbers with the largest magnitude.
+function first_largest(const float* x) -> float {
     float v = 0.0f, top = 0.0f;
     for 0..K_LEN : i {
         const float a = fabs(x[i]);
@@ -300,23 +301,139 @@ function encode_k_input(const float* x, u8* out) -> void {
             v = x[i];
         }
     }
+    return v;
+}
+
+#if (X86_LEVEL >= 3 && !#defined(LOW_BIT_PLAIN))
+// The same: a block's largest and smallest numbers tell it, unless they are as far from 0 as each other.
+function largest_of(const float* x) -> float {
+    float<2> ends = noinit;             // the largest, or 0, and the smallest, or 0
+    #asm in(rcx, x), in(rdx, &ends[0]), clobber(rax, xmm0, xmm1, xmm2, xmm3, xmm4, xmm5, memory)
+    {
+        XOR eax, eax;
+        VXORPS ymm0, ymm0, ymm0;
+        VXORPS ymm1, ymm1, ymm1;
+        VXORPS ymm2, ymm2, ymm2;
+        VXORPS ymm3, ymm3, ymm3;
+      ends_16:
+        VMOVUPS ymm4, [rcx + rax * 4];
+        VMOVUPS ymm5, [rcx + rax * 4 + 32];
+        VMAXPS ymm0, ymm0, ymm4;
+        VMAXPS ymm1, ymm1, ymm5;
+        VMINPS ymm2, ymm2, ymm4;
+        VMINPS ymm3, ymm3, ymm5;
+        ADD rax, 16;
+        CMP rax, 256;
+        JNZ ends_16;
+        VMAXPS ymm0, ymm0, ymm1;
+        VMINPS ymm2, ymm2, ymm3;
+        VEXTRACTF128 xmm1, ymm0, 1;
+        VEXTRACTF128 xmm3, ymm2, 1;
+        VMAXPS xmm0, xmm0, xmm1;
+        VMINPS xmm2, xmm2, xmm3;
+        VSHUFPS xmm1, xmm0, xmm0, 14;
+        VSHUFPS xmm3, xmm2, xmm2, 14;
+        VMAXPS xmm0, xmm0, xmm1;
+        VMINPS xmm2, xmm2, xmm3;
+        VSHUFPS xmm1, xmm0, xmm0, 1;
+        VSHUFPS xmm3, xmm2, xmm2, 1;
+        VMAXSS xmm0, xmm0, xmm1;
+        VMINSS xmm2, xmm2, xmm3;
+        VMOVSS [rdx], xmm0;
+        VMOVSS [rdx + 4], xmm2;
+        VZEROUPPER;
+    }
+    if (ends[0] == -ends[1]) { return first_largest(x); }
+    return ends[0] > -ends[1] ? ends[0] : ends[1];
+}
+
+// The order of a register's eight groups of four codes once those of four registers are put together by halves.
+const auto K_ORDER = [i32(0), 4, 1, 5, 2, 6, 3, 7];
+
+// A block's 256 numbers times f as whole ones, a tie to the even one, and the sums of each 16. The numbers times f
+// are within 127 of 0.
+function k_codes(const float* x, float f, u8* codes, u8* sums) -> void {
+    #asm in(rcx, x), in(rdx, codes), in(r8, sums), in(r9, &f), in(r10, &K_ORDER[0]),
+         clobber(rax, r11, r12, r13, xmm0, xmm1, xmm2, xmm3, xmm4, xmm5, xmm6, xmm7, xmm8, memory)
+    {
+        MOV r12, r8;
+        VBROADCASTSS ymm4, [r9];
+        MOV r11d, 0x0C080400;
+        VMOVD xmm5, r11d;
+        VPBROADCASTD ymm5, xmm5;            // the low byte of each of a half's four numbers, four times over
+        VMOVDQU ymm6, [r10];
+        MOV r11d, 128;
+        VMOVD xmm7, r11d;
+        VPBROADCASTB ymm7, xmm7;            // 128 in every byte
+        VPXOR ymm8, ymm8, ymm8;
+        XOR eax, eax;
+      codes_32:
+        VMULPS ymm0, ymm4, [rcx + rax * 4];
+        VMULPS ymm1, ymm4, [rcx + rax * 4 + 32];
+        VMULPS ymm2, ymm4, [rcx + rax * 4 + 64];
+        VMULPS ymm3, ymm4, [rcx + rax * 4 + 96];
+        VCVTPS2DQ ymm0, ymm0;
+        VCVTPS2DQ ymm1, ymm1;
+        VCVTPS2DQ ymm2, ymm2;
+        VCVTPS2DQ ymm3, ymm3;
+        VPSHUFB ymm0, ymm0, ymm5;
+        VPSHUFB ymm1, ymm1, ymm5;
+        VPSHUFB ymm2, ymm2, ymm5;
+        VPSHUFB ymm3, ymm3, ymm5;
+        VPBLENDD ymm0, ymm0, ymm1, 170;
+        VPBLENDD ymm2, ymm2, ymm3, 170;
+        VPBLENDD ymm0, ymm0, ymm2, 204;
+        VPERMD ymm0, ymm6, ymm0;
+        VMOVDQU [rdx + rax], ymm0;
+        VPXOR ymm0, ymm0, ymm7;             // each code + 128, whose sums of 8 are quick to take
+        VPSADBW ymm0, ymm0, ymm8;
+        VEXTRACTI128 xmm1, ymm0, 1;
+        VPSHUFD xmm2, xmm0, 78;
+        VPSHUFD xmm3, xmm1, 78;
+        VPADDD xmm0, xmm0, xmm2;
+        VPADDD xmm1, xmm1, xmm3;
+        VMOVD r11d, xmm0;
+        VMOVD r13d, xmm1;
+        SUB r11d, 2048;
+        SUB r13d, 2048;
+        AND r11d, 65535;
+        SHL r13d, 16;
+        OR  r11d, r13d;
+        MOV [r12], r11d;                    // both sums
+        ADD r12, 4;
+        ADD rax, 32;
+        CMP rax, 256;
+        JNZ codes_32;
+        VZEROUPPER;
+    }
+}
+#else
+#inline function largest_of(const float* x) -> float { return first_largest(x); }
+
+function k_codes(const float* x, float f, u8* codes, u8* sums) -> void {
+    for 0..K_LEN / 16 : j {
+        i32 sum = 0;
+        for 0..i64(16) : e {
+            const i32 q = i32(roundeven(f * x[j * 16 + e]));
+            codes[j * 16 + e] = i8(q);
+            sum += q;
+        }
+        sums[2 * j] = u8(sum & 0xFF);
+        sums[2 * j + 1] = u8((sum >> 8) & 0xFF);
+    }
+}
+#endif
+
+// One block of 256 finite numbers to Q8_K: the first of the largest magnitude goes to -127.
+function encode_k_input(const float* x, u8* out) -> void {
+    const float v = largest_of(x);
     float d = 0.0f, f = 0.0f;
-    if (top != 0.0f) {
+    if (v != 0.0f) {
         f = -127.0f / v;
         d = 1.0f / f;
     }
     store_u32(out, bit_cast<u32>(d));
-    for 0..K_LEN / 16 : j {
-        i32 sum = 0;
-        for 0..i64(16) : e {
-            i32 q = i32(roundeven(f * x[j * 16 + e]));
-            if (q > 127) { q = 127; }
-            out[4 + j * 16 + e] = i8(q);
-            sum += q;
-        }
-        out[K_INPUT_SUMS + 2 * j] = u8(sum & 0xFF);
-        out[K_INPUT_SUMS + 2 * j + 1] = u8((sum >> 8) & 0xFF);
-    }
+    k_codes(x, f, out +@ 4, out +@ K_INPUT_SUMS);
 }
 
 function encode_k_row(const float* x, i64 k, u8* out) -> void {
@@ -408,20 +525,21 @@ function ref_dot_q6_k(const u8* x, const u8* w, i64 blocks) -> float {
     return acc;
 }
 
-// What both products check of their sizes; returns the blocks of a row.
-function checked_blocks(LowBit kind, i64 m, i64 n, i64 k) -> i64! {
+// What the products check of their sizes; returns the blocks of a row.
+function checked_blocks(LowBit kind, i64 m, i64 n, i64 k, i64 ldy) -> i64! {
     const i64 blocks = low_bit_blocks(kind, k)!;
     if (m < 0 || n < 0) {
         string e = "low_bit_mm: ";
         e << m << " input rows and " << n << " weight rows";
         return Result<string, i64>::error(e);
     }
+    if (ldy < n) { return Result<string, i64>::error(`low_bit_mm: rows of y {ldy} apart, of {n} numbers`); }
     return Result<string, i64>::ok(blocks);
 }
 
 // y (m x n, row-major) += the m compressed input rows xq times the n x k matrix w, plainly.
 export function low_bit_mm_ref(LowBit kind, const u8* xq, i64 m, const u8* w, i64 n, i64 k, float* y) -> bool! {
-    const i64 blocks = checked_blocks(kind, m, n, k)!;
+    const i64 blocks = checked_blocks(kind, m, n, k, n)!;
     const i64 xrow = blocks * low_bit_input_block_bytes(kind);
     const i64 wrow = blocks * low_bit_block_bytes(kind);
     for 0..m : i {
@@ -444,7 +562,7 @@ export function low_bit_mm_ref(LowBit kind, const u8* xq, i64 m, const u8* w, i6
 const i64 ROWS = 4;
 
 // Weight rows r0 .. r0 + rows (rows <= ROWS) against all m inputs; acc holds rows x m floats.
-function group_q8_0(const u8* xq, i64 m, const u8* w, i64 n, i64 blocks, float* y, i64 r0, i64 rows,
+function group_q8_0(const u8* xq, i64 m, const u8* w, i64 blocks, float* y, i64 ldy, i64 r0, i64 rows,
                     float* acc) -> void {
     const i64 row = blocks * Q8_BYTES;
     for 0..(rows * m) : i { acc[i] = 0.0f; }
@@ -465,7 +583,7 @@ function group_q8_0(const u8* xq, i64 m, const u8* w, i64 n, i64 blocks, float* 
         }
     }
     for 0..m : i {
-        for 0..rows : g { y[i * n + r0 + g] += acc[i * rows + g]; }
+        for 0..rows : g { y[i * ldy + r0 + g] += acc[i * rows + g]; }
     }
 }
 
@@ -498,7 +616,7 @@ function unpack_q6_k(const u8* wb, i32* scaled) -> void {
 // The same for Q4_K, or for Q6_K, which has no minimums. A block is unpacked once into `scaled` (rows x 256); the
 // products with q are summed in 32 bits. scaled is the caller's: over a local buffer the compiler unrolls the
 // 256 products instead of vectorizing them.
-function group_k(bool minimums, const u8* xq, i64 m, const u8* w, i64 n, i64 blocks, float* y, i64 r0, i64 rows,
+function group_k(bool minimums, const u8* xq, i64 m, const u8* w, i64 blocks, float* y, i64 ldy, i64 r0, i64 rows,
                  float* acc, i32* scaled) -> void {
     const i64 xrow = blocks * K_INPUT_BYTES;
     const i64 size = minimums ? Q4_WEIGHT_BYTES : Q6_WEIGHT_BYTES;
@@ -538,14 +656,14 @@ function group_k(bool minimums, const u8* xq, i64 m, const u8* w, i64 n, i64 blo
         }
     }
     for 0..m : i {
-        for 0..rows : g { y[i * n + r0 + g] += acc[i * rows + g]; }
+        for 0..rows : g { y[i * ldy + r0 + g] += acc[i * rows + g]; }
     }
 }
 
 #if (#defined(X86_HAS_AVXVNNI) && !#defined(LOW_BIT_PLAIN))
 // Weight rows from .. to, a multiple of VNNI_ROWS of them, by blas_low_bit_vnni's kernels. A group's scales
 // are unpacked once, then the group stays in the cache while every input goes over it.
-function vnni_q8_rows(const u8* xq, i64 m, const u8* w, i64 n, i64 blocks, float* y, i64 from, i64 to) -> void {
+function vnni_q8_rows(const u8* xq, i64 m, const u8* w, i64 blocks, float* y, i64 ldy, i64 from, i64 to) -> void {
     const i64 row = blocks * Q8_BYTES;
     float[] dw;
     resize(dw, size_t(blocks * VNNI_ROWS));
@@ -557,7 +675,7 @@ function vnni_q8_rows(const u8* xq, i64 m, const u8* w, i64 n, i64 blocks, float
         for 0..m : i {
             float<VNNI_ROWS> acc = noinit;
             vnni_q8_0(first, row, xq +@ i * blocks * Q8_INPUT_BYTES, blocks, &dw[0], &acc[0]);
-            for 0..VNNI_ROWS : g { y[i * n + r + g] += acc[g]; }
+            for 0..VNNI_ROWS : g { y[i * ldy + r + g] += acc[g]; }
         }
     }
 }
@@ -566,7 +684,7 @@ function vnni_q8_rows(const u8* xq, i64 m, const u8* w, i64 n, i64 blocks, float
 // arithmetic overlap when they come from memory.
 const i64 Q4_BLOCKS_AT_ONCE = 2;
 
-function vnni_q4_rows(const u8* xq, i64 m, const u8* w, i64 n, i64 blocks, float* y, i64 from, i64 to) -> void {
+function vnni_q4_rows(const u8* xq, i64 m, const u8* w, i64 blocks, float* y, i64 ldy, i64 from, i64 to) -> void {
     const i64 xrow = blocks * K_INPUT_BYTES;
     const i64 wrow = blocks * Q4_WEIGHT_BYTES;
     i32[] sums;
@@ -595,14 +713,14 @@ function vnni_q4_rows(const u8* xq, i64 m, const u8* w, i64 n, i64 blocks, float
             }
         }
         for 0..m : i {
-            for 0..VNNI_ROWS : g { y[i * n + r + g] += acc[i * VNNI_ROWS + g]; }
+            for 0..VNNI_ROWS : g { y[i * ldy + r + g] += acc[i * VNNI_ROWS + g]; }
         }
     }
 }
 #endif
 
 // Weight rows from .. to by the loops above, a group at a time.
-function plain_rows(LowBit kind, const u8* xq, i64 m, const u8* w, i64 n, i64 blocks, float* y, i64 from,
+function plain_rows(LowBit kind, const u8* xq, i64 m, const u8* w, i64 blocks, float* y, i64 ldy, i64 from,
                     i64 to) -> void {
     if (from == to) { return; }
     float[] acc;
@@ -612,29 +730,29 @@ function plain_rows(LowBit kind, const u8* xq, i64 m, const u8* w, i64 n, i64 bl
     for (i64 r = from; r < to; r += ROWS) {
         const i64 rows = to - r < ROWS ? to - r : ROWS;
         switch (kind) {
-            case LowBit::q8_0: group_q8_0(xq, m, w, n, blocks, y, r, rows, &acc[0]);
-            case LowBit::q4_k: group_k(true, xq, m, w, n, blocks, y, r, rows, &acc[0], &scaled[0]);
-            case LowBit::q6_k: group_k(false, xq, m, w, n, blocks, y, r, rows, &acc[0], &scaled[0]);
+            case LowBit::q8_0: group_q8_0(xq, m, w, blocks, y, ldy, r, rows, &acc[0]);
+            case LowBit::q4_k: group_k(true, xq, m, w, blocks, y, ldy, r, rows, &acc[0], &scaled[0]);
+            case LowBit::q6_k: group_k(false, xq, m, w, blocks, y, ldy, r, rows, &acc[0], &scaled[0]);
         }
     }
 }
 
 // Weight rows from .. to run through blas_low_bit_vnni for whole groups where available, the loops
 // for the rest.
-function rows_product(LowBit kind, const u8* xq, i64 m, const u8* w, i64 n, i64 blocks, float* y, i64 from,
+function rows_product(LowBit kind, const u8* xq, i64 m, const u8* w, i64 blocks, float* y, i64 ldy, i64 from,
                       i64 to) -> void {
     i64 start = from;
     #if (#defined(X86_HAS_AVXVNNI) && !#defined(LOW_BIT_PLAIN))
     if (blocks > 0) {
         start = to - (to - from) % (kind == LowBit::q6_k ? PACKED_ROWS : VNNI_ROWS);
         switch (kind) {
-            case LowBit::q8_0: vnni_q8_rows(xq, m, w, n, blocks, y, from, start);
-            case LowBit::q4_k: vnni_q4_rows(xq, m, w, n, blocks, y, from, start);
-            case LowBit::q6_k: packing_q6_rows(xq, m, w, n, blocks, y, from, start);
+            case LowBit::q8_0: vnni_q8_rows(xq, m, w, blocks, y, ldy, from, start);
+            case LowBit::q4_k: vnni_q4_rows(xq, m, w, blocks, y, ldy, from, start);
+            case LowBit::q6_k: packing_q6_rows(xq, m, w, blocks, y, ldy, from, start);
         }
     }
     #endif
-    plain_rows(kind, xq, m, w, n, blocks, y, start, to);
+    plain_rows(kind, xq, m, w, blocks, y, ldy, start, to);
 }
 
 // ---- packed weights -----------------------------------------------------------------------------
@@ -713,16 +831,16 @@ const i64 SETS_AT_ONCE = 2;
 const i64 Q8_BLOCKS_AT_ONCE = 8;
 
 // y[i][r + g] += acc for the rows of `sets` sets from r. acc holds a set after another, m inputs each.
-function add_sets(const float* acc, i64 sets, i64 m, i64 n, i64 r, float* y) -> void {
+function add_sets(const float* acc, i64 sets, i64 m, i64 r, float* y, i64 ldy) -> void {
     for 0..sets : s {
         for 0..m : i {
-            for 0..PACKED_ROWS : g { y[i * n + r + s * PACKED_ROWS + g] += acc[(s * m + i) * PACKED_ROWS + g]; }
+            for 0..PACKED_ROWS : g { y[i * ldy + r + s * PACKED_ROWS + g] += acc[(s * m + i) * PACKED_ROWS + g]; }
         }
     }
 }
 
 // The packed rows from .. to by body(r, sets, acc), which adds the products of `sets` sets from row r to acc's zeros.
-function by_sets(i64 m, i64 n, float* y, i64 from, i64 to, closure(i64, i64, float*) -> void body) -> void {
+function by_sets(i64 m, float* y, i64 ldy, i64 from, i64 to, closure(i64, i64, float*) -> void body) -> void {
     float[] acc;
     resize(acc, size_t(SETS_AT_ONCE * m * PACKED_ROWS));
     for (i64 r = from; r < to; r += SETS_AT_ONCE * PACKED_ROWS) {
@@ -730,15 +848,15 @@ function by_sets(i64 m, i64 n, float* y, i64 from, i64 to, closure(i64, i64, flo
         const i64 sets = left < SETS_AT_ONCE ? left : SETS_AT_ONCE;
         for acc : a { a = 0.0f; }
         body(r, sets, &acc[0]);
-        add_sets(&acc[0], sets, m, n, r, y);
+        add_sets(&acc[0], sets, m, r, y, ldy);
     }
 }
 
 #inline function inputs_at_once(i64 left) -> i64 { return left < PACKED_INPUTS ? left : PACKED_INPUTS; }
 
-function packed_q8_rows(const u8* xq, i64 m, const u8* w, i64 n, i64 blocks, float* y, i64 from, i64 to) -> void {
+function packed_q8_rows(const u8* xq, i64 m, const u8* w, i64 blocks, float* y, i64 ldy, i64 from, i64 to) -> void {
     const i64 row = blocks * Q8_BYTES, xrow = blocks * Q8_INPUT_BYTES;
-    by_sets(m, n, y, from, to, closure(i64 r, i64 sets, float* acc) -> void {
+    by_sets(m, y, ldy, from, to, closure(i64 r, i64 sets, float* acc) -> void {
         for (i64 b = 0; b < blocks; b += Q8_BLOCKS_AT_ONCE) {
             const i64 some = blocks - b < Q8_BLOCKS_AT_ONCE ? blocks - b : Q8_BLOCKS_AT_ONCE;
             for 0..sets : s {
@@ -752,7 +870,7 @@ function packed_q8_rows(const u8* xq, i64 m, const u8* w, i64 n, i64 blocks, flo
     });
 }
 
-function packed_q4_rows(const u8* xq, i64 m, const u8* w, i64 n, i64 blocks, float* y, i64 from, i64 to) -> void {
+function packed_q4_rows(const u8* xq, i64 m, const u8* w, i64 blocks, float* y, i64 ldy, i64 from, i64 to) -> void {
     const i64 xrow = blocks * K_INPUT_BYTES;
     VnniQ4Sums[] sums;
     resize(sums, size_t(m * blocks));
@@ -763,7 +881,7 @@ function packed_q4_rows(const u8* xq, i64 m, const u8* w, i64 n, i64 blocks, flo
     }
     const i64 sums_row = blocks * i64(sizeof<VnniQ4Sums>());
     const VnniQ4Sums* sp = &sums[0];
-    by_sets(m, n, y, from, to, closure(i64 r, i64 sets, float* acc) -> void {
+    by_sets(m, y, ldy, from, to, closure(i64 r, i64 sets, float* acc) -> void {
         VnniQ4Packed scales = noinit;
         for 0..blocks : b {
             for 0..sets : s {
@@ -778,7 +896,7 @@ function packed_q4_rows(const u8* xq, i64 m, const u8* w, i64 n, i64 blocks, flo
     });
 }
 
-function packed_q6_rows(const u8* xq, i64 m, const u8* w, i64 n, i64 blocks, float* y, i64 from, i64 to) -> void {
+function packed_q6_rows(const u8* xq, i64 m, const u8* w, i64 blocks, float* y, i64 ldy, i64 from, i64 to) -> void {
     const i64 xrow = blocks * K_INPUT_BYTES;
     VnniQ6Sums[] sums;
     resize(sums, size_t(m * blocks));
@@ -788,7 +906,7 @@ function packed_q6_rows(const u8* xq, i64 m, const u8* w, i64 n, i64 blocks, flo
     }
     const i64 sums_row = blocks * i64(sizeof<VnniQ6Sums>());
     const VnniQ6Sums* sp = &sums[0];
-    by_sets(m, n, y, from, to, closure(i64 r, i64 sets, float* acc) -> void {
+    by_sets(m, y, ldy, from, to, closure(i64 r, i64 sets, float* acc) -> void {
         VnniQ6Packed scales = noinit;
         for 0..blocks : b {
             for 0..sets : s {
@@ -804,7 +922,7 @@ function packed_q6_rows(const u8* xq, i64 m, const u8* w, i64 n, i64 blocks, flo
 }
 
 // Q6_K rows as stored, from .. to a multiple of PACKED_ROWS of them: packed a few at a time on the way.
-function packing_q6_rows(const u8* xq, i64 m, const u8* w, i64 n, i64 blocks, float* y, i64 from, i64 to) -> void {
+function packing_q6_rows(const u8* xq, i64 m, const u8* w, i64 blocks, float* y, i64 ldy, i64 from, i64 to) -> void {
     const i64 row = blocks * Q6_WEIGHT_BYTES, most = SETS_AT_ONCE * PACKED_ROWS;
     u8[] rows;
     resize(rows, size_t(most * row));
@@ -813,27 +931,27 @@ function packing_q6_rows(const u8* xq, i64 m, const u8* w, i64 n, i64 blocks, fl
         for (i64 g = 0; g < some; g += PACKED_ROWS) {
             pack_rows(LowBit::q6_k, w +@ (r + g) * row, blocks, &rows[g * row], false);
         }
-        packed_q6_rows(xq, m, &rows[0], n, blocks, y +@ r, 0, some);
+        packed_q6_rows(xq, m, &rows[0], blocks, y +@ r, ldy, 0, some);
     }
 }
 
-function packed_rows(LowBit kind, const u8* xq, i64 m, const u8* w, i64 n, i64 blocks, float* y, i64 from,
+function packed_rows(LowBit kind, const u8* xq, i64 m, const u8* w, i64 blocks, float* y, i64 ldy, i64 from,
                      i64 to) -> void {
     switch (kind) {
-        case LowBit::q8_0: packed_q8_rows(xq, m, w, n, blocks, y, from, to);
-        case LowBit::q4_k: packed_q4_rows(xq, m, w, n, blocks, y, from, to);
-        case LowBit::q6_k: packed_q6_rows(xq, m, w, n, blocks, y, from, to);
+        case LowBit::q8_0: packed_q8_rows(xq, m, w, blocks, y, ldy, from, to);
+        case LowBit::q4_k: packed_q4_rows(xq, m, w, blocks, y, ldy, from, to);
+        case LowBit::q6_k: packed_q6_rows(xq, m, w, blocks, y, ldy, from, to);
     }
 }
 #else
-function packed_rows(LowBit kind, const u8* xq, i64 m, const u8* w, i64 n, i64 blocks, float* y, i64 from,
+function packed_rows(LowBit kind, const u8* xq, i64 m, const u8* w, i64 blocks, float* y, i64 ldy, i64 from,
                      i64 to) -> void {
     const i64 row = blocks * low_bit_block_bytes(kind);
     u8[] rows;                              // PACKED_ROWS rows as they were
     resize(rows, size_t(PACKED_ROWS * row));
     for (i64 r = from; r < to; r += PACKED_ROWS) {
         pack_rows(kind, w +@ r * row, blocks, &rows[0], true);
-        plain_rows(kind, xq, m, &rows[0], n, blocks, y +@ r, 0, PACKED_ROWS);
+        plain_rows(kind, xq, m, &rows[0], blocks, y +@ r, ldy, 0, PACKED_ROWS);
     }
 }
 #endif
@@ -1091,18 +1209,20 @@ export function weight16_mm(Weight16 kind, const float* x, i64 m, const u16* w, 
 }
 
 // Raw weight rows. All dimension checks precede the first store to y.
-export function low_bit_mm(LowBit kind, const u8* xq, i64 m, const u8* w, i64 n, i64 k, float* y) -> bool! {
-    const i64 blocks = checked_blocks(kind, m, n, k)!;
-    if (m > 0 && n > 0 && blocks > 0) { rows_product(kind, xq, m, w, n, blocks, y, 0, n); }
+export function low_bit_mm(LowBit kind, const u8* xq, i64 m, const u8* w, i64 n, i64 k, float* y,
+                           i64 ldy) -> bool! {
+    const i64 blocks = checked_blocks(kind, m, n, k, ldy)!;
+    if (m > 0 && n > 0 && blocks > 0) { rows_product(kind, xq, m, w, blocks, y, ldy, 0, n); }
     return Result<string, bool>::ok(true);
 }
 
 // Packing leaves a partial group at the end in file order.
-export function low_bit_mm_packed(LowBit kind, const u8* xq, i64 m, const u8* w, i64 n, i64 k, float* y) -> bool! {
-    const i64 blocks = checked_blocks(kind, m, n, k)!;
+export function low_bit_mm_packed(LowBit kind, const u8* xq, i64 m, const u8* w, i64 n, i64 k, float* y,
+                                  i64 ldy) -> bool! {
+    const i64 blocks = checked_blocks(kind, m, n, k, ldy)!;
     if (m == 0 || n == 0 || blocks == 0) { return Result<string, bool>::ok(true); }
     const i64 whole = n - n % PACKED_ROWS;
-    if (whole > 0) { packed_rows(kind, xq, m, w, n, blocks, y, 0, whole); }
-    if (whole < n) { rows_product(kind, xq, m, w, n, blocks, y, whole, n); }
+    if (whole > 0) { packed_rows(kind, xq, m, w, blocks, y, ldy, 0, whole); }
+    if (whole < n) { rows_product(kind, xq, m, w, blocks, y, ldy, whole, n); }
     return Result<string, bool>::ok(true);
 }
