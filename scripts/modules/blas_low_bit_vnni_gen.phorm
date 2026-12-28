@@ -1,0 +1,217 @@
+// blas_low_bit_vnni_gen.phorm -- writes blas_low_bit_vnni's kernels for packed weights, 8 rows side by side
+// (blas_low_bit's low_bit_pack), one for each number of inputs at once. Compile-time only: nothing here runs in
+// a program.
+//
+// A register of codes holds 4 numbers of each row; 4 numbers of an input are repeated for every row, and
+// VPDPBUSD gives each row its own sum. Nothing is added up across a register.
+//
+// Q4_K: one packed block, 8 rows of 256 numbers. The low four bits of a register's bytes are from one group of
+// 32, the high four from the next.
+//
+// ymm0-7 two groups' sums for each input, 8 and 9 the codes, 10 the mask, 11 an input's numbers, 12-15 each
+// input's isum.
+import array;
+import string;
+import macro;
+
+export const i64 PACKED_INPUTS = 4;
+
+const auto INPUT_REGS = ["rsi", "rdi", "r12", "r13"];
+
+// INPUT_REGS at the inputs' rows, from r8 and r9 apart.
+function input_rows(i64 inputs) -> string {
+    string s = "    MOV rsi, r8;\n";
+    for 1..inputs : i { s << "    LEA " << INPUT_REGS[i] << ", [" << INPUT_REGS[i - 1] << " + r9];\n"; }
+    return s;
+}
+
+// How far ahead of its reads a kernel asks for the weights, in bytes: the best of 512, 1024, 2048 and 4096
+// on a Core Ultra X7 358H. The prefetch may extend past the weights.
+const i64 PREFETCH_BYTES = 2048;
+
+// The prefetch that goes with a read of the weights at [`at` + offset], one for each 64 bytes.
+function prefetch_src(const string at, i64 offset) -> string {
+    string s;
+    if (offset % 64 == 0) {
+        s << "    PREFETCHT0 [" << at << " + " << offset + PREFETCH_BYTES << "];\n";
+    }
+    return s;
+}
+
+// Two groups' sums of each input, from ymm0, times their scales in ymm8 and 9, added to its isum, from ymm12.
+function add_scaled_src(i64 inputs) -> string {
+    string s;
+    for 0..2 * inputs : r {
+        s << "    VPMULLD ymm" << r << ", ymm" << r << ", ymm" << 8 + r % 2 << ";\n"
+          << "    VPADDD ymm" << 12 + r / 2 << ", ymm" << 12 + r / 2 << ", ymm" << r << ";\n";
+    }
+    return s;
+}
+
+function q4_kernel_src(i64 inputs) -> string {
+    string s;
+    s << "function vnni_q4_packed_" << inputs << "(const u8* w, const VnniQ4Packed* scales, const u8* x, i64 xrow, "
+      << "const VnniQ4Sums* sums, i64 sums_row, float* acc) -> void {\n"
+      << "    #asm in(rcx, w), in(rdx, scales), in(r8, x), in(r9, xrow), in(r10, sums), in(r11, sums_row), in(rbx, acc),\n"
+      << "         clobber(rax, rsi, rdi, r12, r13, r14, xmm0, xmm1, xmm2, xmm3, xmm4, xmm5, xmm6, xmm7, xmm8, xmm9, xmm10,\n"
+      << "                 xmm11, xmm12, xmm13, xmm14, xmm15, memory)\n    {\n"
+      << "    MOV r14d, 15;\n    VMOVD xmm10, r14d;\n    VPBROADCASTB ymm10, xmm10;\n" << input_rows(inputs);
+    for 0..inputs : i { s << "    VPXOR ymm" << 12 + i << ", ymm" << 12 + i << ", ymm" << 12 + i << ";\n"; }
+    s << "    XOR eax, eax;\n  pair:\n";
+    for 0..2 * inputs : r { s << "    VPXOR ymm" << r << ", ymm" << r << ", ymm" << r << ";\n"; }
+    for 0..i64(8) : t {
+        s << prefetch_src("rcx + rax * 4", 128 + 32 * t)
+          << "    VMOVDQU ymm8, [rcx + rax * 4 + " << 128 + 32 * t << "];\n    VPSRLW ymm9, ymm8, 4;\n"
+          << "    VPAND ymm8, ymm8, ymm10;\n    VPAND ymm9, ymm9, ymm10;\n";
+        for 0..inputs : i {
+            for 0..i64(2) : half {
+                s << "    VBROADCASTSS ymm11, [" << INPUT_REGS[i] << " + rax + " << 4 + 32 * half + 4 * t << "];\n"
+                  << "    VPDPBUSD ymm" << 2 * i + half << ", ymm" << 8 + half << ", ymm11;\n";
+            }
+        }
+    }
+    s << "    VMOVDQU ymm8, [rdx + rax + 64];\n    VMOVDQU ymm9, [rdx + rax + 96];\n" << add_scaled_src(inputs)
+      << "    ADD rax, 64;\n    CMP rax, 256;\n    JNE pair;\n"
+      << prefetch_src("rcx", 1152) << prefetch_src("rcx", 1216)     // the next block's scales
+      << "    VMOVDQU ymm8, [rdx + 320];\n    VMOVDQU ymm9, [rdx + 352];\n";       // the minimums, 4 groups each
+    for 0..inputs : i {
+        // msum = 64 * (minimums . high) + minimums . low; then the two steps of acc
+        s << "    VPXOR ymm0, ymm0, ymm0;\n    VPXOR ymm1, ymm1, ymm1;\n"
+          << "    VBROADCASTSS ymm2, [r10];\n    VPDPBUSD ymm0, ymm8, ymm2;\n"
+          << "    VBROADCASTSS ymm3, [r10 + 4];\n    VPDPBUSD ymm0, ymm9, ymm3;\n"
+          << "    VBROADCASTSS ymm4, [r10 + 8];\n    VPDPBUSD ymm1, ymm8, ymm4;\n"
+          << "    VBROADCASTSS ymm5, [r10 + 12];\n    VPDPBUSD ymm1, ymm9, ymm5;\n"
+          << "    VPSLLD ymm0, ymm0, 6;\n    VPADDD ymm0, ymm0, ymm1;\n    VCVTDQ2PS ymm0, ymm0;\n"
+          << "    VCVTDQ2PS ymm1, ymm" << 12 + i << ";\n"
+          << "    VBROADCASTSS ymm2, [" << INPUT_REGS[i] << "];\n"
+          << "    VMULPS ymm3, ymm2, [rdx];\n    VMULPS ymm4, ymm2, [rdx + 32];\n"
+          << "    VMOVUPS ymm5, [rbx + " << 32 * i << "];\n"
+          << "    VFMADD231PS ymm5, ymm1, ymm3;\n    VFMADD231PS ymm5, ymm0, ymm4;\n"
+          << "    VMOVUPS [rbx + " << 32 * i << "], ymm5;\n    ADD r10, r11;\n";
+    }
+    s << "    VZEROUPPER;\n    }\n}\n";
+    return s;
+}
+
+// Q6_K: one packed block, 8 rows of 256 numbers: the rows' d, then registers of 4 bytes a row: 32 of the codes'
+// low four bits, 16 of their high two, 4 of scales. A half of a block at a time, eight groups of 16 numbers, each
+// with its own scale: a low byte has a number of run `run` and one of run + 2, whose high two bits are in one
+// other byte. A group's sum starts at -32 times the sum of its inputs, which takes the 32 off its codes.
+//
+// ymm0-7 two groups' sums for each input, 8 and 9 the codes, 10 the low four bits' mask, 11 the high bits, then
+// an input's numbers, 12-15 each input's isum.
+function q6_kernel_src(i64 inputs) -> string {
+    const auto SUMS = ["r10", "r10 + r11", "r10 + r11 * 2", "r10 + r14"];
+    const auto HIGH = [["VPSLLW ymm11, ymm11, 4;", ""], ["VPSLLW ymm11, ymm11, 2;", "VPSRLW ymm11, ymm11, 2;"]];
+    string s;
+    s << "function vnni_q6_packed_" << inputs << "(const u8* w, const VnniQ6Packed* scales, const u8* x, i64 xrow, "
+      << "const VnniQ6Sums* sums, i64 sums_row, float* acc) -> void {\n"
+      << "    #asm in(rcx, w), in(rdx, scales), in(r8, x), in(r9, xrow), in(r10, sums), in(r11, sums_row), in(rbx, acc),\n"
+      << "         clobber(rax, rsi, rdi, r12, r13, r14, xmm0, xmm1, xmm2, xmm3, xmm4, xmm5, xmm6, xmm7, xmm8, xmm9, xmm10,\n"
+      << "                 xmm11, xmm12, xmm13, xmm14, xmm15, memory)\n    {\n"
+      << "    MOV r14d, 15;\n    VMOVD xmm10, r14d;\n    VPBROADCASTB ymm10, xmm10;\n    LEA r14, [r11 + r11 * 2];\n"
+      << input_rows(inputs);
+    for 0..inputs : i { s << "    VPXOR ymm" << 12 + i << ", ymm" << 12 + i << ", ymm" << 12 + i << ";\n"; }
+    s << "    XOR eax, eax;\n  half:\n";
+    for 0..i64(4) : g {
+        const i64 run = g / 2, part = g % 2;            // groups g and g + 4 of the half
+        for 0..inputs : i {
+            for 0..i64(2) : side {
+                s << "    VBROADCASTSS ymm" << 2 * i + side << ", [" << SUMS[i] << " + " << 4 * (g + 4 * side) << "];\n";
+            }
+        }
+        for 0..i64(4) : t {
+            const i64 low = 32 * (8 * run + 4 * part + t), high = 32 * (4 * part + t);
+            s << prefetch_src("rcx + rax * 4", low);
+            if (run == 0) { s << prefetch_src("rcx + rax * 2", 1024 + high); }
+            s << "    VMOVDQU ymm8, [rcx + rax * 4 + " << 16 + low << "];\n    VPSRLW ymm9, ymm8, 4;\n"
+              << "    VPAND ymm8, ymm8, ymm10;\n    VPAND ymm9, ymm9, ymm10;\n";
+            for 0..i64(2) : side {
+                s << "    VMOVDQU ymm11, [rcx + rax * 2 + " << 16 + 1024 + high << "];\n    " << HIGH[run][side] << "\n"
+                  << "    VPAND ymm11, ymm11, [rdx + 32];\n"
+                  << "    VPOR ymm" << 8 + side << ", ymm" << 8 + side << ", ymm11;\n";
+            }
+            for 0..inputs : i {
+                for 0..i64(2) : side {
+                    s << "    VBROADCASTSS ymm11, [" << INPUT_REGS[i] << " + rax + "
+                      << 4 + 32 * (run + 2 * side) + 16 * part + 4 * t << "];\n"
+                      << "    VPDPBUSD ymm" << 2 * i + side << ", ymm" << 8 + side << ", ymm11;\n";
+                }
+            }
+        }
+        for 0..i64(2) : side {
+            s << "    VMOVDQU ymm" << 8 + side << ", [rdx + rax * 2 + " << 64 + 32 * (g + 4 * side) << "];\n";
+        }
+        s << add_scaled_src(inputs);
+    }
+    s << "    ADD r10, 32;\n    ADD rax, 128;\n    CMP rax, 256;\n    JNE half;\n"
+      << prefetch_src("rcx", 1536) << prefetch_src("rcx", 1600) << prefetch_src("rcx", 1664);     // the scales
+    for 0..inputs : i {
+        s << "    VCVTDQ2PS ymm1, ymm" << 12 + i << ";\n    VBROADCASTSS ymm2, [" << INPUT_REGS[i] << "];\n"
+          << "    VMULPS ymm2, ymm2, [rdx];\n    VMOVUPS ymm3, [rbx + " << 32 * i << "];\n"
+          << "    VFMADD231PS ymm3, ymm1, ymm2;\n    VMOVUPS [rbx + " << 32 * i << "], ymm3;\n";
+    }
+    s << "    VZEROUPPER;\n    }\n}\n";
+    return s;
+}
+
+// Q8_0: over `blocks` packed blocks, 8 rows of 32 numbers each: the rows' scales, 16-bit floats, then 8
+// registers of codes with their top bits flipped.
+//
+// ymm0-3 each input's acc, 4-7 its isum, 8 the codes, 9 an input's numbers, 10 the rows' scales as floats.
+function q8_kernel_src(i64 inputs) -> string {
+    string s;
+    s << "function vnni_q8_packed_" << inputs << "(const u8* w, i64 blocks, const u8* x, i64 xrow, float* acc) -> void {\n"
+      << "    #asm in(rcx, w), in(rdx, blocks), in(r8, x), in(r9, xrow), in(rbx, acc),\n"
+      << "         clobber(rax, rsi, rdi, r12, r13, xmm0, xmm1, xmm2, xmm3, xmm4, xmm5, xmm6, xmm7, xmm8, xmm9, xmm10,\n"
+      << "                 memory)\n    {\n"
+      << input_rows(inputs);
+    for 0..inputs : i { s << "    VMOVUPS ymm" << i << ", [rbx + " << 32 * i << "];\n"; }
+    s << "    XOR eax, eax;\n  block:\n    VCVTPH2PS ymm10, [rcx];\n";
+    for 0..inputs : i { s << "    VBROADCASTSS ymm" << 4 + i << ", [" << INPUT_REGS[i] << " + rax + 4];\n"; }
+    s << prefetch_src("rcx", 256);
+    for 0..i64(8) : t {
+        s << prefetch_src("rcx", 32 * t) << "    VMOVDQU ymm8, [rcx + " << 16 + 32 * t << "];\n";
+        for 0..inputs : i {
+            s << "    VBROADCASTSS ymm9, [" << INPUT_REGS[i] << " + rax + " << 8 + 4 * t << "];\n"
+              << "    VPDPBUSD ymm" << 4 + i << ", ymm8, ymm9;\n";
+        }
+    }
+    for 0..inputs : i {
+        s << "    VCVTDQ2PS ymm" << 4 + i << ", ymm" << 4 + i << ";\n"
+          << "    VBROADCASTSS ymm9, [" << INPUT_REGS[i] << " + rax];\n    VMULPS ymm9, ymm9, ymm10;\n"
+          << "    VFMADD231PS ymm" << i << ", ymm" << 4 + i << ", ymm9;\n";
+    }
+    s << "    ADD rcx, 272;\n    ADD rax, 40;\n    SUB rdx, 1;\n    JNZ block;\n";
+    for 0..inputs : i { s << "    VMOVUPS [rbx + " << 32 * i << "], ymm" << i << ";\n"; }
+    s << "    VZEROUPPER;\n    }\n}\n";
+    return s;
+}
+
+// `name`, which picks among the kernels name_1 to name_4.
+function pick_src(const string name, const string params, const string args) -> string {
+    string s;
+    s << "export function " << name << "(i64 inputs, " << params << ") -> void {\n    switch (inputs) {\n";
+    for 1..=PACKED_INPUTS : m { s << "        case " << m << ": " << name << "_" << m << "(" << args << ");\n"; }
+    s << "        default: panic(\"" << name << ": 1 to " << PACKED_INPUTS << " inputs\");\n    }\n}\n";
+    return s;
+}
+
+// The kernels, and vnni_q4_packed, vnni_q6_packed and vnni_q8_packed, which pick one, as declarations to graft.
+export function packed_kernels() -> Syntax {
+    string[] keep;
+    for 1..=PACKED_INPUTS : m {
+        push(keep, q4_kernel_src(m));
+        push(keep, q6_kernel_src(m));
+        push(keep, q8_kernel_src(m));
+    }
+    push(keep, pick_src("vnni_q4_packed", "const u8* w, const VnniQ4Packed* scales, const u8* x, i64 xrow, const VnniQ4Sums* sums, i64 sums_row, float* acc",
+                        "w, scales, x, xrow, sums, sums_row, acc"));
+    push(keep, pick_src("vnni_q6_packed", "const u8* w, const VnniQ6Packed* scales, const u8* x, i64 xrow, const VnniQ6Sums* sums, i64 sums_row, float* acc",
+                        "w, scales, x, xrow, sums, sums_row, acc"));
+    push(keep, pick_src("vnni_q8_packed","const u8* w, i64 blocks, const u8* x, i64 xrow, float* acc",
+                        "w, blocks, x, xrow, acc"));
+    char*[] srcs;
+    for 0..len(keep) : i { push(srcs, data(&keep[i])); }
+    return quote { #@srcs; };
+}

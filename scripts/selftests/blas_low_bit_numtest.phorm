@@ -1,0 +1,371 @@
+// blas_low_bit_numtest.phorm -- packed and raw products against scalar block arithmetic.
+// Also run with --define=LOW_BIT_PLAIN to exercise the portable kernels.
+import array;
+import string;
+import result;
+import math;
+import memory;
+import rng;
+import testkit;
+import blas_low_bit;
+
+function float_diffs(const float[] a, const float[] b) -> i64 {
+    if (len(a) != len(b)) { return i64(len(a)) + i64(len(b)); }
+    i64 n = 0;
+    for a : v, i {
+        if (f32_bits(*v) != f32_bits(b[i])) { ++n; }
+    }
+    return n;
+}
+
+function<T> refused(const string label, const Result<string, T> r, const string word) -> int {
+    if (r.tag == Result<string, T>::ok) { return ok(label + ": refused", false); }
+    return has_s(label, r.error, word);
+}
+
+// ---- half precision -----------------------------------------------------------------------------
+
+function is_nan_half(u16 h) -> bool { return (h & 0x7C00) == 0x7C00 && (h & 0x3FF) != 0; }
+
+function half_checks() -> int {
+    int fails = 0;
+    i64 wrong = 0;
+    for 0..65536 : i {
+        const u16 h = u16(i);
+        const u16 back = low_bit_float_to_half(low_bit_half_to_float(h));
+        if (is_nan_half(h) ? !is_nan_half(back) : back != h) { ++wrong; }
+    }
+    fails += eq_i64("every half goes to float and back", wrong, 0);
+
+    fails += eq_i64("0x3C00 is 1", f32_bits(low_bit_half_to_float(0x3C00)), f32_bits(1.0f));
+    fails += eq_i64("0x0001 is 2^-24", f32_bits(low_bit_half_to_float(0x0001)), 0x33800000);
+    fails += eq_i64("0x7BFF is 65504", f32_bits(low_bit_half_to_float(0x7BFF)), f32_bits(65504.0f));
+    fails += eq_i64("0xC000 is -2", f32_bits(low_bit_half_to_float(0xC000)), f32_bits(-2.0f));
+
+    // Between each pair of neighbouring halves: the midpoint goes to the even one, the floats next
+    // to it to their own side. The pair 0x7BFF, 0x7C00 has its midpoint at 65520.
+    wrong = 0;
+    for 0..0x7C00 : i {
+        const float lo = low_bit_half_to_float(u16(i));
+        const float hi = i == 0x7BFF ? 65536.0f : low_bit_half_to_float(u16(i + 1));
+        const u32 mid = bit_cast<u32>((lo + hi) * 0.5f);
+        const u16 even = u16(i % 2 == 0 ? i : i + 1);
+        for 0..2 : s {
+            const u32 sign = u32(s) << 31;
+            const u16 hs = u16(s << 15);
+            if (low_bit_float_to_half(bit_cast<float>(sign | mid)) != (hs | even)) { ++wrong; }
+            if (low_bit_float_to_half(bit_cast<float>(sign | (mid - 1))) != (hs | u16(i))) { ++wrong; }
+            if (low_bit_float_to_half(bit_cast<float>(sign | (mid + 1))) != (hs | u16(i + 1))) { ++wrong; }
+        }
+    }
+    fails += eq_i64("midpoints round to even", wrong, 0);
+
+    fails += eq_i64("a large float is infinity", low_bit_float_to_half(1.0e30f), 0x7C00);
+    fails += eq_i64("-infinity", low_bit_float_to_half(bit_cast<float>(u32(0xFF800000))), 0xFC00);
+    fails += ok("a NaN stays a NaN", is_nan_half(low_bit_float_to_half(bit_cast<float>(u32(0x7FC00000)))));
+    fails += ok("a NaN with a low payload stays a NaN",
+                is_nan_half(low_bit_float_to_half(bit_cast<float>(u32(0x7F800001)))));
+    fails += eq_i64("a tiny float is zero", low_bit_float_to_half(1.0e-30f), 0);
+    fails += eq_i64("a tiny negative float is -0", low_bit_float_to_half(-1.0e-30f), 0x8000);
+    return fails;
+}
+
+function format_length_checks() -> int {
+    int fails = 0;
+    float[] x;
+    u8[] b;
+    resize(x, 512);
+    resize(b, 1024);
+    fails += refused("row bytes q8_0 33", low_bit_row_bytes(LowBit::q8_0, 33), "q8_0");
+    fails += refused("row bytes q4_k 128", low_bit_row_bytes(LowBit::q4_k, 128), "q4_k");
+    fails += refused("row bytes negative", low_bit_row_bytes(LowBit::q8_0, -32), "-32");
+    fails += refused("decode q8_0 31", low_bit_decode(LowBit::q8_0, &b[0], 31, &x[0]), "31");
+    fails += refused("decode q4_k 288", low_bit_decode(LowBit::q4_k, &b[0], 288, &x[0]), "288");
+    fails += refused("encode q8_0 48", low_bit_encode_q8_0(&x[0], 48, &b[0]), "48");
+    return fails;
+}
+
+// ---- the products -------------------------------------------------------------------------------
+
+// x's m rows of k, compressed for kind.
+function inputs_of(LowBit kind, const float* x, i64 m, i64 k) -> u8[] {
+    const i64! row = low_bit_input_row_bytes(kind, k);
+    if (row.tag == Result<string, i64>::error) { panic("inputs: " + row.error); }
+    u8[] out;
+    resize(out, size_t(m * row.ok));
+    const i64! done = low_bit_inputs(kind, x, m, k, &out[0]);
+    if (done.tag == Result<string, i64>::error) { panic("inputs: " + done.error); }
+    return out;
+}
+
+// y + the reference's product, and y + the fast one's on the same inputs.
+function ref_of(LowBit kind, const u8[] xq, i64 m, const u8* w, i64 n, i64 k, const float[] y) -> float[] {
+    float[] out = y;
+    const bool! r = low_bit_mm_ref(kind, &xq[0], m, w, n, k, &out[0]);
+    if (r.tag == Result<string, bool>::error) { panic("mm_ref: " + r.error); }
+    return out;
+}
+
+i64 packed_products = 0, packed_wrong = 0;   // fast_of's, of the weights packed
+
+function fast_of(LowBit kind, const u8[] xq, i64 m, const u8* w, i64 n, i64 k, const float[] y) -> float[] {
+    float[] out = y;
+    const bool! r = low_bit_mm(kind, &xq[0], m, w, n, k, &out[0]);
+    if (r.tag == Result<string, bool>::error) { panic("mm: " + r.error); }
+
+    // The packed weights' product is the same again.
+    u8[] packed;
+    resize(packed, size_t(n * must(low_bit_row_bytes(kind, k))));
+    must(low_bit_pack(kind, w, n, k, &packed[0]));
+    float[] again = y;
+    must(low_bit_mm_packed(kind, &xq[0], m, &packed[0], n, k, &again[0]));
+    ++packed_products;
+    packed_wrong += float_diffs(again, out);
+    return out;
+}
+
+// Random weight blocks: the scales random halves, every other byte any byte.
+function random_blocks(Rng* g, LowBit kind, i64 count) -> u8[] {
+    const i64 size = low_bit_block_bytes(kind);
+    u8[] out;
+    resize(out, size_t(count * size));
+    for out : b { *b = u8(next_below(g, 256)); }
+    for 0..count : i {
+        u8* p = &out[i * size + low_bit_halves_at(kind)];
+        for 0..low_bit_halves(kind) : h { low_bit_store_half(p +@ 2 * h, 0.001f + 0.01f * next_float(g)); }
+    }
+    return out;
+}
+
+function random_floats(Rng* g, i64 n) -> float[] {
+    float[] out;
+    for 0..n : i { push(out, float(next_normal(g))); }
+    return out;
+}
+
+// The fast product against the reference, bit for bit: M and N from 1 to SHAPES, one to three
+// blocks, y not starting at zero.
+const i64 SHAPES = 17;
+
+function shape_checks(LowBit kind) -> int {
+    int fails = 0;
+    Rng g;
+    seed(&g, 20261226);
+    for 1..=i64(3) : count {
+        const i64 k = count * low_bit_block_len(kind);
+        const u8[] w = random_blocks(&g, kind, SHAPES * count);
+        const float[] x = random_floats(&g, SHAPES * k);
+        const u8[] xq = inputs_of(kind, &x[0], SHAPES, k);
+        i64 wrong = 0, unchanged = 0;
+        for 1..=SHAPES : m {
+            for 1..=SHAPES : n {
+                const float[] y = random_floats(&g, m * n);
+                const float[] ref = ref_of(kind, xq, m, &w[0], n, k, y);
+                if (float_diffs(ref, y) == 0) { ++unchanged; }
+                wrong += float_diffs(fast_of(kind, xq, m, &w[0], n, k, y), ref);
+            }
+        }
+        const string label = `{low_bit_name(kind)}, {count} blocks`;
+        fails += eq_i64(label + ": fast against reference", wrong, 0);
+        fails += eq_i64(label + ": products that left y alone", unchanged, 0);
+    }
+    return fails;
+}
+
+function extreme_checks(LowBit kind, u8 weight_byte, const string label) -> int {
+    const i64 blocks = 2, m = 3, n = 9;
+    const i64 len_ = low_bit_block_len(kind);
+    const i64 size = low_bit_block_bytes(kind);
+    const i64 k = blocks * len_;
+    u8[] w;
+    resize(w, size_t(n * blocks * size));
+    for w : b { *b = weight_byte; }
+    for 0..(n * blocks) : i {
+        u8* p = &w[i * size];
+        for 0..low_bit_halves(kind) : h { low_bit_store_half(p +@ (low_bit_halves_at(kind) + 2 * h), h == 0 ? 0.5f : 0.25f); }
+        if (kind == LowBit::q6_k) { for 0..LOW_BIT_Q6_GROUPS : j { p[192 + j] = 0x80; } }
+    }
+    float[] x;
+    for 0..m : row {
+        for 0..k : i { push(x, row == 0 ? 1.0f : row == 1 ? -1.0f : (i % len_ < len_ / 2 ? 1.0f : -1.0f)); }
+    }
+    const u8[] xq = inputs_of(kind, &x[0], m, k);
+    float[] zero;
+    resize(zero, size_t(m * n));
+    const float[] ref = ref_of(kind, xq, m, &w[0], n, k, zero);
+    int fails = eq_i64(label + ": fast against reference",
+                       float_diffs(fast_of(kind, xq, m, &w[0], n, k, zero), ref), 0);
+
+    // Every code taken is 127 or -127.
+    const i64 xsize = low_bit_input_row_bytes(kind, len_) ?? 0;
+    const i64 first = kind == LowBit::q8_0 ? 8 : 4;     // where a block's numbers start
+    i64 other = 0;
+    for 0..(m * blocks) : b {
+        for 0..len_ : e {
+            const i8 q = i8(xq[b * xsize + first + e]);
+            if (q != 127 && q != -127) { ++other; }
+        }
+    }
+    fails += eq_i64(label + ": every input 127 or -127", other, 0);
+
+    // Row 0's x are all 1, so a block's sums are known whole numbers. Q4_K and Q6_K: f = -127, every q is
+    // -127 and d = 1 / f. Q8_0: every q is 127 and d is 1 / 127 as a half.
+    float want = 0.0f;
+    const float dx = kind == LowBit::q8_0 ? low_bit_half_to_float(low_bit_float_to_half(1.0f / 127.0f)) : 1.0f / -127.0f;
+    for 0..blocks : b {
+        switch (kind) {
+            case LowBit::q8_0:
+                const i32 isum = 32 * 127 * i8(weight_byte);
+                want = fma(isum, 0.5f * dx, want);
+            case LowBit::q4_k:
+                const i32 isum = 256 * 63 * 15 * -127, msum = 256 * 63 * -127;
+                want = fma(0.5f * dx, isum, want);
+                want = fma(-(0.25f * dx), msum, want);
+            case LowBit::q6_k:
+                const i32 isum = 256 * -128 * (weight_byte == 0 ? -32 : 31) * -127;
+                want = fma(0.5f * dx, isum, want);
+        }
+    }
+    fails += eq_i64(label + ": the sum of the largest numbers", f32_bits(ref[0]), f32_bits(want));
+    return fails;
+}
+
+// A block's sum past 2^24 that no float holds is rounded to a float before the multiply-add. One code
+// of 14 among 15s makes the sum odd, -30715839. The first block's scale is -1, so it leaves
+// 30715840; the second adds the sum itself: 0 when it was rounded first, 1 when it was not.
+function rounded_sum_checks() -> int {
+    const i64 blocks = 2, k = 512;
+    const i64 size = low_bit_block_bytes(LowBit::q4_k);
+    u8[] w;
+    resize(w, size_t(blocks * size));
+    for w : b { *b = 0xFF; }
+    for 0..blocks : b {
+        low_bit_store_half(&w[b * size], 1.0f);
+        low_bit_store_half(&w[b * size + 2], 0.0f);
+        w[b * size + 16] = 0xFE;
+    }
+    float[] x;
+    for 0..k : i { push(x, i < k / 2 ? 127.0f : -127.0f); }
+    const u8[] xq = inputs_of(LowBit::q4_k, &x[0], 1, k);
+    const float[] zero = [0.0f];
+    const float[] ref = ref_of(LowBit::q4_k, xq, 1, &w[0], 1, k, zero);
+    int fails = eq_i64("a sum no float holds is rounded first", f32_bits(ref[0]), 0);
+    const float[] fast = fast_of(LowBit::q4_k, xq, 1, &w[0], 1, k, zero);
+    fails += eq_i64("and in the fast product", f32_bits(fast[0]), 0);
+    return fails;
+}
+
+function product_length_checks() -> int {
+    int fails = 0;
+    float[] x;
+    float[] y;
+    u8[] q;
+    u8[] w;
+    resize(x, 512);
+    resize(y, 4);
+    resize(q, 1024);
+    resize(w, 1024);
+    fails += refused("input row bytes q4_k 32", low_bit_input_row_bytes(LowBit::q4_k, 32), "q4_k");
+    fails += refused("inputs q8_0 40", low_bit_inputs(LowBit::q8_0, &x[0], 1, 40, &q[0]), "40");
+    fails += refused("inputs q4_k 300", low_bit_inputs(LowBit::q4_k, &x[0], 1, 300, &q[0]), "300");
+    fails += refused("inputs of -1 rows", low_bit_inputs(LowBit::q8_0, &x[0], -1, 32, &q[0]), "-1");
+    fails += refused("mm_ref q8_0 33", low_bit_mm_ref(LowBit::q8_0, &q[0], 1, &w[0], 1, 33, &y[0]), "33");
+    fails += refused("mm q4_k 255", low_bit_mm(LowBit::q4_k, &q[0], 1, &w[0], 1, 255, &y[0]), "255");
+    fails += refused("mm_ref of -2 rows", low_bit_mm_ref(LowBit::q8_0, &q[0], 1, &w[0], -2, 32, &y[0]), "-2");
+    fails += refused("mm of -3 inputs", low_bit_mm(LowBit::q8_0, &q[0], -3, &w[0], 1, 32, &y[0]), "-3");
+    return fails;
+}
+
+// The scales a packed block's own arithmetic has to get right, one after another as d and as dmin: every half
+// but the infinite and the NaNs, which are refused.
+function pack_checks(LowBit kind) -> int {
+    const string label = low_bit_name(kind);
+    int fails = 0;
+    const i64 n = 0x800;                        // rows of one block, each with the next half
+    const i64 k = low_bit_block_len(kind), size = low_bit_block_bytes(kind);
+    Rng g;
+    seed(&g, 20261228);
+    const float[] x = random_floats(&g, k);
+    const u8[] xq = inputs_of(kind, &x[0], 1, k);
+    float[] zero;
+    resize(zero, size_t(n));
+    i64 wrong = 0, halves = 0;
+    u8[] w = random_blocks(&g, kind, n);
+    for (i64 first = 0; first < 0x10000; first += n) {
+        if ((first & 0x7C00) == 0x7C00) { continue; }
+        for 0..n : r {
+            const i64 h = first + r;
+            const i64 at = (h & 0x7C00) == 0x7C00 ? h & 0x83FF : h;
+            const i64 other = at ^ 0x8155;
+            for 0..low_bit_halves(kind) : s {
+                u8* p = &w[r * size + low_bit_halves_at(kind) + 2 * s];
+                p[0] = u8((s == 0 ? at : other) & 0xFF);
+                p[1] = u8((s == 0 ? at : other) >> 8);
+            }
+            ++halves;
+        }
+        const float[] ref = ref_of(kind, xq, 1, &w[0], n, k, zero);
+        const i64 before = packed_wrong;
+        wrong += float_diffs(fast_of(kind, xq, 1, &w[0], n, k, zero), ref) + packed_wrong - before;
+    }
+    fails += eq_i64(label + ": every finite half as a scale", wrong, 0);
+    fails += ok(label + ": halves tried", halves > 0xF000);
+
+    u8[] out;
+    resize(out, size_t(n * size));
+    w[size * 3 + low_bit_halves_at(kind) + 1] = 0x7C;
+    fails += refused("pack an infinite scale", low_bit_pack(kind, &w[0], 8, k, &out[0]), "row 3");
+    fails += refused("pack -1 rows", low_bit_pack(kind, &w[0], -1, k, &out[0]), "-1");
+    fails += refused("pack rows of a number too few", low_bit_pack(kind, &w[0], 8, k - 1, &out[0]), to_string(k - 1));
+    return fails;
+}
+
+// Offset both arrays and use odd row strides. Dyadic values keep all partial sums exact.
+function weight16_checks(Weight16 kind) -> int {
+    int fails = 0;
+    for [1, 7, 8, 16, 31, 32, 33, 48, 63, 64, 97, 1024] : width {
+        const i64 k = *width;
+        float[] x, y, want;
+        u16[] w;
+        resize(x, size_t(3 * k + 1));
+        resize(w, size_t(11 * k + 1));
+        for 0..3 * k : i { x[1 + i] = float(i % 11 - 5) / 8.0f; }
+        for 0..11 * k : i {
+            const float f = float(i % 17 - 8) / 4.0f;
+            w[1 + i] = kind == Weight16::fp16 ? low_bit_float_to_half(f) : u16(f32_bits(f) >> 16);
+        }
+        for 0..i64(3) : i {
+            for 0..i64(11) : j {
+                float expected = 1.25f;
+                for 0..k : p { expected += x[1 + i * k + p] * (float((j * k + p) % 17 - 8) / 4.0f); }
+                push(want, expected);
+                push(y, 1.25f);
+            }
+        }
+        must(weight16_mm(kind, &x[1], 3, &w[1], 11, k, &y[0]));
+        fails += eq_i64(`16-bit weights, k={k}`, float_diffs(y, want), 0);
+    }
+    float value = 2.0f;
+    must(weight16_mm(kind, null, 2, null, 3, 0, &value));
+    fails += eq_i64("empty product", f32_bits(value), f32_bits(2.0f));
+    fails += refused("negative width", weight16_mm(kind, null, 1, null, 1, -1, &value), "negative");
+    return fails;
+}
+
+function main() -> int {
+    int fails = half_checks() + format_length_checks() + product_length_checks();
+    fails += weight16_checks(Weight16::fp16) + weight16_checks(Weight16::bf16);
+    for [LowBit::q8_0, LowBit::q4_k, LowBit::q6_k] : kind {
+        fails += shape_checks(*kind);
+        fails += pack_checks(*kind);
+    }
+    fails += extreme_checks(LowBit::q4_k, 0xFF, "q4_k extremes");
+    fails += extreme_checks(LowBit::q8_0, 0x7F, "q8_0 extremes, 127");
+    fails += extreme_checks(LowBit::q8_0, 0x80, "q8_0 extremes, -128");
+    fails += extreme_checks(LowBit::q6_k, 0x00, "q6_k extremes, -32");
+    fails += extreme_checks(LowBit::q6_k, 0xFF, "q6_k extremes, 31");
+    fails += rounded_sum_checks();
+    fails += eq_i64("packed weights: numbers that differ from the product of the same weights unpacked", packed_wrong, 0);
+    fails += ok("and there were such products", packed_products > 1000);
+    return fails;
+}
