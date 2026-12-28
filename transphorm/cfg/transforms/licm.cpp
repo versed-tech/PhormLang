@@ -572,7 +572,9 @@ struct LicmLoopRun {
     bool setUp();
     void findInvariants();
     void prepareHoist();
-    void decideHoists();
+    bool decideHoists();
+    bool anyToHoist() const;
+    void declineLiveIntoHeader();
     void pressureGate();
     void gateEachInstr(HoistBudget& budget, VRegMap<int>& useByAccepted);
     void gateByGroup(HoistBudget& budget, const GatePoints& near);
@@ -603,8 +605,12 @@ bool LoopInvariantCodeMotion::processLoop(CFG& cfg, LoopInfo* loop, AnalysisMana
 
     r.prepareHoist();
     CFG_PASS_TIME("LICM::Hoist");
-    { CFG_PASS_TIME("LICM::Decide");
-      r.decideHoists(); }
+    const bool anyLeft = [&]{ CFG_PASS_TIME("LICM::Decide");
+                              return r.decideHoists(); }();
+    if (!anyLeft) {   // the steps up to the promotion act only for a candidate to hoist
+        if (cfgDebugActive()) r.traceNotHoisted();
+        return r.promote();
+    }
     static const bool licmPressureGate = kLicmPressureGate.asBool();
     if (licmPressureGate) { CFG_PASS_TIME("LICM::Gate");
                             r.pressureGate(); }
@@ -825,8 +831,9 @@ void LicmLoopRun::prepareHoist() {
     }
 }
 
-// The first `willHoist` verdict per candidate: safe to hoist, and worth it.
-void LicmLoopRun::decideHoists() {
+// The first `willHoist` verdict per candidate: safe to hoist, and worth it. False when no
+// candidate is left.
+bool LicmLoopRun::decideHoists() {
     const bool rematGate = !kSkipLicmRematGate;
     static const bool speculateStackLoads = kLicmSpeculateStackLoads.asBool();
     willHoist.assign(invariantInstrs.size(), false);
@@ -846,39 +853,11 @@ void LicmLoopRun::decideHoists() {
         }
     }
 
-    // WHAT IS LIVE INTO THE HEADER cannot be hoisted's destination. This IR is not SSA: a
-    // def writes a register that may already hold a value. Hoisting moves the write to
-    // before the loop's first instruction, so a register whose value from before the loop
-    // is still read -- inside the loop before the def, or after it along a path that skips
-    // the def -- would read the hoisted value instead. Both tiers of isSafeToHoist argue
-    // about whether the def may RUN early (it cannot trap; its block dominates the exits),
-    // neither about what it OVERWRITES; for a fresh value that question does not arise,
-    // which is why speculation is sound for LLVM's SSA and was not here (`a = 0.92` under
-    // a branch that never runs, hoisted over the `a = 0.0` the return read).
-    const KeptLiveness* kept = licmKeptLiveness(cfg, am, licm.gateLive_, *licm.minter_);
-    const BitVector headerLiveIn = kept ? kept->liveInOf(*loop->header) : BitVector{};
-
     for (size_t i = 0; i < invariantInstrs.size(); ++i) {
         CFGBlock* b = invariantInstrs[i].first;
         size_t k = invariantInstrs[i].second;
         if (k >= b->irBlock->instructions.size()) continue;
         const Instruction& cand = b->irBlock->instructions[k];
-        {
-            // EXCEPT AN IN-PLACE WIDEN (`movsxd v21, v21`, an outer IV widened to index the
-            // inner loop): it writes its register's own value back, only wider, so running it
-            // once before the loop leaves every reader the value it read -- and its register is
-            // live in by construction, the widen reading it. (collectLoopDefinitions draws the
-            // same line: a self-widen is not an assignment.)
-            const VReg d = InstrAccess::getDef(cand);
-            const bool selfWiden = cand.op == Op::MOVX_RR && cand.rd == cand.rs1;
-            if (!kept || (!selfWiden && d != NO_REG && static_cast<size_t>(d.num()) < headerLiveIn.size() &&
-                          headerLiveIn.test(static_cast<size_t>(d.num())))) {
-                if (cfgDebugActive())
-                    CFG_DEBUG_PRINT("LICM", "      DECLINE %s : %s\n", renderInstr(cand).c_str(),
-                                    kept ? "its destination is live into the loop" : "no liveness");
-                continue;
-            }
-        }
         // Decline trivially-rematerializable candidates (see kSkipLicmRematGate):
         // recompute-at-use is as cheap as the hoist and avoids pinning a register
         // / blocking address-mode folding. The closure pass below then drops any
@@ -930,6 +909,50 @@ void LicmLoopRun::decideHoists() {
                 b == loop->header ? "" : " -- NOT the header",
                 undominatedExit ? ", does not dominate exiting " : "",
                 undominatedExit ? blockId(undominatedExit).c_str() : "");
+        }
+    }
+
+    // Asked last, and only with a candidate left: it brings the kept liveness up to date.
+    if (!anyToHoist()) return false;
+    declineLiveIntoHeader();
+    return anyToHoist();
+}
+
+bool LicmLoopRun::anyToHoist() const {
+    return std::find(willHoist.begin(), willHoist.end(), true) != willHoist.end();
+}
+
+// WHAT IS LIVE INTO THE HEADER cannot be hoisted's destination. This IR is not SSA: a
+// def writes a register that may already hold a value. Hoisting moves the write to
+// before the loop's first instruction, so a register whose value from before the loop
+// is still read -- inside the loop before the def, or after it along a path that skips
+// the def -- would read the hoisted value instead. Both tiers of isSafeToHoist argue
+// about whether the def may RUN early (it cannot trap; its block dominates the exits),
+// neither about what it OVERWRITES; for a fresh value that question does not arise,
+// which is why speculation is sound for LLVM's SSA and was not here (`a = 0.92` under
+// a branch that never runs, hoisted over the `a = 0.0` the return read).
+void LicmLoopRun::declineLiveIntoHeader() {
+    const KeptLiveness* kept = licmKeptLiveness(cfg, am, licm.gateLive_, *licm.minter_);
+    const BitVector headerLiveIn = kept ? kept->liveInOf(*loop->header) : BitVector{};
+    for (size_t i = 0; i < invariantInstrs.size(); ++i) {
+        const Instruction* cand = candInstr(i);
+        if (!cand) continue;
+        // EXCEPT AN IN-PLACE WIDEN (`movsxd v21, v21`, an outer IV widened to index the
+        // inner loop): it writes its register's own value back, only wider, so running it
+        // once before the loop leaves every reader the value it read -- and its register is
+        // live in by construction, the widen reading it. (collectLoopDefinitions draws the
+        // same line: a self-widen is not an assignment.)
+        const VReg d = InstrAccess::getDef(*cand);
+        const bool selfWiden = cand->op == Op::MOVX_RR && cand->rd == cand->rs1;
+        if (!kept || (!selfWiden && d != NO_REG && static_cast<size_t>(d.num()) < headerLiveIn.size() &&
+                      headerLiveIn.test(static_cast<size_t>(d.num())))) {
+            if (cfgDebugActive())
+                CFG_DEBUG_PRINT("LICM", "      DECLINE %s : %s\n", renderInstr(*cand).c_str(),
+                                kept ? "its destination is live into the loop" : "no liveness");
+            // A remat decline goes too: it lets the closure take the def along for a hoisted
+            // user, and this one may not move for anyone.
+            willHoist[i] = false;
+            rematDeclined[i] = false;
         }
     }
 }
