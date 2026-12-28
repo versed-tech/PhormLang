@@ -91,6 +91,7 @@ for (let i = 0; i < 2048; ++i) {
     const a = Number(x) / 2**52, b = Number(y) / 2**52;
     const residual = x*y - BigInt(a*b * 2**104);
     assert.equal(w.fused(a,b,-(a*b)), Number(residual) / 2**104);
+    assert.equal(w.product_error(a,b), Number(residual) / 2**104);
 }
 for (const x of [-50, -1, -0.1, 0, 0.1, 1, 50]) {
     assert.ok(Math.abs(w.expo(x) - Math.exp(x)) <= 2*eps*Math.exp(x));

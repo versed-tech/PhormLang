@@ -568,6 +568,30 @@ TEST_CASE("Wasm publishes complete files without clobbering a temporary sibling"
     CHECK_FALSE(std::filesystem::exists(dir / "blocked.wasm.0.tmp"));
 }
 
+TEST_CASE("Wasm resolves intrinsic FMA independently of adjacent source files", "[wasm]") {
+    const auto dir = testTempDir() / "wasm_arithmetic";
+    std::filesystem::create_directories(dir);
+    const auto source = dir / "wraw.phorm";
+    const auto output = dir / "wraw.wasm";
+    std::ofstream(dir / "wasm_fma.phorm") << "unrelated source";
+    std::ofstream(source) << R"(
+        export function raw(double a, double b, double c) -> double { return __fma(a, b, c); }
+        export function raw32(float a, float b, float c) -> float { return __fma(a, b, c); }
+    )";
+    REQUIRE(compileWasmFile(source, output, g_testOptLevel));
+    const auto original = readWasmTestFile(output);
+    REQUIRE(compileWasmFile(source, output, g_testOptLevel));
+    CHECK(readWasmTestFile(output) == original);
+    std::ofstream(source) << "export function answer() -> int { return 42; }";
+    REQUIRE(compileWasmFile(source, output, g_testOptLevel));
+    const auto small = readWasmTestFile(output);
+    std::ofstream(source, std::ios::app) << R"(
+        function unused(double a, double b, double c) -> double { return __fma(a, b, c); }
+    )";
+    REQUIRE(compileWasmFile(source, output, g_testOptLevel));
+    CHECK(readWasmTestFile(output) == small);
+}
+
 TEST_CASE("Wasm preserves scalar widths in exported signatures", "[wasm]") {
     auto source = testTempDir() / "wasmtypes.phorm";
     auto output = testTempDir() / "wasmtypes.wasm";

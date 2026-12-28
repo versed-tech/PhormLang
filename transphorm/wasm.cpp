@@ -1744,7 +1744,8 @@ struct Body {
     }
 };
 
-Bytes encode(const Sources& sources, const Runtime::ModuleCompileState& root) {
+Bytes encode(const Sources& sources, const Runtime::ModuleCompileState& root,
+             const std::function<const CallableInfo*(bool)>& fmaHelper) {
     const auto& checker = *root.checker;
     std::map<std::string, Function*> exports;
     for (auto& f : root.ir->functions) {
@@ -1866,7 +1867,19 @@ Bytes encode(const Sources& sources, const Runtime::ModuleCompileState& root) {
                 ins.push_back(Instr::jmp(branch.targetBlock));
             }
             for (size_t j = 0; j < ins.size(); ++j) {
-                const auto& in = ins[j];
+                auto& in = ins[j];
+                if (in.op == Op::FMA_SD_RRR || in.op == Op::FMA_SS_RRR) {
+                    // IRGen stores c,a,b for a*b+c. Lower only reachable
+                    // sites, before ordinary call discovery assigns indices.
+                    const bool dbl = in.op == Op::FMA_SD_RRR;
+                    const auto* t = dbl ? ir.types.builtins().t_double : ir.types.builtins().t_float;
+                    try {
+                        in = Instr::call(fmaHelper(dbl), {in.rs2, in.rs3, in.rs1},
+                                         {t, t, t}, in.rd, true, in.allocScopeId, t);
+                    } catch (const std::runtime_error& e) {
+                        throw diagnostic(i, e);
+                    }
+                }
                 if (in.op == Op::ASM_BLOCK)
                     throw diagnostic(i, std::runtime_error("Wasm cannot emit inline assembly"));
                 if (in.op == OpRegistry::FUNC_ADDR) {
@@ -2283,6 +2296,12 @@ bool compileWasmFile(const std::filesystem::path& source, const std::filesystem:
     CompileSession session;
     SourcePublications interfaces;
     Runtime rt;
+    // Source directories belong to this compilation. Leaving them in
+    // the thread's library paths can redirect a later intrinsic lookup.
+    struct SourceSearchScope {
+        std::vector<std::filesystem::path> libraries = ModuleLoader::searchPaths();
+        ~SourceSearchScope() { ModuleLoader::swapSearchPaths(std::move(libraries)); }
+    } search;
     rt.sourcePath = std::filesystem::absolute(source);
     rt.addModuleSearchPath(rt.sourcePath.parent_path());
     ModuleLoader::setOptLevel(static_cast<int>(level));
@@ -2355,6 +2374,48 @@ bool compileWasmFile(const std::filesystem::path& source, const std::filesystem:
     }
     if (!frontEnd(rt, level, [&](const Program& p) { prepare(p, imported); })) return false;
     finishSource(rt, sources, true);
-    publishModule(output, encode(sources, *rt.compileState()));
+    // The software FMA library is a leaf containing only pure arithmetic.
+    // Keep its runtime alive through emission, without publishing symbols
+    // into the user's scope or loading a source file beside the caller.
+    std::unique_ptr<Runtime> arithmetic;
+    const CallableInfo* helpers[2] = {};
+    auto fmaHelper = [&](bool dbl) -> const CallableInfo* {
+        auto& cached = helpers[dbl ? 1 : 0];
+        if (cached) return cached;
+        const auto module = ISymbol::intern("wasm_fma");
+        if (!helpers[0] && !helpers[1]) {
+            std::filesystem::path path;
+            for (const auto& dir : search.libraries) {
+                const auto candidate = dir / "wasm_fma.phorm";
+                if (!std::filesystem::is_regular_file(candidate)) continue;
+                if (!path.empty() && !std::filesystem::equivalent(path, candidate))
+                    throw std::runtime_error("Wasm __fma: ambiguous wasm_fma.phorm in module search paths");
+                path = candidate;
+            }
+            if (path.empty()) throw std::runtime_error("Wasm __fma requires wasm_fma.phorm in the Phorm library");
+            protect(path);
+            if (auto it = sources.paths.find(module); it != sources.paths.end()) {
+                if (!std::filesystem::equivalent(path, it->second))
+                    throw std::runtime_error("Wasm __fma conflicts with module " + it->second.string());
+            } else {
+                arithmetic = std::make_unique<Runtime>();
+                arithmetic->sourcePath = std::filesystem::absolute(path);
+                // A nonempty preparation callback keeps Phorm's call
+                // shape. The native SysV ABI splits Wide across registers.
+                if (!frontEnd(*arithmetic, level, [&](const Program& p) { prepare(p, {}); }))
+                    throw std::runtime_error("Wasm __fma: failed to compile " + path.string());
+                finishSource(*arithmetic, sources, false);
+            }
+        }
+        const auto name = ISymbol::intern(dbl ? "wasm_fma.fused64@double@double@double"
+                                             : "wasm_fma.fused32@float@float@float");
+        const auto it = sources.definitions.find(name);
+        if (it == sources.definitions.end() ||
+            resultType(sources.owner.at(it->second)->types, *it->second) != (dbl ? F64 : F32))
+            throw std::runtime_error("Wasm __fma: missing or incompatible " + std::string(name.c_str()));
+        cached = it->second->callable;
+        return cached;
+    };
+    publishModule(output, encode(sources, *rt.compileState(), fmaHelper));
     return true;
 }

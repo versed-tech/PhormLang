@@ -1,4 +1,9 @@
 import math;
+import dd;
+export function product_error(double a, double b) -> double {
+    dd p = two_prod(a, b);
+    return p.lo;
+}
 export function i32f(float x) -> i32 { return i32(x); }
 export function i32d(double x) -> i32 { return i32(x); }
 export function i64f(float x) -> i64 { return i64(x); }

@@ -329,9 +329,13 @@ For both \texttt{float} and \texttt{double}, the \texttt{math} module
 supports \texttt{sqrt}, \texttt{floor}, \texttt{ceil}, \texttt{trunc},
 \texttt{roundeven} and \texttt{round}. At a tie, \texttt{roundeven}
 chooses the even integer and \texttt{round} rounds away from zero.
-Use \texttt{math.fma} for a fused multiply-add. Its software
-implementation preserves the effect of a single rounding in both
-precisions. The direct \texttt{\_\_fma} intrinsic remains unsupported.
+Both \texttt{math.fma} and the direct \texttt{\_\_fma} intrinsic
+compute a fused multiply-add with a single rounding in either precision.
+The compiler links the required software helper from
+\texttt{wasm\_fma.phorm} in the Phorm library when it encounters a
+reachable fused operation. If you supply a custom module search path,
+include that file. Calling the intrinsic requires no source import and
+adds no host function to the Wasm module.
 Both precisions of \texttt{exp} and \texttt{log}, and the double
 precision \texttt{normal\_cdf}, run without a host math library.
 

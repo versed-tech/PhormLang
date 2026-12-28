@@ -247,6 +247,41 @@ function checkLiterals(level) {
     assert.ok(host.every(x => x === 37));
 }
 
+function checkFma(level) {
+    const source = file('raw.phorm');
+    const target = file('raw.wasm');
+    const args = [level, '--target', 'wasm64', source, '-o', target];
+    const empty = file('empty-library');
+    fs.mkdirSync(empty, {recursive: true});
+    const withoutLibrary = ['--flag', 'modules-path=' + empty, ...args];
+    fs.writeFileSync(source, `
+function unused(double x) -> double { return __fma(x, x, x); }
+export function answer() -> int { return 42; }`);
+    run(withoutLibrary);
+    const saved = fs.readFileSync(target);
+    fs.writeFileSync(source, `
+export function raw(double a, double b, double c) -> double { return __fma(a, b, c); }
+export function raw32(float a, float b, float c) -> float { return __fma(a, b, c); }`);
+    assert.match(run(withoutLibrary, false), /__fma requires wasm_fma\.phorm/);
+    assert.deepEqual(fs.readFileSync(target), saved);
+    run(args);
+    const mod = new WebAssembly.Module(fs.readFileSync(target));
+    assert.deepEqual(WebAssembly.Module.imports(mod), []);
+    const w = new WebAssembly.Instance(mod).exports;
+    assert.deepEqual(Object.keys(w).sort(), ['buffer_start', 'memory', 'raw', 'raw32']);
+    const e = Number.EPSILON;
+    assert.equal(w.raw(1+e, 1-e, -1), -e*e);
+    assert.equal(w.raw32(1+2**-23, 1.5, -(2**-149)), 1.5+2**-23);
+    // An explicit source import and an intrinsic share one helper.
+    fs.writeFileSync(source, `import wasm_fma;
+export function combined(double a, double b) -> double {
+    return __fma(a, b, -1.0) + fused64(a, b, -1.0);
+}`);
+    run(args);
+    const combined = new WebAssembly.Module(fs.readFileSync(target));
+    assert.equal(new WebAssembly.Instance(combined).exports.combined(1+e, 1-e), -2*e*e);
+}
+
 function compile(level, delta) {
     run([level, '--target', 'wasm64', file('wroot.phorm'), '-o', output]);
     const bytes = fs.readFileSync(output);
@@ -263,6 +298,7 @@ function compile(level, delta) {
 }
 {
     const level = process.argv[3];
+    checkFma(level);
     checkGlobals(level);
     checkShutdown(level);
     checkStartup(level, false);
