@@ -238,8 +238,12 @@ bool dedicateVectorLoopExits(CFG& cfg, AnalysisManager& am, const FlatSet<const 
         return false;
     };
     struct Edge { CFGBlock* from; CFGBlock* exit; };
-    std::vector<Edge> edges;
+    std::vector<Edge> edges;        // each once: one out of nested loops is met in each of them
     std::vector<CFGBlock*> exits;   // each once: its phis are recorded before any edge moves
+    auto listed = [&](const CFGBlock* from, const CFGBlock* exit) {
+        return std::any_of(edges.begin(), edges.end(),
+                           [&](const Edge& e) { return e.from == from && e.exit == exit; });
+    };
     am.getResult<LoopAnalysis>(cfg);
     for (const LoopInfo* L : LoopAnalysis::loopsInnermostFirst(cfg)) {
         if (!L->header || !headers.count(L->header->irBlock) || !storesVector(*L)) continue;
@@ -248,7 +252,7 @@ bool dedicateVectorLoopExits(CFG& cfg, AnalysisManager& am, const FlatSet<const 
             for (const CFGBlock* p : X->predecessors) shared |= !L->contains(p);
             if (!shared || !X->irBlock) continue;
             for (CFGBlock* p : X->predecessors)
-                if (L->contains(p)) edges.push_back({p, X});
+                if (L->contains(p) && !listed(p, X)) edges.push_back({p, X});
             if (std::find(exits.begin(), exits.end(), X) == exits.end()) exits.push_back(X);
         }
     }

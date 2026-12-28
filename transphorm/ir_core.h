@@ -37,6 +37,7 @@ struct TypeInfo;        // type_info.h -- held only by pointer
 class TypeRegistry;
 class CallableRegistry;
 struct CompileContext;    // compile_context.h -- IR holds it by reference
+struct ConstRowBuilder;   // const_row_builder.h -- IR owns them
 struct PurityBodySummary; // purity_analysis.cpp -- a Function keeps its final body's
 
 // ============================================================================
@@ -1475,13 +1476,18 @@ struct IR {
     // baked hash continues to resolve after load. See comptime_arena.h.
     std::vector<std::unique_ptr<Node>> templateBodies;
 
+    // The constructors compiled to run at compile time for constant rows (IRGen::constRowBuilder).
+    // Each one's interpreter runs `functions` and clears pointers in them as it dies, so this is
+    // the last member: destroyed first, however the IR goes.
+    FlatMap<const CallableInfo*, std::unique_ptr<ConstRowBuilder>> constRowBuilders;
+
     // Bind the four shared per-compilation resources from the CompileContext (defined below). The IR
     // OWNS none of them -- registries and segments alike are the caller's, exactly like every IRGen has
     // taken `callables` by reference. Sharing a segment across a module's IRs (persistent / program /
     // comptime evalIR) is just passing them the same CompileContext.
     // Out of line (ir_core.cpp), with the move constructor and destructor: each one
-    // destroys `templateBodies` (a constructor does on unwinding), which needs Node's
-    // definition, and this header does not include it.
+    // destroys `templateBodies` and `constRowBuilders` (a constructor does on unwinding), which
+    // needs Node's and ConstRowBuilder's definitions, and this header does not include them.
     explicit IR(CompileContext& c);
 
     // Non-copyable due to reference member

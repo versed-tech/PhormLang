@@ -1,0 +1,244 @@
+// Self-test: cuda, nvrtc, gpu_facts and nvml against the machine's NVIDIA GPU; without one, or without
+// CUDA 13's compiler, it says so and passes.
+//
+// The path a program takes, end to end: open the device, compile CUDA C, load the PTX, move data both
+// ways, launch, time, capture launches into a graph and replay it, one stream's and two that wait for
+// each other. The kernel is y = a x + y over 1000 elements, no multiple of the 256-thread block, so its
+// own bound check is exercised. The inputs are small integers and a = 2, so every result is exact in
+// float32 and is checked bit for bit.
+import array;
+import cuda;
+import gpu_facts;
+import nvml;
+import nvrtc;
+import result;
+import string;
+import testkit;
+
+function axpy_source() -> string {
+    string s;
+    s << "extern \"C\" __global__ void axpy(float* y, const float* x, float a, int n) {\n";
+    s << "    int i = blockIdx.x * blockDim.x + threadIdx.x;\n";
+    s << "    if (i < n) { y[i] = a * x[i] + y[i]; }\n";
+    s << "}\n";
+    return s;
+}
+
+// The kernel, loaded, and what each launch of it takes.
+struct Axpy {
+    CudaModule m;
+    CudaKernel k;
+    float[] xs;
+    float[] ys;
+    CudaBuffer x;
+    CudaBuffer y;
+}
+
+const i64 N = 1000;
+
+function axpy_open(const string arch) -> CudaResult<Axpy> {
+    Axpy a;
+    a.m = cuda_load_ptx(nvrtc_compile(axpy_source(), "axpy.cu", [arch])!)!;
+    a.k = cuda_kernel(&a.m, "axpy")!;
+    for 0..N : i {
+        push(a.xs, float(i % 97));
+        push(a.ys, float(i % 13));
+    }
+    a.x = cuda_alloc(N * 4)!;
+    a.y = cuda_alloc(N * 4)!;
+    cuda_upload(&a.x, a.xs)!;
+    cuda_upload(&a.y, a.ys)!;
+    return CudaResult<Axpy>::ok(move(a));
+}
+
+// to = 2 from + to.
+function axpy_args(const CudaBuffer* to, const CudaBuffer* from) -> CudaArgs {
+    CudaArgs args;
+    cuda_arg_buffer(&args, to);
+    cuda_arg_buffer(&args, from);
+    cuda_arg_f32(&args, 2.0);
+    cuda_arg_i32(&args, i32(N));
+    return args;
+}
+
+function grid() -> CudaDim { return CudaDim(u32((N + 255) / 256), 1, 1); }
+function block() -> CudaDim { return CudaDim(256, 1, 1); }
+
+// The elements of b that are not fx x + fy y.
+function wrong_in(const Axpy* a, const CudaBuffer* b, float fx, float fy) -> CudaResult<i64> {
+    float[] got;
+    resize(got, N);
+    cuda_download(b, &got)!;
+    i64 wrong = 0;
+    for 0..N : i { if (got[i] != fx * a.xs[i] + fy * a.ys[i]) { ++wrong; } }
+    return CudaResult<i64>::ok(wrong);
+}
+
+function t_launch(int* fails, Axpy* a) -> CudaResult<bool> {
+    CudaEvent start = cuda_event()!;
+    CudaEvent end = cuda_event()!;
+    const CudaArgs args = axpy_args(&a.y, &a.x);
+    cuda_record(&start)!;
+    cuda_launch(&a.k, grid(), block(), 0, &args)!;
+    cuda_record(&end)!;
+    cuda_sync()!;
+    fails += ok("elapsed time is non-negative", cuda_elapsed_ms(&start, &end)! >= 0.0);
+    fails += eq_i64("every element of y = 2 x + y, exactly", wrong_in(a, &a.y, 2.0, 1.0)!, 0);
+
+    CudaBuffer z = cuda_alloc(N * 4)!;
+    cuda_copy(&z, &a.y, N * 4)!;
+    fails += eq_i64("a copy on the device", wrong_in(a, &z, 2.0, 1.0)!, 0);
+    cuda_fill32(&z, 0)!;
+    fails += eq_i64("a fill of zero", wrong_in(a, &z, 0.0, 0.0)!, 0);
+
+    CudaBuffer small = cuda_alloc(16)!;
+    fails += ok("an upload larger than its buffer is an error", cuda_upload(&small, a.xs).tag == CudaResult<bool>::error);
+    return CudaResult<bool>::ok(true);
+}
+
+// Three launches captured, and the graph run twice: y as it is when the graph runs, plus 12 x.
+function t_graph(int* fails, Axpy* a) -> CudaResult<bool> {
+    CudaStream s = cuda_stream()!;
+    const CudaArgs args = axpy_args(&a.y, &a.x);
+    cuda_upload(&a.y, a.ys)!;
+    cuda_capture_begin(&s)!;
+    for 0..3 : _ { cuda_launch_on(&a.k, grid(), block(), 0, &args, &s)!; }
+    CudaGraph g = cuda_capture_end(&s)!;
+    cuda_stream_sync(&s)!;
+    fails += eq_i64("a capture runs nothing", wrong_in(a, &a.y, 0.0, 1.0)!, 0);
+    cuda_graph_launch(&g, &s)!;
+    cuda_graph_launch(&g, &s)!;
+    cuda_stream_sync(&s)!;
+    fails += eq_i64("a graph run twice = its launches made six times, exactly", wrong_in(a, &a.y, 12.0, 1.0)!, 0);
+    CudaGraph never;
+    fails += ok("an uncaptured graph is refused", cuda_graph_launch(&never, &s).tag == CudaResult<bool>::error);
+    return CudaResult<bool>::ok(true);
+}
+
+// y = 2 x + y on one stream, then on two at once y += 2 x and z = 2 y' + z, where z must wait for the
+// first, and last y += 2 z, which must wait for z. Launched as they come, then as one graph. From z = 0:
+// y1 = 2x + y, z = 2 y1 = 4x + 2y, and y = y1 + 2 z = 10x + 5y.
+function two_streams(Axpy* a, const CudaBuffer* z, const CudaStream* s, const CudaStream* t, CudaEvent* fork, CudaEvent* joined)
+    -> CudaResult<bool> {
+    const CudaArgs first = axpy_args(&a.y, &a.x);
+    const CudaArgs side = axpy_args(z, &a.y);
+    const CudaArgs last = axpy_args(&a.y, z);
+    cuda_launch_on(&a.k, grid(), block(), 0, &first, s)!;
+    cuda_record_on(fork, s)!;
+    cuda_stream_wait(t, fork)!;
+    cuda_launch_on(&a.k, grid(), block(), 0, &side, t)!;
+    cuda_record_on(joined, t)!;
+    cuda_stream_wait(s, joined)!;
+    cuda_launch_on(&a.k, grid(), block(), 0, &last, s)!;
+    return CudaResult<bool>::ok(true);
+}
+
+function t_two_streams(int* fails, Axpy* a) -> CudaResult<bool> {
+    CudaStream s = cuda_stream()!;
+    CudaStream t = cuda_stream()!;
+    CudaEvent fork = cuda_event()!;
+    CudaEvent joined = cuda_event()!;
+    CudaBuffer z = cuda_alloc(N * 4)!;
+    cuda_upload(&a.y, a.ys)!;
+    cuda_fill32(&z, 0)!;
+    two_streams(a, &z, &s, &t, &fork, &joined)!;
+    cuda_stream_sync(&s)!;
+    fails += eq_i64("two streams that wait for each other: the last launch", wrong_in(a, &a.y, 10.0, 5.0)!, 0);
+    fails += eq_i64("two streams that wait for each other: the other's", wrong_in(a, &z, 4.0, 2.0)!, 0);
+
+    cuda_upload(&a.y, a.ys)!;
+    cuda_fill32(&z, 0)!;
+    cuda_sync()!;
+    cuda_capture_begin(&s)!;
+    two_streams(a, &z, &s, &t, &fork, &joined)!;
+    CudaGraph g = cuda_capture_end(&s)!;
+    cuda_graph_launch(&g, &s)!;
+    cuda_stream_sync(&s)!;
+    fails += eq_i64("the same captured: one graph of both streams' launches", wrong_in(a, &a.y, 10.0, 5.0)!, 0);
+    return CudaResult<bool>::ok(true);
+}
+
+// Dynamic shared memory past the default 48 KB a block: refused until the kernel's limit is raised,
+// then the kernel uses all of it (each thread writes and reads back its last float).
+function t_shared(int* fails, const string arch) -> CudaResult<bool> {
+    string src;
+    src << "extern \"C\" __global__ void big(float* out, int words) {\n";
+    src << "    extern __shared__ float sh[];\n";
+    src << "    for (int i = threadIdx.x; i < words; i += blockDim.x) { sh[i] = (float)i; }\n";
+    src << "    __syncthreads();\n";
+    src << "    if (threadIdx.x == 0) { out[0] = sh[words - 1]; }\n";
+    src << "}\n";
+    CudaModule m = cuda_load_ptx(nvrtc_compile(src, "big.cu", [arch])!)!;
+    CudaKernel k = cuda_kernel(&m, "big")!;
+    const i32 words = 16384;   // 64 KB
+    CudaBuffer out = cuda_alloc(4)!;
+    CudaArgs args;
+    cuda_arg_buffer(&args, &out);
+    cuda_arg_i32(&args, words);
+    fails += ok("64 KB of dynamic shared memory is refused by default",
+                cuda_launch(&k, CudaDim(1, 1, 1), block(), u32(words * 4), &args).tag == CudaResult<bool>::error);
+    cuda_kernel_max_shared(&k, words * 4)!;
+    cuda_launch(&k, CudaDim(1, 1, 1), block(), u32(words * 4), &args)!;
+    cuda_sync()!;
+    float[] got;
+    resize(got, 1);
+    cuda_download(&out, &got)!;
+    fails += ok("with the kernel's limit raised, 64 KB of shared memory is all there", got[0] == float(words - 1));
+    const i32 lean = cuda_kernel_blocks_per_sm(&k, 256, 0)!;
+    const i32 heavy = cuda_kernel_blocks_per_sm(&k, 256, i64(words * 4))!;
+    fails += ok("an SM holds fewer blocks with 64 KB of shared memory each, and at least one", heavy >= 1 && heavy < lean);
+    return CudaResult<bool>::ok(true);
+}
+
+function t_facts(int* fails, const CudaDevice* dev) -> CudaResult<bool> {
+    const GpuFacts f = gpu_facts(dev)!;
+    fails += eq_s("the facts' name is the device's", f.name, cuda_device_name(dev)!);
+    fails += ok("32 threads a warp", f.warp == 32);
+    fails += ok("SMs, clocks, L2 and a bus", f.sms > 0 && f.clock_khz > 0 && f.mem_clock_khz > 0 && f.l2_bytes > 0 && f.bus_bits > 0);
+    fails += ok("a block's threads fit an SM", f.max_threads_block <= f.max_threads_sm);
+    fails += ok("one block of 128 threads may have registers", gpu_regs_for(&f, 128, 1) > 0);
+
+    // Refused before anything is locked: a clock no GPU has, and a GPU that is not there.
+    const NvmlResult<NvmlClockLock> fast = nvml_lock_gpu_clock(cuda_pci_bus_id(dev)!, 999999);
+    fails += ok("a clock over the GPU's most is refused", fast.tag == NvmlResult<NvmlClockLock>::error);
+    const NvmlResult<NvmlClockLock> nowhere = nvml_lock_gpu_clock("00FF:FF:1F.0", 1000);
+    fails += ok("a GPU that is not there is refused", nowhere.tag == NvmlResult<NvmlClockLock>::error);
+    return CudaResult<bool>::ok(true);
+}
+
+// The checks, counting failures into `fails`; a driver or compiler error ends them early (main reports
+// it as a failure).
+function checks(int* fails) -> CudaResult<bool> {
+    CudaDevice dev = cuda_open(0)!;
+    const i32 major = cuda_attribute(&dev, CUDA_ATTR_CC_MAJOR)!;
+    const i32 minor = cuda_attribute(&dev, CUDA_ATTR_CC_MINOR)!;
+    const i32 driver = cuda_driver_version()!;
+    const i32 compiler = nvrtc_version()!;
+    print(`cuda: {cuda_device_name(&dev)!}, compute {major}.{minor}, driver CUDA {driver}, NVRTC {compiler}`);
+    fails += ok("the driver runs NVRTC's PTX", driver >= compiler);
+
+    const string arch = `--gpu-architecture=compute_{major}{minor}`;
+    Axpy a = axpy_open(arch)!;
+    t_launch(fails, &a)!;
+    t_graph(fails, &a)!;
+    t_two_streams(fails, &a)!;
+    t_shared(fails, arch)!;
+    t_facts(fails, &dev)!;
+
+    // A compile error carries NVRTC's log, which names the undeclared identifier.
+    const NvrtcResult<string> bad = nvrtc_compile("extern \"C\" __global__ void f() { undeclared_name = 1; }\n", "bad.cu", [arch]);
+    fails += ok("a broken kernel's error carries the log", bad.tag == NvrtcResult<string>::error && contains(bad.error, "undeclared_name"));
+    return CudaResult<bool>::ok(true);
+}
+
+function main() -> int {
+    if (!cuda_present()) { print("cuda: skipped, no NVIDIA GPU"); return 0; }
+    if (!nvrtc_present()) { print("cuda: skipped, no CUDA 13 compiler"); return 0; }
+    int fails = 0;
+    const CudaResult<bool> r = checks(&fails);
+    if (r.tag == CudaResult<bool>::error) {
+        print(`cuda_gpu_selftest: {r.error}`);
+        ++fails;
+    }
+    return fails;
+}

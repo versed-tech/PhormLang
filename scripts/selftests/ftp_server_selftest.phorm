@@ -6,6 +6,8 @@
 //     older lists, active mode refused, and over FTPS nothing before TLS, nor said in the clear;
 //   * it stops with clients still there, and says what is wrong with a configuration.
 // Self-tests run from the repository root.
+// COMPILED ONLY: SFTP's key exchange and signatures are cryptography, too slow in the interpreter.
+// selftest-configs: jit-O0 jit-O2
 import algorithm;    // sort
 import array;
 import datetime;     // Instant

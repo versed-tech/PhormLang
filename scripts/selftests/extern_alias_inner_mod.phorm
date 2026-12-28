@@ -1,0 +1,7 @@
+// The module under extern_alias_mod (extern_alias_selftest): a private extern under the alias its
+// importer gives to another function.
+#from #if (PLATFORM == "Windows") "ucrtbase" #else "libc.so.6" #endif {
+    extern function tolower(int n) -> u32 as _x_int;
+}
+
+export function inner_int(int n) -> u32 { return _x_int(n); }

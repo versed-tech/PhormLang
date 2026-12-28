@@ -1,0 +1,226 @@
+// bpe.phorm -- a byte-pair tokenizer (Sennrich et al. 2016; GPT-2's byte-level form): text as fewer,
+// longer tokens than its characters, learned from a text. It works on a text's characters as numbers,
+// each its place in an alphabet, so that a language model can read either.
+//
+//     // ids: a text's characters, alphabet[ids[i]] the i-th
+//     const Bpe t = bpe_learn(alphabet, ids, len(ids), 512);
+//     const i64[] tokens = bpe_encode(&t, ids, 0, len(ids));
+//     const string text = bpe_decode(&t, tokens);
+//
+// The text is cut into chunks first, and a merge never crosses a chunk's edge: a word with the one
+// space before it, a run of digits with the one space before it, or any other character alone (so
+// punctuation and a newline stay single tokens). A byte past 127 counts as a letter,
+// so a multi-byte character merges with its word. The merges are learned on the first train_end
+// characters only: each round the most frequent adjacent pair over the distinct chunks, weighted by their
+// counts (ties to the lower pair), becomes a token, until the vocabulary is full. Encoding applies
+// the merges by rank, a chunk's encoding cached.
+import array;
+import string;
+import umap;
+
+// The tokens: [0, base) the characters (id c is alphabet[c]), then one a merge, token base + k
+// standing for left[k] followed by right[k].
+export struct Bpe {
+    string alphabet;
+    i64 base;
+    string[] pieces;    // each token's characters
+    i64[] left;
+    i64[] right;
+    umap<i64, i64> rank;    // a pair's key (pair_key) -> its merge's index
+    i64[] tokens;           // the training ids' length in tokens at each vocabulary size, from base
+}
+
+// The most tokens a vocabulary may have: a pair's key holds each in 20 bits.
+export const i64 BPE_MOST = 1048576;
+
+// A pair of tokens as one key.
+export function pair_key(i64 a, i64 b) -> i64 { return a * BPE_MOST + b; }
+
+function is_letter(char c) -> bool {
+    const i64 b = u8(c);
+    return (b >= 97 && b <= 122) || (b >= 65 && b <= 90) || b >= 128;
+}
+
+function is_digit(char c) -> bool { return c >= '0' && c <= '9'; }
+
+// The end of the chunk at ids[i] (ids before `to`).
+function chunk_end(const string alphabet, const i64[] ids, i64 i, i64 to) -> i64 {
+    i64 j = i;
+    if (alphabet[ids[j]] == ' ' && j + 1 < to) {
+        const char next = alphabet[ids[j + 1]];
+        if (is_letter(next) || is_digit(next)) { ++j; }
+    }
+    const char c = alphabet[ids[j]];
+    if (is_letter(c)) {
+        while (j < to && is_letter(alphabet[ids[j]])) { ++j; }
+        return j;
+    }
+    if (is_digit(c)) {
+        while (j < to && is_digit(alphabet[ids[j]])) { ++j; }
+        return j;
+    }
+    return j + 1;
+}
+
+// A chunk's characters as text, its cache key.
+function chunk_text(const string alphabet, const i64[] ids, i64 a, i64 b) -> string {
+    string s;
+    for a..b : i { s += alphabet[ids[i]]; }
+    return s;
+}
+
+// The tokenizer of vocab tokens (at least the alphabet's, at most BPE_MOST) learned on
+// ids [0, train_end) over `alphabet`.
+export function bpe_learn(const string alphabet, const i64[] ids, i64 train_end, i64 vocab) -> Bpe {
+    if (vocab > BPE_MOST) { panic("bpe_learn: a vocabulary over BPE_MOST tokens"); }
+    Bpe t;
+    t.alphabet = alphabet;
+    t.base = i64(len(alphabet));
+    for 0..t.base : c {
+        string piece;
+        piece += alphabet[c];
+        push(t.pieces, piece);
+    }
+    // the distinct chunks: each one's tokens at syms[at[w] ..< at[w] + n[w]], seen count[w] times
+    umap<string, i64> index;
+    i64[] syms;
+    i64[] at;
+    i64[] n;
+    i64[] count;
+    i64 i = 0;
+    while (i < train_end) {
+        const i64 e = chunk_end(alphabet, ids, i, train_end);
+        const string key = chunk_text(alphabet, ids, i, e);
+        i64 w = 0;
+        if (try_get(index, key, &w)) {
+            ++count[w];
+        } else {
+            set(index, key, i64(len(at)));
+            push(at, i64(len(syms)));
+            push(n, e - i);
+            push(count, 1);
+            for i..e : k { push(syms, ids[k]); }
+        }
+        i = e;
+    }
+    push(t.tokens, train_end);
+    umap<i64, i64> pairs;
+    while (i64(len(t.pieces)) < vocab) {
+        clear(pairs);
+        for at : a, w {
+            for 0..n[w] - 1 : k { *get(pairs, pair_key(syms[*a + k], syms[*a + k + 1])) += count[w]; }
+        }
+        i64 best = -1;
+        i64 best_count = 0;
+        for pairs : key, c {
+            if (*c > best_count || (*c == best_count && key < best)) {
+                best = key;
+                best_count = *c;
+            }
+        }
+        if (best < 0) { break; }
+        const i64 l = best / BPE_MOST;
+        const i64 r = best % BPE_MOST;
+        const i64 tok = i64(len(t.pieces));
+        set(t.rank, best, i64(len(t.left)));
+        push(t.left, l);
+        push(t.right, r);
+        push(t.pieces, t.pieces[l] + t.pieces[r]);
+        i64 total = 0;
+        for at : a, w {
+            i64 out = 0;
+            i64 k = 0;
+            while (k < n[w]) {
+                if (k + 1 < n[w] && syms[*a + k] == l && syms[*a + k + 1] == r) {
+                    syms[*a + out] = tok;
+                    k += 2;
+                } else {
+                    syms[*a + out] = syms[*a + k];
+                    ++k;
+                }
+                ++out;
+            }
+            n[w] = out;
+            total += count[w] * out;
+        }
+        push(t.tokens, total);
+    }
+    return t;
+}
+
+// The tokenizer of t's first `vocab` tokens (base .. len(t.pieces)): a smaller vocabulary's merges
+// are a prefix of a larger one's, so one learning gives every size.
+export function bpe_prefix(const Bpe* t, i64 vocab) -> Bpe {
+    if (vocab < t.base || vocab > i64(len(t.pieces))) { panic("bpe_prefix: vocab outside base .. the tokenizer's size"); }
+    Bpe p;
+    p.alphabet = t.alphabet;
+    p.base = t.base;
+    for 0..vocab : k { push(p.pieces, t.pieces[k]); }
+    for 0..vocab - t.base : k {
+        push(p.left, t.left[k]);
+        push(p.right, t.right[k]);
+        set(p.rank, pair_key(t.left[k], t.right[k]), k);
+    }
+    for 0..vocab - t.base + 1 : k { push(p.tokens, t.tokens[k]); }
+    return p;
+}
+
+// The lowest rank among s's neighbouring pairs, -1 if none of them merges.
+export function lowest_rank(const umap<i64, i64> rank, const i64[] s) -> i64 {
+    i64 best = -1;
+    for 0..i64(len(s)) - 1 : k {
+        i64 r = 0;
+        if (try_get(rank, pair_key(s[k], s[k + 1]), &r) && (best < 0 || r < best)) { best = r; }
+    }
+    return best;
+}
+
+// Every l followed by r in s, from the left, becomes one `made`.
+export function merge_pair(i64[]* s, i64 l, i64 r, i64 made) -> void {
+    const i64 n = len(*s);
+    i64 out = 0, k = 0;
+    while (k < n) {
+        if (k + 1 < n && (*s)[k] == l && (*s)[k + 1] == r) {
+            (*s)[out] = made;
+            k += 2;
+        } else {
+            (*s)[out] = (*s)[k];
+            ++k;
+        }
+        ++out;
+    }
+    resize(*s, size_t(out));
+}
+
+// One chunk's tokens: its characters, then the merges applied lowest rank first.
+function encode_chunk(const Bpe* t, const i64[] ids, i64 a, i64 b) -> i64[] {
+    i64[] s;
+    for a..b : i { push(s, ids[i]); }
+    for (i64 best = lowest_rank(t.rank, s); best >= 0; best = lowest_rank(t.rank, s)) {
+        merge_pair(&s, t.left[best], t.right[best], t.base + best);
+    }
+    return s;
+}
+
+// ids [from, to) as tokens.
+export function bpe_encode(const Bpe* t, const i64[] ids, i64 from, i64 to) -> i64[] {
+    umap<string, i64[]> cache;
+    i64[] out;
+    i64 i = from;
+    while (i < to) {
+        const i64 e = chunk_end(t.alphabet, ids, i, to);
+        // a chunk is never empty, so an empty entry is one just inserted
+        i64[]* toks = get(cache, chunk_text(t.alphabet, ids, i, e));
+        if (len(*toks) == 0) { *toks = encode_chunk(t, ids, i, e); }
+        for *toks : k { push(out, *k); }
+        i = e;
+    }
+    return out;
+}
+
+// Tokens as their text.
+export function bpe_decode(const Bpe* t, const i64[] tokens) -> string {
+    string s;
+    for tokens : k { s << t.pieces[*k]; }
+    return s;
+}

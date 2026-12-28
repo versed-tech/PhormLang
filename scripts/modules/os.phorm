@@ -170,32 +170,143 @@ export function cpu_times() -> CpuTimes {
 }
 #endif
 
-// How many CPUs this process may run on: its affinity, which `taskset` or `start /affinity`
-// narrows, not the machine's count. A timing run's numbers belong to this, not to the machine.
+// The memory this process uses now, in bytes.
+export struct MemoryUse {
+    i64 resident_bytes;     // in the machine's memory, the pages of mapped files and shared libraries included
+    i64 peak_bytes;         // the most resident_bytes has been (Linux keeps it to within a megabyte or so)
+    i64 own_bytes;          // this process's alone, what is swapped out included and mapped files not
+};
+
+#if (PLATFORM == "Windows")
+#from "kernel32" {
+    extern function K32GetProcessMemoryInfo(i64 process, u64* counters, u32 size) -> int as _os_GetProcessMemoryInfo;
+}
+
+export function memory_use() -> MemoryUse {
+    // PROCESS_MEMORY_COUNTERS_EX: two u32s, then nine sizes. The second word is PeakWorkingSetSize,
+    // the third WorkingSetSize, the last PrivateUsage.
+    u64<10> counters;
+    if (_os_GetProcessMemoryInfo(_os_GetCurrentProcess(), begin(counters), 80) == 0) {
+        panic("memory_use: GetProcessMemoryInfo failed");
+    }
+    MemoryUse m;
+    m.resident_bytes = i64(counters[2]);
+    m.peak_bytes = i64(counters[1]);
+    m.own_bytes = i64(counters[9]);
+    return m;
+}
+#else
+#from "libc.so.6" {
+    extern function open(const char* path, int flags, u32 mode) -> int as _os_open;
+    extern function read(int fd, void* buf, size_t n) -> i64 as _os_read;
+    extern function close(int fd) -> int as _os_close;
+    extern function strstr(const char* text, const char* what) -> const char* as _os_strstr;
+}
+
+// The number of kB in the line of /proc/self/status that `label` starts, as bytes.
+function _status_bytes(const char* text, const char* label) -> i64 {
+    const char* line = _os_strstr(text, label);
+    if (line ==@ null) { panic("memory_use: /proc/self/status lacks a line"); }
+    const char* end = null;
+    return i64(_c_strtoull(line +@ cstr_len(label), &end, 10)) * 1024;
+}
+
+// Not getrusage's ru_maxrss: a started program begins with its parent's peak there.
+export function memory_use() -> MemoryUse {
+    char<8192> text;
+    const int fd = _os_open("/proc/self/status", 0, 0);     // O_RDONLY
+    if (fd < 0) { panic("memory_use: cannot open /proc/self/status"); }
+    const i64 got = _os_read(fd, begin(text), len(text) - 1);
+    _os_close(fd);
+    if (got <= 0) { panic("memory_use: cannot read /proc/self/status"); }
+    MemoryUse m;
+    m.resident_bytes = _status_bytes(begin(text), "\nVmRSS:");
+    m.peak_bytes = _status_bytes(begin(text), "\nVmHWM:");
+    m.own_bytes = _status_bytes(begin(text), "\nRssAnon:") + _status_bytes(begin(text), "\nVmSwap:");
+    return m;
+}
+#endif
+
+// Loads the shared library `name` and leaves it loaded: false where the system does not find it, or
+// one that it needs. A program asks before the first call to a library not every machine has, as
+// that call ends the program where it is missing. `name` is a file's, with its ending ("nvcuda.dll",
+// "libcuda.so.1"), or a path.
+#if (PLATFORM == "Windows")
+#from "kernel32" { extern function LoadLibraryA(const char* name) -> i64 as _os_LoadLibrary; }
+
+export function load_library(const char* name) -> bool { return _os_LoadLibrary(name) != 0; }
+#else
+#from "libc.so.6" { extern function dlopen(const char* name, int flags) -> i64 as _os_dlopen; }
+
+export function load_library(const char* name) -> bool { return _os_dlopen(name, 1) != 0; }      // RTLD_LAZY
+#endif
+
+// A set of CPUs, a bit each: 1024 of them, glibc's cpu_set_t. On Windows only the first 64, one
+// processor group's, are used.
+export struct CpuSet {
+    u64<16> mask;
+};
+
+// The one CPU `cpu`.
+export function cpu_set(i64 cpu) -> CpuSet {
+    if (cpu < 0 || cpu >= 1024) { panic("cpu_set: a CPU is 0 to 1023"); }
+    CpuSet s;
+    s.mask[cpu / 64] = u64(1) << u64(cpu % 64);
+    return s;
+}
+
+// The CPUs this process may run on: its affinity, which `taskset` or `start /affinity` narrows, not
+// all the machine has. run_on: the calling thread to run on the CPUs of `s` alone; the ones it might
+// run on before, to hand back later.
 #if (PLATFORM == "Windows")
 #from "kernel32" {
     extern function GetProcessAffinityMask(i64 process, u64* processMask, u64* systemMask) -> int as _os_GetProcessAffinityMask;
+    extern function GetCurrentThread() -> i64 as _os_GetCurrentThread;
+    extern function SetThreadAffinityMask(i64 thread, u64 mask) -> u64 as _os_SetThreadAffinityMask;
 }
 
 // One processor group's mask: a process confined to a group, as every process is by default.
-export function allowed_cpus() -> int {
-    u64 mine = 0;
+export function allowed_cpu_set() -> CpuSet {
+    CpuSet s;
     u64 machine = 0;
-    if (_os_GetProcessAffinityMask(_os_GetCurrentProcess(), &mine, &machine) == 0) {
-        panic("allowed_cpus: GetProcessAffinityMask failed");
+    if (_os_GetProcessAffinityMask(_os_GetCurrentProcess(), &s.mask[0], &machine) == 0) {
+        panic("allowed_cpu_set: GetProcessAffinityMask failed");
     }
-    return int(popcount(mine));
+    return s;
+}
+
+export function run_on(const CpuSet* s) -> CpuSet {
+    CpuSet was;
+    was.mask[0] = _os_SetThreadAffinityMask(_os_GetCurrentThread(), s.mask[0]);
+    if (was.mask[0] == 0) { panic("run_on: SetThreadAffinityMask failed: none of these CPUs is this process's"); }
+    return was;
 }
 #else
 #from "libc.so.6" {
     extern function sched_getaffinity(int pid, size_t size, u64* mask) -> int as _os_sched_getaffinity;
+    extern function sched_setaffinity(int pid, size_t size, const u64* mask) -> int as _os_sched_setaffinity;
 }
 
-export function allowed_cpus() -> int {
-    u64<16> mask;   // 1024 CPUs, glibc's cpu_set_t
-    if (_os_sched_getaffinity(0, 128, begin(mask)) != 0) { panic("allowed_cpus: sched_getaffinity failed"); }
-    int n = 0;
-    for 0..16 : i { n += int(popcount(mask[i])); }
-    return n;
+// The calling thread's, which a new thread takes from the one that starts it.
+export function allowed_cpu_set() -> CpuSet {
+    CpuSet s;
+    if (_os_sched_getaffinity(0, sizeof<CpuSet>(), begin(s.mask)) != 0) { panic("allowed_cpu_set: sched_getaffinity failed"); }
+    return s;
+}
+
+export function run_on(const CpuSet* s) -> CpuSet {
+    const CpuSet was = allowed_cpu_set();
+    if (_os_sched_setaffinity(0, sizeof<CpuSet>(), begin(s.mask)) != 0) {
+        panic("run_on: sched_setaffinity failed: none of these CPUs is this process's");
+    }
+    return was;
 }
 #endif
+
+// How many CPUs this process may run on. A timing run's numbers belong to this, not to the machine.
+export function allowed_cpus() -> int {
+    const CpuSet s = allowed_cpu_set();
+    int n = 0;
+    for 0..len(s.mask) : i { n += int(popcount(s.mask[i])); }
+    return n;
+}

@@ -5,7 +5,8 @@ REM
 REM MSBuild recompiles an object only when a file in its record changed, so an object whose
 REM record was cut short (2026-12-03: by builds that failed on broken headers) is never rebuilt
 REM after a header edit, and keeps that header's old layout. Deleting it makes the build that
-REM follows compile it and write a whole record.
+REM follows compile it and write a whole record. A program whose link records a stopped build
+REM left empty is the same case: MSBuild would never link it again, so they are deleted.
 REM
 REM It runs on the phorm.exe of the last Release build, or of <config>'s; with neither (a fresh
 REM tree, which has no objects to check) it says so and does nothing. A failure of the check is

@@ -1,0 +1,25 @@
+// The module of extern_alias_selftest: private externs under aliases the program gives to others,
+// and the module it imports too.
+import extern_alias_inner_mod;
+
+#if (PLATFORM == "Windows")
+#from "ucrtbase" {
+    extern function malloc(size_t n) -> const u8* as _x_get;
+    extern function abs(int n) -> int as _x_int;
+    extern function fabs(double x) -> double as _x_real;
+}
+#else
+#from "libc.so.6" {
+    extern function malloc(size_t n) -> const u8* as _x_get;
+    extern function abs(int n) -> int as _x_int;
+}
+#from "libm.so.6" {
+    extern function fabs(double x) -> double as _x_real;
+}
+#endif
+
+export function mod_get() -> bool { return _x_get(8) !=@ null; }
+export function mod_int(int n) -> int { return _x_int(n); }
+export function<T> mod_int_of(T n) -> int { return _x_int(int(n)); }
+export function mod_inner(int n) -> int { return int(inner_int(n)); }
+export function mod_real(double x) -> double { return _x_real(x); }

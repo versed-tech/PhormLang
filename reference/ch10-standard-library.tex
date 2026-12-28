@@ -3377,10 +3377,23 @@ finding and minimisation \\
 \texttt{stats}, \texttt{pca} & descriptive statistics; principal components \\
 \end{tabular}
 
+\subsection*{Machine learning and GPUs}
+\begin{tabular}{p{0.24\textwidth}p{0.68\textwidth}}
+\texttt{activations} & activation functions and their derivatives over buffers, and softmax \\
+\texttt{transformer\_math} & the layers of a Transformer on the CPU: products, normalization,
+softmax \\
+\texttt{bpe} & a byte-pair tokenizer: learning one from a text, encoding, decoding \\
+\texttt{cuda}, \texttt{nvrtc} & NVIDIA GPUs through the driver: memory, kernels, streams; CUDA C
+compiled at run time \\
+\texttt{cublas} & matrix products on a GPU, through NVIDIA's cuBLASLt \\
+\texttt{gpu\_facts}, \texttt{nvml} & a GPU's sizes, limits and peaks; locking its clock \\
+\end{tabular}
+
 \subsection*{System}
 \begin{tabular}{p{0.24\textwidth}p{0.68\textwidth}}
 \texttt{process} & running programs: arguments, pipes, exit codes \\
 \texttt{thread} & threads, \texttt{Mutex}, \texttt{CondVar}, \texttt{parallel\_reduce} \\
+\texttt{cpu\_crew} & threads that stay, one a CPU, for work in short rounds \\
 \texttt{args} & command-line options \\
 \texttt{profile} & timing zones in a running program \\
 \texttt{checkpoint} & a long run's state on disk, so it can resume \\

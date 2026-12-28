@@ -1,0 +1,152 @@
+// gpu_facts.phorm -- a GPU's numbers that writing a kernel depends on, read from the driver into one
+// record (GpuFacts): its SMs, registers and shared memory an SM and a block, its blocks an SM, L2,
+// clocks and peaks. gpu_facts_text puts them in words, with the occupancy table a launch bound is
+// chosen from, and gpu_record keeps that text in a file a card. gpu_id is a stable id for the card,
+// as sysinfo's machine_id is for the machine, so a result can say which card produced it.
+//
+// The id hashes the hardware's identity alone (name, compute capability, SMs, memory): a driver
+// update keeps the card's id, and its file states the driver it was recorded under.
+import array;
+import string;
+import result;
+import fs;
+import cuda;
+
+export struct GpuFacts {
+    string name;
+    i64 cc_major;
+    i64 cc_minor;
+    i64 sms;
+    i64 warp;
+    i64 clock_khz;          // the SMs' peak clock
+    i64 mem_clock_khz;      // the memory's (double-pumped: two transfers a cycle)
+    i64 bus_bits;
+    i64 l2_bytes;
+    i64 total_bytes;
+    i64 driver;             // 1000 major + 10 minor
+    i64 max_threads_block;
+    i64 max_threads_sm;
+    i64 max_blocks_sm;
+    i64 regs_sm;
+    i64 regs_block;
+    i64 shared_sm;
+    i64 shared_block;       // without opting in
+    i64 shared_optin;       // a block's most, opted in (cuFuncSetAttribute)
+    i64 shared_reserved;    // the driver's own a block, out of shared_sm
+}
+
+// The device's facts, every one from the driver.
+export function gpu_facts(const CudaDevice* d) -> CudaResult<GpuFacts> {
+    GpuFacts f;
+    f.name = cuda_device_name(d)!;
+    f.cc_major = i64(cuda_attribute(d, CUDA_ATTR_CC_MAJOR)!);
+    f.cc_minor = i64(cuda_attribute(d, CUDA_ATTR_CC_MINOR)!);
+    f.sms = i64(cuda_attribute(d, CUDA_ATTR_MULTIPROCESSORS)!);
+    f.warp = i64(cuda_attribute(d, CUDA_ATTR_WARP_SIZE)!);
+    f.clock_khz = i64(cuda_attribute(d, CUDA_ATTR_CLOCK_KHZ)!);
+    f.mem_clock_khz = i64(cuda_attribute(d, CUDA_ATTR_MEMORY_CLOCK_KHZ)!);
+    f.bus_bits = i64(cuda_attribute(d, CUDA_ATTR_MEMORY_BUS_BITS)!);
+    f.l2_bytes = i64(cuda_attribute(d, CUDA_ATTR_L2_BYTES)!);
+    f.total_bytes = i64(cuda_total_memory(d)!);
+    f.driver = i64(cuda_driver_version()!);
+    f.max_threads_block = i64(cuda_attribute(d, CUDA_ATTR_MAX_THREADS_PER_BLOCK)!);
+    f.max_threads_sm = i64(cuda_attribute(d, CUDA_ATTR_MAX_THREADS_PER_SM)!);
+    f.max_blocks_sm = i64(cuda_attribute(d, CUDA_ATTR_MAX_BLOCKS_PER_SM)!);
+    f.regs_sm = i64(cuda_attribute(d, CUDA_ATTR_MAX_REGISTERS_PER_SM)!);
+    f.regs_block = i64(cuda_attribute(d, CUDA_ATTR_MAX_REGISTERS_PER_BLOCK)!);
+    f.shared_sm = i64(cuda_attribute(d, CUDA_ATTR_MAX_SHARED_PER_SM)!);
+    f.shared_block = i64(cuda_attribute(d, CUDA_ATTR_MAX_SHARED_PER_BLOCK)!);
+    f.shared_optin = i64(cuda_attribute(d, CUDA_ATTR_SHARED_OPTIN)!);
+    f.shared_reserved = i64(cuda_attribute(d, CUDA_ATTR_RESERVED_SHARED_PER_BLOCK)!);
+    return CudaResult<GpuFacts>::ok(f);
+}
+
+// The card's id: a hash of its name, compute capability, SMs and memory.
+export function gpu_id(const GpuFacts* f) -> string {
+    string s;
+    s << f.name << "|" << f.cc_major << "." << f.cc_minor << "|" << f.sms << "|" << f.total_bytes;
+    return to_string(hash(s));
+}
+
+// FP32 lanes an SM: 64 on Volta, Turing and the A100's 8.0 (and Pascal's 6.0); 128 on Pascal's
+// consumer parts, the 8.6-8.9 Amperes and Adas, Hopper and later.
+export function gpu_fp32_lanes(const GpuFacts* f) -> i64 {
+    const bool narrow = f.cc_major == 7 || (f.cc_major == 8 && f.cc_minor == 0) || (f.cc_major == 6 && f.cc_minor == 0);
+    return narrow ? 64 : 128;
+}
+
+// The spec sheet's DRAM bytes a second (the memory clock double-pumped over a bus `bus_bits` wide)
+// and FP32 operations a second (an FMA two, at the SMs' peak clock). A peak, not a measurement.
+export function gpu_peak_bytes_s(const GpuFacts* f) -> double {
+    return 2.0 * double(f.mem_clock_khz) * 1000.0 * double(f.bus_bits) / 8.0;
+}
+export function gpu_peak_fp32_s(const GpuFacts* f) -> double {
+    return double(f.sms) * double(gpu_fp32_lanes(f)) * 2.0 * double(f.clock_khz) * 1000.0;
+}
+
+// The registers a thread may hold for `blocks` blocks of `threads` to fit an SM together (registers
+// go to a warp in 256s, so a thread's count in 8s; 255 at the most), and the shared memory each may
+// take (the SM's less the driver's reserve a block, split evenly); 0 when they cannot fit by threads
+// or the blocks limit.
+export function gpu_regs_for(const GpuFacts* f, i64 threads, i64 blocks) -> i64 {
+    if (blocks * threads > f.max_threads_sm || blocks > f.max_blocks_sm) { return 0; }
+    const i64 r = f.regs_sm / (blocks * threads) / 8 * 8;
+    return r > 255 ? 255 : r;
+}
+export function gpu_shared_for(const GpuFacts* f, i64 threads, i64 blocks) -> i64 {
+    if (blocks * threads > f.max_threads_sm || blocks > f.max_blocks_sm) { return 0; }
+    return f.shared_sm / blocks - f.shared_reserved;
+}
+
+// The facts as gpu_record keeps them: a fact a line, `name value`, a comment after #; then the
+// peaks, and the occupancy table for blocks of 128, 256 and 512 threads.
+export function gpu_facts_text(const GpuFacts* f) -> string {
+    string s;
+    s << "# " << f.name << ": the numbers kernel construction depends on (gpu_facts.phorm; one card, id "
+      << gpu_id(f) << ")\n";
+    s << "name " << f.name << "\n";
+    s << "compute_capability " << f.cc_major << "." << f.cc_minor << "\n";
+    s << "sms " << f.sms << "\n";
+    s << "warp " << f.warp << "\n";
+    s << "clock_khz " << f.clock_khz << "    # the SMs' peak; under load the card sets its own\n";
+    s << "memory_clock_khz " << f.mem_clock_khz << "\n";
+    s << "bus_bits " << f.bus_bits << "\n";
+    s << "l2_bytes " << f.l2_bytes << "\n";
+    s << "memory_bytes " << f.total_bytes << "\n";
+    s << "driver " << f.driver << "    # recorded under; not part of the id\n";
+    s << "max_threads_block " << f.max_threads_block << "\n";
+    s << "max_threads_sm " << f.max_threads_sm << "    # " << f.max_threads_sm / f.warp << " warps\n";
+    s << "max_blocks_sm " << f.max_blocks_sm << "\n";
+    s << "registers_sm " << f.regs_sm << "\n";
+    s << "registers_block " << f.regs_block << "\n";
+    s << "shared_sm " << f.shared_sm << "\n";
+    s << "shared_block " << f.shared_block << "    # without opting in\n";
+    s << "shared_block_optin " << f.shared_optin << "\n";
+    s << "shared_reserved_block " << f.shared_reserved << "\n";
+    s << "fp32_lanes_sm " << gpu_fp32_lanes(f) << "\n";
+    s << "peak_dram_gb_s " << gpu_peak_bytes_s(f) / 1e9 << "    # spec sheet, not measured\n";
+    s << "peak_fp32_tflop_s " << gpu_peak_fp32_s(f) / 1e12 << "    # at clock_khz\n";
+    s << "# occupancy: blocks an SM -> the most registers a thread, shared bytes a block\n";
+    for [i64(128), i64(256), i64(512)] : threads {
+        s << "occupancy_" << *threads << "_threads";
+        for 1..f.max_blocks_sm + 1 : b {
+            const i64 r = gpu_regs_for(f, *threads, b);
+            if (r == 0) { break; }
+            s << " " << b << ":" << r << "r/" << gpu_shared_for(f, *threads, b) << "B";
+        }
+        s << "\n";
+    }
+    return s;
+}
+
+// The card's facts kept in DIR/<id>.txt (gpu_facts_text), DIR made when it is not there: written once,
+// so what somebody adds to the file below them stays. The card's id.
+export function gpu_record(const CudaDevice* d, const string dir) -> CudaResult<string> {
+    const GpuFacts f = gpu_facts(d)!;
+    const string id = gpu_id(&f);
+    const string path = join(dir, id + ".txt");
+    if (exists(path)) { return CudaResult<string>::ok(id); }
+    if (!is_dir(dir)) { mkdir(dir)!; }
+    write_text(path, gpu_facts_text(&f))!;
+    return CudaResult<string>::ok(id);
+}

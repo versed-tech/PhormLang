@@ -13,7 +13,6 @@
 #include <transphorm/compile_timing.h>
 #include <transphorm/compile_trace.h>        // compileTrace: the lifecycle consume's trace line
 #include <transphorm/comptime_arena.h>   // g_comptimeSyntaxArena
-#include <transphorm/const_row_builder.h>    // ConstRowBuilder: ~IRGen destroys them
 #include <transphorm/diagnostic.h>           // DiagnosticEngine (comptime diagnostics)
 #include <transphorm/environment_builder.h>
 #include <transphorm/execution_context.h>

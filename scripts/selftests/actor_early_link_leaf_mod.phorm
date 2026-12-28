@@ -1,0 +1,8 @@
+// Helper module for actor_early_link_selftest: the loop at the end of the actor's calls, in a module
+// of its own. Not inlined, so an actor reaches it through a call to its charging version.
+
+export #noinline function early_leaf_spin(int n) -> i64 {
+    i64 acc = 0;
+    for 0..n : i { acc += i64(i) % 7; }
+    return acc;
+}

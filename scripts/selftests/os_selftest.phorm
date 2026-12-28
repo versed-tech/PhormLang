@@ -3,6 +3,44 @@ import os;
 import string;
 import testkit;
 
+function same_cpus(const CpuSet* a, const CpuSet* b) -> bool { return memcmp(begin(a.mask), begin(b.mask), sizeof<CpuSet>()) == 0; }
+
+// The first CPU this process may run on, alone: run_on says where the thread could run before, and
+// takes that back.
+function t_run_on() -> int {
+    int fails = 0;
+    const CpuSet all = allowed_cpu_set();
+    i64 first = 0;
+    while (((all.mask[first / 64] >> u64(first % 64)) & 1) == 0) { ++first; }
+    const CpuSet one = cpu_set(first);
+    const CpuSet before = run_on(&one);
+    const CpuSet between = run_on(&before);
+    const CpuSet after = run_on(&before);
+    fails += ok(`run_on: on CPU {first} alone`, same_cpus(&between, &one));
+    fails += ok("run_on: back where it was", same_cpus(&after, &before));
+    return fails;
+}
+
+// 64 MiB written to are in every number; freed, they stay in the peak alone.
+function t_memory_use() -> int {
+    int fails = 0;
+    const i64 size = 67108864;
+    const i64 slack = 8388608;      // what else the process may drop or take meanwhile, and Linux's peak is off by
+    const MemoryUse before = memory_use();
+    u8* block = alloc(size);
+    memset(block, 1, size);
+    const MemoryUse with_it = memory_use();
+    fails += ok("memory_use: what is written to is resident", with_it.resident_bytes - before.resident_bytes > size - slack);
+    fails += ok("memory_use: and the process's own", with_it.own_bytes - before.own_bytes > size - slack);
+    fails += ok("memory_use: the peak is no less", with_it.peak_bytes >= with_it.resident_bytes);
+    fails += eq_i("the block holds what was written", block[size - 1], 1);
+    free(block);
+    const MemoryUse after = memory_use();
+    fails += ok("memory_use: freed, it is gone", with_it.resident_bytes - after.resident_bytes > size - slack);
+    fails += ok("memory_use: the peak stays", after.peak_bytes > with_it.resident_bytes - slack);
+    return fails;
+}
+
 function main() -> int {
     int fails = 0;
 
@@ -57,6 +95,16 @@ function main() -> int {
     // The CPUs this process may run on: at least the one it is running on.
     const int cpus = allowed_cpus();
     fails += ok(`allowed_cpus() is at least 1 ({cpus})`, cpus >= 1);
+    fails += t_run_on();
+    fails += t_memory_use();
+
+    // A library every machine of the platform has, and one that none has.
+    #if (PLATFORM == "Windows")
+        fails += ok("load_library of the system's own", load_library("kernel32.dll"));
+    #else
+        fails += ok("load_library of the system's own", load_library("libc.so.6"));
+    #endif
+    fails += ok("load_library of nothing", !load_library("phorm_no_such_library_7.dll"));
 
     return fails;
 }

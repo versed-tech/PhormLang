@@ -86,6 +86,7 @@ struct ModuleInterface {
         std::vector<TypeInfo::ConstPointer> paramTypes;
         bool isVariadic = false;
         bool exported = false;    // EXTERN_FLAG_EXPORTED: the module's `export #from`
+        bool declared = false;    // EXTERN_FLAG_DECLARED: the module's own, not carried for another
     };
     struct ExternDllDef {
         ISymbol dllPath;

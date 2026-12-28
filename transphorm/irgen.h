@@ -2381,9 +2381,8 @@ public:
     // call on such values.
     bool constRowValue(const Node& value, TypeInfo::ConstPointer type, uint8_t* out, std::string* why);
     bool constRowScalar(const Node& value, TypeInfo::ConstPointer type, uint8_t* out);
-    // `ctor` compiled for constRowValue, once per constructor.
+    // `ctor` compiled for constRowValue, once per constructor (IR::constRowBuilders).
     ConstRowBuilder& constRowBuilder(CallableInfo* ctor, TypeInfo::ConstPointer type);
-    FlatMap<const CallableInfo*, std::unique_ptr<ConstRowBuilder>> constRowBuilders_;
     // `x += 1.0` (or `-=`) in place, at `type`'s width (float or double): the step a float
     // ++/-- takes, prefix or suffix.
     void emitFpStepOne(VReg x, TypeInfo::ConstPointer type, bool increment);

@@ -1,0 +1,74 @@
+// Regression: two nested loops that leave through one exit they share with other code, unrolled late
+// with a vector store inside. Each loop's edges into that exit get a block of their own, and an edge
+// out of both loops was listed once for each: the second time it had already moved, and the compile
+// stopped with "dedicateVectorLoopExits: ... reaches ... through no branch" (cacotopos'
+// lookup_transition, 2026-12-27).
+//
+// `copied` leaves through a panic, as the program that found it did; `mismatch` through a return, so
+// that the edge out of the loops is also taken.
+import testkit;
+
+const i64 ROWS = 4, PARTS = 4, WIDTH = 64, STRIDE = 1024;
+
+#noinline function copied(const float* a, const float* b, float* c, i64 n, i64 mask) -> void {
+    for 0..n : i {
+        for 0..PARTS : t {
+            const bool take = mask == 16;
+            for 0..WIDTH : j {
+                const i64 u = i * STRIDE + t * WIDTH + j;
+                if (t < PARTS && a[u] != b[u]) { panic("copied: the inputs differ"); }
+                c[u] = take ? b[u] : a[u];
+            }
+        }
+        for 0..i64(8) : k { c[i * STRIDE + k] = a[k] + b[k]; }
+    }
+}
+
+// The first place where a and b differ, or -1; c takes one of them up to there.
+#noinline function mismatch(const float* a, const float* b, float* c, i64 n, i64 mask) -> i64 {
+    for 0..n : i {
+        for 0..PARTS : t {
+            const bool take = mask == 16;
+            for 0..WIDTH : j {
+                const i64 u = i * STRIDE + t * WIDTH + j;
+                if (t < PARTS && a[u] != b[u]) { return u; }
+                c[u] = take ? b[u] : a[u];
+            }
+        }
+        for 0..i64(8) : k { c[i * STRIDE + k] = a[k] + b[k]; }
+    }
+    return -1;
+}
+
+float<4096> g_a, g_b, g_c;
+
+// The places of c that hold neither the copied value nor, in a row's first eight, the sum.
+function wrong_places() -> int {
+    int wrong = 0;
+    for 0..ROWS : i {
+        for 0..PARTS * WIDTH : k {
+            const float want = k < 8 ? g_a[k] + g_b[k] : g_a[i * STRIDE + k];
+            if (g_c[i * STRIDE + k] != want) { ++wrong; }
+        }
+    }
+    return wrong;
+}
+
+function main() -> int {
+    for g_a : v, i { *v = float(i); g_b[i] = float(i); }
+    int rc = 0;
+    copied(&g_a[0], &g_b[0], &g_c[0], ROWS, 3);
+    rc += eq_i("copied, from a", wrong_places(), 0);
+    for g_c : v { *v = 0.0f; }
+    copied(&g_a[0], &g_b[0], &g_c[0], ROWS, 16);
+    rc += eq_i("copied, from b", wrong_places(), 0);
+    for g_c : v { *v = 0.0f; }
+    rc += eq_i64("no mismatch", mismatch(&g_a[0], &g_b[0], &g_c[0], ROWS, 3), -1);
+    rc += eq_i("mismatch copies all without one", wrong_places(), 0);
+    const i64 at = 2 * STRIDE + 3 * WIDTH + 13;
+    g_b[at] = -1.0f;
+    g_c[at] = 0.0f;
+    rc += eq_i64("the mismatch's place", mismatch(&g_a[0], &g_b[0], &g_c[0], ROWS, 3), at);
+    rc += ok("nothing is written at the mismatch", g_c[at] == 0.0f);
+    return rc;
+}

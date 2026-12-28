@@ -94,12 +94,11 @@ public:
     // Convenience: add a const global
     void addExportedConstant(ISymbol name, TypeInfo::ConstPointer type);
 
-    // Add extern function declaration (for runtime registration). `exported`: declared in
-    // this module's `export #from`, so importers may name it.
+    // Add extern function declaration (for runtime registration). `flags`: ExternFunctionFlag bits.
     void addExternFunction(ISymbol alias, ISymbol symbol,
                            ISymbol dllPath, TypeInfo::ConstPointer returnType,
                            const std::vector<TypeInfo::ConstPointer>& paramTypes,
-                           bool isVariadic, bool exported);
+                           bool isVariadic, uint8_t flags);
 
     // Add a dependency (imported module). depInterfaceHash: the dep's interfaceHash at THIS module's
     // build time (staleness). No compilation-time base/size -- a body's global disp is module-local
@@ -374,7 +373,7 @@ private:
         uint32_t returnTypeId;
         std::vector<uint32_t> paramTypeIds;
         bool isVariadic = false;
-        bool exported = false;  // `export #from` in this module
+        uint8_t flags = 0;      // ExternFunctionFlag bits
     };
     FlatMap<uint32_t, std::vector<ExternFunction>> externsByDll_;  // dllPathId -> functions
 

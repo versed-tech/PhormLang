@@ -1,0 +1,216 @@
+// cpu_crew.phorm -- threads that stay, one a CPU, for work that comes in short rounds.
+//
+// Use thread's `parallel` for work done once, or in rounds of a millisecond and more: it makes its threads anew at
+// every call. A crew is for rounds shorter than that, one after another (a simulation's steps, a matrix product inside
+// a loop). Its threads are made once, each pinned to its CPU, and between rounds they look for the next one a little
+// while and then sleep, so a machine shared with other work gets its CPUs back.
+//
+//     Crew c;
+//     crew_open(&c, first_cpus(4));
+//     crew_run(&c, closure(i64 k) -> void { ... thread k's part ... });
+//     crew_share(&c, 4, n, closure(i64 i) -> void { ... item i ... });
+import array;
+import atomic;
+import memory;
+import os;              // timer_start, timer_elapsed_us, CpuSet, run_on
+import thread;
+
+// How long a thread looks for a round, or the caller for its end, before it sleeps, in microseconds: a round that
+// wakes them costs over 100. By the clock and not by a count of looks, whose length differs from machine to machine:
+// too short, and threads sleep and are woken every round.
+const double LOOK_US = 50.0;
+const i64 LOOKS = 64;                 // between readings of the clock
+
+// A round's work: on crew_run's stack.
+export struct CrewWork { closure(i64) -> void body; }
+
+// What thread k sleeps on: its own, so that a round wakes only the threads it is for.
+export struct CrewSeat {
+    CondVar wake;
+    u8<64> apart;
+}
+
+const i64 MOST_THREADS = 4096;
+const i64 ALL = MOST_THREADS, SHUT = MOST_THREADS;       // a bit above the threads, in round and in inside
+const i64 ROUND = 2 * MOST_THREADS;
+
+export struct CrewState {
+    i64[] cpus;                       // thread k's CPU; thread 0 is the caller
+    i64[] handles;
+    CrewWork* work;                   // crew_run's own, lent to the threads for a round and taken back at its
+                                      // end (null): between rounds the crew holds nothing of its caller's
+    CrewSeat* seats;                  // one a thread
+    u8<64> apart;                     // round and inside on cache lines of their own: threads look at round while
+                                      // others count themselves in and out
+    i64 round;                        // the rounds so far * ROUND + ALL if every thread must do its part + the
+                                      // threads in this one, 0 to that - 1
+    u8<64> apart2;
+    i64 inside;                       // the same rounds * ROUND + SHUT once no thread may join + the threads at
+                                      // work in it, the caller aside
+    i64 stop;
+    Mutex m;
+    CondVar done;
+}
+
+export struct Crew {
+    CrewState* s;                     // on the heap: its threads hold the address
+}
+function Crew(Crew* src) -> Crew = delete;
+
+// Whether round is one for thread k, past the last it did. One it is not in it may well never see.
+#inline function is_mine(i64 round, i64 k, i64 did) -> bool { return round != did && k < round % MOST_THREADS; }
+
+// The next round for thread k after did.
+function next_round(CrewState* s, i64 k, i64 did) -> i64 {
+    const u64 start = timer_start();
+    do {
+        for 0..LOOKS : i {
+            const i64 round = atomic_load_at(&s.round);
+            if (is_mine(round, k, did)) { return round; }
+        }
+    } while (timer_elapsed_us(start) < LOOK_US);
+    LockGuard g = &s.m;
+    i64 round = atomic_load_at(&s.round);
+    while (!is_mine(round, k, did)) {
+        wait(&s.seats[k].wake, &s.m);
+        round = atomic_load_at(&s.round);
+    }
+    return round;
+}
+
+// Whether a thread is in this round: counted from its start where all must be, else let in unless the caller has
+// shut it, perhaps rounds ago. Only then may it look at work.
+function join_round(CrewState* s, i64 round) -> bool {
+    if ((round & ALL) != 0) { return true; }
+    i64 inside = atomic_load_at(&s.inside);
+    while (inside / ROUND == round / ROUND && (inside & SHUT) == 0) {
+        if (atomic_cas_at(&s.inside, &inside, inside + 1)) { return true; }
+    }
+    return false;
+}
+
+function crew_work(CrewState* s, i64 k) -> void {
+    const CpuSet mine = cpu_set(s.cpus[k]);
+    run_on(&mine);
+    i64 did = 0;
+    while (true) {
+        did = next_round(s, k, did);
+        if (atomic_load_at(&s.stop) != 0) { return; }
+        if (!join_round(s, did)) { continue; }
+        s.work.body(k);
+        if (atomic_fetch_sub_at(&s.inside, 1) % ROUND == SHUT + 1) {       // the last one out
+            LockGuard g = &s.m;
+            notify_one(&s.done);
+        }
+    }
+}
+
+// The first n CPUs this process may run on, for crew_open: allowed_cpus() of them at most.
+export function first_cpus(i64 n) -> i64[] {
+    const CpuSet mine = allowed_cpu_set();
+    i64[] cpus;
+    for 0..i64(len(mine.mask)) * 64 : c {
+        if (i64(len(cpus)) == n) { return cpus; }
+        if (((mine.mask[c / 64] >> u64(c % 64)) & 1) != 0) { push(cpus, c); }
+    }
+    if (i64(len(cpus)) < n) { panic("first_cpus: this process may not run on so many CPUs"); }
+    return cpus;
+}
+
+// A crew of one thread a CPU of cpus, the caller's own thread the first of them.
+export function crew_open(Crew* c, const i64[] cpus) -> void {
+    if (len(cpus) == 0) { panic("crew_open: no CPUs"); }
+    if (len(cpus) >= MOST_THREADS) { panic("crew_open: too many CPUs"); }
+    if (c.s !=@ null) { panic("crew_open: open already"); }
+    c.s =@ malloc(sizeof<CrewState>());
+    memset(c.s, 0, sizeof<CrewState>());
+    CrewState* s = c.s;
+    s.cpus = cpus;
+    s.seats =@ malloc(len(cpus) * sizeof<CrewSeat>());
+    memset(s.seats, 0, len(cpus) * sizeof<CrewSeat>());
+    for 1..i64(len(cpus)) : k {
+        const Thread th = spawn_thread(closure() -> void { crew_work(s, k); });
+        if (th.tag != Thread::ok) { panic("crew_open: a thread did not start"); }
+        push(s.handles, th.ok);
+    }
+}
+
+// Its threads, the caller's among them.
+export function crew_size(const Crew* c) -> i64 { return len(c.s.cpus); }
+
+// A round for the first `threads` threads: all of them, or those that come in time.
+function crew_begin(CrewState* s, i64 threads, bool all) -> void {
+    LockGuard g = &s.m;
+    const i64 next = (atomic_load_at(&s.round) / ROUND + 1) * ROUND;
+    atomic_store_at(&s.inside, all ? next + SHUT + threads - 1 : next);    // before the threads can see the round
+    atomic_store_at(&s.round, next + (all ? ALL : 0) + threads);
+    for 1..threads : k { notify_one(&s.seats[k].wake); }
+}
+
+// The threads at work beside the caller.
+function at_work(CrewState* s) -> i64 { return atomic_load_at(&s.inside) % MOST_THREADS; }
+
+function crew_round(CrewState* s, i64 threads, bool all, closure(i64) -> void body) -> void {
+    CrewWork w;
+    w.body = body;
+    s.work =@ &w;                     // before the round is announced, which publishes it
+    if (threads > 1) { crew_begin(s, threads, all); }
+    const CpuSet mine = cpu_set(s.cpus[0]);
+    const CpuSet was = run_on(&mine);
+    body(0);
+    if (threads > 1) {
+        if (!all) { atomic_fetch_add_at(&s.inside, SHUT); }
+        const u64 start = timer_start();
+        while (at_work(s) != 0 && timer_elapsed_us(start) < LOOK_US) {
+            for 0..LOOKS : i { if (at_work(s) == 0) { break; } }
+        }
+        if (at_work(s) != 0) {
+            LockGuard g = &s.m;
+            while (at_work(s) != 0) { wait(&s.done, &s.m); }
+        }
+    }
+    s.work =@ null;
+    run_on(&was);
+}
+
+// body(k) on every thread k of the crew at once; back when all are done. The caller's part runs on its CPU, and
+// afterwards the caller runs where it did before.
+export function crew_run(Crew* c, closure(i64) -> void body) -> void { crew_run(c, crew_size(c), body); }
+
+// The same on the first `threads` threads alone: a round costs more the more threads it waits for, so a short one
+// is for few. The others are left as they are, asleep or not.
+export function crew_run(Crew* c, i64 threads, closure(i64) -> void body) -> void {
+    if (threads < 1 || threads > crew_size(c)) { panic("crew_run: more threads than the crew has, or none"); }
+    crew_round(c.s, threads, true, body);
+}
+
+// body(i) once for every i from 0 to n - 1, on the first `threads` threads at most, each taking the next i as it
+// finishes one; back when all are done. A thread that has not come by the time none is left is not waited for: its
+// CPU may be another program's for milliseconds, and it is pinned there.
+export function crew_share(Crew* c, i64 threads, i64 n, closure(i64) -> void body) -> void {
+    if (threads < 1 || threads > crew_size(c)) { panic("crew_share: more threads than the crew has, or none"); }
+    i64 taken = 0;
+    i64* tp = &taken;
+    closure(i64) -> void* part = &body;
+    crew_round(c.s, threads, false, closure(i64 k) -> void {
+        while (true) {
+            const i64 i = atomic_fetch_add_at(tp, 1);
+            if (i >= n) { return; }
+            (*part)(i);
+        }
+    });
+}
+
+// Its threads ended.
+export function crew_close(Crew* c) -> void {
+    if (c.s ==@ null) { return; }
+    atomic_store_at(&c.s.stop, 1);
+    crew_begin(c.s, crew_size(c), true);
+    for c.s.handles : h { join(h); }
+    free(c.s.seats);
+    destroy_and_clear_range(c.s, 1);
+    free(c.s);
+    c.s =@ null;
+}
+
+destructor Crew { crew_close(this); }

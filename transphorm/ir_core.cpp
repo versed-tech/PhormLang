@@ -15,6 +15,7 @@
 #include <transphorm/callable_registry.h>   // resolveCallName: namedCallees' #asm callees
 #include <transphorm/compile_context.h>
 #include <transphorm/compile_timing.h>               // Probe: per-block cost of Function::clone
+#include <transphorm/const_row_builder.h>    // ConstRowBuilder: ~IR destroys them
 #include <transphorm/global_at.h>
 #include <transphorm/line_align.h>
 #include <transphorm/module_reader.h>  // ModuleInterface full def: CompileContext's import-interface cache dtor

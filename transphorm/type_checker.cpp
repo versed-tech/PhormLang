@@ -1021,6 +1021,7 @@ void TypeChecker::registerImportedSymbols(const ModuleInterface& iface, ISymbol 
             // Register with CallableRegistry (creates ExternFuncInfo internally)
             CallableInfo* ci = callables.registerExtern(fn.alias, fn.symbol, std::move(sig), funcType,
                                                         dll.dllPath, fn.isVariadic, iface.name);
+            if (fn.declared) addModuleOnce(ci->declaredIn, iface.name);
             if (fn.exported) addModuleOnce(ci->exportedBy, iface.name);
         }
     }
@@ -5434,6 +5435,7 @@ void TypeChecker::registerExternDecl(Node& stmt) {
     CallableInfo* ci = callables.registerExtern(localName, stmt.externDecl.name, std::move(sig),
                                                 funcType, module, stmt.externDecl.isVariadic,
                                                 currentModuleName_);
+    addModuleOnce(ci->declaredIn, currentModuleName_);
     if (stmt.externDecl.exported) {
         exports_.externs.insert(localName);
         addModuleOnce(ci->exportedBy, currentModuleName_);

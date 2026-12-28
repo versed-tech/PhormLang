@@ -2389,6 +2389,7 @@ bool ModuleReader::resolveInterfaceBody(ModuleInterface& iface) {
 
             fnDef.isVariadic = sfn.entry.isVariadic != 0;
             fnDef.exported = (sfn.entry.flags & EXTERN_FLAG_EXPORTED) != 0;
+            fnDef.declared = (sfn.entry.flags & EXTERN_FLAG_DECLARED) != 0;
             fnDef.paramTypes.reserve(sfn.paramTypeIds.size());
             for (uint32_t paramTypeId : sfn.paramTypeIds) {
                 fnDef.paramTypes.push_back(resolveTypeId(paramTypeId));

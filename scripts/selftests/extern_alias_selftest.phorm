@@ -1,0 +1,50 @@
+// Self-test: an extern's alias is its module's own. The program and an imported module give the
+// same alias, with the same parameters, to different declarations:
+//   _x_get   one function of one library, declared with different return types (was: the
+//            program's call got the module's type, a compile error)
+//   _x_int   different functions of one library (was: both called the module's)
+//   _x_real  different functions of different libraries (was: both called one of them)
+// Called directly, through a function pointer, and in the module's own code compiled here (an
+// inline body, a generic), where the alias stays the module's and not that of what it imports.
+import extern_alias_mod;
+import testkit;
+
+#if (PLATFORM == "Windows")
+#from "ucrtbase" {
+    extern function malloc(size_t n) -> u8* as _x_get;
+    extern function toupper(int n) -> int as _x_int;
+}
+#from "msvcrt" {
+    extern function floor(double x) -> double as _x_real;
+}
+#else
+#from "libc.so.6" {
+    extern function malloc(size_t n) -> u8* as _x_get;
+    extern function toupper(int n) -> int as _x_int;
+}
+#from "libm.so.6" {
+    extern function floor(double x) -> double as _x_real;
+}
+#endif
+
+function_ptr(int) -> int g_int = _x_int;
+
+function main() -> int {
+    int fails = 0;
+    u8* p = _x_get(8);
+    *p = 7;
+    fails += eq_i("the program's malloc gives memory to write", *p, 7);
+    fails += ok("the module's malloc", mod_get());
+
+    fails += eq_i("the program's _x_int is toupper", _x_int(97), 65);
+    fails += eq_i("the module's _x_int is abs", mod_int(-97), 97);
+    fails += eq_i("the module's, in a generic", mod_int_of(-98), 98);
+    fails += eq_i("the inner module's _x_int is tolower", mod_inner(65), 97);
+    fails += eq_i("the program's, through a global function pointer", g_int(98), 66);
+    function_ptr(int) -> int f = _x_int;
+    fails += eq_i("the program's, through a local function pointer", f(99), 67);
+
+    fails += eq_f("the program's _x_real is floor", _x_real(-2.5), -3.0, 0.0);
+    fails += eq_f("the module's _x_real is fabs", mod_real(-2.5), 2.5, 0.0);
+    return fails;
+}

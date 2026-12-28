@@ -1,0 +1,96 @@
+// nvml.phorm -- NVIDIA's management library (NVML): a GPU's graphics clock locked to one
+// frequency, and released.
+//
+// Binds nvml.dll (libnvidia-ml.so.1), which ships with the NVIDIA display driver. Opt-in, as cuda
+// is: on a machine without the driver the first call ends the program, naming the function
+// (cuda_present asks first). Locking a clock needs administrator rights (root on Linux); without them
+// the lock is refused with NVML's NO_PERMISSION, never silently skipped.
+//
+// Why a lock: a laptop GPU runs at its power limit under load, and the driver's power controller
+// pulls the graphics clock down for single kernels (on an RTX 3050 Ti to about a quarter, for 5 to
+// 20 ms). Kernels timed against each other then compare clocks, not kernels. Locked
+// below where the cap acts, the clock holds.
+//
+// Usage:
+//   import nvml;
+//   NvmlClockLock lock = nvml_lock_gpu_clock(cuda_pci_bus_id(&dev)!, 1400)!;
+//   ... time kernels ...
+//   // the clock is the driver's own again when `lock` drops
+import result;
+import string;
+
+#from #if (PLATFORM == "Windows") "nvml" #else "libnvidia-ml.so.1" #endif {
+    extern function nvmlInit_v2() -> i32;
+    extern function nvmlShutdown() -> i32;
+    extern function nvmlErrorString(i32 result) -> const char*;
+    extern function nvmlDeviceGetHandleByPciBusId_v2(const char* bus_id, u8** device) -> i32;
+    extern function nvmlDeviceSetGpuLockedClocks(u8* device, u32 min_mhz, u32 max_mhz) -> i32;
+    extern function nvmlDeviceGetMaxClockInfo(u8* device, i32 clock_type, u32* mhz) -> i32;
+    extern function nvmlDeviceResetGpuLockedClocks(u8* device) -> i32;
+}
+
+export using<T> NvmlResult = Result<string, T>;
+
+// nvmlClockType_t's graphics clock.
+const i32 NVML_CLOCK_GRAPHICS = 0;
+
+// An NVML call's failure as text: what was being done, NVML's own description and its code.
+export function nvml_error_text(i32 code, const char* what) -> string {
+    string out;
+    out << what << ": ";
+    const char* text = nvmlErrorString(code);
+    if (text !=@ null) { out << text; } else { out << "NVML error"; }
+    out << " (" << code << ")";
+    return out;
+}
+
+// A GPU's graphics clock locked (nvml_lock_gpu_clock); when this drops the lock is reset, the clock
+// the driver's own again, and NVML shut down.
+export struct NvmlClockLock {
+    u8* device;
+}
+
+function NvmlClockLock(NvmlClockLock* src) -> NvmlClockLock = delete;
+
+destructor NvmlClockLock {
+    if (this.device !=@ null) {
+        nvmlDeviceResetGpuLockedClocks(this.device);
+        nvmlShutdown();
+        this.device =@ null;
+    }
+}
+
+// The graphics clock of the GPU at `pci_bus_id` (as cuda_pci_bus_id names it, "0000:01:00.0")
+// locked at `mhz`, its least and most both. A frequency over the GPU's most is refused: NVML takes
+// one and reports success, the lock then the GPU's own boost (99999 on an RTX 3050 Ti).
+// NVML is shut down again on any failure.
+export function nvml_lock_gpu_clock(const string pci_bus_id, u32 mhz) -> NvmlResult<NvmlClockLock> {
+    const i32 init = nvmlInit_v2();
+    if (init != 0) { return NvmlResult<NvmlClockLock>::error(nvml_error_text(init, "nvmlInit")); }
+    u8* device = null;
+    const i32 found = nvmlDeviceGetHandleByPciBusId_v2(data(&pci_bus_id), &device);
+    if (found != 0) {
+        nvmlShutdown();
+        return NvmlResult<NvmlClockLock>::error(nvml_error_text(found, "nvmlDeviceGetHandleByPciBusId"));
+    }
+    u32 most = 0;
+    const i32 got = nvmlDeviceGetMaxClockInfo(device, NVML_CLOCK_GRAPHICS, &most);
+    if (got != 0) {
+        nvmlShutdown();
+        return NvmlResult<NvmlClockLock>::error(nvml_error_text(got, "nvmlDeviceGetMaxClockInfo"));
+    }
+    if (mhz == 0 || mhz > most) {
+        nvmlShutdown();
+        string msg;
+        msg << "nvml_lock_gpu_clock: " << mhz << " MHz is not a graphics clock this GPU runs at (its most: " << most << " MHz)";
+        return NvmlResult<NvmlClockLock>::error(msg);
+    }
+    const i32 locked = nvmlDeviceSetGpuLockedClocks(device, mhz, mhz);
+    if (locked != 0) {
+        nvmlShutdown();
+        return NvmlResult<NvmlClockLock>::error(nvml_error_text(locked, "nvmlDeviceSetGpuLockedClocks"));
+    }
+    NvmlClockLock l;
+    l.device =@ device;
+    return NvmlResult<NvmlClockLock>::ok(move(l));
+}

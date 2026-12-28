@@ -658,6 +658,9 @@ enum ExternFunctionFlag : uint8_t {
     // Declared in an `export #from` block of THIS module: importers may name it. Without it
     // an extern is visible only to the modules that declare it.
     EXTERN_FLAG_EXPORTED = 1 << 0,
+    // Declared in THIS module's source. Without it the module only carries another's extern,
+    // for the code it took from there, and its own code cannot name it.
+    EXTERN_FLAG_DECLARED = 1 << 1,
 };
 
 enum FunctionFlags : uint16_t {

@@ -1,0 +1,45 @@
+// Regression: a constant array of structs is computed while the program is still being generated, and
+// that run links everything the functions generated so far reach. Among it was an actor's charging
+// version (run_part's), which calls another module's (early_leaf_spin's); that module's charging
+// build is made at the program's link, so the call was left without a target. The link then took
+// run_part as done and never came back to it: "callTarget missing or unresolved", before main
+// (cacotopos' packed trainer, whose slots are such an array after a function that reaches pgemm,
+// 2026-12-27).
+//
+// The order matters: `job` is generated before `seeds`, which holds the array.
+import array;
+import testkit;
+import actor_early_link_job_mod;
+
+struct Slot { int net, seed; double rate; }
+
+function Slot(int net, int seed, double rate) -> Slot {
+    Slot s;
+    s.net = net;
+    s.seed = seed;
+    s.rate = rate * 2.0;
+    return s;
+}
+
+#noinline function job(int n) -> EarlyJob<double> {
+    EarlyJob<double> j;
+    j.n = n;
+    run_early_job(&j);
+    return j;
+}
+
+#noinline function seeds() -> int {
+    const Slot[] slots = [Slot(0, 1, 0.01), Slot(0, 2, 0.01)];
+    int sum = 0;
+    for slots : s { sum += s.seed; }
+    return sum;
+}
+
+function main() -> int {
+    const EarlyJob<double> j = job(200000);
+    int rc = 0;
+    rc += eq_i64("the actor's sum", j.sum, 599994);
+    rc += ok("the loop the actor calls in the other module preempts", j.preemptions > 0);
+    rc += eq_i("the constant array", seeds(), 3);
+    return rc;
+}

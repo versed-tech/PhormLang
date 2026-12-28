@@ -1,0 +1,287 @@
+// Self-test: cublas against the machine's NVIDIA GPU; without one, or without CUDA 13's cuBLASLt, it says
+// so and passes.
+//
+// Products of small integers, whose sums are exact in float32 however an algorithm orders them, so they
+// are checked bit for bit: each pair of transposes, a C added in, a bias, one operand's sums, bf16
+// operands. GELU's epilogues against its formula. And the choice of an algorithm: asked once a product,
+// every one offered gives the same product, and trying one leaves the output alone.
+import array;
+import cublas;
+import cuda;
+import math;
+import result;
+import string;
+import testkit;
+
+const i64 M = 6, NN = 16, K = 10;      // NN a multiple of 8: GELU's aux rows
+
+// n small integers, -4 to 4.
+function integers(i64 n, i64 salt) -> float[] {
+    float[] v;
+    for 0..n : i { push(v, float((i * 7 + salt * 5 + i / 3) % 9 - 4)); }
+    return v;
+}
+
+function on_card(const float[] v) -> CudaResult<CudaBuffer> {
+    CudaBuffer b = cuda_alloc(len(v) * 4)!;
+    cuda_upload(&b, v)!;
+    return CudaResult<CudaBuffer>::ok(move(b));
+}
+
+// The largest difference between b's floats and want.
+function off_by(const CudaBuffer* b, const float[] want) -> CudaResult<double> {
+    float[] got;
+    resize(got, len(want));
+    cuda_download(b, &got)!;
+    double d = 0.0;
+    for want : w, i { d = fmax(d, fabs(double(got[i]) - double(*w))); }
+    return CudaResult<double>::ok(d);
+}
+
+function product(bool ta, bool tb, i32 epilogue) -> LtProduct {
+    LtProduct p;
+    p.m = M;
+    p.n = NN;
+    p.k = K;
+    p.ta = ta;
+    p.tb = tb;
+    p.a_type = LT_F32;
+    p.lda = ta ? M : K;
+    p.b_type = LT_F32;
+    p.ldb = tb ? K : NN;
+    p.c_type = LT_F32;
+    p.ldc = NN;
+    p.d_type = LT_F32;
+    p.ldd = NN;
+    p.epilogue = epilogue;
+    p.bias_type = LT_F32;
+    p.aux_type = LT_F32;
+    p.ldaux = NN;
+    return p;
+}
+
+// op(a) op(b), plainly.
+function plain(const LtProduct* p, const float[] a, const float[] b) -> float[] {
+    float[] d;
+    for 0..p.m : i {
+        for 0..p.n : j {
+            float s = 0.0;
+            for 0..p.k : e {
+                s += (p.ta ? a[e * p.lda + i] : a[i * p.lda + e]) * (p.tb ? b[j * p.ldb + e] : b[e * p.ldb + j]);
+            }
+            push(d, s);
+        }
+    }
+    return d;
+}
+
+function t_products(int* fails, CublasLt* lt, const CudaStream* s) -> CudaResult<bool> {
+    const float[] a = integers(M * K, 1);
+    const float[] b = integers(K * NN, 2);
+    const float[] c = integers(M * NN, 3);
+    CudaBuffer da = on_card(a)!;
+    CudaBuffer db = on_card(b)!;
+    CudaBuffer dc = on_card(c)!;
+    CudaBuffer dd = cuda_alloc(M * NN * 4)!;
+    const u64 at = cuda_address(&da, 0), bt = cuda_address(&db, 0), ct = cuda_address(&dc, 0), d = cuda_address(&dd, 0);
+    const auto TURNS = [false, true];
+    for TURNS : ta {
+        for TURNS : tb {
+            const LtProduct p = product(*ta, *tb, LT_EPI_NONE);
+            float[] want = plain(&p, a, b);
+            cublaslt_matmul(lt, &p, at, bt, d, d, 1.0, 0.0, 0, 0, s)!;
+            cuda_stream_sync(s)!;
+            fails += eq_f(`a product, A turned {*ta}, B turned {*tb}, exactly`, off_by(&dd, want)!, 0.0, 0.0);
+            for want : w, i { *w = 2.0 * *w + 3.0 * c[i]; }
+            cublaslt_matmul(lt, &p, at, bt, ct, d, 2.0, 3.0, 0, 0, s)!;
+            cuda_stream_sync(s)!;
+            fails += eq_f("twice it plus three times C, exactly", off_by(&dd, want)!, 0.0, 0.0);
+        }
+    }
+
+    // A bias by column, and each operand's sums over k where the bias's gradient goes.
+    const float[] bias = integers(NN, 4);
+    CudaBuffer dbias = on_card(bias)!;
+    LtProduct p = product(false, false, LT_EPI_BIAS);
+    const float[] bare = plain(&p, a, b);
+    float[] want = bare;
+    for want : w, i { *w += bias[i64(i) % NN]; }
+    cublaslt_matmul(lt, &p, at, bt, d, d, 1.0, 0.0, cuda_address(&dbias, 0), 0, s)!;
+    cuda_stream_sync(s)!;
+    fails += eq_f("a bias by column, exactly", off_by(&dd, want)!, 0.0, 0.0);
+
+    float[] a_sums, b_sums;
+    for 0..M : i { float t = 0.0; for 0..K : e { t += a[e * M + i]; } push(a_sums, t); }
+    for 0..NN : j { float t = 0.0; for 0..K : e { t += b[e * NN + j]; } push(b_sums, t); }
+    CudaBuffer dsums = cuda_alloc(NN * 4)!;
+    const u64 sums = cuda_address(&dsums, 0);
+    p = product(true, false, LT_EPI_BGRAD_A);
+    const float[] turned = plain(&p, a, b);
+    cublaslt_matmul(lt, &p, at, bt, d, d, 1.0, 0.0, sums, 0, s)!;
+    cuda_stream_sync(s)!;
+    fails += eq_f("A's sums beside the product, exactly", off_by(&dsums, a_sums)!, 0.0, 0.0);
+    fails += eq_f("the product beside A's sums, exactly", off_by(&dd, turned)!, 0.0, 0.0);
+    p = product(false, false, LT_EPI_BGRAD_B);
+    cublaslt_matmul(lt, &p, at, bt, d, d, 1.0, 0.0, sums, 0, s)!;
+    cuda_stream_sync(s)!;
+    fails += eq_f("B's sums beside the product, exactly", off_by(&dsums, b_sums)!, 0.0, 0.0);
+    fails += eq_f("the product beside B's sums, exactly", off_by(&dd, bare)!, 0.0, 0.0);
+    p.epilogue = LT_EPI_BGRAD_A;        // A stored with k along its rows: cuBLASLt has no such product
+    fails += ok("a product cuBLASLt does not have is an error",
+                cublaslt_plan(lt, &p, at, bt, d, d, 1.0, 0.0, sums, 0).tag == CudaResult<bool>::error);
+    return CudaResult<bool>::ok(true);
+}
+
+// GELU's tanh form and its derivative.
+function gelu(double x) -> double { return 0.5 * x * (1.0 + tanh(sqrt(2.0 / PI) * (x + 0.044715 * x * x * x))); }
+function gelu_slope(double x) -> double {
+    const double r = sqrt(2.0 / PI);
+    const double t = tanh(r * (x + 0.044715 * x * x * x));
+    return 0.5 * (1.0 + t) + 0.5 * x * (1.0 - t * t) * r * (1.0 + 0.134145 * x * x);
+}
+
+function t_gelu(int* fails, CublasLt* lt, const CudaStream* s) -> CudaResult<bool> {
+    float[] a = integers(M * K, 5);
+    for a : v { *v *= 0.125; }
+    const float[] b = integers(K * NN, 6);
+    float[] bias = integers(NN, 7);
+    for bias : v { *v *= 0.5; }
+    CudaBuffer da = on_card(a)!;
+    CudaBuffer db = on_card(b)!;
+    CudaBuffer dbias = on_card(bias)!;
+    CudaBuffer daux = cuda_alloc(M * NN * 4)!;
+    CudaBuffer dd = cuda_alloc(M * NN * 4)!;
+    const u64 at = cuda_address(&da, 0), bt = cuda_address(&db, 0), d = cuda_address(&dd, 0);
+    LtProduct p = product(false, false, LT_EPI_GELU_AUX_BIAS);
+    const float[] bare = plain(&p, a, b);
+    float[] argument = bare;
+    for argument : v, i { *v += bias[i64(i) % NN]; }
+    float[] want;
+    for argument : v { push(want, float(gelu(*v))); }
+    cublaslt_matmul(lt, &p, at, bt, d, d, 1.0, 0.0, cuda_address(&dbias, 0), cuda_address(&daux, 0), s)!;
+    cuda_stream_sync(s)!;
+    fails += eq_f("GELU of the product and its bias", off_by(&dd, want)!, 0.0, 1e-5);
+    fails += eq_f("GELU's argument kept in aux, exactly", off_by(&daux, argument)!, 0.0, 0.0);
+
+    // backward, from the aux just written
+    float[] sums;
+    resize(sums, NN);
+    for argument : v, i {
+        want[i] = float(double(bare[i]) * gelu_slope(*v));
+        sums[i64(i) % NN] += want[i];
+    }
+    CudaBuffer dsums = cuda_alloc(NN * 4)!;
+    p.epilogue = LT_EPI_DGELU_BGRAD;
+    cublaslt_matmul(lt, &p, at, bt, d, d, 1.0, 0.0, cuda_address(&dsums, 0), cuda_address(&daux, 0), s)!;
+    cuda_stream_sync(s)!;
+    // the slope's 1 - tanh^2 is a difference of numbers near 1 in float32, times x and the product, both up to 20
+    fails += eq_f("the product times GELU's slope at aux", off_by(&dd, want)!, 0.0, 1e-4);
+    fails += eq_f("its column sums, the bias's gradient", off_by(&dsums, sums)!, 0.0, 1e-4);
+    return CudaResult<bool>::ok(true);
+}
+
+// The same product in bf16, whose numbers hold these integers exactly, summed and stored in f32.
+function t_bf16(int* fails, CublasLt* lt, const CudaStream* s) -> CudaResult<bool> {
+    const float[] a = integers(M * K, 8);
+    const float[] b = integers(K * NN, 9);
+    u16[] a16, b16;
+    for a : v { push(a16, u16(f32_bits(*v) >> 16)); }
+    for b : v { push(b16, u16(f32_bits(*v) >> 16)); }
+    CudaBuffer da = cuda_alloc(len(a16) * 2)!;
+    CudaBuffer db = cuda_alloc(len(b16) * 2)!;
+    CudaBuffer dd = cuda_alloc(M * NN * 4)!;
+    cuda_upload(&da, a16)!;
+    cuda_upload(&db, b16)!;
+    LtProduct p = product(false, false, LT_EPI_NONE);
+    p.a_type = LT_BF16;
+    p.b_type = LT_BF16;
+    const u64 d = cuda_address(&dd, 0);
+    cublaslt_matmul(lt, &p, cuda_address(&da, 0), cuda_address(&db, 0), d, d, 1.0, 0.0, 0, 0, s)!;
+    cuda_stream_sync(s)!;
+    fails += eq_f("bf16 operands, an f32 product, exactly", off_by(&dd, plain(&p, a, b))!, 0.0, 0.0);
+    return CudaResult<bool>::ok(true);
+}
+
+// What the chooser saw, which its closure cannot hand back otherwise.
+struct Seen {
+    i64 asked;
+    i64 offered;
+    i64 wrong;          // tries whose product was not the product
+    bool ordered;       // the places rise, from 0 or more
+}
+
+function t_choose(int* fails, const CudaStream* s) -> CudaResult<bool> {
+    const float[] a = integers(M * K, 1);
+    const float[] b = integers(K * NN, 2);
+    const float[] c = integers(M * NN, 3);
+    CudaBuffer da = on_card(a)!;
+    CudaBuffer db = on_card(b)!;
+    CudaBuffer dd = on_card(c)!;
+    const LtProduct p = product(false, false, LT_EPI_NONE);
+    float[] want = plain(&p, a, b);
+    for want : w, i { *w += c[i]; }
+
+    CublasLt lt = cublaslt_open()!;
+    Seen seen;
+    Seen* sp = &seen;
+    const float[]* wp = &want;
+    lt.choose = closure(const LtOffer* o) -> CudaResult<i64> {
+        const i64 n = len(o.places);
+        ++sp.asked;
+        sp.offered = n;
+        sp.ordered = o.places[0] >= 0;
+        for 1..n : i { sp.ordered = sp.ordered && o.places[i] > o.places[i - 1]; }
+        CudaBuffer scratch = cuda_alloc(o.d_bytes)!;
+        for 0..n : i {
+            cublaslt_try(o, i, cuda_address(&scratch, 0))!;
+            cuda_sync()!;
+            if (off_by(&scratch, *wp)! != 0.0) { ++sp.wrong; }
+        }
+        return CudaResult<i64>::ok(n - 1);
+    };
+    // D = A B + D: a try that wrote D would show in the first call's result
+    const u64 at = cuda_address(&da, 0), bt = cuda_address(&db, 0), d = cuda_address(&dd, 0);
+    cublaslt_plan(&lt, &p, at, bt, d, d, 1.0, 1.0, 0, 0)!;
+    fails += eq_f("a plan runs nothing into D", off_by(&dd, c)!, 0.0, 0.0);
+    cublaslt_matmul(&lt, &p, at, bt, d, d, 1.0, 1.0, 0, 0, s)!;
+    cuda_stream_sync(s)!;
+    fails += eq_f("the product by the algorithm chosen, exactly", off_by(&dd, want)!, 0.0, 0.0);
+    fails += eq_i64("asked once for the plan and the product", seen.asked, 1);
+    fails += ok(`algorithms offered ({seen.offered}), in order`, seen.offered >= 1 && seen.ordered);
+    fails += eq_i64("each offered algorithm's product, exactly", seen.wrong, 0);
+
+    // A chooser's answer outside the offer, and its error, are the product's error; nothing is planned.
+    CublasLt bad = cublaslt_open()!;
+    bad.choose = closure(const LtOffer* o) -> CudaResult<i64> { return CudaResult<i64>::ok(i64(len(o.places))); };
+    fails += ok("an algorithm that was not offered is refused",
+                cublaslt_plan(&bad, &p, at, bt, d, d, 1.0, 1.0, 0, 0).tag == CudaResult<bool>::error);
+    bad.choose = closure(const LtOffer* o) -> CudaResult<i64> { return CudaResult<i64>::error("no choice"); };
+    const CudaResult<bool> none = cublaslt_plan(&bad, &p, at, bt, d, d, 1.0, 1.0, 0, 0);
+    fails += ok("the chooser's error is the plan's", none.tag == CudaResult<bool>::error && contains(none.error, "no choice"));
+    fails += eq_z("a refused product leaves no plan", len(bad.plans), 0);
+    return CudaResult<bool>::ok(true);
+}
+
+function checks(int* fails) -> CudaResult<bool> {
+    CudaDevice dev = cuda_open(0)!;
+    print(`cublas: {cuda_device_name(&dev)!}, cuBLASLt {cublaslt_version()}`);
+    CudaStream s = cuda_stream()!;
+    CublasLt lt = cublaslt_open()!;
+    t_products(fails, &lt, &s)!;
+    t_gelu(fails, &lt, &s)!;
+    t_bf16(fails, &lt, &s)!;
+    t_choose(fails, &s)!;
+    return CudaResult<bool>::ok(true);
+}
+
+function main() -> int {
+    if (!cuda_present()) { print("cublas: skipped, no NVIDIA GPU"); return 0; }
+    if (!cublaslt_present()) { print("cublas: skipped, no CUDA 13 cuBLASLt"); return 0; }
+    int fails = 0;
+    const CudaResult<bool> r = checks(&fails);
+    if (r.tag == CudaResult<bool>::error) {
+        print(`cublas_gpu_selftest: {r.error}`);
+        ++fails;
+    }
+    return fails;
+}
