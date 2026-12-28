@@ -149,6 +149,25 @@ TEST_CASE("Wasm keeps array ownership internal to the module", "[wasm]") {
     CHECK(readWasmTestFile(output) == bytes);
 }
 
+TEST_CASE("Wasm separates host interpolation from target cleanup and dispatch", "[wasm]") {
+    const auto source = testTempDir() / "wmacro.phorm";
+    const auto output = testTempDir() / "wmacro.wasm";
+    std::ofstream(source) << R"(
+        import string;
+        struct Tag {}
+        #noinline function size(Tag tag, int i) -> int {
+            string s = `value {i}`;
+            return int(len(s));
+        }
+        export function measure(int i) -> int { Tag tag; return size(tag, i); }
+    )";
+    REQUIRE(compileWasmFile(source, output, g_testOptLevel));
+    const auto bytes = readWasmTestFile(output);
+    CHECK(bytes.find("value ") != std::string::npos);
+    REQUIRE(compileWasmFile(source, output, g_testOptLevel));
+    CHECK(readWasmTestFile(output) == bytes);
+}
+
 TEST_CASE("Wasm strings use portable dependencies and reject reachable native code", "[wasm]") {
     const auto source = testTempDir() / "wnative.phorm";
     const auto output = testTempDir() / "wnative.wasm";

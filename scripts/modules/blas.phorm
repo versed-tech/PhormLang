@@ -34,6 +34,9 @@ import memory;   // bit_cast, Workspace's alloc and free
 import result;   // Level 2's BlasResult
 import string;   // bad_shape's message
 import blas_kernels;   // gemm's microkernels and packing
+#if (PLATFORM == "Wasm")
+import blas_wasm;
+#endif
 #if (#defined(BLAS_LEVEL1_OPENBLAS))
 import openblas;   // gated: vdot / vaxpy through OpenBLAS's cblas_*, for a like-for-like comparison only
 #endif
@@ -2468,7 +2471,12 @@ const i64 SUP_NC = 64;    // its column block: 256 x 64 doubles of B, 128 KB, he
                     for 0..w : p {
                         const T t = tile[r * 16 + p];
                         T* e = cq +@ ((i + p) * ldc + j + r);
+                        #if (PLATFORM == "Wasm")
+                        // Scalar Wasm rounds each operation, as in blas_wasm.product.
+                        *e = beta == T(0) ? t : beta * *e + t;
+                        #else
                         *e = beta == T(0) ? t : __fma(beta, *e, t);
+                        #endif
                     }
                 }
                 i += w;

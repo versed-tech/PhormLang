@@ -453,7 +453,8 @@ struct Runtime {
     // persistent state (nullptr on error). The module's interface is fully
     // determined once this returns; the backend can then be deferred.
     std::unique_ptr<ModuleCompileState> compileModuleFrontEnd(
-        const std::filesystem::path& outputPath, OptLevel level);
+        const std::filesystem::path& outputPath, OptLevel level,
+        const std::function<void(const Program&)>& prepareHost);
 
     // Backend half: CFG pipeline (per-function fan-out) + serialize the pmod.
     // Appends cfg/serialize timings to st.mt, then pushes it to moduleTimings.

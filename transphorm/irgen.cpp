@@ -3418,7 +3418,7 @@ void IRGen::initFunctionEntry(Function* func) {
 
     genFrameEnter();
 
-    if (sysv::returnsInRegisterPair(types_, func->returnType)) {
+    if (nativeCallAbi_ && sysv::returnsInRegisterPair(types_, func->returnType)) {
         // SysV, aggregate of 16 bytes or less: the caller passes NO hidden
         // pointer, because the value comes back in RAX:RDX / XMM0:XMM1.
         //
@@ -8197,7 +8197,7 @@ void IRGen::setupParams(const std::vector<std::pair<ISymbol, TypeInfo::ConstPoin
     for (size_t i = 0; i < params.size(); ++i) {
         const auto& [name, type] = params[i];
 
-        if (setupParamAbiSplit(name, type, paramLoc[i], st)) continue;
+        if (nativeCallAbi_ && setupParamAbiSplit(name, type, paramLoc[i], st)) continue;
 
         setupParamValue(name, type, st);
     }

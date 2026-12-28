@@ -1,5 +1,6 @@
 #include <transphorm/wasm.h>
 
+#include <inphorm/avx_predicate.h>
 #include <inphorm/encoder_instruction.h>
 #include <inphorm/ir_ops.h>
 #include <inphorm/vreg.h>
@@ -11,12 +12,6 @@
 #include <transphorm/ast.h>
 #include <transphorm/basic_block.h>
 #include <transphorm/callable_registry.h>
-#include <transphorm/cfg/analysis.h>
-#include <transphorm/cfg/cfg.h>
-#include <transphorm/cfg/transforms/cfg_edit.h>
-#include <transphorm/cfg/transforms/drop_elaboration.h>
-#include <transphorm/cfg/transforms/kill_unwind.h>
-#include <transphorm/cfg/vreg_minter.h>
 #include <transphorm/comptime_defines.h>
 #include <transphorm/frame_slot.h>
 #include <transphorm/ir_core.h>
@@ -33,13 +28,22 @@
 #include <transphorm/type_info.h>
 #include <transphorm/type_registry.h>
 
+#include <transphorm/cfg/analysis.h>
+#include <transphorm/cfg/cfg.h>
+#include <transphorm/cfg/transforms/cfg_edit.h>
+#include <transphorm/cfg/transforms/drop_elaboration.h>
+#include <transphorm/cfg/transforms/kill_unwind.h>
+#include <transphorm/cfg/vreg_minter.h>
+
 #include <algorithm>
 #include <cerrno>
 #include <cstdint>
 #include <cstdio>
 #include <filesystem>
+#include <functional>
 #include <iterator>
 #include <map>
+#include <memory>
 #include <stdexcept>
 #include <string>
 #include <system_error>
@@ -93,6 +97,10 @@ bool byteValue(const TypeRegistry& types, const TypeInfo* t) {
 uint8_t parameter(const TypeRegistry& types, const TypeInfo* t) {
     if (byteValue(types, t)) return I32;
     if (t->unwrap()->isPointer() || types.passByPointer(t)) return I64;
+    // Empty dispatch tags still occupy an argument slot before inlining.
+    // Preserve the raw register bits of small plain aggregates internally.
+    if (t->unwrap()->isStruct() && plainElement(types, t)) return I64;
+    if (t->isEnum() && !t->hasPayload()) return t->size > 4 ? I64 : I32;
     return scalar(types, t);
 }
 
@@ -189,8 +197,7 @@ struct Sources {
             // A dependency can instantiate a foreign generic before the
             // caller. Preserve the template's qualified identity while
             // lowering its body against the instantiating unit's registry.
-            if (f->callable->module == unit.moduleNameSym || f->callable->instantiation)
-                definitions.emplace(qualifiedCallName(f->callable), f.get());
+            definitions.emplace(qualifiedCallName(f->callable), f.get());
         }
     }
 
@@ -340,6 +347,15 @@ struct StaticData {
         return it->second + (int64_t(offset) - int64_t(entry->offset));
     }
 
+    int64_t variantMessage() {
+        if (!variantOffset) {
+            variantOffset = base + int64_t(bytes.data.size());
+            for (char c : "Enum variant access error: attempted to access payload of wrong variant")
+                bytes.byte(uint8_t(c));
+        }
+        return variantOffset;
+    }
+
     int64_t bufferStart() const {
         return base + ((int64_t(bytes.data.size()) + 15) & ~int64_t(15));
     }
@@ -357,6 +373,7 @@ struct StaticData {
     Bytes bytes;
     std::map<const RodataEntry*, int64_t> offsets;
     std::map<ISymbol, int64_t> globalBases;
+    int64_t variantOffset = 0;
 };
 
 enum class HeapOp { None, Alloc, Malloc, Resize, Free };
@@ -510,7 +527,8 @@ struct CompareCode : Bytes {
 bool panicCall(IR& ir, const Instruction& in) {
     if (in.op != OpRegistry::CALL) return false;
     const auto* callee = callTargetOf(in, ir.callables);
-    return callee && callee->kind == CallableInfo::ImplKind::INTRINSIC && callee->name == ISYM("panic");
+    return callee && callee->kind == CallableInfo::ImplKind::INTRINSIC &&
+        (callee->name == ISYM("panic") || callee->name == ISYM("__enum_wrong_variant"));
 }
 
 bool noReturnCall(IR& ir, const Instruction& in) {
@@ -755,11 +773,15 @@ struct Body {
     void address(const Instruction& in, VReg base, int bytes) {
         if (auto* local = std::get_if<OpndSlot>(&in.operand)) {
             if (!local->slot.valid() || frameSlotKind(local->slot) != FrameSlotKind::Local ||
-                base != NO_REG || in.rs2 != NO_REG || !fn.stackSize) fail("unsupported frame operand");
+                base != NO_REG || in.rs2 != NO_REG) fail("unsupported frame operand");
             // Local ids are distances in bytes below the incoming frame top.
             int64_t offset = int64_t(local->offset) - frameSlotIndex(local->slot);
             if (offset < -int64_t(fn.stackSize) || offset + bytes > 0) fail("local outside frame");
-            frameAddress(offset);
+            // A zero-sized dispatch tag can take the address of Local#0
+            // even when no frame is allocated. The bounds above allow
+            // only its address, never a load or store in a zero-byte frame.
+            if (stack) frameAddress(offset);
+            else { code.byte(0x42); code.literal(lowGuard); }
             return;
         }
         auto* addr = std::get_if<OpndAddr>(&in.operand);
@@ -981,6 +1003,20 @@ struct Body {
         case Op::MOVSS_MR: return memory(in, true, 4);
         case Op::MOVSD_RM: return memory(in, false, 8);
         case Op::MOVSD_MR: return memory(in, true, 8);
+        case Op::VCMPSS_RRRI: case Op::VCMPSD_RRRI: {
+            const bool wide = op == Op::VCMPSD_RRRI;
+            readValue(in.rs1, wide ? F64 : F32);
+            readValue(in.rs2, wide ? F64 : F32);
+            // IRGen tests the low lane as an all-ones mask.
+            if (in.imm == int(AvxPred::EQ_OQ)) code.byte(wide ? 0x61 : 0x5b);
+            else if (in.imm == int(AvxPred::NEQ_UQ)) code.byte(wide ? 0x62 : 0x5c);
+            else fail("unsupported floating predicate");
+            code.constant(-1);
+            code.byte(0x6c);
+            if (wide) code.byte(0xac);
+            put(in.rd, wide);
+            return;
+        }
         case Op::ADDSS_RR: return floating(in, F32, 0x92);
         case Op::SUBSS_RR: return floating(in, F32, 0x93);
         case Op::MULSS_RR: return floating(in, F32, 0x94);
@@ -999,12 +1035,15 @@ struct Body {
             put(in.rd, wide);
             return;
         }
+        case Op::IDIV_RR: case Op::IMOD_RR:
         case Op::UDIV_RR: case Op::UMOD_RR: {
-            if (in.size != 4 && in.size != 8) fail("unsupported unsigned division width");
+            if (in.size != 4 && in.size != 8) fail("unsupported division width");
             const bool wide = in.size == 8;
             get(in.rs1, wide);
             get(in.rs2, wide);
-            code.byte(op == Op::UDIV_RR ? (wide ? 0x80 : 0x6e) : (wide ? 0x82 : 0x70));
+            const uint8_t base = op == Op::IDIV_RR ? 0x6d : op == Op::UDIV_RR ? 0x6e :
+                                 op == Op::IMOD_RR ? 0x6f : 0x70;
+            code.byte(uint8_t(base + (wide ? 0x12 : 0)));
             put(in.rd, wide);
             return;
         }
@@ -1045,6 +1084,21 @@ struct Body {
             if (cmp) {
                 const auto set = setComparison(in.op);
                 const auto test = set ? set : comparison(in.op);
+                if (cmp->op == Op::UCOMISD_RR || cmp->op == Op::UCOMISS_RR) {
+                    const auto type = cmp->op == Op::UCOMISD_RR ? F64 : F32;
+                    readValue(cmp->rs1, type);
+                    readValue(cmp->rs2, type);
+                    // Above and above-or-equal both exclude unordered.
+                    // Invert the result for their complements, including NaN.
+                    if (test == 0x4b || test == 0x4d) code.byte(type == F64 ? 0x64 : 0x5e);
+                    else if (test == 0x4f || test == 0x49) code.byte(type == F64 ? 0x66 : 0x60);
+                    else fail("unsupported floating condition");
+                    if (test == 0x4d || test == 0x49) code.byte(0x45);
+                    if (set) put(in.rd, false);
+                    else jump(in, true);
+                    cmp = nullptr;
+                    continue;
+                }
                 if (!test || (cmp->size != 1 && cmp->size != 2 && cmp->size != 4 && cmp->size != 8))
                     fail("unsupported comparison at " + renderInstr(*cmp) + " then " + renderInstr(in));
                 bool wide = cmp->size == 8;
@@ -1070,7 +1124,8 @@ struct Body {
                 else jump(in, true);
                 cmp = nullptr;
             } else if (in.op == Op::CMP_RR || in.op == Op::CMP_RI ||
-                       in.op == Op::TEST_RR || in.op == Op::TEST_RI) {
+                       in.op == Op::TEST_RR || in.op == Op::TEST_RI ||
+                       in.op == Op::UCOMISD_RR || in.op == Op::UCOMISS_RR) {
                 cmp = &in;
             } else if (in.op == Op::X86_JMP) {
                 jump(in, false);
@@ -1079,8 +1134,13 @@ struct Body {
                        (in.rd == physGpr(x64::RAX) || in.rd == physVec(x64::XMM_RET_REG))) {
                 result = in.rs1;
             } else if (panicCall(ir, in)) {
-                if (in.callArgs.size() != 1 || !panicGlobal) fail("invalid panic call");
-                get(in.callArgs[0], true);
+                if (!panicGlobal) fail("invalid panic call");
+                if (callTargetOf(in, ir.callables)->name == ISYM("__enum_wrong_variant")) {
+                    code.byte(0x42); code.literal(storage.variantMessage());
+                } else {
+                    if (in.callArgs.size() != 1) fail("invalid panic call");
+                    get(in.callArgs[0], true);
+                }
                 code.byte(0x10); code.count(savePanic);
                 if (frame.pending == NO_REG) { code.byte(0x00); done = true; }
             } else if (in.op == Op::X86_RET) {
@@ -1278,6 +1338,19 @@ Bytes encode(const Sources& sources, const Runtime::ModuleCompileState& root) {
             // Match CFG::rebuildEdges before discovering callees or ordering
             // blocks. IRGen can append a join jump after a break or continue.
             auto& ins = b->instructions;
+            // Surface all switch edges to the ordinary structured branch
+            // planner. Keep the scrutinee width for negative case values.
+            if (!ins.empty() && ins.back().op == OpRegistry::SWITCH_BR) {
+                auto branch = std::move(ins.back());
+                ins.pop_back();
+                for (const auto& c : branch.switchCases) {
+                    auto cmp = Instr::cmp_ri(branch.rs1, c.caseValue);
+                    cmp.size = branch.size;
+                    ins.push_back(cmp);
+                    ins.push_back(Instr::je(c.target));
+                }
+                ins.push_back(Instr::jmp(branch.targetBlock));
+            }
             for (size_t j = 0; j < ins.size(); ++j) {
                 const auto& in = ins[j];
                 if (in.op == Op::ASM_BLOCK)
@@ -1332,7 +1405,7 @@ Bytes encode(const Sources& sources, const Runtime::ModuleCompileState& root) {
         if (f->hiddenRetPtrVReg != NO_REG) types.byte(I64);
         for (auto& p : f->params) {
             auto type = parameter(body.ir.types, p.second);
-            if (!type) body.fail("unsupported parameter type");
+            if (!type) body.fail("unsupported parameter type " + std::string(p.second->name.c_str()));
             types.byte(type);
         }
         if (internal) types.byte(I64);
@@ -1522,6 +1595,7 @@ void finishSource(Runtime& rt, Sources& sources, bool root) {
         // library can also contain native-only functions that never run.
     }
     state.gen->settleDeferredSpecs(*state.ir);
+    rt.synthesizeExportedLifecycle(state);
     sources.add(state, rt.sourcePath);
 }
 
@@ -1530,10 +1604,10 @@ void loadInterface(Runtime& rt, ISymbol dep) {
         throw std::runtime_error("Wasm missing source interface for " + std::string(dep.c_str()));
 }
 
-bool frontEnd(Runtime& rt, OptLevel level) {
+bool frontEnd(Runtime& rt, OptLevel level, const std::function<void(const Program&)>& prepareHost) {
     // runFrontEnd owns its native output and removes it on a failed
     // compile. No file belongs to this front end, even on failure.
-    rt.setCompileState(rt.compileModuleFrontEnd({}, level));
+    rt.setCompileState(rt.compileModuleFrontEnd({}, level, prepareHost));
     return rt.compileState() != nullptr;
 }
 
@@ -1618,6 +1692,31 @@ bool compileWasmFile(const std::filesystem::path& source, const std::filesystem:
     rt.addModuleSearchPath(rt.sourcePath.parent_path());
     ModuleLoader::setOptLevel(static_cast<int>(level));
     Sources sources;
+    // Only a unit with compile-time evaluation needs executable imports.
+    // Keep the host IR and its registry separate from the original bodies.
+    std::map<ISymbol, std::unique_ptr<Runtime>> hosts;
+    ParallelCompiler graph;
+    auto prepare = [&](const Program& program, const std::vector<ISymbol>& imports) {
+        bool needed = false;
+        std::function<void(const Node&)> scan = [&](const Node& n) {
+            if (n.kind == NodeKind::GRAFT_DIRECTIVE || n.kind == NodeKind::DECORATOR_DECL ||
+                n.kind == NodeKind::RUN_EXPR) needed = true;
+            if (!needed) n.forEachChild(scan);
+        };
+        for (const auto& stmt : program.statements) scan(*stmt);
+        if (!needed) return;
+        for (ISymbol q : imports) {
+            if (hosts.count(q)) continue;
+            auto& host = *(hosts[q] = std::make_unique<Runtime>());
+            host.sourcePath = std::filesystem::absolute(graph.sourceFile(q));
+            host.addModuleSearchPath(host.sourcePath.parent_path());
+            for (ISymbol child : graph.transitiveDepsLeavesFirst(q)) loadInterface(host, child);
+            if (!frontEnd(host, level, {})) throw std::runtime_error("Wasm host compilation failed");
+            host.synthesizeExportedLifecycle(*host.compileState());
+            host.runPipeline(*host.compileState()->ir, level);
+        }
+    };
+    std::vector<ISymbol> imported;
     std::vector<std::pair<ISymbol, std::filesystem::path>> roots;
     for (ISymbol dep : ModuleLoader::scanSourceImports(rt.sourcePath)) {
         if (ModuleLoader::findSource(dep, rt.sourcePath).empty())
@@ -1626,7 +1725,6 @@ bool compileWasmFile(const std::filesystem::path& source, const std::filesystem:
     }
     if (!roots.empty()) {
         ModuleLoader::storeSeedBuiltinEntry();
-        ParallelCompiler graph;
         graph.discover(roots);
         for (const auto& [q, nominalPath] : graph.orderedSourceModules()) {
             const auto& path = graph.sourceFile(q);
@@ -1641,8 +1739,9 @@ bool compileWasmFile(const std::filesystem::path& source, const std::filesystem:
             // Only interface bytes enter the session store. Never run the
             // native backend or serialize target bodies to the pmod path.
             try {
-                for (ISymbol child : graph.transitiveDepsLeavesFirst(q)) loadInterface(dep, child);
-                if (!frontEnd(dep, level)) {
+                const auto children = graph.transitiveDepsLeavesFirst(q);
+                for (ISymbol child : children) loadInterface(dep, child);
+                if (!frontEnd(dep, level, [&](const Program& p) { prepare(p, children); })) {
                     ModuleLoader::storeFrontEndFailed(q);
                     return false;
                 }
@@ -1656,9 +1755,10 @@ bool compileWasmFile(const std::filesystem::path& source, const std::filesystem:
             }
             ModuleLoader::markBackendTailDone(q);
             loadInterface(rt, q);
+            imported.push_back(q);
         }
     }
-    if (!frontEnd(rt, level)) return false;
+    if (!frontEnd(rt, level, [&](const Program& p) { prepare(p, imported); })) return false;
     finishSource(rt, sources, true);
     publishModule(output, encode(sources, *rt.compileState()));
     return true;

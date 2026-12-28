@@ -1382,7 +1382,7 @@ bool Runtime::runFrontEnd(const std::filesystem::path& outputPath, OptLevel leve
     // evict from the in-memory pmod cache either -- that is primed only by a
     // SUCCESSFUL ModuleWriter::write, which by definition did not run here.
     try {
-        compileState_ = compileModuleFrontEnd(outputPath, level);
+        compileState_ = compileModuleFrontEnd(outputPath, level, {});
     } catch (...) {
         std::error_code ec;
         std::filesystem::remove(outputPath, ec);
@@ -1396,7 +1396,8 @@ bool Runtime::runFrontEnd(const std::filesystem::path& outputPath, OptLevel leve
 }
 
 std::unique_ptr<Runtime::ModuleCompileState> Runtime::compileModuleFrontEnd(
-        const std::filesystem::path& outputPath, OptLevel level) {
+        const std::filesystem::path& outputPath, OptLevel level,
+        const std::function<void(const Program&)>& prepareHost) {
     // Read source file. Hold the bytes as a plain std::string (not Strng)
     // and hand a std::string_view to the Parser. Why std::string here:
     //
@@ -1471,6 +1472,10 @@ std::unique_ptr<Runtime::ModuleCompileState> Runtime::compileModuleFrontEnd(
         return nullptr;
     }
 
+    if (prepareHost) {
+        prepareHost(*program);
+        gen.keepPhormCallShape();
+    }
     checker.setModuleName(moduleNameSym);
     // Create the module IRGen + its IR up front so the IR is the comptime base and
     // receives each enum's synthesized lifecycle as it finalizes during typecheck.
@@ -1483,7 +1488,9 @@ std::unique_ptr<Runtime::ModuleCompileState> Runtime::compileModuleFrontEnd(
     IR* moduleIR = gen.beginModuleIR();
     moduleIR->buildUnit = ISymbol::intern(std::string(chargingBuild ? "charging:" : "module:") + moduleNameSym.c_str());
     checker.setComptimeBaseIR(moduleIR);
-    checker.setLifecycleGen(&gen);
+    // A cross-target artifact cannot own host-pipelined cleanup bodies.
+    // Let the comptime sandbox own them and requeue them on teardown.
+    if (!prepareHost) checker.setLifecycleGen(&gen);
     {
         compile_timing::PhaseScope _jtTc(compile_timing::Phase::TypeCheck);
         PROFILE("Compile::TypeCheck");

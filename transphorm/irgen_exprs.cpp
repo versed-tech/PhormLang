@@ -3324,7 +3324,7 @@ VReg IRGen::finishCall(CallConv& conv, TypeInfo::ConstPointer returnType) {
     // form it already handles. Handed on as the XMM, every consumer that stores the
     // aggregate with an integer store would give that store an XMM value (e.g. a
     // `struct Num { double v; }` return on Linux).
-    if (sysv::inXmmAsWholeValue(types_, returnType) && conv.result != NO_REG) {
+    if (nativeCallAbi_ && sysv::inXmmAsWholeValue(types_, returnType) && conv.result != NO_REG) {
         const VReg bytes = allocGprWord();
         emit(Instr::movq_rx(bytes, conv.result));
         freeXmm(conv.result);
@@ -3392,7 +3392,7 @@ void IRGen::splitAggregateArgs([[maybe_unused]] const CallableInfo* callee,   //
     // Intrinsics and native handlers are C++ functions that read the
     // interpreter's register file by Phorm's own convention, so they still
     // want the pointer.
-    if (!sysv::calleeUsesSysvArgs(callee)) return;
+    if (!nativeCallAbi_ || !sysv::calleeUsesSysvArgs(callee)) return;
     // The two vectors are NOT always the same length -- callArgTypes carries a
     // trailing `void` marker for the zero-parameter convention -- so splicing
     // into both with separate index guards lets them drift apart, after which
@@ -3477,7 +3477,7 @@ void IRGen::stageMemoryArgs(const CallableInfo* callee,
     // or NATIVE handler is C++ reading the register file by Phorm's own
     // convention and still wants the pointer.
     if (!currentFunc_) return;
-    if (!sysv::calleeUsesSysvArgs(callee)) return;
+    if (!nativeCallAbi_ || !sysv::calleeUsesSysvArgs(callee)) return;
     if (args.size() != argTypes.size()) return;
 
     // The trailing `void` marker of the zero-parameter convention is not an
@@ -3673,7 +3673,7 @@ VReg IRGen::prepareCallResult(TypeInfo::ConstPointer returnType,
     // store lands in the final home and no copy follows. There is no NRVO
     // across the call either way: the value comes back through registers, so
     // there is no caller storage for the callee to have constructed into.
-    if (sysv::returnsInRegisterPair(types_, returnType)) {
+    if (nativeCallAbi_ && sysv::returnsInRegisterPair(types_, returnType)) {
         pendingAggRet_.type = returnType;
         pendingAggRet_.active = true;
         if (dest.addr != NO_REG) {
@@ -3728,7 +3728,7 @@ VReg IRGen::prepareCallResult(TypeInfo::ConstPointer returnType,
     // moves them into a GPR, Phorm's form for a <=8-byte aggregate. allocXmmChunk,
     // not allocXmmFor: there is no float TYPE behind these 8 bytes, and the whole
     // register is live, which is exactly the chunk allocator's contract.
-    if (sysv::inXmmAsWholeValue(types_, returnType)) {
+    if (nativeCallAbi_ && sysv::inXmmAsWholeValue(types_, returnType)) {
         resultIsFP = true;
         return allocXmmChunk(8);
     }
@@ -6296,7 +6296,7 @@ VReg IRGen::genCall(const Node& expr, const Dest& dest, int32_t& owned) {
         // hidden pointer, so keying on size would insert the environment one
         // slot too late and shift every argument.
         const bool hasSretPtr = returnType && returnType->returnByAddress() &&
-                                !sysv::returnsInRegisterPair(types_, returnType);
+                                !(nativeCallAbi_ && sysv::returnsInRegisterPair(types_, returnType));
         size_t insertPos = hasSretPtr ? 1 : 0;
         argRegs.insert(argRegs.begin() + insertPos, envPtrReg);
         argTypes.insert(argTypes.begin() + insertPos, types_.builtins().t_byte_ptr);

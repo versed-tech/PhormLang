@@ -159,6 +159,9 @@ public:
 
     // Set module name (for module compilation: cross-module specializations marked imported)
     void setModuleName(ISymbol name) { moduleName_ = name; }
+    // A non-native consumer takes one register per Phorm argument and
+    // uses caller storage for large results. Host evaluators stay native.
+    void keepPhormCallShape() { nativeCallAbi_ = false; }
     ISymbol moduleName() const { return moduleName_; }
 
     // Set optimization level used for compile-time pipelining (#run/#assert).
@@ -457,6 +460,7 @@ public:
     ISymbol bodyModule_;
     int optLevel_ = 0;    // OptLevel for compile-time pipelining (#run/#assert)
     const IR* comptimeBaseIR_ = nullptr;  // see setComptimeBaseIR
+    bool nativeCallAbi_ = true;
     bool comptimeEval_ = false;           // throwaway prefix-eval; see setComptimeEval
     // The comptime sandbox's unit (setComptimeUnit) and its prefix's plain function declarations,
     // by callable (indexed in generate). The sandbox skips the prefix's bodies, but a prefix

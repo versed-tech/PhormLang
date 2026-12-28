@@ -1,0 +1,68 @@
+import blas;
+import result;
+
+// Native SysV would split the pair and stage the triple on the stack.
+// Wasm passes both through caller storage on either build host.
+struct Pair { i64 x; i64 y; }
+struct Triple { i64 x; i64 y; i64 z; }
+#noinline function combine(Pair p, Triple t) -> Pair {
+    return Pair{p.x + t.x, p.y + t.y * t.z};
+}
+export function combine_test(i64 i) -> i64 {
+    Pair p = combine(Pair{i, 2}, Triple{3, 4, i});
+    return 10 * p.x + p.y;
+}
+
+export function dot(i64 n, const double* x, i64 sx, const double* y, i64 sy) -> double {
+    return ddot(n, x, sx, y, sy);
+}
+
+export function ax(i64 n, float a, const float* x, float* y) -> void {
+    saxpy(n, a, x, 1, y, 1);
+}
+
+export function cmp(double a, double b) -> int {
+    return (a < b ? 1 : 0) + (a <= b ? 2 : 0) + (a > b ? 4 : 0) + (a >= b ? 8 : 0)
+        + (a == b ? 16 : 0) + (a != b ? 32 : 0);
+}
+
+export function mm64(i64 m, i64 n, i64 k, int mode, double alpha,
+                     const double* a, const double* b, double beta, double* c) -> int {
+    double* work = null;
+    Transpose ta = (mode & 1) != 0 ? Transpose::Trans : Transpose::NoTrans;
+    Transpose tb = (mode & 2) != 0 ? Transpose::Trans : Transpose::NoTrans;
+    return must(dgemm(Layout::RowMajor, ta, tb, m, n, k, alpha, a, (mode & 1) != 0 ? m : k,
+                      b, (mode & 2) != 0 ? k : n, beta, c, n, work, 0));
+}
+
+export function mm32(i64 m, i64 n, i64 k, int mode, float alpha,
+                     const float* a, const float* b, float beta, float* c) -> int {
+    float* work = null;
+    Transpose ta = (mode & 1) != 0 ? Transpose::Trans : Transpose::NoTrans;
+    Transpose tb = (mode & 2) != 0 ? Transpose::Trans : Transpose::NoTrans;
+    return must(sgemm(Layout::RowMajor, ta, tb, m, n, k, alpha, a, (mode & 1) != 0 ? m : k,
+                      b, (mode & 2) != 0 ? k : n, beta, c, n, work, 0));
+}
+
+export function batch(const float* a, const float* b, float* c) -> int {
+    return must(sgemm_batch_strided(Layout::RowMajor, Transpose::NoTrans, Transpose::NoTrans,
+                                   2, 2, 2, 1.0f, a, 2, 4, b, 2, 0, 0.0f, c, 2, 4, 2));
+}
+
+export function signed_div(int a, int b) -> int { return a / b; }
+export function signed_mod(i64 a, i64 b) -> i64 { return a % b; }
+
+enum Sample { empty, number(int) };
+export function payload(int i) -> int {
+    Sample s = Sample::empty();
+    if (i > 0) { s = Sample::number(i); }
+    return s.number;
+}
+
+export function select_case(int i) -> int {
+    switch (i) {
+        case -7: return 1;
+        case 5: return 2;
+        default: return 3;
+    }
+}

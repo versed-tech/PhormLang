@@ -14,6 +14,7 @@
 // ever reads full panels. op() is resolved here (the copy reads A or A^T), so the kernels
 // have no transpose cases.
 
+#if (PLATFORM != "Wasm")
 import blas_sup_gen;
 
 // The small, unpacked kernel family (BLIS's gemmsup): sup_rv / sup_rd and every edge kernel
@@ -25,6 +26,7 @@ import blas_sup_gen;
 // haswell's d6x8 / s6x16, measured at 15.3-15.4 of the 16 f64 flops / cycle peak), 14 x 16 and
 // 14 x 32 in AVX-512's thirty-two (BLIS skx's shape).
 #graft gemm_ukr_kernels();
+#endif
 
 // op(X)'s element (r, s), X stored row-major with leading dimension ld: X itself, or X^T.
 export #inline function<T> op_at(const T* x, bool trans, i64 ld, i64 r, i64 s) -> T {

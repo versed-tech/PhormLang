@@ -168,6 +168,28 @@ Byte comparison, copying, concatenation and substring extraction work
 without host imports. A reachable call to an external function such as
 \texttt{snprintf}, or to a helper using x86 assembly, is a compile error.
 
+\paragraph{Numerical libraries.}
+
+Use ordinary \texttt{import blas;} and export a small wrapper with
+numeric or buffer parameters. For example, this function computes the
+dot product of two contiguous arrays of doubles.
+
+\begin{lstlisting}
+import blas;
+export function dot(i64 n, const double* a, const double* b) -> double {
+    return ddot(n, a, 1, b, 1);
+}
+\end{lstlisting}
+
+Pass the element count and both byte offsets as JavaScript
+\texttt{BigInt} values. The buffers belong in the host region described
+above. For matrix products, handle the \texttt{BlasResult} inside Phorm.
+The \texttt{products.phorm} fixture in \texttt{scripts/selftests/wasm}
+shows wrappers for \texttt{sgemm} and \texttt{dgemm}.
+Wasm selects scalar kernels in \texttt{blas\_wasm}. Products and sums
+round separately, so results can differ from native fused operations.
+Only a subset of BLAS has been tested.
+
 This target supports a subset of Phorm for scalar and buffer kernels.
 It compiles imported functions from source. Native assembly, actors and
 other services of the native runtime are unavailable. The Wasm compiler

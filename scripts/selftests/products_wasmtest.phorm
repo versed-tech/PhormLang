@@ -1,0 +1,26 @@
+// selftest-configs: jit-O2
+import array;
+import string;
+import fs;
+import result;
+import test_env;
+import testkit;
+import wasm_host;
+
+function main() -> int {
+    int fails = 0;
+    string[] levels = ["-O0", "-O1", "-O2"];
+    for levels : opt {
+        string level = *opt;
+        string dir = scratch_dir("wasm_products" + level);
+        string output;
+        int errors = wasm_build("products", dir, level);
+        if (errors == 0) { errors += wasm_host("products", dir, level, &output); }
+        if (errors == 0) {
+            errors += ok("BLAS checks completed " + level, contains(output, string("BLAS checks passed")));
+        }
+        fails += errors;
+        if (errors == 0) { must(remove_all(dir)); }
+    }
+    return fails;
+}
