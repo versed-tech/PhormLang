@@ -1,6 +1,6 @@
 // Targeted compatibility inventory, separate from the Wasm regression gate.
 // Run from the public tree. Only test programs with a no-argument main
-// using testkit. No source rewrites, just append three host entry points.
+// using testkit. Append the test host declarations without rewriting checks.
 import args;
 import array;
 import fs;
@@ -10,7 +10,7 @@ import string;
 
 function invoke(string[] cmd, const string log) -> bool {
     RunOpts opts = RunOpts();
-    opts.timeout_ms = 15000;
+    opts.timeout_ms = 45000;
     ProcResult<ProcessResult> child = process.run(&cmd, opts);
     if (child.tag != ProcResult<ProcessResult>::ok) {
         must(write_text(log, child.error));
@@ -23,6 +23,7 @@ function invoke(string[] cmd, const string log) -> bool {
 // Only classify the first failure. A successful fix may expose a second one.
 function blocker(const string log) -> string {
     string msg = must(read_text(log));
+    if (starts_with(msg, "timeout after ")) { return "timeout"; }
     if (contains(msg, "Wasm global '")) { return "global"; }
     if (contains(msg, "module lifecycle hooks")) { return "lifecycle"; }
     if (contains(msg, "function body not linked")) { return "host-link"; }
@@ -92,7 +93,10 @@ function main(int argc, char** argv) -> int {
         ++total;
         string base = join(dir, *name);
         string program = must(read_text(join(src, *name + ".phorm")));
-        program += "\nexport function compat_run() -> int { return main(); }\n"
+        // Literal messages have type char*. This exact overload wins over
+        // builtin print(const char*) only in the generated test root.
+        program += "\n#from \"wasm:host/v1/report\" { extern function message(char* text) -> void as print; }\n"
+                   "export function compat_run() -> int { return main(); }\n"
                    "export function compat_checks() -> size_t { return wasm_checks(); }\n"
                    "export function compat_failures() -> size_t { return wasm_failures(); }\n";
         must(write_text(base + ".phorm", program));

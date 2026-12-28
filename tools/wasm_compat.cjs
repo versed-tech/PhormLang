@@ -1,7 +1,18 @@
 // One instance per existing self-test. Never treat an empty run as a pass.
 const fs = require('node:fs');
 const mod = new WebAssembly.Module(fs.readFileSync(process.argv[2]));
-const w = new WebAssembly.Instance(mod).exports;
+const w = new WebAssembly.Instance(mod, {
+    report: {
+        message(pointer) {
+            const bytes = Buffer.from(w.memory.buffer);
+            if (pointer <= 0n || pointer >= BigInt(bytes.length)) throw new RangeError('invalid message address');
+            const start = Number(pointer);
+            const end = bytes.indexOf(0, start);
+            if (end < 0) throw new RangeError('unterminated message');
+            console.log(bytes.toString('utf8', start, end));
+        }
+    }
+}).exports;
 try {
     const result = w.compat_run();
     const checks = w.compat_checks();

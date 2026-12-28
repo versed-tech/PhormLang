@@ -213,6 +213,11 @@ std::string location(const std::filesystem::path& path, const Node* node) {
 // An imported declaration is typed in the caller's registry. Its body is
 // typed in its own registry. Only the qualified symbol crosses that boundary.
 struct Sources {
+    struct Constructor {
+        ISymbol type, typeModule, name, module, mangled;
+        bool move;
+    };
+    std::map<ISymbol, std::vector<Constructor>> constructors;
     std::map<const Function*, IR*> owner;
     std::map<ISymbol, Function*> definitions;
     std::map<ISymbol, std::filesystem::path> paths;
@@ -248,6 +253,30 @@ struct Sources {
             // caller. Preserve the template's qualified identity while
             // lowering its body against the instantiating unit's registry.
             definitions.emplace(qualifiedCallName(f->callable), f.get());
+            const auto* ci = f->callable;
+            if (!ci->synthesized || ci->signature.size() != 2) continue;
+            const auto* t = ci->signature[0];
+            if (t && t->isStruct() && !t->genericTypeArgs.empty() &&
+                (ci == t->moveCtor || ci == t->copyCtor))
+                constructors[unit.moduleNameSym].push_back(
+                    {t->name, t->module, ci->name, ci->module, ci->mangledName, ci == t->moveCtor});
+        }
+    }
+
+    // A source interface can carry a specialization's constructor traits
+    // without the callable. Recreate only signatures with a known synthesized
+    // target body. A user-defined generic constructor must retain precedence.
+    void importConstructors(Runtime& rt, ISymbol dep) const {
+        auto it = constructors.find(dep);
+        if (it == constructors.end()) return;
+        for (const auto& ctor : it->second) {
+            const auto* t = rt.types.findInterned(ctor.type, ctor.typeModule);
+            if (!t || !t->isStruct() || (ctor.move ? t->moveCtor : t->copyCtor)) continue;
+            const auto* arg = ctor.move ? rt.types.registerRvalueRef(t)
+                                        : rt.types.registerPointer(rt.types.registerConst(t));
+            auto* local = rt.callables.registerFunction(ctor.name, {t, arg}, ctor.module, ctor.mangled);
+            t->cacheLifecycle(ctor.move ? TypeInfo::LifecycleSlot::MoveCtor : TypeInfo::LifecycleSlot::CopyCtor,
+                              local);
         }
     }
 
@@ -2444,7 +2473,10 @@ bool compileWasmFile(const std::filesystem::path& source, const std::filesystem:
             // native backend or serialize target bodies to the pmod path.
             try {
                 const auto children = graph.transitiveDepsLeavesFirst(q);
-                for (ISymbol child : children) loadInterface(dep, child);
+                for (ISymbol child : children) {
+                    loadInterface(dep, child);
+                    sources.importConstructors(dep, child);
+                }
                 if (!frontEnd(dep, level, [&](const Program& p) { prepare(p, children); })) {
                     ModuleLoader::storeFrontEndFailed(q);
                     return false;
@@ -2459,6 +2491,7 @@ bool compileWasmFile(const std::filesystem::path& source, const std::filesystem:
             }
             ModuleLoader::markBackendTailDone(q);
             loadInterface(rt, q);
+            sources.importConstructors(rt, q);
             imported.push_back(q);
         }
     }

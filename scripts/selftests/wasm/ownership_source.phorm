@@ -1,0 +1,17 @@
+import array;
+
+export struct<T> Cargo {
+    T[] values;
+    i64 code;
+};
+
+// Force the defining module to specialize Cargo before the importer
+// instantiates the function that moves it.
+export using Payload = Cargo<int>;
+
+export function<T> cargo_with(T x) -> Cargo<T> {
+    Cargo<T> c;
+    c.values = [x];
+    c.code = 8;
+    return move(c);
+}
