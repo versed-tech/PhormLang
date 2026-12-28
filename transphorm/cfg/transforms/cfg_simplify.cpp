@@ -788,25 +788,28 @@ bool foldConstantCondBranch(CFG& cfg, AnalysisManager& am) {
 // idiom (erase, renumber ids, drop CFG-resident analysis pointers; the caller
 // invalidates the analysis cache). Sound: a block unreachable from entry never
 // executes, so removing it and its edges preserves behaviour.
-bool removeUnreachable(CFG& cfg) {
-    Function* fn = cfg.function;
-    if (!fn || fn->blocks.size() < 2 || !cfg.entry) return false;
+static FlatSet<BasicBlock*> blocksNoPathReaches(const CFG& cfg) {
+    FlatSet<BasicBlock*> dead;
+    if (!cfg.function || cfg.function->blocks.size() < 2 || !cfg.entry) return dead;
 
-    FlatSet<BasicBlock*> live;
+    std::vector<uint8_t> live(cfg.blocks.size(), 0);   // by block id
     std::vector<CFGBlock*> work{cfg.entry};
-    live.insert(cfg.entry->irBlock);
+    live[cfg.entry->id] = 1;
     while (!work.empty()) {
         CFGBlock* b = work.back();
         work.pop_back();
         for (CFGBlock* s : b->successors)
-            if (s->irBlock && live.insert(s->irBlock).second) work.push_back(s);
+            if (s->irBlock && !live[s->id]) {
+                live[s->id] = 1;
+                work.push_back(s);
+            }
     }
-
-    FlatSet<BasicBlock*> dead;
     for (auto& cb : cfg.blocks)
-        if (cb->irBlock && !live.count(cb->irBlock)) dead.insert(cb->irBlock);
-    if (dead.empty()) return false;
+        if (cb->irBlock && !live[cb->id]) dead.insert(cb->irBlock);
+    return dead;
+}
 
+static void eraseUnreachable(CFG& cfg, const FlatSet<BasicBlock*>& dead) {
     // Collect the labels BEFORE the erase below: fn->blocks owns the BasicBlock
     // unique_ptrs, so erasing DESTROYS every block in `dead` and the pointers in
     // that set dangle from then on. Reading d->label afterwards is a use-after-
@@ -820,7 +823,13 @@ bool removeUnreachable(CFG& cfg) {
     cfgEraseBlocks(cfg, dead);
     if (cfgDebugActive())
         CFG_DEBUG_PRINT("CfgSimplify", "%s: removed %zu unreachable block(s): %s\n",
-                        fn->name.c_str(), dead.size(), labels.c_str());
+                        cfg.function->name.c_str(), dead.size(), labels.c_str());
+}
+
+bool removeUnreachable(CFG& cfg) {
+    const FlatSet<BasicBlock*> dead = blocksNoPathReaches(cfg);
+    if (dead.empty()) return false;
+    eraseUnreachable(cfg, dead);
     return true;
 }
 
@@ -897,10 +906,12 @@ void realignSsaPhis(CFG& cfg, const std::vector<PhiArgsByPred>& caps) {
 // removeUnreachable renumbers, so the surviving phis are captured by predecessor first and
 // realigned after, dropping the removed predecessors' inputs.
 bool removeUnreachableSSA(CFG& cfg) {
-    auto caps = cfgSnapshotPhis(cfg);
-    const bool removed = removeUnreachable(cfg);
-    if (removed) realignSsaPhis(cfg, caps);
-    return removed;
+    const FlatSet<BasicBlock*> dead = blocksNoPathReaches(cfg);
+    if (dead.empty()) return false;
+    const auto caps = cfgSnapshotPhis(cfg);
+    eraseUnreachable(cfg, dead);
+    realignSsaPhis(cfg, caps);
+    return true;
 }
 
 // SSA merge-into-predecessor: phi-maintaining variant of mergeBlockIntoPredecessor.
@@ -909,9 +920,10 @@ bool removeUnreachableSSA(CFG& cfg) {
 // renamed B->P (applied to the snapshot before B is freed), then all phis realign.
 bool mergeBlockIntoPredecessorSSA(CFG& cfg) {
     if (!cfg.function || cfg.function->blocks.size() < 2) return false;
-    auto caps = cfgSnapshotPhis(cfg);
     const auto into = spliceStraightLines(cfg);
     if (into.empty()) return false;
+    // The splice moved no phi: a spliced block has none, and lands after its predecessor's.
+    auto caps = cfgSnapshotPhis(cfg);
 
     // Rename each merged block's identity (B->P) in the phi snapshots BEFORE B is
     // freed, so a successor phi attributes B's incoming value to P after realign.
@@ -920,6 +932,52 @@ bool mergeBlockIntoPredecessorSSA(CFG& cfg) {
     eraseSpliced(cfg, into);
     realignSsaPhis(cfg, caps);
     return true;
+}
+
+// The function's defining instructions as the SSA rules share them: built when a rule first
+// asks, and dropped by the driver when one has changed something, since the map points into
+// the instruction vectors.
+struct SharedDefs {
+    CFG& cfg;
+    std::optional<DefInstrMap> map{};
+    const DefInstrMap& get();
+};
+
+const DefInstrMap& SharedDefs::get() {
+    if (!map) map.emplace(buildDefInstrMap(cfg));
+    return *map;
+}
+
+// The virtual registers read somewhere other than in the block that defines them.
+static VRegSet usedOutsideDefiningBlock(const CFG& cfg) {
+    VRegSet outside;
+    VRegTable<CFGBlock*> defIn;
+    for (auto& cb : cfg.blocks) {
+        if (!cb->irBlock || !cb->reachable) continue;
+        for (const Instruction& in : cb->irBlock->instructions) {
+            VReg d = InstrAccess::getDef(in);
+            if (x64::isVirtualReg(d) && !defIn.count(d)) defIn.set(d, cb.get());
+        }
+    }
+    VRegList uses;
+    for (auto& cb : cfg.blocks) {
+        if (!cb->irBlock || !cb->reachable) continue;
+        for (const Instruction& in : cb->irBlock->instructions) {
+            uses.clear();
+            InstrAccess::getUses(in, uses);
+            // A PHI's arguments are read on its INCOMING EDGES, not in the phi's
+            // own block, so a phi in a successor of B reading a B-defined value is
+            // a use outside B and must count as one.
+            for (VReg u : in.callArgs)
+                if (in.op == OpRegistry::PHI && x64::isVirtualReg(u)) uses.push_back(u);
+            for (VReg u : uses) {
+                if (!x64::isVirtualReg(u)) continue;
+                auto it = defIn.find(u);
+                if (it != defIn.end() && it->second != cb.get()) outside.insert(u);
+            }
+        }
+    }
+    return outside;
 }
 
 // Fold-branch-on-known-phi-input. A block
@@ -939,39 +997,10 @@ static bool foldBranchOnKnownPhiInput(CFG& cfg) {
     std::vector<Thread> threads;
     // Vregs USED somewhere other than the block that defines them. Threading an edge
     // past B removes B from that path, so anything B defines and something else reads
-    // is a def the threaded path never executes -- see the bypass guard below. Built
-    // once for the function rather than per candidate: the scan is over every
-    // instruction, and the producer loop would otherwise repeat it per merge block.
-    VRegSet usedOutsideDefBlock;
-    {
-        VRegTable<CFGBlock*> defIn;
-        for (auto& cb : cfg.blocks) {
-            if (!cb->irBlock || !cb->reachable) continue;
-            for (const Instruction& in : cb->irBlock->instructions) {
-                VReg d = InstrAccess::getDef(in);
-                if (x64::isVirtualReg(d) && !defIn.count(d)) defIn.set(d, cb.get());
-            }
-        }
-        VRegList uses;
-        for (auto& cb : cfg.blocks) {
-            if (!cb->irBlock || !cb->reachable) continue;
-            for (const Instruction& in : cb->irBlock->instructions) {
-                uses.clear();
-                InstrAccess::getUses(in, uses);
-                // A PHI's arguments are read on its INCOMING EDGES, not in the phi's
-                // own block, so a phi in a successor of B reading a B-defined value is
-                // a use outside B and must count as one.
-                for (VReg u : in.callArgs)
-                    if (in.op == OpRegistry::PHI && x64::isVirtualReg(u)) uses.push_back(u);
-                for (VReg u : uses) {
-                    if (!x64::isVirtualReg(u)) continue;
-                    auto it = defIn.find(u);
-                    if (it != defIn.end() && it->second != cb.get())
-                        usedOutsideDefBlock.insert(u);
-                }
-            }
-        }
-    }
+    // is a def the threaded path never executes -- see the bypass guard below. The scan is
+    // over every instruction, so it runs once for the function, at the first candidate;
+    // most calls have none.
+    std::optional<VRegSet> usedOutsideDefBlock;
     for (auto& cb : cfg.blocks) {
         CFGBlock* B = cb.get();
         if (!B->irBlock || !B->reachable || B->predecessors.size() < 2) continue;
@@ -1024,10 +1053,11 @@ static bool foldBranchOnKnownPhiInput(CFG& cfg) {
             // would be safe to bypass, but establishing that needs reachability from
             // the post-threading CFG, which does not exist yet at the decision point.
             // Refusing costs a threading opportunity; allowing it costs correctness.
+            if (!usedOutsideDefBlock) usedOutsideDefBlock.emplace(usedOutsideDefiningBlock(cfg));
             bool bDefLiveOut = false;
             for (const Instruction& in : ins) {
                 VReg d = InstrAccess::getDef(in);
-                if (x64::isVirtualReg(d) && usedOutsideDefBlock.count(d)) {
+                if (x64::isVirtualReg(d) && usedOutsideDefBlock->count(d)) {
                     bDefLiveOut = true;
                     break;
                 }
@@ -1243,26 +1273,23 @@ static bool dissolveOffsets(CFG& cfg) {
 // do: snapshot pred->arg, edit, rebuildEdges, realign (a predecessor that is gone
 // drops out of every phi). That is the same bookkeeping LLVM's
 // ConstantFoldTerminator performs via OldDest->removePredecessor(BB).
-static bool foldUnsignedCompareAgainstZero(CFG& cfg) {
+static bool foldUnsignedCompareAgainstZero(CFG& cfg, SharedDefs& defs) {
     Function* fn = cfg.function;
     if (!fn) return false;
     const bool DBG = cfgDebugActive();
 
     // To recognize a register holding a literal zero. ConstProp leaves `mov v, 0`
     // standing as a CMP_RR operand rather than folding it into a CMP_RI, so matching
-    // only the immediate form would miss the case this exists for. Built at the first
-    // such compare: most functions have none.
-    std::optional<DefInstrMap> defOf;
+    // only the immediate form would miss the case this exists for.
     auto rhsIsZero = [&](const Instruction& cmp) -> bool {
         if (cmp.op == Op::CMP_RI) return cmp.imm == 0;
         if (cmp.op != Op::CMP_RR || cmp.rs2 == NO_REG) return false;
-        if (!defOf) defOf.emplace(buildDefInstrMap(cfg));
-        const Instruction* d = defInstrOf(*defOf, cmp.rs2);
+        const Instruction* d = defInstrOf(defs.get(), cmp.rs2);
         return d && d->op == Op::MOV_RI && d->imm == 0;
     };
 
     // Decide every block before editing any: the edits erase an instruction and
-    // rebuildEdges reorders predecessors, and `defOf` holds pointers INTO the
+    // rebuildEdges reorders predecessors, and `defs` holds pointers INTO the
     // instruction vectors those edits touch.
     struct Fold { CFGBlock* B; BasicBlock* keep; bool alwaysTaken; };
     std::vector<Fold> folds;
@@ -1329,11 +1356,11 @@ static bool regroupPhisAtHead(const std::vector<BasicBlock*>& rewritten) {
 // mergeBlockIntoPredecessorSSA ("B has phi") and every copy-following identity question --
 // uset's second `cap == 0` test read the capacity through one, and its probe's exit
 // merged two copies of one index through another.
-static bool foldTrivialPhis(CFG& cfg) {
+static bool foldTrivialPhis(CFG& cfg, SharedDefs& defs) {
     static const bool on = kFoldTrivialPhis.asBool();
     if (!on) return false;
     const char* fnName = cfg.function ? cfg.function->name.c_str() : "?";
-    const DefInstrMap defIns = buildDefInstrMap(cfg);
+    const DefInstrMap& defIns = defs.get();
     auto origin = [&](VReg v) { return ssaCopyOrigin(*cfg.function, v, defIns); };
     auto defOf = [&](VReg r) { return defInstrOf(defIns, r); };
     // A SELF-CARRY THROUGH WIDENS: `a` reaches the phi itself through value copies and
@@ -1416,16 +1443,14 @@ static bool foldTrivialPhis(CFG& cfg) {
 //
 // Runs in the SSA driver, which is after every loop pass, so a loop guard it folds is no
 // longer anyone's to own (compare foldConstantCondBranch's loop-entry decline).
-static bool foldDominatedBranches(CFG& cfg, AnalysisManager& am) {
+static bool foldDominatedBranches(CFG& cfg, AnalysisManager& am, SharedDefs& defs) {
     static const bool on = kFoldDominatedBranches.asBool();
     if (!on) return false;
     std::optional<cfg_pass_timer::Scope> phase;
     phase.emplace("Dominated::DomTree");
-    // The driver's other rules edit edges between calls, so the tree is rebuilt each round.
-    am.invalidate<DominanceAnalysis>();
     am.getResult<DominanceAnalysis>(cfg);
     phase.emplace("Dominated::Decide");
-    const DefInstrMap defIns = buildDefInstrMap(cfg);
+    const DefInstrMap& defIns = defs.get();
     const char* fnName = cfg.function ? cfg.function->name.c_str() : "?";
     const std::vector<int8_t> decided = decideGuardTailsByDominators(*cfg.function, cfg, defIns);
     phase.emplace("Dominated::Scan");
@@ -1496,12 +1521,12 @@ static bool sameRegClass(const Function* fn, VReg a, VReg b) {
 // materializations of one constant. Inlining makes these: each inlined result arm defines its
 // own copy of the same value, and a merge then holds one phi per caller-side name
 // (string.ensure_capacity's `inline.exit.14`: `phi(0, cap)` twice).
-static bool mergeDuplicatePhis(CFG& cfg) {
+static bool mergeDuplicatePhis(CFG& cfg, SharedDefs& defs) {
     static const bool on = kMergeDuplicatePhis.asBool();
     if (!on) return false;
     const Function* fn = cfg.function;
     if (!fn) return false;
-    const DefInstrMap defIns = buildDefInstrMap(cfg);
+    const DefInstrMap& defIns = defs.get();
     std::vector<BasicBlock*> rewritten;
     for (auto& cb : cfg.blocks) {
         CFGBlock* B = cb.get();
@@ -1798,7 +1823,6 @@ struct TwoTestPair {
 // receive the same value from A and from B; S's phis take what B sent them, now from A.
 template <typename Rewrite>
 bool foldTwoTestBranches(CFG& cfg, const char* tag, Rewrite rewrite) {
-    const CfgOfMap cfgOf = buildCfgOf(cfg);
     VRegMinter minter(cfg);
     std::vector<PhiFixup> fixups;
     FlatSet<const BasicBlock*> touched;
@@ -1827,8 +1851,7 @@ bool foldTwoTestBranches(CFG& cfg, const char* tag, Rewrite rewrite) {
             p.aJccToB = side == 0;
             BasicBlock* bIr = p.aJccToB ? aJcc.targetBlock : aJmp.targetBlock;
             p.d = p.aJccToB ? aJmp.targetBlock : aJcc.targetBlock;
-            CFGBlock* B = cfgNode(bIr, cfgOf);
-            if (!B) continue;
+            CFGBlock* B = A->requireSuccessor(cfg, bIr);
             if (B == A || touched.count(bIr) || B->predecessors.size() != 1 || B->predecessors[0] != A)
                 continue;
             // B's three instructions, and no fourth.
@@ -1848,11 +1871,8 @@ bool foldTwoTestBranches(CFG& cfg, const char* tag, Rewrite rewrite) {
             p.bCmp = &bIr->instructions[bi[0]];
             p.bJcc = &bJcc;
             p.bCmpIdx = bi[0];
-            auto dit = cfgOf.find(p.d);
-            auto sit = cfgOf.find(p.s);
-            if (dit == cfgOf.end() || sit == cfgOf.end()) continue;
-            CFGBlock* D = dit->second;
-            CFGBlock* S = sit->second;
+            CFGBlock* D = A->requireSuccessor(cfg, p.d);
+            CFGBlock* S = B->requireSuccessor(cfg, p.s);
             int aSlot = -1, bSlot = -1;
             for (int i = 0; i < static_cast<int>(D->predecessors.size()); ++i) {
                 if (D->predecessors[i] == A) aSlot = i;
@@ -1918,12 +1938,11 @@ bool foldTwoTestBranches(CFG& cfg, const char* tag, Rewrite rewrite) {
 //
 // D loses B's edge, so D's phis must receive the same value from A and from B; S's phis
 // take what B sent them, now from A.
-static bool foldRangeCheckBranches(CFG& cfg) {
+static bool foldRangeCheckBranches(CFG& cfg, SharedDefs& defs) {
     static const bool on = kFoldRangeCheck.asBool();
     if (!on || !cfg.function) return false;
     const char* fnName = cfg.function->name.c_str();
-    const DefInstrMap defIns = buildDefInstrMap(cfg);
-    auto origin = [&](VReg v) { return ssaCopyOrigin(*cfg.function, v, defIns); };
+    auto origin = [&](VReg v) { return ssaCopyOrigin(*cfg.function, v, defs.get()); };
     struct Interval { uint64_t lo; uint64_t hi; bool empty; };
     // The values of `cmp x, imm` that take the jump `jcc` (taken) or fall to the jmp, as one
     // interval in biased-unsigned order. Width 4 or 8; false for an unordered jump.
@@ -2018,24 +2037,25 @@ static bool foldRangeCheckBranches(CFG& cfg) {
 //
 // Reading `y` in A is sound: B holds only its compare, so `y` is defined above B, and B's
 // one predecessor is A, so that def dominates A too.
-bool foldZeroTestBranches(CFG& cfg, AnalysisManager& am) {
+static bool foldZeroTestBranches(CFG& cfg, AnalysisManager& am) {
     static const bool on = kFoldZeroTest.asBool();
     if (!on || !cfg.function) return false;
     const char* fnName = cfg.function->name.c_str();
     // The zero can still be a copy of `mov v, 0` here; ConstProp folds it into the compare
-    // only later. Earlier rules this round edited the CFG, so the tree is rebuilt.
-    am.invalidate<DominanceAnalysis>();
-    am.getResult<DominanceAnalysis>(cfg);
-    ConstOperandResolver consts;
-    consts.build(cfg);
+    // only later. Built, with the tree it reads, at the first compare of two registers.
+    std::optional<ConstOperandResolver> consts;
     // The value `cmp`, the instruction at `idx` of `cb`, tests against zero, or NO_REG.
     auto zeroTested = [&](const CFGBlock& cb, size_t idx, const Instruction& cmp) -> VReg {
         if (cmp.op == Op::TEST_RR) return cmp.rs1 == cmp.rs2 ? cmp.rs1 : NO_REG;
         if (cmp.op == Op::CMP_RI) return cmp.imm == 0 ? cmp.rs1 : NO_REG;
         if (cmp.op != Op::CMP_RR) return NO_REG;
+        if (!consts) {
+            am.getResult<DominanceAnalysis>(cfg);
+            consts.emplace().build(cfg);
+        }
         int64_t k = 0;
-        if (consts.resolve(cb, idx, cmp.rs2, k, 0) && k == 0) return cmp.rs1;
-        if (consts.resolve(cb, idx, cmp.rs1, k, 0) && k == 0) return cmp.rs2;
+        if (consts->resolve(cb, idx, cmp.rs2, k, 0) && k == 0) return cmp.rs1;
+        if (consts->resolve(cb, idx, cmp.rs1, k, 0) && k == 0) return cmp.rs2;
         return NO_REG;
     };
     return foldTwoTestBranches(cfg, "fold-zero-test",
@@ -2093,9 +2113,8 @@ struct CompareChainEdit {
 // methods, run in order by foldChainAt for each candidate head block.
 struct CompareChainFold {
     CFG& cfg;
+    SharedDefs& defs;
     const char* fnName = "";
-    DefInstrMap defIns{};
-    CfgOfMap cfgOf{};
     VRegMinter minter;
     std::vector<PhiFixup> fixups{};
     FlatSet<const BasicBlock*> touched{};
@@ -2106,9 +2125,8 @@ struct CompareChainFold {
     // every chain's escape check.
     std::optional<MentionIndex> chainMentions{};
 
-    explicit CompareChainFold(CFG& c);
+    CompareChainFold(CFG& c, SharedDefs& d);
     VReg origin(VReg v);
-    CFGBlock* cfgFor(const BasicBlock* b);
     bool tailLink(CFGBlock* b, CompareChainLink& out);
     bool sameOperand(const Instruction& a, const Instruction& b);
     void collectChain(CFGBlock* A, const CompareChainLink& first, std::vector<CompareChainLink>& chain);
@@ -2117,8 +2135,8 @@ struct CompareChainFold {
     bool chainRemovable(const std::vector<CompareChainLink>& chain, const FlatSet<const CFGBlock*>& inChain,
                         CFGBlock* T, CFGBlock* F, const std::vector<std::pair<size_t, VReg>>& tVals,
                         const std::vector<std::pair<size_t, VReg>>& fVals);
-    void rewritePhiEdges(const std::vector<CompareChainLink>& chain, const FlatSet<const CFGBlock*>& inChain,
-                         CFGBlock* A, CFGBlock* B1, BasicBlock* tIr, const std::vector<std::pair<size_t, VReg>>& tVals,
+    void rewritePhiEdges(const std::vector<CompareChainLink>& chain, CFGBlock* A, CFGBlock* B1,
+                         BasicBlock* tIr, const std::vector<std::pair<size_t, VReg>>& tVals,
                          const std::vector<std::pair<size_t, VReg>>& fVals, std::vector<PhiFixup>& local);
     CompareChainEdit buildEdit(CFGBlock* A, CFGBlock* B1, const CompareChainLink& first, int width, uint64_t lo,
                                uint64_t hi, uint64_t bits, BasicBlock* tIr, BasicBlock* fIr);
@@ -2126,12 +2144,10 @@ struct CompareChainFold {
     bool finish();
 };
 
-CompareChainFold::CompareChainFold(CFG& c)
-    : cfg(c), fnName(c.function->name.c_str()), defIns(buildDefInstrMap(c)), cfgOf(buildCfgOf(c)), minter(c) {}
+CompareChainFold::CompareChainFold(CFG& c, SharedDefs& d)
+    : cfg(c), defs(d), fnName(c.function->name.c_str()), minter(c) {}
 
-VReg CompareChainFold::origin(VReg v) { return ssaCopyOrigin(*cfg.function, v, defIns); }
-
-CFGBlock* CompareChainFold::cfgFor(const BasicBlock* b) { return cfgNode(b, cfgOf); }
+VReg CompareChainFold::origin(VReg v) { return ssaCopyOrigin(*cfg.function, v, defs.get()); }
 
 bool CompareChainFold::tailLink(CFGBlock* b, CompareChainLink& out) {
     auto& in = b->irBlock->instructions;
@@ -2154,7 +2170,7 @@ bool CompareChainFold::tailLink(CFGBlock* b, CompareChainLink& out) {
 // Do two compares read the same value: the same register (through copies), or the same
 // register-addressed memory at the same width?
 bool CompareChainFold::sameOperand(const Instruction& a, const Instruction& b) {
-    auto findDef = [&](VReg r) { return defInstrOf(defIns, r); };
+    auto findDef = [&](VReg r) { return defInstrOf(defs.get(), r); };
     if (a.op != b.op || a.operandBytes() != b.operandBytes()) return false;
     if (a.op == Op::CMP_RI) return origin(a.rs1) == origin(b.rs1);
     const MemOperand ma = memOperand(a), mb = memOperand(b);
@@ -2168,8 +2184,8 @@ bool CompareChainFold::sameOperand(const Instruction& a, const Instruction& b) {
 // copies + its tail, tests the same operand, and sends equality to the same T.
 void CompareChainFold::collectChain(CFGBlock* A, const CompareChainLink& first, std::vector<CompareChainLink>& chain) {
     for (;;) {
-        CFGBlock* nb = cfgFor(chain.back().ne);
-        if (!nb || nb == A || touched.count(nb->irBlock) || nb->predecessors.size() != 1 ||
+        CFGBlock* nb = chain.back().blk->requireSuccessor(cfg, chain.back().ne);
+        if (nb == A || touched.count(nb->irBlock) || nb->predecessors.size() != 1 ||
             nb->predecessors[0] != chain.back().blk)
             break;
         CompareChainLink l;
@@ -2260,8 +2276,7 @@ bool CompareChainFold::chainRemovable(const std::vector<CompareChainLink>& chain
 }
 
 // Re-point the recorded phis of T and F at the new edges.
-void CompareChainFold::rewritePhiEdges(const std::vector<CompareChainLink>& chain,
-                                       const FlatSet<const CFGBlock*>& inChain, CFGBlock* A,
+void CompareChainFold::rewritePhiEdges(const std::vector<CompareChainLink>& chain, CFGBlock* A,
                                        CFGBlock* B1, BasicBlock* tIr,
                                        const std::vector<std::pair<size_t, VReg>>& tVals,
                                        const std::vector<std::pair<size_t, VReg>>& fVals,
@@ -2273,8 +2288,9 @@ void CompareChainFold::rewritePhiEdges(const std::vector<CompareChainLink>& chai
         for (const auto& pv : vals) if (static_cast<int>(pv.first) == f.idx) carried = pv.second;
         f.edges.erase(std::remove_if(f.edges.begin(), f.edges.end(),
             [&](const std::pair<BasicBlock*, VReg>& e) {
-                const CFGBlock* p = cfgFor(e.first);
-                return isT ? inChain.count(p) > 0 : p == chain.back().blk;
+                if (!isT) return e.first == chain.back().blk->irBlock;
+                return std::any_of(chain.begin(), chain.end(),
+                                   [&](const CompareChainLink& l) { return l.blk->irBlock == e.first; });
             }), f.edges.end());
         if (isT) {
             f.edges.push_back({B1->irBlock, carried});
@@ -2290,7 +2306,7 @@ CompareChainEdit CompareChainFold::buildEdit(CFGBlock* A, CFGBlock* B1, const Co
                                              BasicBlock* fIr) {
     // A: the value (loaded once for the memory form), its offset, the range check. Built
     // here, applied after the scan: rewriting A and B1 now would grow / clear vectors that
-    // `defIns` points into, under a later chain's origin() and phiValueFrom queries.
+    // `defs` points into, under a later chain's origin() and phiValueFrom queries.
     CompareChainEdit edit;
     edit.a = &A->irBlock->instructions;
     edit.aKeep = first.cmpIdx;
@@ -2353,9 +2369,9 @@ bool CompareChainFold::foldChainAt(CFGBlock* A) {
     if (chain.size() < 3) return false;
     BasicBlock* tIr = first.eq;
     BasicBlock* fIr = chain.back().ne;
-    CFGBlock* T = cfgFor(tIr);
-    CFGBlock* F = cfgFor(fIr);
-    if (!T || !F || T == F) return false;
+    CFGBlock* T = A->requireSuccessor(cfg, tIr);
+    CFGBlock* F = chain.back().blk->requireSuccessor(cfg, fIr);
+    if (T == F) return false;
     FlatSet<const CFGBlock*> inChain;
     for (const CompareChainLink& l : chain) inChain.insert(l.blk);
     if (inChain.count(T) || inChain.count(F)) return false;
@@ -2383,7 +2399,7 @@ bool CompareChainFold::foldChainAt(CFGBlock* A) {
     CFGBlock* B1 = chain[1].blk;
     std::vector<PhiFixup> local;
     recordPhiFixups({T, F}, "fold-compare-chain", local);
-    rewritePhiEdges(chain, inChain, A, B1, tIr, tVals, fVals, local);
+    rewritePhiEdges(chain, A, B1, tIr, tVals, fVals, local);
 
     edits.push_back(buildEdit(A, B1, first, width, lo, hi, bits, tIr, fIr));
     CFG_DEBUG_PRINT("CfgSimplifySSA", "%s: %zu-compare chain at %s -> range %llu..%llu, bt 0x%llx\n",
@@ -2427,10 +2443,10 @@ bool CompareChainFold::finish() {
 // T's phi receives (each block forwards it). Those copies vanish with their blocks, so they
 // may be read only inside the chain or by T's and F's phis, and the phi inputs from the chain
 // must trace to one value, which the rewritten edges carry instead.
-bool foldCompareChainToBitTest(CFG& cfg) {
+static bool foldCompareChainToBitTest(CFG& cfg, SharedDefs& defs) {
     static const bool on = kFoldCompareChain.asBool();
     if (!on || !cfg.function) return false;
-    CompareChainFold run(cfg);
+    CompareChainFold run(cfg, defs);
     for (auto& cbA : cfg.blocks) run.foldChainAt(cbA.get());
     return run.finish();
 }
@@ -2446,60 +2462,50 @@ bool simplifyCfgSSA(CFG& cfg, AnalysisManager& am) {
     // Under PHORM_VERIFY, strict SSA after each rule that changed something, so a broken one
     // is named rather than the pass running them all.
     static const bool verify = kVerify.asBool();
-    auto checked = [&](bool did, const char* rule) {
-        if (verify && did) {
-            am.invalidate();
-            phorm_verify::checkStrictSsa(cfg, am, rule);
-        }
-        return did;
+    SharedDefs defs{cfg};
+    bool changed = false;
+    // One rule, unless nothing has changed since it last changed nothing (runStep): the last
+    // round then runs only the rules up to the one that made the last change.
+    auto rule = [&](const char* name, auto&& body) {
+        CFG_PASS_TIME(name);
+        if (!am.runStep(name, cfg, body)) return;
+        changed = true;
+        defs.map.reset();
+        // `reachable` stays as the caller had it: a block this driver cuts off counts as code
+        // until the unreachable rule removes it.
+        am.invalidate<DominanceAnalysis>();
+        if (DBG) CFG_DEBUG_PRINT("CfgSimplifySSA", "%s: round %d: %s\n", fnName, round, name);
+        if (!verify) return;
+        am.invalidate();
+        phorm_verify::checkStrictSsa(cfg, am, name);
     };
     for (; round < kMaxRounds; ++round) {
         // A count through the timing table: one "ms" per round.
         if (cfg_pass_timer::g_accum)
             (*cfg_pass_timer::g_accum)["SimplifyCfgSsa::Rounds(1ms=1)"] += 1000000;
-        bool phi1, fold, kphi, uzero, dom, hoist, merge, unreach;
-        { CFG_PASS_TIME("SimplifyCfgSsa::Phis");
-          phi1 = foldTrivialPhis(cfg);          // before the merge rule, which a 1-pred phi blocks
-          phi1 = mergeDuplicatePhis(cfg) || phi1; }
-        checked(phi1, "SimplifyCfgSsa::Phis");
-        { CFG_PASS_TIME("SimplifyCfgSsa::CommonDest");
-          fold = foldBranchToCommonDest(cfg); }   // phi-safe (folded block keeps its single pred entry, renumbers nothing)
-        checked(fold, "SimplifyCfgSsa::CommonDest");
-        { CFG_PASS_TIME("SimplifyCfgSsa::KnownPhi");
-          kphi = foldBranchOnKnownPhiInput(cfg); } // M3: thread an edge whose phi arg makes the branch constant
-        checked(kphi, "SimplifyCfgSsa::KnownPhi");
-        { CFG_PASS_TIME("SimplifyCfgSsa::CompareFolds");
-          std::optional<cfg_pass_timer::Scope> rule;
-          rule.emplace("CompareFolds::UnsignedZero");
-          uzero = foldUnsignedCompareAgainstZero(cfg); // unsigned x<0 / x>=0 against a proven zero
-          rule.emplace("CompareFolds::RangeCheck");
-          uzero = foldRangeCheckBranches(cfg) || uzero;   // `x >= lo && x <= hi` -> one unsigned test
-          rule.emplace("CompareFolds::ZeroTest");
-          uzero = foldZeroTestBranches(cfg, am) || uzero;   // `x != 0 || y != 0` -> `(x | y) != 0`
-          rule.emplace("CompareFolds::BitTest");
-          uzero = foldCompareChainToBitTest(cfg) || uzero;   // `x == a || x == b || ...` -> range + bt
-          rule.emplace("CompareFolds::DissolveOffsets");
-          uzero = dissolveOffsets(cfg) || uzero; }           // `x + c` read only by `== K` / `+ c2`
-        checked(uzero, "SimplifyCfgSsa::CompareFolds");
-        { CFG_PASS_TIME("SimplifyCfgSsa::Dominated");
-          dom = foldDominatedBranches(cfg, am); }  // a re-test a dominating guard decided
-        checked(dom, "SimplifyCfgSsa::Dominated");
-        { CFG_PASS_TIME("SimplifyCfgSsa::Hoist");
-          hoist = hoistCommonCodeFromSuccessors(cfg); }
-        checked(hoist, "SimplifyCfgSsa::Hoist");
-        { CFG_PASS_TIME("SimplifyCfgSsa::Merge");
-          merge = mergeBlockIntoPredecessorSSA(cfg); }
-        checked(merge, "SimplifyCfgSsa::Merge");
-        { CFG_PASS_TIME("SimplifyCfgSsa::Unreachable");
-          unreach = removeUnreachableSSA(cfg); }
-        checked(unreach, "SimplifyCfgSsa::Unreachable");
-        bool changed = phi1 || fold || kphi || uzero || dom || hoist || merge || unreach;
-        if (DBG && changed)
-            CFG_DEBUG_PRINT("CfgSimplifySSA",
-                            "%s: round %d: phi1=%d fold=%d kphi=%d uzero=%d dom=%d hoist=%d merge=%d "
-                            "unreach=%d\n",
-                            fnName, round, (int)phi1, (int)fold, (int)kphi, (int)uzero, (int)dom,
-                            (int)hoist, (int)merge, (int)unreach);
+        changed = false;
+        // The phi rules before the merge rule, which a 1-pred phi blocks.
+        rule("SimplifyCfgSsa::TrivialPhis", [&] { return foldTrivialPhis(cfg, defs); });
+        rule("SimplifyCfgSsa::DuplicatePhis", [&] { return mergeDuplicatePhis(cfg, defs); });
+        // Phi-safe: a folded block keeps its single pred entry, and nothing is renumbered.
+        rule("SimplifyCfgSsa::CommonDest", [&] { return foldBranchToCommonDest(cfg); });
+        // An edge whose phi arg makes the branch constant.
+        rule("SimplifyCfgSsa::KnownPhi", [&] { return foldBranchOnKnownPhiInput(cfg); });
+        // Unsigned x<0 / x>=0 against a proven zero.
+        rule("SimplifyCfgSsa::UnsignedZero", [&] { return foldUnsignedCompareAgainstZero(cfg, defs); });
+        // `x >= lo && x <= hi` -> one unsigned test.
+        rule("SimplifyCfgSsa::RangeCheck", [&] { return foldRangeCheckBranches(cfg, defs); });
+        // `x != 0 || y != 0` -> `(x | y) != 0`.
+        rule("SimplifyCfgSsa::ZeroTest", [&] { return foldZeroTestBranches(cfg, am); });
+        // `x == a || x == b || ...` -> range + bt.
+        rule("SimplifyCfgSsa::BitTest", [&] { return foldCompareChainToBitTest(cfg, defs); });
+        // `x + c` read only by `== K` / `+ c2`.
+        rule("SimplifyCfgSsa::DissolveOffsets", [&] { return dissolveOffsets(cfg); });
+        // A re-test a dominating guard decided.
+        rule("SimplifyCfgSsa::Dominated", [&] { return foldDominatedBranches(cfg, am, defs); });
+        rule("SimplifyCfgSsa::Hoist", [&] { return hoistCommonCodeFromSuccessors(cfg); });
+        rule("SimplifyCfgSsa::Merge", [&] { return mergeBlockIntoPredecessorSSA(cfg); });
+        rule("SimplifyCfgSsa::Unreachable", [&] { return removeUnreachableSSA(cfg); });
         if (!changed) break;
         any = true;
     }
@@ -2510,7 +2516,10 @@ bool simplifyCfgSSA(CFG& cfg, AnalysisManager& am) {
     return any;
 }
 
-bool foldTrivialPhisSSA(CFG& cfg) { return foldTrivialPhis(cfg); }
+bool foldTrivialPhisSSA(CFG& cfg) {
+    SharedDefs defs{cfg};
+    return foldTrivialPhis(cfg, defs);
+}
 
 // One sweep. A fold can expose the next: `!(a > b)` is `seta v ; cmp v, 0 ; sete w ; cmp
 // w, 0 ; je`, whose `w` folds first and leaves `seta v ; cmp v, 0 ; jne` for another sweep.
