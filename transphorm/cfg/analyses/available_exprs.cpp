@@ -294,12 +294,12 @@ void AvailableExprsAnalysis::buildOperandIndex() {
     for (size_t i = 0; i < allExprs_.size(); ++i) {
         const Expression& e = allExprs_[i];
         const uint32_t id = static_cast<uint32_t>(i);
-        if (e.leftOperand != NO_REG) exprsByOperand_[e.leftOperand].push_back(id);
+        if (e.leftOperand != NO_REG) exprsByOperand_.push(e.leftOperand, id);
         // Skip a right slot equal to the left one: listing the expression twice is
         // harmless (kill.set is idempotent) but doubles the candidate work on every
         // op that repeats an operand.
         if (e.rightOperand != NO_REG && e.rightOperand != e.leftOperand)
-            exprsByOperand_[e.rightOperand].push_back(id);
+            exprsByOperand_.push(e.rightOperand, id);
     }
 }
 
@@ -342,10 +342,8 @@ void AvailableExprsAnalysis::computeGenKill(const CFGBlock& block, BitMatrix& ge
     // The last index killing each expression the block kills.
     FlatMap<uint32_t, int> lastKill;
     for (const auto& [reg, k] : lastDef) {
-        auto it = exprsByOperand_.find(reg);
-        if (it == exprsByOperand_.end()) continue;
         const Instruction& writer = instrs[static_cast<size_t>(k)];
-        for (uint32_t i : it->second) {
+        for (uint32_t i : exprsByOperand_.of(reg)) {
             // Asking only the LAST writer is exact while every writer of a register kills
             // every expression naming it, which is what killsExpr says. A rule that
             // could spare one would leave an earlier def's kill unrecorded here.

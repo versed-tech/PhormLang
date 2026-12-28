@@ -186,8 +186,7 @@ bool SsaLivenessResult::usesBeforeDefIn(size_t bid, VReg v) const {
 
 void SsaLivenessResult::stampDefBlocks(VReg v, std::vector<uint32_t>& stamp,
                                        uint32_t epoch) const {
-    for (uint32_t k = defBlockStart_[v.num()]; k < defBlockStart_[v.num() + 1]; ++k)
-        stamp[defBlock_[k]] = epoch;
+    for (uint32_t bid : defBlocks_[v.num()]) stamp[bid] = epoch;
 }
 
 // 1) Per-block local data: useBeforeDef (gen), defs (kill).
@@ -202,16 +201,11 @@ void ssaComputeGenKillAll(SsaLivenessResult& R, CFG& cfg, size_t nblocks) {
         if (!blkPtr->reachable) continue;
         computeBlockGenKill(R, *blkPtr, live, defSeen);
     }
-    // Invert the kill lists into defBlockStart_ / defBlock_ (counting sort).
-    for (size_t bid = 0; bid < nblocks; ++bid)
-        for (VReg v : R.defsList_[bid]) ++R.defBlockStart_[v.num() + 1];
-    for (size_t vi = 0; vi < R.numVars; ++vi)
-        R.defBlockStart_[vi + 1] += R.defBlockStart_[vi];
-    R.defBlock_.resize(R.defBlockStart_[R.numVars]);
-    std::vector<uint32_t> fill(R.defBlockStart_.begin(), R.defBlockStart_.end() - 1);
-    for (size_t bid = 0; bid < nblocks; ++bid)
-        for (VReg v : R.defsList_[bid])
-            R.defBlock_[fill[v.num()]++] = static_cast<uint32_t>(bid);
+    // Invert the kill lists.
+    R.defBlocks_.build(R.numVars, [&](auto&& add) {
+        for (size_t bid = 0; bid < nblocks; ++bid)
+            for (VReg v : R.defsList_[bid]) add(v.num(), static_cast<uint32_t>(bid));
+    });
 }
 
 // 2) Block-level dataflow via Boissinot (CGO 2008) per-variable upward
@@ -433,7 +427,6 @@ std::shared_ptr<SsaLivenessResult> SsaLivenessAnalysis::runAnalysis(
     R->wordsPerRow_ = (R->numVars + 63) / 64;
     R->defsList_.assign(nblocks, {});
     R->useBeforeDefList_.assign(nblocks, {});
-    R->defBlockStart_.assign(R->numVars + 1, 0);
     R->streamSig_.assign(nblocks, 0);
 
     if (R->numVars == 0) return R;

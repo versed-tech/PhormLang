@@ -10,6 +10,7 @@
 #include <inphorm/operand_constraints.h>
 #include <inphorm/phys_reg_set.h>
 #include <inphorm/vreg.h>
+#include <inphorm/vreg_lists.h>
 #include <inphorm/vreg_map.h>
 #include <inphorm/x64_regs.h>
 
@@ -4592,20 +4593,32 @@ static bool isNarrowRewirableOp(Op op) {
 }
 
 // Every instruction reading each vreg, a user once a read.
-using ReaderMap = VRegMap<std::vector<const Instruction*>>;
+using ReaderLists = VRegLists<Instruction*>;
 
-static ReaderMap readersOf(const CFG& cfg) {
-    ReaderMap readers;
+static ReaderLists readersOf(const CFG& cfg) {
+    ReaderLists readers;
+    VRegList uses;
     for (auto& blk : cfg.blocks) {
         if (!blk->reachable || !blk->irBlock) continue;
-        for (const Instruction& in : blk->irBlock->instructions) {
-            VRegList uses;
+        for (Instruction& in : blk->irBlock->instructions) {
+            uses.clear();
             InstrAccess::getUses(in, uses);
-            for (VReg u : uses) if (u != NO_REG) readers[u].push_back(&in);
+            for (VReg u : uses) if (u != NO_REG) readers.push(u, &in);
         }
     }
     return readers;
 }
+
+// readersOf at the first question, for a pass that asks only of a candidate: most functions
+// have none. What a pass changes after that, the lists do not follow.
+struct ReadersOnDemand {
+    const CFG& cfg;
+    std::optional<ReaderLists> built{};
+    const ReaderLists& get() {
+        if (!built) built = readersOf(cfg);
+        return *built;
+    }
+};
 
 // Whether `u` reads at most the low `w` bytes of `v`: a register-only ALU op or an extension
 // of that size, a store's value, or the register operand of a load-fused ALU op or compare.
@@ -4630,7 +4643,7 @@ static bool readsOnlyLowBytes(const Instruction& u, VReg v, uint8_t w) {
 // leaves the rest as the operand tied to it had it, either one, since the allocator may commute.
 // IRGen relies on that: `t[a ^ b]` of two u8s indexes by the xor with no extension of its own,
 // its inputs being extended. So the bytes are unread only if they are unread in the result too.
-static const Instruction* firstWideRead(VReg v, uint8_t w, const ReaderMap& readers) {
+static const Instruction* firstWideRead(VReg v, uint8_t w, const ReaderLists& readers) {
     VRegSet seen;
     VRegList work;
     auto follow = [&](VReg r) { if (seen.insert(r).second) work.push_back(r); };
@@ -4638,9 +4651,7 @@ static const Instruction* firstWideRead(VReg v, uint8_t w, const ReaderMap& read
     while (!work.empty()) {
         const VReg at = work.back();
         work.pop_back();
-        const auto it = readers.find(at);
-        if (it == readers.end()) continue;
-        for (const Instruction* u : it->second) {
+        for (const Instruction* u : readers.of(at)) {
             const bool copy = isForwardingRegCopy(u);
             if (!copy && !readsOnlyLowBytes(*u, at, w)) return u;
             const bool keepsUpper = copy || (u->size < 4 && u->op != Op::MOVX_RR);
@@ -4675,8 +4686,13 @@ static size_t dropUnreadExtensions(CFG& cfg) {
         in.clearFlag(FLAG_SIGNED);
         ++n;
     };
-    const ReaderMap readers = readersOf(cfg);
-    auto allReadLow = [&](VReg v, uint8_t w) { return readers.count(v) && !firstWideRead(v, w, readers); };
+    ReadersOnDemand readers{cfg};
+    auto allReadLow = [&](VReg v, uint8_t w) { return !readers.get().empty(v) && !firstWideRead(v, w, readers.get()); };
+    auto hasZeroExtension = [&](VReg v, uint8_t w) {
+        for (const Instruction* u : readers.get().of(v))
+            if (u->op == Op::MOVX_RR && u->size == w && !u->hasFlag(FLAG_SIGNED)) return true;
+        return false;
+    };
     // Loads first: an extension made a copy below no longer reads by its size.
     VRegMap<uint8_t> zeroedFrom;   // a load made zero-extending -> its bytes
     for (auto& blk : cfg.blocks) {
@@ -4684,11 +4700,7 @@ static size_t dropUnreadExtensions(CFG& cfg) {
         for (Instruction& ld : blk->irBlock->instructions) {
             if (ld.op != Op::MOVX_RM || (ld.size != 1 && ld.size != 2) || !ld.hasFlag(FLAG_SIGNED)) continue;
             if (ld.isRdFP() || !x64::isVirtualReg(ld.rd) || !allReadLow(ld.rd, ld.size)) continue;
-            const auto& us = readers.at(ld.rd);
-            if (std::none_of(us.begin(), us.end(), [&](const Instruction* u) {
-                    return u->op == Op::MOVX_RR && u->size == ld.size && !u->hasFlag(FLAG_SIGNED);
-                }))
-                continue;
+            if (!hasZeroExtension(ld.rd, ld.size)) continue;
             CFG_DEBUG_PRINT("UnreadExt", "  zero-extend: %s\n", renderInstr(ld).c_str());
             ld.clearFlag(FLAG_SIGNED);
             zeroedFrom.emplace(ld.rd, ld.size);
@@ -4728,15 +4740,15 @@ static size_t dropUnreadExtensions(CFG& cfg) {
 // when it runs: a later pass adding a 64-bit use would read a zero-extended value as if
 // it were sign-extended. producesFullWidthValue already refuses a 4-byte MOV_RM.
 static size_t narrowWideLoads(CFG& cfg) {
-    const ReaderMap readers = readersOf(cfg);
+    ReadersOnDemand readers{cfg};
     size_t narrowed = 0;
     for (auto& blk : cfg.blocks) {
         if (!blk->reachable || !blk->irBlock) continue;
         for (Instruction& ld : blk->irBlock->instructions) {
             if (ld.op != Op::MOVX_RM || ld.size != 4 || !ld.hasFlag(FLAG_SIGNED)) continue;
             if (ld.isRdFP() || !x64::isVirtualReg(ld.rd)) continue;
-            if (!readers.count(ld.rd)) continue;
-            if (const Instruction* wide = firstWideRead(ld.rd, 4, readers)) {
+            if (readers.get().empty(ld.rd)) continue;
+            if (const Instruction* wide = firstWideRead(ld.rd, 4, readers.get())) {
                 CFG_DEBUG_PRINT("NarrowWideLoads", "  keep %s: %s may read the upper half\n",
                                 renderInstr(ld).c_str(), renderInstr(*wide).c_str());
                 continue;
@@ -4766,20 +4778,11 @@ static size_t narrowWideLoads(CFG& cfg) {
 // same value. Requires the load's result to have exactly this one use, or the
 // discarded bytes might still be read.
 static size_t foldMaskedLoadNarrow(CFG& cfg) {
-    VRegMap<int> useCount;
-    // The use SITES too, not just the count. The single-use rule below is really
+    // The use SITES, not just a count. The single-use rule below is really
     // "nothing reads the bytes the mask discards", and a second use that is
     // ITSELF the same mask discards them as well -- so the sites are what decides
     // it, and a count alone has to assume the worst.
-    VRegMap<std::vector<Instruction*>> userOf;
-    for (auto& blk : cfg.blocks) {
-        if (!blk->reachable || !blk->irBlock) continue;
-        for (Instruction& in : blk->irBlock->instructions) {
-            VRegList uses;
-            InstrAccess::getUses(in, uses);
-            for (VReg u : uses) if (u != NO_REG) { ++useCount[u]; userOf[u].push_back(&in); }
-        }
-    }
+    ReadersOnDemand readers{cfg};
     // Renames from a folded-away AND's result to the narrowed load's result,
     // applied in one pass at the end so indices stay valid while folding.
     VRegMap<VReg> rename;
@@ -4827,20 +4830,17 @@ static size_t foldMaskedLoadNarrow(CFG& cfg) {
             // ORDER: `bins[d & 255] = bins[d & 255] + 1` produces the mask twice,
             // once for the load's address and once for the store's, and CSE, which
             // collapses them, runs AFTER this pass.
-            const std::vector<Instruction*>& users = userOf[ld.rd];
-            bool allSameMask = !users.empty() &&
-                               static_cast<int>(users.size()) == useCount[ld.rd];
-            if (allSameMask)
-                for (const Instruction* u : users)
-                    if (u->op != Op::AND_RI || u->rs1 != ld.rd || u->imm != an.imm ||
-                        u->rd == NO_REG || u->isRdFP()) { allSameMask = false; break; }
-            if (!allSameMask) {
+            const auto users = readers.get().of(ld.rd);
+            const Instruction* other = nullptr;   // the first use that is not that mask
+            for (const Instruction* u : users)
+                if (u->op != Op::AND_RI || u->rs1 != ld.rd || u->imm != an.imm ||
+                    u->rd == NO_REG || u->isRdFP()) { other = u; break; }
+            if (other) {
                 CFG_DEBUG_PRINT("RedundantExt",
-                    "  [mask-narrow] DECLINE %s: load result v%d has %d use(s), "
-                    "not all of them `and 0x%llx` -- a reader of the discarded "
-                    "bytes may exist\n",
-                    renderInstr(ld).c_str(), (int)ld.rd.num(), useCount[ld.rd],
-                    (unsigned long long)an.imm);
+                    "  [mask-narrow] DECLINE %s: load result v%d has a use that is not "
+                    "`and 0x%llx` (%s) -- a reader of the discarded bytes may exist\n",
+                    renderInstr(ld).c_str(), (int)ld.rd.num(),
+                    (unsigned long long)an.imm, renderInstr(*other).c_str());
                 continue;
             }
 
@@ -4894,7 +4894,7 @@ static size_t narrowUsesSkipExtension(CFG& cfg) {
     const DefInstrMap defOf = buildDefInstrMap(cfg);
     // Built for the first 1- or 2-byte use. A rewire below leaves it naming the extension's
     // reader as before, which can only find more wide reads.
-    std::optional<ReaderMap> readers;
+    ReadersOnDemand readers{cfg};
     size_t n = 0;
     for (auto& blk : cfg.blocks) {
         if (!blk->reachable || !blk->irBlock) continue;
@@ -4938,10 +4938,8 @@ static size_t narrowUsesSkipExtension(CFG& cfg) {
                                      feedsLoopCarriedValue(L, I.rd);
                 if (!phiInHeader && !carried) { ++notPhi; continue; }
                 // The bytes the extension filled go on into a 1- or 2-byte op's result.
-                if (useW < 4 && I.rd != NO_REG) {
-                    if (!readers) readers = readersOf(cfg);
-                    if (firstWideRead(I.rd, static_cast<uint8_t>(useW), *readers)) { ++tooWide; continue; }
-                }
+                if (useW < 4 && I.rd != NO_REG &&
+                    firstWideRead(I.rd, static_cast<uint8_t>(useW), readers.get())) { ++tooWide; continue; }
                 CFG_DEBUG_PRINT("NarrowSkipExt",
                     "  %s: %s reads v%d instead of widened v%d (%u-byte use, %s)\n",
                     cfg.function ? cfg.function->name.c_str() : "?",

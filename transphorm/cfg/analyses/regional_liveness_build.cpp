@@ -31,6 +31,8 @@
 #include <inphorm/phys_reg_set.h>
 #include <inphorm/x64_regs.h>
 
+#include <platphorm/grouped_lists.h>
+
 #include <transphorm/bump_arena.h>
 #include <transphorm/cfg_pass_timer.h>
 #include <transphorm/ir_access.h>
@@ -217,7 +219,7 @@ void deriveRegionUniversesAndAllocateStorage(
     RegionalLivenessResult&             r,
     CFG&                                cfg,
     const SsaLivenessResult&            flat,
-    const std::vector<std::vector<uint32_t>>& liveOutOfBlock,
+    const GroupedLists<uint32_t>&       liveOutOfBlock,
     const std::vector<size_t>&          regionRows,
     size_t                              numVars,
     size_t                              /*nblocks*/)
@@ -338,7 +340,8 @@ struct RegionalLivenessBuild {
     size_t wordsPerRow = 0;
     size_t bufWords = 0;
     // The live-out facts, BLOCK-major: the vregs live out of each block (see propagate).
-    std::vector<std::vector<uint32_t>> liveOutOfBlock{};
+    GroupedLists<uint32_t> liveOutOfBlock{};
+    BitVector liveOutOfSucc{};   // addEdgeNeeds: one successor's live-out set, by vreg
     uint64_t* liveOutBuf = nullptr;
 
     void setRow(uint64_t* buf, size_t v, size_t b) const {
@@ -404,7 +407,6 @@ RegionalLivenessResult buildRegionalLivenessNative(
     b.nblocks = cfg.numBlocks();
     b.wordsPerRow = (b.nblocks + 63) / 64;
     b.bufWords    = numVars * b.wordsPerRow;
-    b.liveOutOfBlock.assign(b.nblocks, {});
     b.propagate();
 
     static const bool probeProp = kRegionalProbeProp.asBool();
@@ -565,7 +567,7 @@ void RegionalLivenessBuild::propagate() {
     //       distinct input vreg -- is live-out of P. Skipping NO_REG would leave phiDst
     //       invisible at P, and the colorer would overlay co-reloaded phis on one
     //       register at the back-edge.
-    std::vector<std::pair<uint32_t, uint32_t>> seeds;   // (vreg, block id)
+    std::vector<GroupedLists<uint32_t>::Entry> seeds;   // (vreg, block id)
     for (auto& blkPtr : cfg.blocks) {
         if (!blkPtr->reachable || !blkPtr->irBlock) continue;
         CFGBlock* B = blkPtr.get();
@@ -586,14 +588,8 @@ void RegionalLivenessBuild::propagate() {
             }
         }
     }
-    std::vector<uint32_t> seedStart(numVars + 1, 0);
-    for (const auto& s : seeds) ++seedStart[s.first + 1];
-    for (size_t vi = 0; vi < numVars; ++vi) seedStart[vi + 1] += seedStart[vi];
-    std::vector<uint32_t> seedBlock(seeds.size());
-    {
-        std::vector<uint32_t> fill(seedStart.begin(), seedStart.end() - 1);
-        for (const auto& s : seeds) seedBlock[fill[s.first]++] = s.second;
-    }
+    GroupedLists<uint32_t> seedBlocks;   // by vreg
+    seedBlocks.build(numVars, seeds);
 
     // Boissinot per-variable upward propagation: v is live out of every block reached
     // backward from its seeds, and a block that defines v stops the walk upward.
@@ -601,23 +597,26 @@ void RegionalLivenessBuild::propagate() {
     std::vector<uint32_t> defStamp(nblocks, 0);
     std::vector<CFGBlock*> stack;
     stack.reserve(nblocks);
+    std::vector<GroupedLists<uint32_t>::Entry> liveOut;   // (block id, vreg)
+    liveOut.reserve(seeds.size());
     uint32_t epoch = 0;
     for (size_t vi = 0; vi < numVars; ++vi) {
-        if (seedStart[vi] == seedStart[vi + 1]) continue;
+        const auto seedsOfV = seedBlocks[vi];
+        if (seedsOfV.empty()) continue;
         ++epoch;
         flat.stampDefBlocks(cfg.function->regOf(VRegId{static_cast<uint32_t>(vi)}), defStamp, epoch);
-        for (uint32_t k = seedStart[vi]; k < seedStart[vi + 1]; ++k)
-            stack.push_back(cfg.blocks[seedBlock[k]].get());
+        for (uint32_t bid : seedsOfV) stack.push_back(cfg.blocks[bid].get());
         while (!stack.empty()) {
             CFGBlock* B = stack.back(); stack.pop_back();
             if (visited[B->id] == epoch) continue;
             visited[B->id] = epoch;
-            liveOutOfBlock[B->id].push_back(static_cast<uint32_t>(vi));
+            liveOut.push_back({static_cast<uint32_t>(B->id), static_cast<uint32_t>(vi)});
             if (defStamp[B->id] == epoch) continue;  // def kills upward flow
             for (CFGBlock* P : B->predecessors)
                 if (P->reachable && visited[P->id] != epoch) stack.push_back(P);
         }
     }
+    liveOutOfBlock.build(nblocks, liveOut);
     }  // end Regional::Propagate scope
 }
 
@@ -789,7 +788,9 @@ void RegionalLivenessBuild::materialiseBlock(CFGBlock* B,
         const size_t tailJmp = edgeSplitTailJmp(instrs);
         auto addEdgeNeeds = [&](const BasicBlock* target) {
             const CFGBlock* S = B->requireSuccessor(cfg, target);
-            BitVector outS(numVars);
+            BitVector& outS = liveOutOfSucc;
+            outS.resize(numVars);
+            outS.clearAll();
             for (uint32_t vi : liveOutOfBlock[S->id]) if (vi < numVars) outS.set(vi);
             for (uint32_t vi : liveOutOfBlock[B->id]) {
                 if (vi >= numVars) continue;

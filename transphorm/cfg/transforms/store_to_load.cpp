@@ -1,5 +1,6 @@
 #include <transphorm/cfg/transforms/store_to_load.h>
 
+#include <inphorm/vreg_lists.h>
 #include <inphorm/vreg_map.h>
 #include <inphorm/x64_regs.h>   // x64::kFirstVirtualReg
 
@@ -51,7 +52,7 @@ struct StlRun {
     // Uses of each vreg, to decide whether a forwarded value still needs its
     // extension. Built here rather than shared: the pass already walks the
     // function once and the map is only consulted for loads it can forward.
-    VRegMap<std::vector<const Instruction*>> usesOf{};
+    VRegLists<const Instruction*> usesOf{};
     VRegMap<const CFGBlock*> defBlockOf{};   // for forwardRegion
     // Memory-phi forwards, applied after the walk: inserting the phi shifts the block's
     // instruction indices, which MemorySSA's (block, index) keys still name.
@@ -81,7 +82,7 @@ struct StlRun {
 void StlRun::collectUses() {
     forEachReachableInstrUses(cfg, [&](const CFGBlock* b, const Instruction& in, const VRegList& uses) {
         for (VReg u : uses)
-            if (u != NO_REG) usesOf[u].push_back(&in);
+            if (u != NO_REG) usesOf.push(u, &in);
         const VReg d = InstrAccess::getDef(in);
         if (d != NO_REG) defBlockOf[d] = b;
     });
@@ -93,9 +94,8 @@ void StlRun::collectUses() {
 // forwarding was worth doing. A use as a memory BASE or INDEX reads the full
 // 64 bits and forces the extension to stay.
 bool StlRun::narrowUsesOnly(VReg r, uint8_t w) const {
-    auto it = usesOf.find(r);
-    if (it == usesOf.end() || it->second.empty()) return false;
-    for (const Instruction* U2 : it->second)
+    if (usesOf.empty(r)) return false;
+    for (const Instruction* U2 : usesOf.of(r))
         if (!InstrAccess::readsAtMostBytes(*U2, r, w)) return false;
     return true;
 }

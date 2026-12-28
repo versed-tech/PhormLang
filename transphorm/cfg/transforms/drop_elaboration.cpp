@@ -3,6 +3,7 @@
 #include <inphorm/vreg_map.h>
 
 #include <platphorm/flat_map.h>
+#include <platphorm/grouped_lists.h>
 #include <platphorm/runtime_flags.h>   // kActorKillUnwind
 #include <platphorm/tls_runtime.h>   // PHORM_PREEMPT_FRAMES: what a kill's unwind edges test
 
@@ -1286,7 +1287,7 @@ void deadSlotCloseAddrRegs(CFG& cfg, std::set<VReg>& addrRegs) {
     // per tracked allocation, hundreds of times in a function with many managed
     // temporaries. A per-call hash-map adjacency costs more than the linear
     // re-scans it removes (hashing and a vector per source, paid per allocation);
-    // dense vreg ids make the CSR below cheap.
+    // dense vreg ids make the grouped lists below cheap.
     //
     // INVALIDATION: insertDropsAtScopeEnd splices drop blocks WHILE this runs, and
     // a stale graph is dangerous in the unsafe direction -- missing edges mean
@@ -1298,8 +1299,7 @@ void deadSlotCloseAddrRegs(CFG& cfg, std::set<VReg>& addrRegs) {
     struct CopyGraph {
         size_t blocks = 0, instrs = 0;
         bool   built  = false;
-        std::vector<uint32_t> head;   // CSR offsets by src vreg, size maxReg + 2
-        std::vector<VReg>     dst;    // edge targets
+        GroupedLists<VReg> copiesOf;   // each copy's destination, by its source vreg
     };
     static thread_local CopyGraph g;
 
@@ -1309,8 +1309,8 @@ void deadSlotCloseAddrRegs(CFG& cfg, std::set<VReg>& addrRegs) {
         if (bb->irBlock) ni += bb->irBlock->instructions.size();
     }
     if (!g.built || g.blocks != nb || g.instrs != ni) {
-        // Counting sort over DENSE vreg ids: no hashing, and the buffers keep their
-        // capacity across calls so there is no allocation after warm-up.
+        // Over DENSE vreg ids: no hashing, and the buffers keep their capacity across
+        // calls so there is no allocation after warm-up.
         size_t maxReg = 0;
         for (auto& bb : cfg.blocks) {
             if (!bb->irBlock) continue;
@@ -1322,29 +1322,19 @@ void deadSlotCloseAddrRegs(CFG& cfg, std::set<VReg>& addrRegs) {
                     maxReg = static_cast<size_t>(s.num());
             }
         }
-        g.head.assign(maxReg + 2, 0);
-        for (auto& bb : cfg.blocks) {
-            if (!bb->irBlock) continue;
-            for (const auto& instr : bb->irBlock->instructions) {
-                if (instr.rd == NO_REG) continue;
-                VReg s = InstrAccess::copySource(instr);
-                if (s != NO_REG) ++g.head[static_cast<size_t>(s.num()) + 1];
+        g.copiesOf.build(maxReg + 1, [&](auto&& add) {
+            for (auto& bb : cfg.blocks) {
+                if (!bb->irBlock) continue;
+                for (const auto& instr : bb->irBlock->instructions) {
+                    if (instr.rd == NO_REG) continue;
+                    // `copySource` is the shared "is this a register-to-register copy"
+                    // atom -- the same one TCO and the loop passes use to chase a vreg
+                    // to its origin.
+                    VReg s = InstrAccess::copySource(instr);
+                    if (s != NO_REG) add(s.num(), instr.rd);
+                }
             }
-        }
-        for (size_t i = 1; i < g.head.size(); ++i) g.head[i] += g.head[i - 1];
-        g.dst.assign(g.head.back(), NO_REG);
-        std::vector<uint32_t> fill(g.head.begin(), g.head.end() - 1);
-        for (auto& bb : cfg.blocks) {
-            if (!bb->irBlock) continue;
-            for (const auto& instr : bb->irBlock->instructions) {
-                if (instr.rd == NO_REG) continue;
-                // `copySource` is the shared "is this a register-to-register copy"
-                // atom -- the same one TCO and the loop passes use to chase a vreg
-                // to its origin.
-                VReg s = InstrAccess::copySource(instr);
-                if (s != NO_REG) g.dst[fill[static_cast<size_t>(s.num())]++] = instr.rd;
-            }
-        }
+        });
         g.blocks = nb;
         g.instrs = ni;
         g.built  = true;
@@ -1355,15 +1345,11 @@ void deadSlotCloseAddrRegs(CFG& cfg, std::set<VReg>& addrRegs) {
     // registers newly inserted into addrRegs.
     {
         std::vector<VReg> work(addrRegs.begin(), addrRegs.end());
-        const size_t lim = g.head.empty() ? 0 : g.head.size() - 1;
         while (!work.empty()) {
             VReg cur = work.back();
             work.pop_back();
-            const size_t s = static_cast<size_t>(cur.num());
-            if (s >= lim) continue;
-            for (uint32_t k = g.head[s]; k < g.head[s + 1]; ++k) {
-                if (addrRegs.insert(g.dst[k]).second) work.push_back(g.dst[k]);
-            }
+            for (VReg copy : g.copiesOf[cur.num()])
+                if (addrRegs.insert(copy).second) work.push_back(copy);
         }
     }
 }
@@ -1485,10 +1471,8 @@ std::vector<CFGBlock*> deadSlotExitBlocks(CFG& cfg, const TrackedAllocation& all
     size_t idBound = 0;
     for (auto& bb : cfg.blocks) if (bb->id + 1 > idBound) idBound = bb->id + 1;
     std::vector<char> usesSlot(idBound, 0), liveIn(idBound, 0);
-    std::vector<uint32_t> predHead(idBound + 1, 0);
     std::vector<CFGBlock*> work;
     for (auto& bb : cfg.blocks) {
-        for (CFGBlock* s : bb->successors) if (s->id < idBound) ++predHead[s->id + 1];
         const auto& ins = bb->irBlock->instructions;
         for (size_t i = 0; i < ins.size(); ++i) {
             auto off = stackLocalOffset(ins[i]);
@@ -1499,18 +1483,15 @@ std::vector<CFGBlock*> deadSlotExitBlocks(CFG& cfg, const TrackedAllocation& all
             break;
         }
     }
-    for (size_t i = 1; i < predHead.size(); ++i) predHead[i] += predHead[i - 1];
-    std::vector<CFGBlock*> preds(predHead.back(), nullptr);
-    {
-        std::vector<uint32_t> fill(predHead.begin(), predHead.end() - 1);
+    GroupedLists<CFGBlock*> preds;   // by block id
+    preds.build(idBound, [&](auto&& add) {
         for (auto& bb : cfg.blocks)
-            for (CFGBlock* s : bb->successors) if (s->id < idBound) preds[fill[s->id]++] = bb.get();
-    }
+            for (CFGBlock* s : bb->successors) if (s->id < idBound) add(s->id, bb.get());
+    });
     while (!work.empty()) {
         CFGBlock* b = work.back();
         work.pop_back();
-        for (uint32_t k = predHead[b->id]; k < predHead[b->id + 1]; ++k) {
-            CFGBlock* p = preds[k];
+        for (CFGBlock* p : preds[b->id]) {
             if (liveIn[p->id]) continue;
             liveIn[p->id] = 1;
             work.push_back(p);

@@ -45,6 +45,8 @@
 // you find yourself instantiating `SsaLivenessAnalysis` directly,
 // switch to `am.getResult<SsaLivenessAnalysis>(cfg)` instead.
 
+#include <platphorm/grouped_lists.h>
+
 #include <transphorm/ir_access.h>   // InstrAccess / VRegList (walkBlockLiveBefore)
 #include <transphorm/op_registry.h>   // isCondJumpOp (the edge rule)
 
@@ -116,11 +118,9 @@ struct SsaLivenessResult {
     std::vector<VRegList> defsList_;
     std::vector<VRegList> useBeforeDefList_;
 
-    // The inverse of defsList_ (CSR): the blocks defining vreg v are
-    // defBlock_[defBlockStart_[v] .. defBlockStart_[v+1]). A per-variable walk stamps
+    // The inverse of defsList_: the blocks defining each vreg. A per-variable walk stamps
     // them (stampDefBlocks) and then asks "does B define v" in O(1).
-    std::vector<uint32_t> defBlockStart_;   // numVars + 1
-    std::vector<uint32_t> defBlock_;
+    GroupedLists<uint32_t> defBlocks_;
 
     // Point membership by binary search over the sorted lists. For probes and
     // diagnostics; a per-variable walk uses stampDefBlocks instead.

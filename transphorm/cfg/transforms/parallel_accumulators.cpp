@@ -1,6 +1,7 @@
 #include <transphorm/cfg/transforms/parallel_accumulators.h>
 
 #include <inphorm/ir_ops.h>     // opToString
+#include <inphorm/vreg_lists.h>
 #include <inphorm/vreg_map.h>
 #include <inphorm/x64_regs.h>   // x64::isVirtualReg
 
@@ -28,6 +29,7 @@
 #include <transphorm/cfg/vreg_minter.h>
 
 #include <algorithm>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -94,10 +96,10 @@ struct AccChain {
 
 // Every use of every value, by site. A phi's use is its block (the edge does not matter
 // here: a chain value read by any phi other than the accumulator's own is refused).
-using UseMap = VRegMap<std::vector<UseSite>>;
+using UseLists = VRegLists<UseSite>;
 
-static UseMap buildUses(CFG& cfg) {
-    UseMap uses;
+static UseLists buildUses(CFG& cfg) {
+    UseLists uses;
     VRegList us;
     for (auto& bp : cfg.blocks) {
         if (!bp->reachable || !bp->irBlock) continue;
@@ -110,7 +112,7 @@ static UseMap buildUses(CFG& cfg) {
             std::sort(us.begin(), us.end());
             us.erase(std::unique(us.begin(), us.end()), us.end());
             for (VReg u : us)
-                if (x64::isVirtualReg(u)) uses[u].push_back({bp.get(), i});
+                if (x64::isVirtualReg(u)) uses.push(u, {bp.get(), i});
         }
     }
     return uses;
@@ -121,7 +123,7 @@ static UseMap buildUses(CFG& cfg) {
 // -- so the copies can be re-pointed at another accumulator without anything else seeing
 // a different value, and its flags must be dead, since the re-pointed op computes a
 // different partial value.
-static bool findChain(const CFG& cfg, LoopInfo* L, CFGBlock* exiting, const UseMap& uses,
+static bool findChain(const CFG& cfg, LoopInfo* L, CFGBlock* exiting, const UseLists& uses,
                       size_t phiIdx, int latchSlot, AccChain& out, const char*& why) {
     CFGBlock* H = L->header;
     const Instruction& phi = H->irBlock->instructions[phiIdx];
@@ -130,24 +132,19 @@ static bool findChain(const CFG& cfg, LoopInfo* L, CFGBlock* exiting, const UseM
     out.latchIn = phi.callArgs[latchSlot];
     if (!x64::isVirtualReg(out.phi) || !x64::isVirtualReg(out.latchIn)) { why = "not virtual"; return false; }
     out.fp = InstrAccess::isXmmVirtual(out.phi, cfg.function);   // an XMM sum: FP, or a packed integer
-    auto usesOf = [&](VReg v) -> const std::vector<UseSite>& {
-        static const std::vector<UseSite> none;
-        auto it = uses.find(v);
-        return it == uses.end() ? none : it->second;
-    };
     VReg v = out.phi;
     for (int guard = 0; guard < 4096; ++guard) {
-        const auto& us = usesOf(v);
-        if (us.size() != 1) {
+        const UseSite* only = uses.single(v);
+        if (!only) {
             if (cfgDebugActive())
-                for (const UseSite& s : us)
+                for (const UseSite& s : uses.of(v))
                     CFG_DEBUG_PRINT("ParallelAcc", "  chain value v%d of phi v%d read in %s: %s\n",
                                     static_cast<int>(v.num()), static_cast<int>(out.phi.num()), blockId(s.block).c_str(),
                                     renderInstr(s.block->irBlock->instructions[s.idx]).c_str());
             why = "a chain value has other readers";
             return false;
         }
-        const UseSite site = us.front();
+        const UseSite site = *only;
         if (!L->contains(site.block)) { why = "a chain value is read outside the loop"; return false; }
         const Instruction& in = site.block->irBlock->instructions[site.idx];
         // A value copy between two updates (`mov v48, v44` ahead of the add) is the same
@@ -186,7 +183,7 @@ static bool findChain(const CFG& cfg, LoopInfo* L, CFGBlock* exiting, const UseM
     if (v != out.latchIn) { why = "the chain does not reach the latch input"; return false; }
     // The value the loop hands back: read by the accumulator phi (its latch edge) and
     // otherwise only OUTSIDE the loop, where the combined value replaces it.
-    for (const UseSite& s : usesOf(out.latchIn)) {
+    for (const UseSite& s : uses.of(out.latchIn)) {
         if (!L->contains(s.block)) continue;
         if (s.block == H && s.idx == phiIdx) continue;
         why = "the latch value is read inside the loop"; return false;
@@ -218,7 +215,7 @@ bool planAccumulatorLoops(CFG& cfg, AnalysisManager& am,
                           std::vector<AccLoopPlan>& plans) {
     Function* fn = cfg.function;
     const int budget = static_cast<int>(allocatableGprCount(fn && fn->useRspAddressing));
-    const UseMap uses = buildUses(cfg);
+    std::optional<UseLists> uses;   // built for the first loop of the right shape
     std::shared_ptr<SsaLivenessResult> live;
     std::shared_ptr<ScalarEvolution> sev;
     const RegionalLivenessResult* regional = nullptr;
@@ -243,10 +240,11 @@ bool planAccumulatorLoops(CFG& cfg, AnalysisManager& am,
         if (latchSlot < 0) continue;
         AccLoopPlan plan{L, pre, exiting, exitTo, {}, nullptr, {}};
         const size_t nPhis = cfgAfterPhis(*H->irBlock);
+        if (!uses) uses = buildUses(cfg);
         for (size_t p = 0; p < nPhis; ++p) {
             AccChain c;
             const char* why = "";
-            if (findChain(cfg, L, exiting, uses, p, latchSlot, c, why)) {
+            if (findChain(cfg, L, exiting, *uses, p, latchSlot, c, why)) {
                 // An accumulator with a closed-form exit value (`acc += s + k`, s
                 // constant, k the IV: nested_ct's outer loop once its inner nest is
                 // unrolled) is replaced by that formula and its loop deleted

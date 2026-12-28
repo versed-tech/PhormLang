@@ -1,5 +1,7 @@
 #include <transphorm/cfg/analyses/post_dominance.h>
 
+#include <platphorm/grouped_lists.h>
+
 #include <transphorm/cfg_pass_timer.h>
 #include <transphorm/ir_core.h>
 #include <transphorm/phorm_flags.h>
@@ -45,16 +47,22 @@ void PostDominanceAnalysis::run(CFG& cfg, AnalysisManager& /*am*/) {
         return true;   // reachable block with no reachable successor = a function exit
     };
 
-    // children(id) = reversed-successors, used to DFS the reversed CFG from V.
-    auto children = [&](int id) -> std::vector<int> {
-        std::vector<int> ch;
+    // The next reversed-successor of `id`, -1 past the last; `at` is the place in the list it
+    // comes from (every block for V, else the predecessors). Used to DFS the reversed CFG from V.
+    auto nextChild = [&](int id, size_t& at) -> int {
         if (id == V) {
-            for (auto& b : cfg.blocks)
-                if (b->reachable && isExit(b.get())) ch.push_back(static_cast<int>(b->id));
-        } else if (CFGBlock* b = byId[id]) {
-            for (CFGBlock* p : b->predecessors) if (p->reachable) ch.push_back(static_cast<int>(p->id));
+            while (at < cfg.blocks.size()) {
+                CFGBlock* b = cfg.blocks[at++].get();
+                if (b->reachable && isExit(b)) return static_cast<int>(b->id);
+            }
+            return -1;
         }
-        return ch;
+        const auto& preds = byId[id]->predecessors;
+        while (at < preds.size()) {
+            const CFGBlock* p = preds[at++];
+            if (p->reachable) return static_cast<int>(p->id);
+        }
+        return -1;
     };
 
     // Iterative postorder DFS from V over reversed edges, then reverse -> RPO.
@@ -62,20 +70,16 @@ void PostDominanceAnalysis::run(CFG& cfg, AnalysisManager& /*am*/) {
     {
         std::vector<char> visited(n + 1, 0);
         std::vector<int> postorder;
-        std::vector<std::vector<int>> childCache(n + 1);
-        struct Frame { int id; size_t childIdx; };
+        struct Frame { int id; size_t at; };
         std::vector<Frame> stack;
         visited[V] = 1;
-        childCache[V] = children(V);
         stack.push_back({V, 0});
         while (!stack.empty()) {
             Frame& f = stack.back();
-            std::vector<int>& ch = childCache[f.id];
-            if (f.childIdx < ch.size()) {
-                int c = ch[f.childIdx++];
+            const int c = nextChild(f.id, f.at);
+            if (c >= 0) {
                 if (!visited[c]) {
                     visited[c] = 1;
-                    childCache[c] = children(c);
                     stack.push_back({c, 0});
                 }
             } else {
@@ -100,26 +104,20 @@ void PostDominanceAnalysis::run(CFG& cfg, AnalysisManager& /*am*/) {
         return a;
     };
 
-    // reversed-predecessors(id) = forward successors (an exit also meets V).
-    auto revPreds = [&](int id) -> std::vector<int> {
-        std::vector<int> ps;
-        CFGBlock* b = byId[id];
-        if (!b) return ps;
-        for (CFGBlock* s : b->successors) if (s->reachable) ps.push_back(static_cast<int>(s->id));
-        if (isExit(b)) ps.push_back(V);
-        return ps;
-    };
-
     bool changed = true;
     while (changed) {
         changed = false;
         for (int id : rpo) {
             if (id == V) continue;
             int newIp = -1;
-            for (int p : revPreds(id)) {
-                if (rpoNum[p] < 0 || ipdom[p] == -1) continue;   // unprocessed
+            auto meet = [&](int p) {
+                if (rpoNum[p] < 0 || ipdom[p] == -1) return;   // unprocessed
                 newIp = (newIp == -1) ? p : intersect(p, newIp);
-            }
+            };
+            // Reversed-predecessors = forward successors; an exit, which has none, meets V.
+            for (const CFGBlock* s : byId[id]->successors)
+                if (s->reachable) meet(static_cast<int>(s->id));
+            if (isExit(byId[id])) meet(V);
             if (newIp != -1 && ipdom[id] != newIp) {
                 ipdom[id] = newIp;
                 changed = true;
@@ -150,12 +148,14 @@ void PostDominanceAnalysis::run(CFG& cfg, AnalysisManager& /*am*/) {
     // tree at all.
     {
     CFG_PASS_TIME("PostDominance::PDomIntervals");
-    std::vector<std::vector<int>> kids(n + 1);
-    for (int id : rpo) {
-        if (id == V) continue;
-        if (ipdom[id] == -1) continue;            // not in the tree
-        kids[ipdom[id]].push_back(id);
-    }
+    GroupedLists<int> kids;
+    kids.build(n + 1, [&](auto&& add) {
+        for (int id : rpo) {
+            if (id == V) continue;
+            if (ipdom[id] == -1) continue;            // not in the tree
+            add(static_cast<size_t>(ipdom[id]), id);
+        }
+    });
     uint32_t clock = 0;
     // Explicit stack: the post-dom tree is as deep as the CFG is long.
     std::vector<std::pair<int, size_t>> stack;

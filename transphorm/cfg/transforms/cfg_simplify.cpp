@@ -295,6 +295,13 @@ static bool foldEmptyJumpBlocks(CFG& cfg) {
     return true;
 }
 
+// The index of `b`'s first instruction at or after `i` that is not a NOP, else its size.
+static size_t nextRealInstr(const BasicBlock* b, size_t i) {
+    const InstrVec& ins = b->instructions;
+    while (i < ins.size() && ins[i].op == OpRegistry::NOP) ++i;
+    return i;
+}
+
 // ============================================================================
 // tailMergeBlocks -- merge whole blocks with IDENTICAL machine content
 // (LLVM `BranchFolding::TailMergeBlocks`, whole-block subset).
@@ -345,40 +352,39 @@ static bool tailMergeBlocks(CFG& cfg) {
     // behavior: it neither vetoes a block nor makes two blocks differ. It is a runtime op,
     // so mergeSafeOp alone refused every block holding one -- memchr_scalar's seven
     // identical early exits stayed seven once SSA CSE renamed instead of copying.
-    auto realInstrs = [&](BasicBlock* b) {
-        std::vector<Instruction*> r;
-        for (Instruction& in : b->instructions)
-            if (in.op != OpRegistry::NOP) r.push_back(&in);
-        return r;
-    };
     auto blockMergeable = [&](BasicBlock* b) {
         if (b == entry) return false;
-        const auto r = realInstrs(b);
-        if (r.empty()) return false;
-        for (const Instruction* in : r)
-            if (!mergeSafeOp(in->op)) return false;
-        Op last = r.back()->op;
+        const InstrVec& ins = b->instructions;
+        Op last = OpRegistry::NOP;
+        for (size_t i = nextRealInstr(b, 0); i < ins.size(); i = nextRealInstr(b, i + 1)) {
+            last = ins[i].op;
+            if (!mergeSafeOp(last)) return false;
+        }
         return isJumpOp(last) || last == Op::X86_RET;   // self-contained terminator
     };
     // blockMergeable admits encoder ops only (mergeSafeOp), the payload helper's domain.
     auto instrEq = [&](const Instruction& a, const Instruction& b) {
         return a.rd == b.rd && InstrAccess::payloadEqual(a, b);
     };
-    auto blockEq = [&](BasicBlock* a, BasicBlock* b) {
-        const auto ra = realInstrs(a), rb = realInstrs(b);
-        if (ra.size() != rb.size()) return false;
-        for (size_t i = 0; i < ra.size(); ++i)
-            if (!instrEq(*ra[i], *rb[i])) return false;
-        return true;
+    // Calls same(x, y) for each instruction of `a` with the one in its place in `b`, until it
+    // returns false. True when it never did and the two blocks ended together.
+    auto inLockstep = [&](BasicBlock* a, BasicBlock* b, auto&& same) {
+        InstrVec& ia = a->instructions;
+        InstrVec& ib = b->instructions;
+        size_t i = nextRealInstr(a, 0), j = nextRealInstr(b, 0);
+        for (; i < ia.size() && j < ib.size(); i = nextRealInstr(a, i + 1), j = nextRealInstr(b, j + 1))
+            if (!same(ia[i], ib[j])) return false;
+        return i == ia.size() && j == ib.size();
     };
+    auto blockEq = [&](BasicBlock* a, BasicBlock* b) { return inLockstep(a, b, instrEq); };
     // Over exactly what blockEq compares (rd and the full payload, a jump's target included):
     // hashing only op / rd / rs1 / imm put every `jmp X` block in one bucket, and its
     // pairwise compare grew with the square of the bucket.
     auto hashBlock = [&](BasicBlock* b) -> size_t {
-        const auto r = realInstrs(b);
-        size_t h = 1469598103934665603ull ^ r.size();
-        for (const Instruction* p : r) {
-            const Instruction& in = *p;
+        const InstrVec& ins = b->instructions;
+        size_t h = 1469598103934665603ull;
+        for (size_t i = nextRealInstr(b, 0); i < ins.size(); i = nextRealInstr(b, i + 1)) {
+            const Instruction& in = ins[i];
             h = (h ^ static_cast<size_t>(in.rd.num())) * 1099511628211ull;
             h = (h ^ InstrAccess::payloadHash(in)) * 1099511628211ull;
         }
@@ -401,9 +407,10 @@ static bool tailMergeBlocks(CFG& cfg) {
                     remap[group[j]] = group[i];
                     // One access now stands for both: it names a field only if both did. (The
                     // registers may hold another field's address on the victim's paths.)
-                    const auto kept = realInstrs(group[i]), gone = realInstrs(group[j]);
-                    for (size_t k = 0; k < kept.size(); ++k)
-                        if (kept[k]->fieldTag != gone[k]->fieldTag) kept[k]->fieldTag = 0;
+                    inLockstep(group[i], group[j], [](Instruction& kept, const Instruction& gone) {
+                        if (kept.fieldTag != gone.fieldTag) kept.fieldTag = 0;
+                        return true;
+                    });
                 }
         }
     }
@@ -1568,6 +1575,9 @@ static bool hoistCommonCodeFromSuccessors(CFG& cfg) {
 
     VRegMap<VReg> renames;
     size_t hoisted = 0;
+    // Each arm's instructions compared, and the pairs found: one branch's at a time.
+    std::vector<size_t> pos[2];
+    std::vector<std::pair<size_t, size_t>> pairs;
     for (auto& cb : cfg.blocks) {
         CFGBlock* B = cb.get();
         if (!B->irBlock || !B->reachable || B->successors.size() != 2) continue;
@@ -1581,7 +1591,9 @@ static bool hoistCommonCodeFromSuccessors(CFG& cfg) {
         size_t at = insertPosBeforeTerminators(bins);
         if (InstrAccess::flagFateFrom(bins, at, *fn) != InstrAccess::FlagFate::Overwritten) continue;
 
-        std::vector<size_t> pos[2];
+        pos[0].clear();
+        pos[1].clear();
+        pairs.clear();
         for (int k = 0; k < 2; ++k)
             for (size_t i = 0; i < S[k]->irBlock->instructions.size(); ++i) {
                 const Op op = S[k]->irBlock->instructions[i].op;
@@ -1592,7 +1604,6 @@ static bool hoistCommonCodeFromSuccessors(CFG& cfg) {
 
         VRegSet skippedDefs[2];
         VRegMap<VReg> local;   // arm 1's hoisted defs -> arm 0's
-        std::vector<std::pair<size_t, size_t>> pairs;
         int skipped = 0;
         const size_t n = std::min(pos[0].size(), pos[1].size());
         for (size_t p = 0; p < n; ++p) {
@@ -1770,14 +1781,6 @@ static bool hoistCommonCodeFromSuccessors(CFG& cfg) {
     return true;
 }
 
-// Indices of a block's instructions that are not NOPs.
-std::vector<size_t> realInstrIndices(const BasicBlock* b) {
-    std::vector<size_t> idx;
-    for (size_t i = 0; i < b->instructions.size(); ++i)
-        if (b->instructions[i].op != OpRegistry::NOP) idx.push_back(i);
-    return idx;
-}
-
 // Two short-circuited tests: A ends `cmp ; jcc ; jmp` toward B and D, and B, entered only
 // from A and holding nothing but its own `cmp ; jcc ; jmp`, goes on to D or to S.
 struct TwoTestPair {
@@ -1834,8 +1837,11 @@ bool foldTwoTestBranches(CFG& cfg, const char* tag, Rewrite rewrite) {
             if (!B) continue;
             if (B == A || touched.count(bIr) || B->predecessors.size() != 1 || B->predecessors[0] != A)
                 continue;
-            const std::vector<size_t> bi = realInstrIndices(bIr);
-            if (bi.size() != 3) continue;
+            // B's three instructions, and no fourth.
+            size_t bi[3], at = nextRealInstr(bIr, 0);
+            int found = 0;
+            for (; found < 3 && at < bIr->instructions.size(); at = nextRealInstr(bIr, at + 1)) bi[found++] = at;
+            if (found != 3 || at < bIr->instructions.size()) continue;
             const Instruction& bJcc = bIr->instructions[bi[1]];
             const Instruction& bJmp = bIr->instructions[bi[2]];
             if (!isCondJumpOp(bJcc.op) || bJmp.op != Op::X86_JMP) continue;

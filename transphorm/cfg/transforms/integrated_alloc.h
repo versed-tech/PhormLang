@@ -3,6 +3,8 @@
 #include <inphorm/vreg_map.h>
 #include <inphorm/x64_regs.h>   // NUM_XMM_REGS: the vector class's first colour
 
+#include <platphorm/grouped_lists.h>
+
 #include <transphorm/ir_instruction.h>   // Instruction, InstrVec
 
 #include <functional>               // std::function (forbid recompute callback)
@@ -41,6 +43,7 @@
 #include <transphorm/cfg/transforms/recon_equiv.h>   // PreSpillSnapshot (PHORM_VERIFY post-coloring re-check)
 
 #include <cstdint>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -57,7 +60,8 @@ struct BiasEdge {
     uint64_t freq = 0;
     VReg     partner = NO_REG;
 };
-using BiasAdj = std::vector<std::vector<BiasEdge>>;
+using BiasAdj = GroupedLists<BiasEdge>;             // by vreg
+using BiasPartners = std::span<const BiasEdge>;     // one vreg's edges; empty when it has none
 
 // Per-register-class state. One instance for GPR, one for XMM. Owned
 // by IntegratedSpillColor; passed around by reference to keep

@@ -129,13 +129,14 @@ RegionalLivenessResult buildRegionalLiveness(
     }
 
     // (4) The block-level live-out sets, as the native builder keeps them.
-    r.liveOutOfBlock.assign(cfg.blocks.size(), {});
-    for (auto& blkPtr : cfg.blocks) {
-        if (!blkPtr->reachable || !blkPtr->irBlock) continue;
-        flat.liveOut(blkPtr.get()).forEachSetBit([&](size_t v) {
-            r.liveOutOfBlock[blkPtr->id].push_back(static_cast<uint32_t>(v));
-        });
-    }
+    r.liveOutOfBlock.build(cfg.blocks.size(), [&](auto&& add) {
+        for (auto& blkPtr : cfg.blocks) {
+            if (!blkPtr->reachable || !blkPtr->irBlock) continue;
+            flat.liveOut(blkPtr.get()).forEachSetBit([&](size_t v) {
+                add(blkPtr->id, static_cast<uint32_t>(v));
+            });
+        }
+    });
 
     return r;
 }

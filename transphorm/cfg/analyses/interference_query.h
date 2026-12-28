@@ -28,6 +28,8 @@
 // one liveness bit test (O(1) word load from the flat liveness buffer).
 // No upfront V*V build.
 
+#include <platphorm/grouped_lists.h>
+
 #include <transphorm/ir_instruction.h>  // VReg, NO_REG
 
 #include <transphorm/cfg/analyses/interference_graph.h>    // RegFile
@@ -66,7 +68,7 @@ public:
 
     // Visit every vreg FORCED to interfere with v by a rule ordinary liveness
     // cannot express -- ARITH_RM early clobber, and phi siblings whose dead
-    // member is live nowhere. See the CSR note on forcedPartners_ below.
+    // member is live nowhere. See the note on forcedPartners_ below.
     //
     // Exposed because a consumer that answers interference from LIVE RANGES
     // directly, rather than by calling interferes(), must consult these as well:
@@ -75,11 +77,7 @@ public:
     // added to prevent. bias repair's per-colour occupancy map is that consumer.
     template <class F>
     void forEachForcedPartner(VReg v, F&& cb) const {
-        if (forcedPartners_.empty()) return;
-        const size_t vi = v.num();
-        if (vi + 1 >= forcedOffset_.size()) return;
-        for (uint32_t i = forcedOffset_[vi], e = forcedOffset_[vi + 1]; i < e; ++i)
-            cb(forcedPartners_[i]);
+        for (VReg partner : forcedPartners_[v.num()]) cb(partner);
     }
 
     // Membership in the class-`cls_` participating set (any vreg with a
@@ -175,12 +173,10 @@ private:
     // phi-sibling rule makes it C(phis_in_block, 2) per block, so it is
     // quadratic in precisely the functions where it matters, and `interferes()`
     // is called ~21M times per compile by biasRepairColors (a linear scan is
-    // 18.5s of a 22s compile on one 2,300-line function). CSR: v's partners are
-    // `forcedPartners_[forcedOffset_[v] .. forcedOffset_[v + 1])`, so the check
+    // 18.5s of a 22s compile on one 2,300-line function). Grouped by vreg, the check
     // is one index plus a walk of the few partners v actually has, which is
     // almost always none. Both directions are stored, so only u's list is read.
-    std::vector<uint32_t> forcedOffset_;    // size numVars_ + 1; empty if no edges
-    std::vector<VReg>     forcedPartners_;
+    GroupedLists<VReg> forcedPartners_;    // no groups at all if no edges
 
     // Borrowed from AnalysisManager ; lifetimes managed by the
     // analysis cache (DominanceAnalysis lives on CFGBlock::domPre / domPost / idom ;

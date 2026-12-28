@@ -29,6 +29,8 @@
 //   rowBase : per-block local row start. Block B's rows are at
 //             liveWords[rowBase[B.id] .. rowBase[B.id]+instrCount(B)].
 
+#include <platphorm/grouped_lists.h>
+
 #include <transphorm/bump_arena.h>
 #include <transphorm/ir_core.h>   // Function::regOf (the row walks below)
 
@@ -192,7 +194,7 @@ struct RegionalLivenessResult {
     // The block-level live-out sets by block id, global vreg ids: the union over
     // each block's successors. NOT the row after its last instruction, which the edge
     // rule (ssa_liveness.h, walkBlockLiveBefore) narrows to the trailing jmp's target.
-    std::vector<std::vector<uint32_t>> liveOutOfBlock;
+    GroupedLists<uint32_t> liveOutOfBlock;
 
     // Validation : returns the number of (block, idx, vreg) cells where
     // regional storage disagrees with `flat`. Zero means the two
@@ -271,7 +273,6 @@ struct RegionalLivenessResult {
     // physical registers included where liveness tracks them (implicit uses and defs).
     template <class F>
     void forEachLiveOutVReg(const CFGBlock* block, F&& f) const {
-        if (block->id >= liveOutOfBlock.size()) return;
         for (uint32_t vi : liveOutOfBlock[block->id]) f(fn->regOf(VRegId{vi}));
     }
 
