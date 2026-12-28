@@ -1592,6 +1592,40 @@ TEST_CASE("CopyForward: a call returns its large result straight into the assign
     }
 }
 
+// The reuse of p[i] in the branch has room: twelve of the fourteen registers. The four q loads
+// beside it merge in the same round, into values held to the end anyway; priced while their
+// uses still name the removed loads, the reuse read four registers more and was refused. A
+// later round allowed it, so only the first answer shows the difference.
+TEST_CASE("LoadCSE: a reuse is priced without the loads its round already removed "
+          "(needs PHORM_CFG_DEBUG=1)", "[.load-cse-priced]") {
+    requireLegFlag("cfg-debug", 1, "load-cse-priced");
+    OutputCapture cap(OutputCapture::Err, OutputCapture::Layer::Descriptor);
+    Runtime rt;
+    auto result = rt.run(R"(
+        #noinline function priced_reuse(const int* q, const int* p, i64 i, int n) -> int {
+            const int c0 = q[0], c1 = q[1], c2 = q[2], c3 = q[3];
+            const int c4 = q[4], c5 = q[5], c6 = q[6], c7 = q[7];
+            int s = p[i] * n;
+            if (s > n) {
+                s += p[i] ^ n;
+                s = s * q[0] + (s ^ q[1]) * q[2] + (s ^ q[3]);
+            }
+            return s + c0 * c1 + c2 * c3 + c4 * c5 + c6 * c7;
+        }
+        function main() -> int {
+            const auto p = [1, 2, 3, 4];
+            const auto q = [1, 2, 3, 4, 5, 6, 7, 8];
+            return priced_reuse(&q[0], &p[0], 2, 2);
+        }
+    )", g_testOptLevel);
+    const std::string trace = cap.err();
+    INFO(trace);
+    REQUIRE(result.has_value());
+    CHECK(*result == 125);
+    CHECK(countOf(trace, "ALLOW (headroom)") == 1);
+    CHECK(countOf(trace, "DECLINE (no headroom)") == 0);
+}
+
 // A small struct or enum that arrives in a register (a call's result, a by-value parameter) is
 // stored whole and read back a field at a time. Each of those loads lies inside the stored
 // register, so it is a shift and an extension of that register, and the slot then has no

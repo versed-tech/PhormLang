@@ -118,6 +118,10 @@ std::vector<DependencyRunner> LoadCSE::dependencies() {
 
 struct LoadCseCand { CFGBlock* block = nullptr; int idx = 0; VReg result = {}; bool imprecise = false; };
 
+// A load a dominating one makes redundant, if the code between can spare the register.
+struct PricedPair { LoadCseCand keep; LoadCseCand redundant; };
+using PricedPairs = std::vector<PricedPair>;
+
 // Key = (clobbering access id, base VALUE, disp, size, index VALUE, scale,
 // extend) -- the load's SYNTACTIC address plus the access that last wrote
 // memory. "VALUE" is (vreg, extension signature); see originOf above.
@@ -362,12 +366,20 @@ const LoadCseCand* findDominatingLoad(const std::vector<LoadCseCand>& survivors)
     return u0;
 }
 
-// Eliminates every survivor that u0 dominates, subject to the cross-block imprecise
-// pressure rule. Returns whether any load was removed.
-bool eliminateDominatedLoads(CFG& cfg, AnalysisManager& am,
-                             const std::vector<LoadCseCand>& survivors,
+// The redundant load goes away outright and its result is renamed to the dominating
+// load's. `keep` dominates it, so that value is available there.
+void removeRedundantLoad(const LoadCseCand& keep, const LoadCseCand& redundant, VRegMap<VReg>& rename) {
+    redundant.block->irBlock->instructions[redundant.idx] = Instr::nop();
+    rename[redundant.result] = keep.result;
+    CFG_DEBUG_PRINT("LoadCSE", "  CSE redundant load: v%d <- v%d\n",
+                    static_cast<int>(redundant.result.num()), static_cast<int>(keep.result.num()));
+}
+
+// Eliminates every survivor that u0 dominates, except the pairs the cross-block imprecise
+// pressure rule has to price: those go to `priced`. Returns whether any load was removed.
+bool eliminateDominatedLoads(const std::vector<LoadCseCand>& survivors,
                              const LoadCseCand* u0,
-                             VRegMap<VReg>& rename) {
+                             VRegMap<VReg>& rename, PricedPairs& priced) {
     bool changed = false;
     for (const LoadCseCand& c : survivors) {
         if (&c == u0) continue;
@@ -406,30 +418,51 @@ bool eliminateDominatedLoads(CFG& cfg, AnalysisManager& am,
                     blockId(u0->block).c_str(), blockId(c.block).c_str());
                 continue;
             }
-            const bool xmm = InstrAccess::isXmmVirtual(u0->result, cfg.function);
-            const int p = [&]{ CFG_PASS_TIME("LoadCSE::SpanPressure");
-                               return spanPeak(cfg, am, u0->block, u0->idx,
-                                               c.block, c.idx, u0->result, xmm); }();
-            const int budget = loadCseBudget(cfg, xmm);
-            const bool fits = (p <= budget);
-            CFG_DEBUG_PRINT("LoadCSE",
-                "  cross-block imprecise pair v%d <- v%d (%s -> %s): "
-                "peak where holding it extends its range %d/%d %s -> %s\n",
-                static_cast<int>(c.result.num()), static_cast<int>(u0->result.num()),
-                blockId(u0->block).c_str(), blockId(c.block).c_str(),
-                p, budget, xmm ? "xmm" : "gpr",
-                fits ? "ALLOW (headroom)" : "DECLINE (no headroom)");
-            if (!fits) continue;
+            priced.push_back({*u0, c});
+            continue;
         }
-        // The load goes away outright and its result is renamed to the
-        // dominating load's. u0 dominates c, so that value is available here.
-        c.block->irBlock->instructions[c.idx] = Instr::nop();
-        rename[c.result] = u0->result;
-        CFG_DEBUG_PRINT("LoadCSE", "  CSE redundant load: v%d <- v%d\n",
-                        static_cast<int>(c.result.num()), static_cast<int>(u0->result.num()));
+        removeRedundantLoad(*u0, c, rename);
         changed = true;
     }
     return changed;
+}
+
+// Eliminates the priced pairs that fit. Asked with every other rename of the round applied:
+// a use left naming a removed load has no def, and liveness carries it back to the entry, one
+// register too many at every point above it. The pairs do not count against each other, since
+// the price already overstates what a span needs: its temporaries fold away, and so does the
+// removed load's address. Returns whether any load was removed.
+bool eliminatePricedPairs(CFG& cfg, AnalysisManager& am, const PricedPairs& priced,
+                          VRegMap<VReg>& rename) {
+    bool changed = false;
+    for (const PricedPair& pair : priced) {
+        const LoadCseCand& u0 = pair.keep;
+        const LoadCseCand& c = pair.redundant;
+        const bool xmm = InstrAccess::isXmmVirtual(u0.result, cfg.function);
+        const int p = [&]{ CFG_PASS_TIME("LoadCSE::SpanPressure");
+                           return spanPeak(cfg, am, u0.block, u0.idx, c.block, c.idx,
+                                           u0.result, xmm); }();
+        const int budget = loadCseBudget(cfg, xmm);
+        const bool fits = (p <= budget);
+        CFG_DEBUG_PRINT("LoadCSE",
+            "  cross-block imprecise pair v%d <- v%d (%s -> %s): "
+            "peak where holding it extends its range %d/%d %s -> %s\n",
+            static_cast<int>(c.result.num()), static_cast<int>(u0.result.num()),
+            blockId(u0.block).c_str(), blockId(c.block).c_str(),
+            p, budget, xmm ? "xmm" : "gpr",
+            fits ? "ALLOW (headroom)" : "DECLINE (no headroom)");
+        if (!fits) continue;
+        removeRedundantLoad(u0, c, rename);
+        changed = true;
+    }
+    return changed;
+}
+
+// Renames the uses of every removed load. Chased transitively: a survivor may itself have
+// been renamed by another group (two loads of one address, a third of an address CSE'd onto it).
+void applyLoadRenames(CFG& cfg, AnalysisManager& am, const VRegMap<VReg>& rename) {
+    applyUseRenames(cfg, rename);
+    am.invalidate(ChangeKind::Instrs);
 }
 
 bool loadCseRound(CFG& cfg, AnalysisManager& am) {
@@ -448,7 +481,8 @@ bool loadCseRound(CFG& cfg, AnalysisManager& am) {
     LoadCseGroups groups = groupLoads(mssa, defOf);
 
     // result-to-survivor renames, applied in ONE scan after every group is
-    // decided (below). Rewriting USES rather than emitting `MOV_RR c, u0` is
+    // decided (below), and in one more for the priced pairs.
+    // Rewriting USES rather than emitting `MOV_RR c, u0` is
     // what makes the elimination complete: the copy form leaves the redundant
     // value named by a different vreg, so an expression built on it is no longer
     // syntactically equal to the same expression built on the survivor, and the
@@ -461,6 +495,7 @@ bool loadCseRound(CFG& cfg, AnalysisManager& am) {
     printLoadCseCensus(cfg, groups);
 
     bool changed = false;
+    PricedPairs priced;
     for (auto& kv : groups) {
         std::vector<LoadCseCand>& cands = kv.second;
         if (cands.size() < 2) continue;
@@ -469,14 +504,15 @@ bool loadCseRound(CFG& cfg, AnalysisManager& am) {
         if (survivors.size() < 2) continue;
         const LoadCseCand* u0 = findDominatingLoad(survivors);
         if (!u0) continue;
-        if (eliminateDominatedLoads(cfg, am, survivors, u0, rename)) changed = true;
+        if (eliminateDominatedLoads(survivors, u0, rename, priced)) changed = true;
     }
+    if (changed) applyLoadRenames(cfg, am, rename);
 
-    if (changed) {
-        // Chased transitively: a survivor may itself have been renamed by another
-        // group (two loads of one address, a third of an address CSE'd onto it).
-        applyUseRenames(cfg, rename);
-        am.invalidate(ChangeKind::Instrs);
+    // The candidates still name their loads: removing one leaves a NOP, so no index moved.
+    VRegMap<VReg> pricedRename;
+    if (eliminatePricedPairs(cfg, am, priced, pricedRename)) {
+        applyLoadRenames(cfg, am, pricedRename);
+        changed = true;
     }
     return changed;
 }
