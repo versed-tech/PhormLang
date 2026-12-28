@@ -1506,6 +1506,7 @@ public:
     int resolveAsmRowOrReport(const Node& stmt, const AsmInstr& instr);
     bool checkAsmMemOperandWidths(const Node& stmt, const AsmInstr& instr, const InstrDesc& row);
     bool checkAsmAvx512(const Node& stmt, const AsmInstr& instr, const InstrDesc& row);
+    bool checkAsmWordRegisters(const Node& stmt, const AsmInstr& instr, const InstrDesc& row);
     bool requireAsmV4(const Node& stmt, const std::string& what);
     bool checkAsmLabelOperands(const Node& stmt, const AsmInstr& instr, const InstrDesc& row,
                                const std::vector<ISymbol>& labelDefs);

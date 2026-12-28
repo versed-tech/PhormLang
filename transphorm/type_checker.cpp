@@ -1,5 +1,6 @@
 #include <transphorm/type_checker.h>
 
+#include <inphorm/enc_table.h>    // enc: whether an #asm instruction has a 16-bit form
 #include <inphorm/instr_table.h>  // inline-asm mnemonic resolution + RFLAGS clobber derivation
 #include <inphorm/mem_access.h>   // isMemStore: a write mask's {z} on a store
 #include <inphorm/phys_reg_set.h>
@@ -34,7 +35,7 @@
 #include <transphorm/use_tally.h>          // import-use: mark instantiated templates / selected operators
 #include <transphorm/value_keys.h>         // the inline price's value numbering
 
-#include <algorithm>   // std::any_of (a borrow finding said once)
+#include <algorithm>   // std::any_of (a borrow finding said once), std::find_if
 #include <array>
 #include <atomic>
 #include <cfloat>    // FLT_MAX (a literal's float range)
@@ -15306,6 +15307,7 @@ bool TypeChecker::checkAsmInstr(const Node& stmt, AsmInstr& instr,
     const InstrDesc& row = kInstrTable[rowIdx];
     if (!checkAsmMemOperandWidths(stmt, instr, row)) return false;
     if (!checkAsmAvx512(stmt, instr, row)) return false;
+    if (!checkAsmWordRegisters(stmt, instr, row)) return false;
     // An immediate setting a bit the op reserves (VROUND's 7:4, VRNDSCALE's scale at EVEX).
     for (const AsmOperand& o : instr.operands)
         if (o.kind == AsmOperandKind::IMM && !immWithinDefinedBits(row.op, o.imm)) {
@@ -15458,6 +15460,46 @@ bool TypeChecker::checkAsmAvx512(const Node& stmt, const AsmInstr& instr, const 
         return false;
     }
     return true;
+}
+
+// A 16-bit register is encoded only by an instruction that takes its width from its operands,
+// and then every register of it is 16 bits wide (a shift's count, cl, aside). An extend reads one
+// and writes 32 or 64 bits. Anything else would be encoded at 32 or 64 bits without a word.
+bool TypeChecker::checkAsmWordRegisters(const Node& stmt, const AsmInstr& instr, const InstrDesc& row) {
+    const auto isGpr = [](const AsmOperand& o) {
+        return o.kind == AsmOperandKind::REG && o.reg.regClass == AsmRegClass::GPR;
+    };
+    const auto isWord = [&](const AsmOperand& o) { return isGpr(o) && o.reg.width == 2; };
+    const std::vector<AsmOperand>& ops = instr.operands;
+    const auto word = std::find_if(ops.begin(), ops.end(), isWord);
+    if (word == ops.end()) return true;
+    const std::string named = "#asm: '" + std::string(instr.opMnemonic.c_str()) + "' names " + word->reg.name.c_str();
+    std::string wrong;
+    switch (enc(row.op).kind) {
+        case EncDesc::EncKind::BY_SIZE:
+            for (size_t i = 0; i < ops.size(); ++i) {
+                // The row itself takes only cl as a shift's count.
+                if (i == 1 && row.fasm_kind == InstrDesc::FasmKind::SHIFT_BY_SIZE) continue;
+                if (isGpr(ops[i]) && !isWord(ops[i]))
+                    wrong = named + " beside " + ops[i].reg.name.c_str() + "; its registers must be of one width";
+            }
+            break;
+        case EncDesc::EncKind::BY_SIZE_SIGNED:   // the extends: the source is the narrow one
+            if (isWord(ops[0]))
+                wrong = named + " as its destination; an extend writes a 32-bit or a 64-bit register";
+            else if (asmNameIs(instr.opMnemonic.c_str(), "movsxd"))
+                wrong = named + "; it extends a 32-bit register (movsx extends a 16-bit one)";
+            break;
+        case EncDesc::EncKind::SINGLE:
+        case EncDesc::EncKind::NONE:
+            wrong = named + ", and has no 16-bit form";
+            break;
+        default:
+            throw std::logic_error("checkAsmWordRegisters: an encoding kind it does not know");
+    }
+    if (wrong.empty()) return true;
+    diag.error(Strng(wrong.c_str()), stmt.getLocation(), "");
+    return false;
 }
 
 bool TypeChecker::checkAsmMemOperandWidths(const Node& stmt, const AsmInstr& instr,

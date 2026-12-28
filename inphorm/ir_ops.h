@@ -1564,6 +1564,16 @@ enum class Op {
     PREFETCHT1_M,      // prefetcht1  [mem] ; 0F 18 /2, into L2 and above
     PREFETCHT2_M,      // prefetcht2  [mem] ; 0F 18 /3, into L3 and above
     PREFETCHNTA_M,     // prefetchnta [mem] ; 0F 18 /0, displacing as little of the caches as it can
+    // Signed lanes narrowed to half their width, saturated to the signed (SS) or unsigned (US)
+    // range. In each 128-bit half of rd, ys1's lanes come first, then ys2's.
+    VPACKSSWB_RR,      // vpacksswb yd, ys1, ys2  ; words to signed bytes
+    VPACKSSWB_RM_MEM,  // vpacksswb yd, ys1, [mem]
+    VPACKSSDW_RR,      // vpackssdw yd, ys1, ys2  ; dwords to signed words
+    VPACKSSDW_RM_MEM,  // vpackssdw yd, ys1, [mem]
+    VPACKUSWB_RR,      // vpackuswb yd, ys1, ys2  ; words to unsigned bytes
+    VPACKUSWB_RM_MEM,  // vpackuswb yd, ys1, [mem]
+    VPACKUSDW_RR,      // vpackusdw yd, ys1, ys2  ; dwords to unsigned words
+    VPACKUSDW_RM_MEM,  // vpackusdw yd, ys1, [mem]
 
     // =========================================================================
     // Sentinel

@@ -1595,6 +1595,15 @@ const InstrDesc kInstrTable[] = {
     ROW_PREFETCH(PREFETCHT1_M,  "prefetcht1"),
     ROW_PREFETCH(PREFETCHT2_M,  "prefetcht2"),
     ROW_PREFETCH(PREFETCHNTA_M, "prefetchnta"),
+    // The saturating packs: VPMADDWD's rows.
+    ROW_X3_FASM(VPACKSSWB_RR, false, true, "vpacksswb", AVX_3OP_RR),
+    ROW_X3_FASM_RM_MEM(VPACKSSWB_RM_MEM, false, false, "vpacksswb", AVX_PACKED_3OP_RM_MEM),
+    ROW_X3_FASM(VPACKSSDW_RR, false, true, "vpackssdw", AVX_3OP_RR),
+    ROW_X3_FASM_RM_MEM(VPACKSSDW_RM_MEM, false, false, "vpackssdw", AVX_PACKED_3OP_RM_MEM),
+    ROW_X3_FASM(VPACKUSWB_RR, false, true, "vpackuswb", AVX_3OP_RR),
+    ROW_X3_FASM_RM_MEM(VPACKUSWB_RM_MEM, false, false, "vpackuswb", AVX_PACKED_3OP_RM_MEM),
+    ROW_X3_FASM(VPACKUSDW_RR, false, true, "vpackusdw", AVX_3OP_RR),
+    ROW_X3_FASM_RM_MEM(VPACKUSDW_RM_MEM, false, false, "vpackusdw", AVX_PACKED_3OP_RM_MEM),
 
     // Super-instructions (ENTER_FRAME / LEAVE_FRAME / CMP_RI_J* / TEST_RR_J*)
     // are runtime-registered via OpRegistry ; their InstrDesc
