@@ -1428,16 +1428,17 @@ struct Body {
             get(in.rs1, false);
             put(in.rd, false);
             return;
-        case Op::ANDPD_RR: case Op::ANDPS_RR:
+        case Op::ANDPD_RR: case Op::ANDPS_RR: case Op::ORPD_RR:
         case Op::XORPD_RR: case Op::XORPS_RR: case Op::VXORPS_ZERO_RR:
-            // Scalar negation and absolute value operate on the sign bit.
+            // Scalar negation, absolute value and copysign use sign masks.
             if (in.rs1 == NO_REG && in.rs2 == NO_REG &&
                 (op == Op::XORPS_RR || op == Op::VXORPS_ZERO_RR)) {
                 code.byte(0x42); code.literal(0);
             } else {
                 get(in.rs1, true);
                 get(in.rs2, true);
-                code.byte(op == Op::ANDPD_RR || op == Op::ANDPS_RR ? 0x83 : 0x85);
+                if (op == Op::ORPD_RR) code.byte(0x84);
+                else code.byte(op == Op::ANDPD_RR || op == Op::ANDPS_RR ? 0x83 : 0x85);
             }
             put(in.rd, true);
             return;
@@ -1479,6 +1480,16 @@ struct Body {
         case Op::CVTSI2SD_R32_RR: return unary(in, I32, F64, 0xb7);
         case Op::CVTSI2SD_RR: return unary(in, I64, F64, 0xb9);
         case Op::CVTSS2SD_RR: return unary(in, F32, F64, 0xbb);
+        case Op::ROUNDSS_RRI: case Op::ROUNDSD_RRI: {
+            // IRGen sets bit 3 to suppress precision exceptions. A mode
+            // selected by the native control register has no Wasm analogue.
+            if (in.imm & ~11) fail("unsupported floating rounding mode");
+            const bool dbl = op == Op::ROUNDSD_RRI;
+            const uint8_t type = dbl ? F64 : F32;
+            // nearest-even, floor, ceil, trunc
+            constexpr uint8_t modes[] = {0x90, 0x8e, 0x8d, 0x8f};
+            return unary(in, type, type, uint8_t(modes[in.imm & 3] + (dbl ? 0x0e : 0)));
+        }
         case Op::SQRTSS_RR: return unary(in, F32, F32, 0x91);
         case Op::SQRTSD_RR: return unary(in, F64, F64, 0x9f);
         case Op::ADDSS_RR: return floating(in, F32, 0x92);
@@ -1511,14 +1522,17 @@ struct Body {
             put(in.rd, wide);
             return;
         }
-        case Op::SHL_RR: case Op::SHR_RR: case Op::SHR_RI: {
+        case Op::SHL_RR: case Op::SHR_RR: case Op::SHR_RI:
+        case Op::SAR_RR: case Op::SAR_RI: {
             if (in.size != 4 && in.size != 8) fail("unsupported shift width");
             const bool wide = in.size == 8;
             get(in.rs1, wide);
-            if (op != Op::SHR_RI) get(in.rs2, wide);
+            if (op != Op::SHR_RI && op != Op::SAR_RI) get(in.rs2, wide);
             else if (wide) { code.byte(0x42); code.literal(in.imm); }
             else code.constant(int32_t(in.imm));
-            code.byte(op == Op::SHL_RR ? (wide ? 0x86 : 0x74) : (wide ? 0x88 : 0x76));
+            if (op == Op::SHL_RR) code.byte(wide ? 0x86 : 0x74);
+            else if (op == Op::SAR_RR || op == Op::SAR_RI) code.byte(wide ? 0x87 : 0x75);
+            else code.byte(wide ? 0x88 : 0x76);
             put(in.rd, wide);
             return;
         }

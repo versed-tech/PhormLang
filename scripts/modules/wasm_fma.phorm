@@ -4,6 +4,28 @@ const u64 HIDDEN = 0x0010000000000000;
 const u64 INF_BITS = 0x7ff0000000000000;
 const u64 SIGN_BIT = 0x8000000000000000;
 
+export #noinline function fused32(float a, float b, float c) -> float {
+    // All finite binary32 products fit exactly in binary64. Widen an
+    // operand before multiplying, including for subnormal inputs.
+    double x = a;
+    double product = x * b;
+    double addend = c;
+    double sum = product + addend;
+    u64 bits = bit_cast<u64>(sum);
+    if ((bits & INF_BITS) == INF_BITS || (bits & 1) != 0) { return float(sum); }
+
+    // TwoSum recovers the error when addition loses low bits. Rounding
+    // an inexact sum to odd before narrowing prevents a false tie at
+    // a binary32 midpoint. Exact ties and signed zeros stay unchanged.
+    double part = sum - product;
+    double error = (product - (sum - part)) + (addend - part);
+    if (error != 0.0) {
+        if ((error < 0.0) == (sum < 0.0)) { ++bits; }
+        else { --bits; }
+    }
+    return float(bit_cast<double>(bits));
+}
+
 struct Wide { u64 hi; u64 lo; }
 
 // Magnitudes are nonzero, finite, and have their sign bit cleared.

@@ -7,9 +7,26 @@ export function widen_signed(double x) -> i64 { return i32(x); }
 export function widen_unsigned(double x) -> u64 { return u32(x); }
 export function left32(u32 x, int n) -> u32 { return x << n; }
 export function right64(u64 x, int n) -> u64 { return x >> n; }
+export function signed32(int x, int n) -> int { return x >> n; }
+export function signed64(i64 x, int n) -> i64 { return x >> n; }
+export function fixed32(int x) -> int { return x >> 7; }
+export function fixed64(i64 x) -> i64 { return x >> 39; }
 export function fused(double a, double b, double c) -> double { return fma(a,b,c); }
+export function fused32_test(float a, float b, float c) -> float { return fma(a,b,c); }
+export function down(double x) -> double { return floor(x); }
+export function up(double x) -> double { return ceil(x); }
+export function cut(double x) -> double { return trunc(x); }
+export function nearest(double x) -> double { return roundeven(x); }
+export function away(double x) -> double { return round(x); }
+export function down32(float x) -> float { return floor(x); }
+export function up32(float x) -> float { return ceil(x); }
+export function cut32(float x) -> float { return trunc(x); }
+export function nearest32(float x) -> float { return roundeven(x); }
+export function away32(float x) -> float { return round(x); }
 export function root(double x) -> double { return sqrt(x); }
 export function root32(float x) -> float { return sqrt(x); }
 export function expo(double x) -> double { return exp(x); }
 export function ln(double x) -> double { return log(x); }
+export function expo32(float x) -> float { return exp(x); }
+export function ln32(float x) -> float { return log(x); }
 export function cdf(double x) -> double { return normal_cdf(x); }

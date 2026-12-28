@@ -325,12 +325,15 @@ For \texttt{example(1)}, the calls return 4, 3 and 5 respectively, giving
 parameters and results inside the module. They cannot cross the host
 boundary.
 
-The \texttt{math} module supports scalar square roots in both precisions.
-For \texttt{double}, \texttt{math.fma} uses software arithmetic to round
-the product and sum just once. This allows routines such as
-\texttt{exp}, \texttt{log} and \texttt{normal\_cdf} to run without a
-host math library. The direct \texttt{\_\_fma} intrinsic and the
-single-precision fused operation remain unsupported on this target.
+For both \texttt{float} and \texttt{double}, the \texttt{math} module
+supports \texttt{sqrt}, \texttt{floor}, \texttt{ceil}, \texttt{trunc},
+\texttt{roundeven} and \texttt{round}. At a tie, \texttt{roundeven}
+chooses the even integer and \texttt{round} rounds away from zero.
+Use \texttt{math.fma} for a fused multiply-add. Its software
+implementation preserves the effect of a single rounding in both
+precisions. The direct \texttt{\_\_fma} intrinsic remains unsupported.
+Both precisions of \texttt{exp} and \texttt{log}, and the double
+precision \texttt{normal\_cdf}, run without a host math library.
 
 This target supports a subset of Phorm for scalar and buffer kernels.
 It compiles imported functions from source. Native assembly, actors and

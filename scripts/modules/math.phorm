@@ -22,16 +22,17 @@ import wasm_fma;
 #endif
 
 // Native intrinsics allow constant folding and loop vectorization. Wasm
-// needs a software double fma to preserve the single rounding step.
+// needs software fma to preserve the single rounding step.
 export #inline function sqrt(double x) -> double { return __sqrt(x); }
 export #inline function sqrt(float x) -> float { return __sqrt(x); }
 // a * b + c with one rounding.
 #if (PLATFORM == "Wasm")
 export #inline function fma(double a, double b, double c) -> double { return fused64(a, b, c); }
+export #inline function fma(float a, float b, float c) -> float { return fused32(a, b, c); }
 #else
 export #inline function fma(double a, double b, double c) -> double { return __fma(a, b, c); }
-#endif
 export #inline function fma(float a, float b, float c) -> float { return __fma(a, b, c); }
+#endif
 export #inline function floor(double x) -> double { return __floor(x); }
 export #inline function floor(float x) -> float { return __floor(x); }
 export #inline function ceil(double x) -> double { return __ceil(x); }
