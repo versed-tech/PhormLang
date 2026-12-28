@@ -866,6 +866,22 @@ BulkOp bulkCall(IR& ir, const Instruction& in) {
     return BulkOp::None;
 }
 
+// Only the exact u64 -> u64 declarations in wasm:bits are instructions.
+// Unrecognized names and signatures follow the external-call diagnostic.
+uint8_t bitInstruction(IR& ir, const Instruction& in) {
+    if (in.callArgs.size() != 1) return 0;
+    const auto* ci = callTargetOf(in, ir.callables);
+    if (!ci || ci->kind != CallableInfo::ImplKind::EXTERN) return 0;
+    const auto& ext = *ci->externFunc;
+    const auto* u64 = ir.types.builtins().t_u64;
+    if (ext.isVariadic || std::string(ext.libraryPath.c_str()) != "wasm:bits" ||
+        ci->signature.size() != 2 || ci->signature[0] != u64 || ci->signature[1] != u64) return 0;
+    if (ext.symbolName == ISYM("i64_clz")) return 0x79;
+    if (ext.symbolName == ISYM("i64_ctz")) return 0x7a;
+    if (ext.symbolName == ISYM("i64_popcnt")) return 0x7b;
+    return 0;
+}
+
 enum class SumKind { None, F32x1, F32x2, F32x3, F32x4, F64x1, F64x2 };
 
 bool doubleSum(SumKind kind) {
@@ -1334,6 +1350,14 @@ struct Body {
             return;
         }
         if (op == OpRegistry::CALL) {
+            if (const auto opcode = bitInstruction(ir, in)) {
+                if (in.callResult != NO_REG) {
+                    get(in.callArgs[0], true);
+                    code.byte(opcode);
+                    put(in.callResult, true);
+                }
+                return;
+            }
             if (auto it = host.sites.find(callTargetOf(in, ir.callables)); it != host.sites.end()) {
                 const auto& entry = host.entries[it->second];
                 for (size_t i = 0; i < entry.params.size(); ++i) readValue(in.callArgs[i], entry.params[i]);
@@ -1896,6 +1920,7 @@ Bytes encode(const Sources& sources, const Runtime::ModuleCompileState& root,
                         ins.erase(ins.begin() + (j + 1), ins.end());
                         break;
                     }
+                    if (bitInstruction(ir, in)) continue;
                     const auto bulk = bulkCall(ir, in);
                     if (auto kind = weightedSum(ir, in); kind != SumKind::None) sums.emplace(kind, 0);
                     else if (auto op = closureCall(ir, in); op != ClosureOp::None) {

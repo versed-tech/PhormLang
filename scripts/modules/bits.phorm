@@ -8,19 +8,27 @@
 // containers that use it, and a program wanting the names directly writes
 // `import bits;`.
 
-// ilog2(u64) -> u64 : floor(log2(x)), i.e. the position of the highest set bit.
-//
-// x = 0 returns 64, the operand width. That is the BMI1 LZCNT-on-zero contract
-// rather than a chosen convention, and it is kept verbatim because `fastlog2`
-// documented it and `simd_bsf` matches it. Callers that care must test for zero
-// first; nothing here can distinguish "no bits set" from a valid answer.
+#if (PLATFORM == "Wasm")
+#from "wasm:bits" {
+    extern function i64_clz(u64 x) -> u64;
+    extern function i64_ctz(u64 x) -> u64;
+    extern function i64_popcnt(u64 x) -> u64;
+}
+#endif
+
+// ilog2(u64) -> u64 : floor(log2(x)) for x != 0. For zero the native
+// sequence computes 64 XOR 63 = 127. Use bit_width for a zero result.
 export function ilog2(u64 x) -> u64 {
+    #if (PLATFORM == "Wasm")
+    return i64_clz(x) ^ u64(63);
+    #else
     u64 y;
     #asm out(rax, y), in(rcx, x) {
         LZCNT rax, rcx;
         XOR rax, 63;
     }
     return y;
+    #endif
 }
 
 // popcount(u64) -> u64 : the number of set bits. POPCNT, a single instruction.
@@ -28,42 +36,64 @@ export function ilog2(u64 x) -> u64 {
 // Here for the same reason `ilog2` is: `bitset` counts its members with one of
 // these per word.
 export function popcount(u64 x) -> u64 {
+    #if (PLATFORM == "Wasm")
+    return i64_popcnt(x);
+    #else
     u64 y;
     #asm out(rax, y), in(rcx, x) {
         POPCNT rax, rcx;
     }
     return y;
+    #endif
 }
 
 // ctz(u64) -> u64 : count trailing zeros, i.e. the index of the LOWEST set bit.
 //
 // x = 0 returns 64, the operand width -- the BMI1 TZCNT-on-zero contract, and
-// deliberately the same shape as `ilog2`'s LZCNT-on-zero answer so the two edge
-// cases are one rule rather than two. A caller that must distinguish "no bits
+// the same result as clz(0). A caller that must distinguish "no bits
 // set" from a valid answer tests for zero first; nothing here can tell them
 // apart. `bitset`'s scan relies on exactly that: a zero word yields 64, which
 // steps it to the next word without a branch of its own.
 export function ctz(u64 x) -> u64 {
+    #if (PLATFORM == "Wasm")
+    return i64_ctz(x);
+    #else
     u64 y;
     #asm out(rax, y), in(rcx, x) {
         TZCNT rax, rcx;
     }
     return y;
+    #endif
 }
 
-// clz(u64) -> u64 : count leading zeros; clz(0) = 64, LZCNT's answer (as ilog2's).
+// clz(u64) -> u64 : count leading zeros. clz(0) = 64.
 export function clz(u64 x) -> u64 {
+    #if (PLATFORM == "Wasm")
+    return i64_clz(x);
+    #else
     u64 y;
     #asm out(rax, y), in(rcx, x) {
         LZCNT rax, rcx;
     }
     return y;
+    #endif
 }
 
 // mul_wide(a, b, hi) -> u64 : the full 128-bit product a * b, its low 64 bits returned and its
 // high 64 in *hi. One widening MUL, RDX:RAX = RAX * b: what a float parse multiplies a decimal's
 // digits by a 128-bit power of five with (float_decimal).
 export function mul_wide(u64 a, u64 b, u64* hi) -> u64 {
+    #if (PLATFORM == "Wasm")
+    // Accumulate the cross products separately so the middle sum
+    // never needs a 65th bit. The ordinary product gives the low word.
+    const u64 mask = 0xffffffff;
+    const u64 al = a & mask, ah = a >> 32;
+    const u64 bl = b & mask, bh = b >> 32;
+    const u64 mid = ah * bl + ((al * bl) >> 32);
+    const u64 carry = (al * bh + (mid & mask)) >> 32;
+    *hi = ah * bh + (mid >> 32) + carry;
+    return a * b;
+    #else
     u64 lo;
     u64 h;
     #asm out(rax, lo), out(rdx, h), in(rax, a), in(rcx, b) {
@@ -71,12 +101,13 @@ export function mul_wide(u64 a, u64 b, u64* hi) -> u64 {
     }
     *hi = h;
     return lo;
+    #endif
 }
 
 // bit_width(u64) -> u64 : how many bits are needed to represent x.
 // bit_width(0) == 0, bit_width(1) == 1, bit_width(255) == 8, bit_width(256) == 9.
 //
-// Unlike `ilog2` this is total: it answers 0 for 0 rather than the LZCNT width,
+// Unlike `ilog2` this answers 0 for 0,
 // so it is the one to reach for when zero is an ordinary input.
 export function bit_width(u64 x) -> u64 {
     if (x == 0) { return 0; }

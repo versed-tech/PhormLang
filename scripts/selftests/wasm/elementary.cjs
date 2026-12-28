@@ -97,13 +97,14 @@ for (const x of [-50, -1, -0.1, 0, 0.1, 1, 50]) {
     assert.ok(Math.abs(w.expo(x) - Math.exp(x)) <= 2*eps*Math.exp(x));
     assert.ok(Math.abs(w.ln(Math.exp(x)) - x) <= 2*eps*Math.max(1, Math.abs(x)));
 }
-// Use the same correctly rounded tables and one-ulp bound as the
+// Use the same correctly rounded tables and bounds as the
 // native math self-test. See ref_data.phorm for the PHREF001 layout.
 const data = require('node:fs').readFileSync(require('node:path').join(__dirname, '../math_ref.bin'));
 assert.equal(data.toString('ascii', 0, 8), 'PHREF001');
 const tables = new Map([
     ['EXP_REF_F', [4, w.expo32]], ['LOG_REF_F', [4, w.ln32]],
-    ['EXP_REF_D', [8, w.expo]], ['LOG_REF_D', [8, w.ln]]
+    ['EXP_REF_D', [8, w.expo]], ['LOG_REF_D', [8, w.ln]],
+    ['FMOD_REF_F', [4, w.rem32, 3]], ['FMOD_REF_D', [8, w.rem, 3]]
 ]);
 const word = at => Number(data.readBigUInt64LE(at));
 const pad = n => Math.ceil(n / 8) * 8;
@@ -115,15 +116,20 @@ for (let i = 0; i < word(8) && tables.size; ++i) {
     const width = word(pos), count = word(pos + 8), start = pos + 16;
     pos = start + pad(count * width);
     if (!tables.has(name)) continue;
-    const [size, fn] = tables.get(name);
+    const [size, fn, columns = 2] = tables.get(name);
     assert.equal(width, size);
-    assert.ok(count > 0 && count % 2 === 0);
+    assert.ok(count > 0 && count % columns === 0);
     const storage = new ArrayBuffer(width);
     const values = width === 4 ? new Float32Array(storage) : new Float64Array(storage);
     const bits = width === 4 ? new Uint32Array(storage) : new BigUint64Array(storage);
     const read = at => width === 4 ? data.readFloatLE(at) : data.readDoubleLE(at);
-    for (let j = 0; j < count; j += 2) {
+    for (let j = 0; j < count; j += columns) {
         const at = start + j * width;
+        if (columns === 3) {
+            const x = read(at), y = read(at + width);
+            assert.equal(fn(x, y), read(at + 2 * width), name + ' at ' + x + ', ' + y);
+            continue;
+        }
         const x = read(at), expected = read(at + width), actual = fn(x);
         if (Object.is(actual, expected)) continue;
         assert.ok(Number.isFinite(actual) && Number.isFinite(expected));
@@ -137,6 +143,13 @@ for (let i = 0; i < word(8) && tables.size; ++i) {
     tables.delete(name);
 }
 assert.equal(tables.size, 0);
+for (const fn of [w.rem, w.rem32]) {
+    assert.equal(fn(-8, 2), -0);
+    assert.equal(fn(-7, Infinity), -7);
+    assert.equal(fn(Infinity, 2), NaN);
+    assert.equal(fn(1, 0), NaN);
+    assert.equal(fn(NaN, 1), NaN);
+}
 assert.equal(w.cdf(0), 0.5);
 assert.ok(Math.abs(w.cdf(-1) - 0.15865525393145705) <= eps);
 console.log('elementary checks passed');

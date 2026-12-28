@@ -192,6 +192,29 @@ TEST_CASE("Wasm strings use portable dependencies and reject reachable native co
     CHECK(readWasmTestFile(output) == bytes);
 }
 
+TEST_CASE("Wasm bit instructions require the reserved module and u64 signature", "[wasm]") {
+    const auto source = testTempDir() / "wbits.phorm";
+    const auto output = testTempDir() / "wbits.wasm";
+    auto write = [&](const char* library, const char* symbol, const char* type) {
+        std::ofstream(source) << "#from \"" << library << "\" { extern function " << symbol
+            << "(" << type << " x) -> u64 as count_bits; }\n"
+            << "export function test(" << type << " x) -> u64 { return count_bits(x); }";
+    };
+    write("wasm:bits", "i64_popcnt", "u64");
+    REQUIRE(compileWasmFile(source, output, g_testOptLevel));
+    const auto bytes = readWasmTestFile(output);
+    CHECK(bytes.find("i64_popcnt") == std::string::npos);
+    auto reject = [&](const char* library, const char* symbol, const char* type) {
+        write(library, symbol, type);
+        REQUIRE_THROWS_WITH(compileWasmFile(source, output, g_testOptLevel),
+                            Catch::Matchers::Contains("cannot call external function"));
+        CHECK(readWasmTestFile(output) == bytes);
+    };
+    reject("other", "i64_popcnt", "u64");
+    reject("wasm:bits", "i64_popcnt", "i64");
+    reject("wasm:bits", "unknown", "u64");
+}
+
 TEST_CASE("Wasm SIMD weighted sums require the reserved library and exact signature", "[wasm]") {
     auto source = testTempDir() / "wsimd.phorm";
     auto output = testTempDir() / "wsimd.wasm";

@@ -336,8 +336,16 @@ The compiler links the required software helper from
 reachable fused operation. If you supply a custom module search path,
 include that file. Calling the intrinsic requires no source import and
 adds no host function to the Wasm module.
-Both precisions of \texttt{exp} and \texttt{log}, and the double
+Both precisions of \texttt{exp}, \texttt{log} and \texttt{fmod}, and the double
 precision \texttt{normal\_cdf}, run without a host math library.
+
+The \texttt{bits} module uses Wasm instructions for \texttt{clz},
+\texttt{ctz} and \texttt{popcount} on 64-bit words. Both zero counts
+return 64 for an all-zero word. As on x64, \texttt{ilog2(0)} returns
+127. Use \texttt{bit\_width} if zero should give zero.
+\texttt{mul\_wide} returns the low 64 bits of the unsigned product
+and stores the high 64 bits through its third argument. These operations
+and the \texttt{bitset} scans need no host imports.
 
 This target supports a subset of Phorm for scalar and buffer kernels.
 It compiles imported functions from source. Native assembly, actors and

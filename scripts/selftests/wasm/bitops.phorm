@@ -1,0 +1,20 @@
+import bits;
+import bitset;
+
+export function leading(u64 x) -> u64 { return clz(x); }
+export function trailing(u64 x) -> u64 { return ctz(x); }
+export function ones(u64 x) -> u64 { return popcount(x); }
+export function highest(u64 x) -> u64 { return ilog2(x); }
+export function width(u64 x) -> u64 { return bit_width(x); }
+export function product(u64 a, u64 b, u64* hi) -> u64 { return mul_wide(a, b, hi); }
+
+export function scan(size_t after) -> size_t {
+    bitset b = bitset();
+    add(&b, 0);
+    add(&b, 63);
+    add(&b, 64);
+    add(&b, 255);
+    add(&b, 255);
+    if (len(&b) != 4 || find_first(&b) != 0) { return 1000; }
+    return find_next(&b, after);
+}

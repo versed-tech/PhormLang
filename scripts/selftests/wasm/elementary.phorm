@@ -34,4 +34,6 @@ export function expo(double x) -> double { return exp(x); }
 export function ln(double x) -> double { return log(x); }
 export function expo32(float x) -> float { return exp(x); }
 export function ln32(float x) -> float { return log(x); }
+export function rem(double x, double y) -> double { return fmod(x, y); }
+export function rem32(float x, float y) -> float { return fmod(x, y); }
 export function cdf(double x) -> double { return normal_cdf(x); }
