@@ -1,0 +1,31 @@
+// Self-test: a module's global used inside a closure, lambda or coroutine literal, in a body
+// another module compiles (a generic, an inline, a generic constructor). A global is never
+// captured: the literal reaches it directly, as it does compiled in its own module. It was taken
+// for a local of the body there: the closures failed to compile ("Captured variable 'STEP'
+// resolved to a global"), and the lambda was refused as capturing.
+import closure_module_globals_mod;
+import testkit;
+
+// The program's own globals of the names, which the module's code must not see.
+const i64 STEP = 1000;
+i64 g_total = 5;
+
+function main() -> int {
+    expect_checks(13);
+    int fails = 0;
+    fails += eq_i64("a closure in a generic", in_generic(0.0f, 3), 24);
+    fails += eq_i64("a closure in an inline", in_inline(3), 24);
+    fails += eq_i64("a lambda in a generic", in_lambda(0.0f, 2), 16);
+    fails += eq_i64("a coroutine literal in a generic", in_coroutine(0.0f, 3), 24);
+    fails += eq_i64("a closure in a closure", nested(0.0f, 3), 8);
+    fails += eq_i64("a closure in a generic constructor", Holder(0.5f).sum, 24);
+
+    fails += eq_i64("a global written by the closure", add_all(0.0f, 4), 6);
+    fails += eq_i64("the module's own global was written", total(), 6);
+    fails += eq_i64("the program's of the name was not", g_total, 5);
+    fails += eq_i64("a parameter of a global's name", shadowed(0.0f, 5), 10);
+    fails += eq_i("a function pointer global, called", through_hook(0.0f), 22);
+    fails += eq_i("a constant as a buffer's size", buffer_of(0.0f), 11);
+    fails += eq_i64("the program's STEP", STEP, 1000);
+    return fails;
+}

@@ -34,6 +34,13 @@
 //
 //   phorm -O2 bench/gate_bench.phorm [--rounds N] [--workers N] [--threshold F]
 //         [--server-mask HEX] [--client-mask HEX] [--accept] [--gate-run ID]
+//
+// --watch S answers another question, how the machine moves: the request benchmarks round after
+// round for S seconds, a line each with the time of day, nothing judged or recorded.
+//
+// --settle S leaves the machine idle for S seconds before the first round, after the images are
+// built, and then wakes it with a few compiles: for a run straight after a long build, whose heat
+// lowers the clock.
 // =============================================================================
 import string;
 import array;
@@ -41,6 +48,7 @@ import umap;
 import result;
 import math;
 import os;          // allowed_cpus
+import datetime;    // --watch's clock
 import process;
 import fs;
 import args;
@@ -60,6 +68,10 @@ const int kMinBaselineRuns = 3;
 const int kEchoRequests = 64000;
 const int kHttpRequests = 20000;
 const int kCompileRounds = 3;   // a cold -O2 compile on one thread takes 6 s
+// Cold -O2 compiles on 8 threads between --settle's idling and the first round. Straight after
+// idling, the HP answers requests up to 20% slower, http_threads most, for 4 to 13 rounds or more
+// (three runs of three); after these compiles in none of three (2026-12-28).
+const int kWakeCompiles = 4;
 
 string ROOT;
 
@@ -233,6 +245,8 @@ function main(int argc, char** argv) -> int {
     push(specs, with_default(str_opt("client-mask", '\0', "CPU mask (hex) for the load"), "F00"));
     push(specs, flag("accept", '\0', "record this run as the new baseline instead of comparing"));
     push(specs, with_default(str_opt("gate-run", '\0', "the gate's run id, kept with the record"), "-"));
+    push(specs, with_default(int_opt("watch", '\0', "run request rounds for this many seconds, printing each"), "0"));
+    push(specs, with_default(int_opt("settle", '\0', "idle seconds before the first round"), "0"));
     push(specs, str_opt("phorm", '\0', "the compiler that builds the images (default: this tree's)"));
     ArgsResult<ArgResult> parsed = parse_args_strict(args_view(argc, argv), specs);
     if (parsed.tag == ArgsResult<ArgResult>::error) {
@@ -276,6 +290,26 @@ function main(int argc, char** argv) -> int {
 
     umap<string, double[]> data;   // "<bench>#gate" -> its rounds (us)
     int failed_rounds = 0;
+    const int settle = get_int_or(r, "settle", 0), watch = get_int_or(r, "watch", 0);
+    if (settle > 0) {
+        print(`[gate_bench] idle for {settle} s before the first round`);
+        sleep_ms(settle * 1000);
+        const Compile wake = Compile{"wake", "-O2", 8, true};
+        for 0..kWakeCompiles : _ { if (compile_round(&wake, phorm, probe) <= 0.0) { ++failed_rounds; } }
+    }
+    if (watch > 0) {
+        const Instant begun = now();
+        for (int round = 0; total_seconds(now() - begun) < watch; ++round) {
+            string row = format(now_local().dt, "%H:%M:%S");
+            for benches : b {
+                row << "  " << b.name << " "
+                    << run_round(b, dir, workers, server_mask, client_mask, 9640 + round % 100 * 2 + b.mode);
+            }
+            print(row);
+        }
+        return 0;
+    }
+
     for 0..rounds : round {
         for benches : b {
             const double us = run_round(b, dir, workers, server_mask, client_mask, 9640 + round * 2 + b.mode);

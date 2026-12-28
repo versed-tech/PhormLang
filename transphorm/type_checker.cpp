@@ -616,10 +616,17 @@ void TypeChecker::enterScope() { scopes.emplace_back(); }
 
 // The scope a body transported from ANOTHER UNIT is checked in: a generic
 // specialization or an inline body, re-checked at the site that instantiated it.
-// See Scope::barrier for what it closes and why the sites can afford it.
-void TypeChecker::enterTransportedScope() {
+// See Scope::barrier for what it closes and why the sites can afford it. `moduleGlobals`: the
+// globals of its own module the body uses, exported or not (ARRAY_MIN_CAP, say), which the
+// instantiating unit's global scope need not have.
+void TypeChecker::enterTransportedScope(
+    const std::vector<std::pair<ISymbol, TypeInfo::ConstPointer>>& moduleGlobals) {
     scopes.emplace_back();
     scopes.back().barrier = true;
+    for (const auto& [name, type] : moduleGlobals) {
+        declare(name, type);
+        scopes.back().moduleGlobals.insert(name);
+    }
 }
 
 void TypeChecker::leaveScope() { scopes.pop_back(); }
@@ -1246,6 +1253,7 @@ void TypeChecker::declare(const StringType& name, TypeInfo::ConstPointer type) {
     currentScope().symbols[name] = type;
     currentScope().functions.erase(name);   // a variable now, whatever this scope declared before
     currentScope().borrowedParams.erase(name);
+    currentScope().moduleGlobals.erase(name);   // a parameter of the name shadows the global
 }
 
 void TypeChecker::declareFunction(const StringType& name, TypeInfo::ConstPointer type) {
@@ -1672,7 +1680,7 @@ bool TypeChecker::bindsFunction(const StringType& name, const Node* node) const 
 
 bool TypeChecker::callsLocalValue(const StringType& name) const {
     const Scope* s = bindingScope(name);
-    if (!s || s == &scopes.front() || s->functions.count(name) != 0) return false;
+    if (!s || isGlobalBinding(*s, name) || s->functions.count(name) != 0) return false;
     const TypeInfo::ConstPointer type = s->symbols.at(name);
     if (!type) return false;
     if (types.isCallable(type)) return true;
@@ -1711,11 +1719,17 @@ VisibleModulesFn TypeChecker::visibleFn() {
     return [this]() -> const VisibleSet& { return visibleHere(); };
 }
 
+bool TypeChecker::isGlobalBinding(const Scope& scope, ISymbol name) const {
+    return &scope == &scopes.front() || scope.moduleGlobals.count(name) != 0;
+}
+
 FlatMap<ISymbol, TypeInfo::ConstPointer> TypeChecker::capturableBindings() const {
     FlatMap<ISymbol, TypeInfo::ConstPointer> out;
-    // Same walk as `lookup`, minus the global scope it keeps visible past a barrier.
+    // Same walk as `lookup`, minus the globals: the global scope it keeps visible past a
+    // barrier, and those a transported body was handed.
     for (auto it = scopes.rbegin(); it != scopes.rend() && &*it != &scopes.front(); ++it) {
-        for (const auto& [name, type] : it->symbols) out.emplace(name, type);
+        for (const auto& [name, type] : it->symbols)
+            if (!isGlobalBinding(*it, name)) out.emplace(name, type);
         if (it->barrier) break;
     }
     return out;
@@ -5794,8 +5808,7 @@ void TypeChecker::recheckConcreteInline(CallableInfo* ci) {
     // TRANSPORTED, for the same reason the specialization path is: an inline
     // body from another module, re-checked inside whatever scope the caller
     // happened to be in. `dependencyGlobals` is exactly the set it may see.
-    enterTransportedScope();
-    for (const auto& [gname, gtype] : ci->dependencyGlobals) declare(gname, gtype);
+    enterTransportedScope(ci->dependencyGlobals);
     for (size_t i = 0; i < cloned->functionDecl.paramNames.size(); ++i) {
         declareParam(cloned->functionDecl.paramNames[i], funcType->fields.types[i + 1], false);
     }
@@ -7323,14 +7336,9 @@ void TypeChecker::processPendingCtorDtorSpecializations() {
         // TRANSPORTED: this body was written in the template's module and is
         // being checked here, at the site that instantiated it, with that site's
         // locals still on the scope stack. It must not see them -- everything it
-        // may legitimately reach is injected immediately below.
-        enterTransportedScope();
+        // may legitimately reach is handed to it: its module's globals and its parameters.
+        enterTransportedScope(spec.globals);
         CheckedAsModule asTemplateModule(*this, spec.module, &bindings, &ast->functionDecl.typeParams);
-
-        // Inject module globals needed by template body (e.g., non-exported globals from defining module)
-        for (const auto& [gname, gtype] : spec.globals) {
-            declare(gname, gtype);
-        }
 
         for (size_t i = 0; i < ast->functionDecl.paramNames.size(); ++i) {
             declareParam(ast->functionDecl.paramNames[i], funcType->fields.types[i + 1], false);
@@ -17764,15 +17772,8 @@ void TypeChecker::checkSpecializedBody(
     // `status` MODULE for every generic instantiated from that scope, so
     // `status.set_spans(s, text)` inside the template's module would become
     // UFCS on an int, an error naming a function the application never called.
-    enterTransportedScope();
+    enterTransportedScope(generic->dependencyGlobals);
     CheckedAsModule asTemplateModule(*this, genericModule, &bindings, &generic->genericAst->functionDecl.typeParams);
-
-    // Inject module globals the body relies on (e.g., ARRAY_MIN_CAP from
-    // the array module). Without these, bodies that reference module-
-    // internal constants fail to type-check in the caller's scope.
-    for (const auto& [gname, gtype] : generic->dependencyGlobals) {
-        declare(gname, gtype);
-    }
 
     for (size_t i = 0; i < specializedAst->functionDecl.paramNames.size(); ++i) {
         auto paramType = funcType->fields.types[i + 1];
