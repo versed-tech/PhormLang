@@ -21,6 +21,14 @@
   <PropertyGroup Condition="'$(Configuration)' == 'Release+Opt'">
     <PreferredToolArchitecture>x64</PreferredToolArchitecture>
   </PropertyGroup>
+  <!--
+    Release links in full. Unset, the linker's own default decides, and with debug information
+    that is an incremental link, which sends calls between functions through a table of jumps:
+    9% of the compiler's cycles landed on those jumps, and a cold compile took 6% longer.
+  -->
+  <PropertyGroup Condition="'$(Configuration)' == 'Release'">
+    <LinkIncremental>false</LinkIncremental>
+  </PropertyGroup>
   <ItemDefinitionGroup Condition="'$(Configuration)' == 'Debug'">
     <ClCompile>
       <RuntimeLibrary>MultiThreadedDebug</RuntimeLibrary>
