@@ -44,11 +44,7 @@ export struct LmReport {
     double cost;                // |r(x)|^2 at the x returned
 };
 
-function squared_norm(const double[] v) -> double {
-    double s = 0.0;
-    for v : x { s += *x * *x; }
-    return s;
-}
+function squared_norm(const double[] v) -> double { return ddot(i64(v.len()), begin(v), 1, begin(v), 1); }
 
 // The step minimising |J step + r|^2 + damping |D step|^2.
 function lm_step(const double[] jac, size_t rows, size_t n, const double[] r, const double[] diag, double damping,
@@ -77,34 +73,27 @@ function lm_step(const double[] jac, size_t rows, size_t n, const double[] r, co
         case Result<SolveError, int>::ok(x): {}
         case Result<SolveError, int>::error(e): return Result<string, bool>::error(`the step's QR: {to_string(e)}`);
     }
-    resize(step, n);
-    for 0..n : j {
-        size_t k = n - 1 - j;
-        double s = b[k];
-        for k + 1..n : c { s -= a[c * size_t(big) + k] * step[c]; }
-        double pivot = a[k * size_t(big) + k];
-        if (pivot == 0.0) { return Result<string, bool>::error("the damped least-squares system is singular"); }
-        step[k] = s / pivot;
+    // R step = Q^T b, R the factor's upper n x n triangle
+    for 0..n : k {
+        if (a[k * size_t(big) + k] == 0.0) { return Result<string, bool>::error("the damped least-squares system is singular"); }
     }
+    must(dtrsv(Layout::ColMajor, Uplo::Upper, Transpose::NoTrans, UnitDiag::NonUnit, i64(n), begin(a), big, begin(b), 1));
+    resize(step, n);
+    for 0..n : k { step[k] = b[k]; }
     return Result<string, bool>::ok(true);
 }
 
 // |r + J step|^2: the linear model's cost at the step.
 function model_cost(const double[] jac, size_t rows, size_t n, const double[] r, const double[] step) -> double {
-    double s = 0.0;
-    for 0..rows : i {
-        double v = r[i];
-        for 0..n : k { v += jac[k * rows + i] * step[k]; }
-        s += v * v;
-    }
-    return s;
+    double[] v = r;
+    must(dgemv(Layout::ColMajor, Transpose::NoTrans, i64(rows), i64(n), 1.0, begin(jac), i64(rows), begin(step), 1, 1.0,
+               begin(v), 1));
+    return squared_norm(v);
 }
 
 function update_diag(const double[] jac, size_t rows, size_t n, double[] diag) -> void {
     for 0..n : k {
-        double s = 0.0;
-        for 0..rows : i { s += jac[k * rows + i] * jac[k * rows + i]; }
-        double norm = sqrt(s);
+        double norm = dnrm2(i64(rows), begin(jac) +@ k * rows, 1);
         if (diag[k] == 0.0) { diag[k] = norm == 0.0 ? 1.0 : norm; }
         else if (norm > diag[k]) { diag[k] = norm; }
     }
