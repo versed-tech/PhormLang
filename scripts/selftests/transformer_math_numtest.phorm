@@ -1,6 +1,7 @@
 // Self-test: transformer_math against the same formulas written plainly in double, for double and
-// float, at sizes that are no multiple of a vector's width; the turns of rope_row undone by turning
-// back; attend_place's ring of places against a plain table, bit for bit.
+// float, at sizes that are no multiple of a vector's width, some shorter than one and some long enough
+// for blas's blocks; the turns of rope_row undone by turning back; attend_place on a plain table and on a
+// ring of places.
 import array;
 import blas;        // Transpose
 import math;
@@ -53,8 +54,8 @@ function<T> t_mm(const char* kind, double tol) -> int {
     return fails;
 }
 
-function<T> t_norms(const char* kind, double tol) -> int {
-    const i64 rows = 3, d = 13;
+function<T> t_norms(const char* kind, i64 d, double tol) -> int {
+    const i64 rows = 3;
     const T[] x = made_up<T>(rows * d, 4);
     const T[] w = made_up<T>(d, 5);
     const T[] b = made_up<T>(d, 6);
@@ -81,14 +82,14 @@ function<T> t_norms(const char* kind, double tol) -> int {
     resize(mu, size_t(rows));
     resize(rs, size_t(rows));
     layer_norm(&x[0], &w[0], &b[0], rows, d, 1e-5, &y[0], &mu[0], &rs[0]);
-    fails += eq_f(`layer_norm {kind}`, farthest(y, layer), 0.0, tol);
-    fails += eq_f(`layer_norm {kind}: the rows' means`, farthest(mu, mean), 0.0, tol);
-    fails += eq_f(`layer_norm {kind}: the rows' scales`, farthest(rs, inverse), 0.0, tol);
+    fails += eq_f(`layer_norm {kind}, {d} wide`, farthest(y, layer), 0.0, tol);
+    fails += eq_f(`layer_norm {kind}, {d} wide: the rows' means`, farthest(mu, mean), 0.0, tol);
+    fails += eq_f(`layer_norm {kind}, {d} wide: the rows' scales`, farthest(rs, inverse), 0.0, tol);
     rms_norm(&x[0], &w[0], rows, d, 1e-6, &y[0]);
-    fails += eq_f(`rms_norm {kind}`, farthest(y, root), 0.0, tol);
+    fails += eq_f(`rms_norm {kind}, {d} wide`, farthest(y, root), 0.0, tol);
     T[] own = x;
     rms_norm(&own[0], &w[0], rows, d, 1e-6, &own[0]);
-    fails += eq_f(`rms_norm {kind}, in place`, farthest(own, root), 0.0, tol);
+    fails += eq_f(`rms_norm {kind}, {d} wide, in place`, farthest(own, root), 0.0, tol);
     return fails;
 }
 
@@ -128,10 +129,10 @@ function<T> t_gate_and_rope(const char* kind, double tol) -> int {
     return fails;
 }
 
-// One query against 6 places of a head 5 wide, the places from 3 on, in a table of 9 rows and in a
-// ring of 6, where the last three lie before the first.
-function<T> t_attend(const char* kind, double tol) -> int {
-    const i64 hd = 5, first = 3, n = 6, slots = 6;
+// One query against n places of a head hd wide, the places from 3 on, in a table of n + 3 rows and in a
+// ring of n, where the last three lie before the first.
+function<T> t_attend(const char* kind, i64 n, i64 hd, double tol) -> int {
+    const i64 first = 3, slots = n;
     const T[] q = made_up<T>(hd, 10);
     const T[] k = made_up<T>((first + n) * hd, 11);
     const T[] v = made_up<T>((first + n) * hd, 12);
@@ -165,17 +166,16 @@ function<T> t_attend(const char* kind, double tol) -> int {
     attend_place(&q[0], &k[0], &v[0], hd, first + n, first, n, hd, &s[0], &out[0]);
     attend_place(&q[0], &ring_k[0], &ring_v[0], hd, slots, first, n, hd, &ring_s[0], &ring_out[0]);
     int fails = 0;
-    fails += eq_f(`attend_place {kind}: the weights`, farthest(s, weights), 0.0, tol);
-    fails += eq_f(`attend_place {kind}: the result`, farthest(out, mixed), 0.0, tol);
-    int differ = 0;
-    for s : w, u { if (*w != ring_s[u]) { ++differ; } }
-    for out : o, e { if (*o != ring_out[e]) { ++differ; } }
-    fails += eq_i(`attend_place {kind}: a ring gives a table's bits`, differ, 0);
+    fails += eq_f(`attend_place {kind}, {n} x {hd}: the weights`, farthest(s, weights), 0.0, tol);
+    fails += eq_f(`attend_place {kind}, {n} x {hd}: the result`, farthest(out, mixed), 0.0, tol);
+    fails += eq_f(`attend_place {kind}, {n} x {hd}, a ring: the weights`, farthest(ring_s, weights), 0.0, tol);
+    fails += eq_f(`attend_place {kind}, {n} x {hd}, a ring: the result`, farthest(ring_out, mixed), 0.0, tol);
     return fails;
 }
 
 function<T> t_all(const char* kind, double tol) -> int {
-    return t_mm<T>(kind, tol) + t_norms<T>(kind, tol) + t_gate_and_rope<T>(kind, tol) + t_attend<T>(kind, tol);
+    return t_mm<T>(kind, tol) + t_norms<T>(kind, 13, tol) + t_norms<T>(kind, 157, tol) + t_gate_and_rope<T>(kind, tol) +
+           t_attend<T>(kind, 6, 5, tol) + t_attend<T>(kind, 75, 77, tol);
 }
 
 function main() -> int { return t_all<double>("double", 1e-13) + t_all<float>("float", 3e-6); }

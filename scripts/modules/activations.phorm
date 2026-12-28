@@ -15,7 +15,7 @@
 //   gelu_tanh the tanh form x / 2 (1 + tanh u) as x sigma(2u), u = sqrt(2/pi) (x + 0.044715 x^3).
 // softmax and log_softmax subtract the max first; each sum's order is fixed by n alone.
 
-import blas;   // dsum / ssum: softmax's sum, its order fixed by n
+import blas;   // dsum / dssum: softmax's sum, its order fixed by n; vmax
 import math;   // exp, log, log1p, erfc_pair_mul, over_sqrt2, fma, fabs
 
 // ---- the shared parts ----------------------------------------------------------------------
@@ -260,11 +260,6 @@ export function gelu_tanh_deriv(i64 n, const float* x, float* y) -> void { for 0
 // never wins the max but reaches every output through s. A place at -inf takes no part: 0, and -inf
 // for log_softmax. All places at -inf, or one at +inf, have no answer: NaN. n <= 0 writes nothing.
 
-#inline function<T> max_of(i64 n, const T* x) -> T {
-    T m = x[0];
-    for 1..n : i { m = x[i] > m ? x[i] : m; }
-    return m;
-}
 // x - m's rounding: x - m of two values of one precision rounds where their exponents differ (by
 // 2^-20 at a difference of 16 in float, 8 ulp of e^(x - m)); the two-sum's error (x - m = d + it
 // exactly) goes into e^d as 1 + it, and beside log_softmax's small terms. None where d is infinite
@@ -294,12 +289,12 @@ export function gelu_tanh_deriv(i64 n, const float* x, float* y) -> void { for 0
 // The divide and log_softmax's sum in double, one rounding to T.
 #inline function<T> softmax_t(i64 n, const T* x, T* y) -> void {
     if (n <= 0) return;
-    const double s = exp_shifted_sum(n, x, max_of(n, x), y);
+    const double s = exp_shifted_sum(n, x, vmax(n, x, 1), y);
     for 0..n : i { y[i] = T(double(y[i]) / s); }
 }
 #inline function<T> log_softmax_t(i64 n, const T* x, T* y) -> void {
     if (n <= 0) return;
-    const T m = max_of(n, x);
+    const T m = vmax(n, x, 1);
     const double ls = log(exp_shifted_sum(n, x, m, y));
     for 0..n : i {
         const T d = x[i] - m;

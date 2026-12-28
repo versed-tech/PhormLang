@@ -589,6 +589,10 @@ export function vnrm2(i64 n, const double* x, i64 incx) -> double { return dnrm2
 export function vnrm2(i64 n, const float* x, i64 incx) -> float { return snrm2(n, x, incx); }
 export function viamax(i64 n, const double* x, i64 incx) -> i64 { return idamax(n, x, incx); }
 export function viamax(i64 n, const float* x, i64 incx) -> i64 { return isamax(n, x, incx); }
+export function vsum(i64 n, const double* x, i64 incx) -> double { return dsum(n, x, incx); }
+export function vsum(i64 n, const float* x, i64 incx) -> float { return ssum(n, x, incx); }
+export function vmax(i64 n, const double* x, i64 incx) -> double { return dmax(n, x, incx); }
+export function vmax(i64 n, const float* x, i64 incx) -> float { return smax(n, x, incx); }
 export function vscal(i64 n, double a, double* x, i64 incx) -> void { dscal(n, a, x, incx); }
 export function vscal(i64 n, float a, float* x, i64 incx) -> void { sscal(n, a, x, incx); }
 #if (#defined(BLAS_LEVEL1_OPENBLAS))
