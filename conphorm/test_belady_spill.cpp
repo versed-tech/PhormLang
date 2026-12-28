@@ -1936,9 +1936,14 @@ TEST_CASE("BeladySpill: a value dropped for a hoisted constant is stored before 
 // had 16 live of 15 at the guard's end, and the colourer retried. Into a guard the hoist now takes
 // only the seats free at its end and displaces nothing. The whole test, as its shape was found:
 // a reduction to singular_cases alone lost the trigger.
+// At -O1 the same file held blas.trsm_cm: a memory phi's input from a parameter, spilled at entry,
+// reached it through reconstruction phis, and SpilledPhiLower took that parameter's entry store
+// for no proof it was in its slot, so it stored the phi's register and kept the ring of phis
+// live where Belady held the value in memory (16 of 15 at an imul). A store in the entry block
+// now counts, and the input is copied slot to slot.
 TEST_CASE("BeladySpill: the constant hoist into a loop's guard stays within its free seats",
           "[belady][spill][regalloc][exec][regression]") {
-    if (g_testOptLevel != OptLevel::O2) return;
+    if (g_testOptLevel == OptLevel::O0) return;
     Runtime rt;
     rt.addModuleSearchPath(repoRoot() + "scripts/selftests");
     int64_t exitCode = -1;
