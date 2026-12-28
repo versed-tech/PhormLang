@@ -1,0 +1,112 @@
+// Wasm has no scalar fused multiply-add. Keep the product exact until
+// after cancellation, including when a*b alone would overflow or underflow.
+const u64 HIDDEN = 0x0010000000000000;
+const u64 INF_BITS = 0x7ff0000000000000;
+const u64 SIGN_BIT = 0x8000000000000000;
+
+struct Wide { u64 hi; u64 lo; }
+
+// Magnitudes are nonzero, finite, and have their sign bit cleared.
+function significand(u64 bits, int* exponent) -> u64 {
+    *exponent = int(bits >> 52) - 1023;
+    if (*exponent != -1023) { return (bits & (HIDDEN - 1)) | HIDDEN; }
+    *exponent = -1022;
+    while (bits < HIDDEN) {
+        bits = bits << 1;
+        *exponent = *exponent - 1;
+    }
+    return bits;
+}
+
+// 53 x 53 bits. Each cross term is at most 53 bits.
+function multiply53(u64 x, u64 y) -> Wide {
+    u64 xl = x & u64(0xffffffff);
+    u64 yl = y & u64(0xffffffff);
+    u64 low = xl * yl;
+    u64 mid = (x >> 32) * yl + xl * (y >> 32) + (low >> 32);
+    return Wide{(x >> 32) * (y >> 32) + (mid >> 32), (mid << 32) | (low & u64(0xffffffff))};
+}
+
+// Shift right, retaining a sticky bit for all discarded nonzero bits.
+function align_right(Wide v, int n) -> Wide {
+    if (n == 0) { return v; }
+    if (n >= 128) { return Wide{0, 1}; }
+    if (n >= 64) {
+        v.lo = v.hi | (v.lo != 0 ? u64(1) : u64(0));
+        v.hi = 0;
+        n -= 64;
+        if (n == 0) { return v; }
+    }
+    u64 lost = v.lo << (64 - n);
+    u64 lo = (v.hi << (64 - n)) | (v.lo >> n);
+    return Wide{v.hi >> n, lo | (lost != 0 ? u64(1) : u64(0))};
+}
+
+export #noinline function fused64(double a, double b, double c) -> double {
+    u64 ax = bit_cast<u64>(a);
+    u64 bx = bit_cast<u64>(b);
+    u64 cx = bit_cast<u64>(c);
+    u64 sign = (ax ^ bx) & SIGN_BIT;
+    u64 cs = cx & SIGN_BIT;
+    ax &= SIGN_BIT - 1;
+    bx &= SIGN_BIT - 1;
+    cx &= SIGN_BIT - 1;
+    if (ax >= INF_BITS || bx >= INF_BITS || ax == 0 || bx == 0) { return a * b + c; }
+    if (cx >= INF_BITS) { return c + c; }
+    if (cx == 0) { return a * b; }
+
+    int ea = 0, eb = 0, ec = 0;
+    u64 x = significand(ax, &ea);
+    u64 y = significand(bx, &eb);
+    u64 z = significand(cx, &ec);
+    // Bit 104 of each significand has value 2^e after alignment.
+    Wide p = multiply53(x, y);
+    Wide q = Wide{z >> 12, z << 52};
+    int e = ea + eb;
+    // A product can reach almost four times 2^e. At either adjacent
+    // exponent a subtraction may expose even its very last bit. Shift
+    // the addend left in those cases so alignment retains that bit.
+    if (ec > e && ec - e <= 2) {
+        q = Wide{z >> (12 - (ec - e)), z << (52 + (ec - e))};
+    } else if (e < ec) {
+        p = align_right(p, ec - e);
+        e = ec;
+    } else {
+        q = align_right(q, e - ec);
+    }
+    if (sign == cs) {
+        u64 lo = p.lo + q.lo;
+        p.hi += q.hi + (lo < p.lo ? u64(1) : u64(0));
+        p.lo = lo;
+    } else {
+        if (p.hi < q.hi || (p.hi == q.hi && p.lo < q.lo)) {
+            Wide tmp = p;
+            p = q;
+            q = tmp;
+            sign = cs;
+        }
+        p.hi -= q.hi + (p.lo < q.lo ? u64(1) : u64(0));
+        p.lo -= q.lo;
+        if ((p.hi | p.lo) == 0) { return 0.0; }
+    }
+    while (p.hi >= (u64(1) << 41)) {
+        p = align_right(p, 1);
+        ++e;
+    }
+    while (p.hi < (u64(1) << 40) && e > -1022) {
+        p.hi = (p.hi << 1) | (p.lo >> 63);
+        p.lo = p.lo << 1;
+        --e;
+    }
+    if (e > 1023) { return bit_cast<double>(sign | INF_BITS); }
+    if (e < -1022) {
+        p = align_right(p, -1022 - e);
+        e = -1022;
+    }
+    // Round to nearest even. Adding the hidden bit to the exponent
+    // handles subnormals and carries into the next binade uniformly.
+    u64 m = (p.hi << 12) | (p.lo >> 52);
+    u64 rem = p.lo & (HIDDEN - 1);
+    if (rem > (HIDDEN >> 1) || (rem == (HIDDEN >> 1) && (m & 1) != 0)) { ++m; }
+    return bit_cast<double>(sign | ((u64(e + 1022) << 52) + m));
+}

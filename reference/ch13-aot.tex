@@ -212,6 +212,13 @@ of elements read per row and the number written. For example,
 \texttt{f32x3\_weighted\_sum} reads and writes just three floats per
 vector, with no padding required.
 
+The \texttt{math} module supports scalar square roots in both precisions.
+For \texttt{double}, \texttt{math.fma} uses software arithmetic to round
+the product and sum just once. This allows routines such as
+\texttt{exp}, \texttt{log} and \texttt{normal\_cdf} to run without a
+host math library. The direct \texttt{\_\_fma} intrinsic and the
+single-precision fused operation remain unsupported on this target.
+
 This target supports a subset of Phorm for scalar and buffer kernels.
 It compiles imported functions from source. Native assembly, actors and
 other services of the native runtime are unavailable. The Wasm compiler

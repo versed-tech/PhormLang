@@ -1,0 +1,7 @@
+import math;
+export function fused(double a, double b, double c) -> double { return fma(a,b,c); }
+export function root(double x) -> double { return sqrt(x); }
+export function root32(float x) -> float { return sqrt(x); }
+export function expo(double x) -> double { return exp(x); }
+export function ln(double x) -> double { return log(x); }
+export function cdf(double x) -> double { return normal_cdf(x); }

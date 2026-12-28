@@ -909,7 +909,7 @@ struct Body {
         if (!store) put(in.rd, true);
     }
 
-    void convert(const Instruction& in, uint8_t from, uint8_t to, uint8_t opcode) {
+    void unary(const Instruction& in, uint8_t from, uint8_t to, uint8_t opcode) {
         readValue(in.rs1, from);
         code.byte(opcode);
         writeValue(in.rd, to);
@@ -1092,9 +1092,17 @@ struct Body {
             get(in.rs1, false);
             put(in.rd, false);
             return;
-        case Op::XORPS_RR: case Op::VXORPS_ZERO_RR:
-            if (in.rs1 != NO_REG || in.rs2 != NO_REG) fail("unsupported vector XOR");
-            code.byte(0x42); code.literal(0);
+        case Op::ANDPD_RR: case Op::ANDPS_RR:
+        case Op::XORPD_RR: case Op::XORPS_RR: case Op::VXORPS_ZERO_RR:
+            // Scalar negation and absolute value operate on the sign bit.
+            if (in.rs1 == NO_REG && in.rs2 == NO_REG &&
+                (op == Op::XORPS_RR || op == Op::VXORPS_ZERO_RR)) {
+                code.byte(0x42); code.literal(0);
+            } else {
+                get(in.rs1, true);
+                get(in.rs2, true);
+                code.byte(op == Op::ANDPD_RR || op == Op::ANDPS_RR ? 0x83 : 0x85);
+            }
             put(in.rd, true);
             return;
         case Op::MOVQ_XR: case Op::MOVQ_RX:
@@ -1125,12 +1133,14 @@ struct Body {
             put(in.rd, wide);
             return;
         }
-        case Op::CVTSI2SS_R32_RR: return convert(in, I32, F32, 0xb2);
-        case Op::CVTSI2SS_RR: return convert(in, I64, F32, 0xb4);
-        case Op::CVTSD2SS_RR: return convert(in, F64, F32, 0xb6);
-        case Op::CVTSI2SD_R32_RR: return convert(in, I32, F64, 0xb7);
-        case Op::CVTSI2SD_RR: return convert(in, I64, F64, 0xb9);
-        case Op::CVTSS2SD_RR: return convert(in, F32, F64, 0xbb);
+        case Op::CVTSI2SS_R32_RR: return unary(in, I32, F32, 0xb2);
+        case Op::CVTSI2SS_RR: return unary(in, I64, F32, 0xb4);
+        case Op::CVTSD2SS_RR: return unary(in, F64, F32, 0xb6);
+        case Op::CVTSI2SD_R32_RR: return unary(in, I32, F64, 0xb7);
+        case Op::CVTSI2SD_RR: return unary(in, I64, F64, 0xb9);
+        case Op::CVTSS2SD_RR: return unary(in, F32, F64, 0xbb);
+        case Op::SQRTSS_RR: return unary(in, F32, F32, 0x91);
+        case Op::SQRTSD_RR: return unary(in, F64, F64, 0x9f);
         case Op::ADDSS_RR: return floating(in, F32, 0x92);
         case Op::SUBSS_RR: return floating(in, F32, 0x93);
         case Op::MULSS_RR: return floating(in, F32, 0x94);
@@ -1158,6 +1168,17 @@ struct Body {
             const uint8_t base = op == Op::IDIV_RR ? 0x6d : op == Op::UDIV_RR ? 0x6e :
                                  op == Op::IMOD_RR ? 0x6f : 0x70;
             code.byte(uint8_t(base + (wide ? 0x12 : 0)));
+            put(in.rd, wide);
+            return;
+        }
+        case Op::SHL_RR: case Op::SHR_RR: case Op::SHR_RI: {
+            if (in.size != 4 && in.size != 8) fail("unsupported shift width");
+            const bool wide = in.size == 8;
+            get(in.rs1, wide);
+            if (op != Op::SHR_RI) get(in.rs2, wide);
+            else if (wide) { code.byte(0x42); code.literal(in.imm); }
+            else code.constant(int32_t(in.imm));
+            code.byte(op == Op::SHL_RR ? (wide ? 0x86 : 0x74) : (wide ? 0x88 : 0x76));
             put(in.rd, wide);
             return;
         }

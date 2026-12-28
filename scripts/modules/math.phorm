@@ -2,7 +2,7 @@
 // The elementary functions in plain Phorm (no C runtime): exp, expm1, log, log10, pow, sin,
 // cos, tan, asin, acos, atan, atan2, sinh, cosh, tanh, fmod, cbrt, each within 1 ulp and written so the
 // loop vectorizer widens it; exp / log of a float in three accuracies (MATH_F32). The IEEE-exact
-// operations (sqrt, fma, the roundings, fabs, copysign) are inline compiler intrinsics.
+// operations use compiler intrinsics except for software double fma on Wasm.
 //
 // Usage:
 //   import math;
@@ -17,13 +17,20 @@
 import bits;        // ilog2 (fmod's normalizations)
 import dd;          // powf's correctly rounded rare path
 import math_data;   // the tables and fits (generated: tools/gen_math_data.phorm)
+#if (PLATFORM == "Wasm")
+import wasm_fma;
+#endif
 
-// The operations IEEE 754 defines exactly, one instruction each: compiler intrinsics,
-// not CRT calls, so a constant one folds and a loop of them vectorizes. Correctly rounded, so the same bits on every machine.
+// Native intrinsics allow constant folding and loop vectorization. Wasm
+// needs a software double fma to preserve the single rounding step.
 export #inline function sqrt(double x) -> double { return __sqrt(x); }
 export #inline function sqrt(float x) -> float { return __sqrt(x); }
 // a * b + c with one rounding.
+#if (PLATFORM == "Wasm")
+export #inline function fma(double a, double b, double c) -> double { return fused64(a, b, c); }
+#else
 export #inline function fma(double a, double b, double c) -> double { return __fma(a, b, c); }
+#endif
 export #inline function fma(float a, float b, float c) -> float { return __fma(a, b, c); }
 export #inline function floor(double x) -> double { return __floor(x); }
 export #inline function floor(float x) -> float { return __floor(x); }
