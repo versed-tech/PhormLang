@@ -600,6 +600,12 @@ struct CseRun {
         return noHeadroom;
     }
 
+    // Before an edit of `block`: a loop's pressure is asked of the function as this run found
+    // it, and a loop first asked about later can hold blocks already rewritten.
+    void keepLoopRows(const CFGBlock* block) {
+        if (block->loop) keepRowsForEdit(cfg, am, block);
+    }
+
     // Track locally available expressions
     ExprRegs localExprToReg = ExprRegs(aea.expressions().size());
 
@@ -811,12 +817,14 @@ struct CseRun {
                                                 renderInstr(instr).c_str());
                             } else if (reuse && renameUses) {
                                 // SSA: the computation goes, its uses read the survivor.
+                                keepLoopRows(block);
                                 renames[def] = held;
                                 instr = Instr::nop();
                                 modified = true;
                                 ++eliminated;
                             } else if (reuse) {
                                 // Expression available in a different register -- replace with COPY
+                                keepLoopRows(block);
                                 VReg srcReg = held;
                                 // The COPY's source is now the PREVIOUS result of
                                 // this expression -- the SAME register file as the

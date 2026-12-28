@@ -22,6 +22,8 @@
 //   6. The edge rule: a value only a conditional jump's target needs is dead
 //      after that jump, while the block's live-out still holds it.
 
+#include <transphorm/ir_access.h>
+#include <transphorm/ir_instruction.h>
 #include <transphorm/op_registry.h>
 #include <transphorm/phorm_runtime.h>
 
@@ -34,6 +36,7 @@
 #include <conphorm/tools.h>
 
 #include <algorithm>
+#include <stdexcept>
 #include <string>
 
 // Build CFG, put it into SSA, run liveness. The cached result lives in
@@ -416,4 +419,77 @@ TEST_CASE("SsaLiveness: a wide region's rows match a backward walk", "[ssa][live
     }
     CHECK(wrong == 0);
     CHECK(most >= static_cast<size_t>(locals));
+}
+
+// A block's rows are written at its first query. A pass that edits the block and goes on asking
+// about it takes the rows first (keepRowsForEdit); a first query after the edit would read the
+// new instructions against the old live-out set, so it is refused.
+TEST_CASE("SsaLiveness: rows kept before an edit still answer, a first query after one is refused",
+          "[ssa][liveness]") {
+    if (!regionalAllocEnabled()) return;
+    Runtime rt;
+    auto cfg = buildCFGForMain(rt, R"(
+        function main() -> int {
+            int x = 1;
+            for 0..int(5) : i { x = x * 3 + i; }
+            return x;
+        }
+    )");
+    REQUIRE(cfg);
+    SsaLivenessHarness h(rt.callables);
+    h.run(*cfg);
+
+    CFGBlock* edited = nullptr;
+    size_t at = 0;
+    for (auto& blk : cfg->blocks) {
+        if (!blk->reachable || edited) continue;
+        const auto& ins = blk->irBlock->instructions;
+        for (size_t i = 1; i < ins.size() && !edited; ++i) {
+            if (ins[i].op == OpRegistry::PHI || InstrAccess::getDef(ins[i]) == NO_REG) continue;
+            edited = blk.get();
+            at = i;
+        }
+    }
+    REQUIRE(edited);
+    Instruction& instr = edited->irBlock->instructions[at];
+    const Instruction original = instr;
+    const BitVector before = gateLiveVec(*h.liveness, *cfg, h.am, edited, at);
+    REQUIRE(before.count() > 0);
+
+    h.am.invalidate(ChangeKind::Instrs);
+    auto kept = h.am.getResult<SsaLivenessAnalysis>(*cfg);
+    keepRowsForEdit(*cfg, h.am, edited);
+    instr = Instr::nop();
+    CHECK(gateLiveVec(*kept, *cfg, h.am, edited, at) == before);
+
+    h.am.invalidate(ChangeKind::Instrs);
+    auto late = h.am.getResult<SsaLivenessAnalysis>(*cfg);
+    REQUIRE(late->ensureRegional(*cfg, h.am));
+    instr = original;
+    REQUIRE_THROWS_AS(gateLiveVec(*late, *cfg, h.am, edited, at), std::logic_error);
+}
+
+// `old` takes v's value on the back edge that gives v its next one: two phis lowered to one
+// group of parallel copies, the second reading what the first writes. The group reads all its
+// sources first, so v's old value is live into the block. Under the flag an answer that
+// differs from the flat rows stops the compile.
+TEST_CASE("SsaLiveness: what a parallel copy group both reads and writes is live before it "
+          "(needs PHORM_REGIONAL_VERIFY=1)", "[.regional-verified]") {
+    requireLegFlag("regional-verify", 1, "regional-verified");
+    Runtime rt;
+    auto result = rt.run(R"(
+        #noinline function last_even(int n, int step) -> int {
+            int kept = 0;
+            int v = step;
+            while (true) {
+                const int old = v;
+                v = v * 3 + 1;
+                if (v > n) return old + kept;
+                if ((v & 1) == 0) kept = old;
+            }
+        }
+        function main() -> int { return last_even(1000, 5) == 494 ? 0 : 1; }
+    )", g_testOptLevel);
+    REQUIRE(result.has_value());
+    CHECK(*result == 0);
 }

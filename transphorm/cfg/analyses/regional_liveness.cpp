@@ -14,10 +14,12 @@
 #include <string>
 
 
-std::vector<size_t> RegionalLivenessResult::layoutBlockRows(
+void RegionalLivenessResult::layoutBlockRows(
     CFG& cfg, const RegionMap& rmap)
 {
-    std::vector<size_t> regionRows(numRegions, 0);
+    blockRegion.assign(cfg.blocks.size(), SIZE_MAX);
+    blockRows.assign(cfg.blocks.size(), BlockRows{});
+    rowCountByBlock.assign(cfg.blocks.size(), 0);
     for (auto& blkPtr : cfg.blocks) {
         if (!blkPtr->reachable || !blkPtr->irBlock) continue;
         size_t rid = rmap.regionOf(blkPtr.get());
@@ -36,11 +38,13 @@ std::vector<size_t> RegionalLivenessResult::layoutBlockRows(
                                    stack + ")");
         }
         blockRegion[blkPtr->id]     = rid;
-        rowBaseByBlock[blkPtr->id]  = regionRows[rid];
         rowCountByBlock[blkPtr->id] = rowsForBlock(blkPtr.get());
-        regionRows[rid] += rowCountByBlock[blkPtr->id];
     }
-    return regionRows;
+}
+
+void RegionalLivenessResult::writeAllRows(const CFG& cfg) const {
+    for (auto& blkPtr : cfg.blocks)
+        if (blkPtr->id < rowCountByBlock.size() && rowCountByBlock[blkPtr->id] != 0) rowsOf(blkPtr.get());
 }
 
 const CFGBlock* RegionalLivenessResult::firstStaleBlock(const CFG& cfg) const {
@@ -49,7 +53,7 @@ const CFGBlock* RegionalLivenessResult::firstStaleBlock(const CFG& cfg) const {
         const size_t id = blkPtr->id;
         // A block this structure never laid out is not stale -- it is simply not
         // described here, and every query path already answers conservatively for
-        // it (rowBaseByBlock == SIZE_MAX). Only a block that WAS laid out and has
+        // it (rowCountByBlock == 0). Only a block that WAS laid out and has
         // since grown is a staleness bug.
         if (id >= rowCountByBlock.size() || rowCountByBlock[id] == 0) continue;
         if (rowsForBlock(blkPtr.get()) > rowCountByBlock[id]) return blkPtr.get();
@@ -73,8 +77,6 @@ RegionalLivenessResult buildRegionalLiveness(
 
     r.numRegions = rmap.numRegions();
     r.regions.resize(r.numRegions);
-    r.blockRegion.assign(cfg.blocks.size(), SIZE_MAX);
-    r.rowBaseByBlock.assign(cfg.blocks.size(), SIZE_MAX);
 
     // (1) Per-region : sorted vregOfLocalId (arena-allocated).
     //     vregOfLocalId is sorted so binary search resolves
@@ -94,17 +96,9 @@ RegionalLivenessResult buildRegionalLiveness(
         std::sort(rs.vregOfLocalId, rs.vregOfLocalId + rs.localNumVars);
     }
 
-    // (2) Assign each block to its region and lay out the per-block
-    //     rowBaseByBlock array. Each block contributes (numInstrs+1)
-    //     rows to its region's flat liveWords buffer.
-    std::vector<size_t> regionTotalRows = r.layoutBlockRows(cfg, rmap);
-    for (size_t rid = 0; rid < r.numRegions; ++rid) {
-        RegionalLivenessResult::RegionStorage& rs = r.regions[rid];
-        rs.liveWordsLen = regionTotalRows[rid] * rs.wordsPerRow;
-        rs.liveWords    = arena.allocate_n<uint64_t>(rs.liveWordsLen);
-        std::memset(rs.liveWords, 0, rs.liveWordsLen * sizeof(uint64_t));
-        r.totalLiveWordsBytes += rs.liveWordsLen * sizeof(uint64_t);
-    }
+    // (2) Assign each block to its region and count its rows
+    //     (numInstrs+1 each).
+    r.layoutBlockRows(cfg, rmap);
     r.flatLiveWordsBytes = flat.liveWords_.size() * sizeof(uint64_t);
 
     // (3) Copy the flat bits into the regional buffers.
@@ -113,11 +107,16 @@ RegionalLivenessResult buildRegionalLiveness(
         size_t rid = r.blockRegion[blkPtr->id];
         if (rid == SIZE_MAX) continue;
         RegionalLivenessResult::RegionStorage& rs = r.regions[rid];
-        size_t startRow = r.rowBaseByBlock[blkPtr->id];
-        size_t numPPs = blkPtr->irBlock->instructions.size() + 1;
+        size_t numPPs = r.rowCountByBlock[blkPtr->id];
+        const size_t numWords = numPPs * rs.wordsPerRow;
+        RegionalLivenessResult::BlockRows& rows = r.blockRows[blkPtr->id];
+        rows.written = true;
+        rows.words = arena.allocate_n<uint64_t>(numWords);
+        std::memset(rows.words, 0, numWords * sizeof(uint64_t));
+        r.totalLiveWordsBytes += numWords * sizeof(uint64_t);
         for (size_t i = 0; i < numPPs; ++i) {
             BitVectorView flatRow = flat.liveBefore(blkPtr.get(), i);
-            uint64_t* dst = rs.liveWords + (startRow + i) * rs.wordsPerRow;
+            uint64_t* dst = rows.words + i * rs.wordsPerRow;
             flatRow.forEachSetBit([&](size_t gvId) {
                 const VReg gv = cfg.function->regOf(VRegId{static_cast<uint32_t>(gvId)});
                 if (!x64::isVirtualReg(gv)) return;
@@ -261,6 +260,13 @@ const RegionalLivenessResult* SsaLivenessResult::regionalIfEnabled(
     CFG& cfg, AnalysisManager& am) const
 {
     return regionalAllocEnabled() ? ensureRegional(cfg, am) : nullptr;
+}
+
+void keepRowsForEdit(CFG& cfg, AnalysisManager& am, const CFGBlock* block) {
+    if (!am.isCached<SsaLivenessAnalysis>()) return;
+    const auto live = am.getResult<SsaLivenessAnalysis>(cfg);
+    if (!live) return;
+    if (const RegionalLivenessResult* regional = live->regionalIfEnabled(cfg, am)) regional->rowsOf(block);
 }
 
 const RegionalLivenessResult* SsaLivenessResult::ensureRegional(

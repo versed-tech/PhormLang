@@ -325,6 +325,7 @@ void printVRegAuditRegional(CFG& cfg, AnalysisManager& am, Function* fn, const V
     // It is the audit's structure-report source.
     RegionalLivenessResult rliveNative =
         buildRegionalLivenessNative(*livenessPtr, cfg, am, rmap);
+    rliveNative.writeAllRows(cfg);   // the report below sizes every row, not the ones queried
     // The flat-DERIVED build AND the cell-by-cell countMismatches both read
     // flat.liveBefore (the per-PP buffer), which is only materialised when flat
     // liveness was actually built (regional OFF, or PHORM_REGIONAL_VERIFY). On

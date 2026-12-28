@@ -152,6 +152,11 @@ uint32_t foldFpConstOperands(CFG& cfg, AnalysisManager& am) {
                         blockId(b).c_str(), pr.peakXmm, k);
         return blockLeft[b] = pr.peakXmm > k ? pr.peakXmm - k : 0;
     };
+    // Before an edit of `b`: the pressure above is of the function as this pass found it, and
+    // a loop or a block first asked about later can be one already rewritten.
+    auto keepLoopRows = [&](const CFGBlock* b) {
+        if (b->loop) keepRowsForEdit(cfg, am, b);
+    };
     auto take = [&](CFGBlock* useBlk, Instruction* liftDef,
                     const std::vector<Instruction*>& copies) -> bool {
         LoopInfo* useLoop = useBlk->loop;
@@ -189,6 +194,7 @@ uint32_t foldFpConstOperands(CFG& cfg, AnalysisManager& am) {
                 // A zero is the zero idiom's (fpZeroIdioms), no load at all.
                 if (!constantBits(in.rs1, defIns, sd, bits) || bits == 0) continue;
                 if (!sd) bits = static_cast<int64_t>(static_cast<uint32_t>(bits));
+                keepLoopRows(blk.get());
                 in = Instr::vbroadcast_rc(sd, in.rd, bits, in.size);
                 ++folded;
                 continue;
@@ -211,6 +217,7 @@ uint32_t foldFpConstOperands(CFG& cfg, AnalysisManager& am) {
                 if (!neg && foldableConst(in.rs1, lift, bits, liftDef, copies) &&
                     take(blk.get(), liftDef, copies)) {
                     if (sub) bits ^= fmaS ? int64_t(0x80000000) : INT64_MIN;
+                    keepLoopRows(blk.get());
                     in.op = fmaS ? Op::FMA_SS_RCA : Op::FMA_SD_RCA;
                     in.rs1 = NO_REG;
                     in.imm = bits;
@@ -223,6 +230,7 @@ uint32_t foldFpConstOperands(CFG& cfg, AnalysisManager& am) {
                         !take(blk.get(), liftDef, copies))
                         continue;
                     const VReg other = mul == &in.rs2 ? in.rs3 : in.rs2;
+                    keepLoopRows(blk.get());
                     in.op = fmaS ? Op::FMA_SS_RCM : Op::FMA_SD_RCM;
                     in.rs2 = other;
                     in.rs3 = NO_REG;
@@ -262,6 +270,7 @@ uint32_t foldFpConstOperands(CFG& cfg, AnalysisManager& am) {
             if (cst == NO_REG) continue;
             if (!take(blk.get(), liftDef, copies)) continue;
 
+            keepLoopRows(blk.get());
             in = Instr::sse_fp_const_rm(rm, in.rd, keep, bits);  // rd = keep OP const
             ++folded;
         }
@@ -347,8 +356,10 @@ uint32_t foldFpConstOperands(CFG& cfg, AnalysisManager& am) {
                 }
                 ++taken;
                 for (const Reader& r : readers[c])
-                    if (r.blk->loop == L && (!atUse || std::find(over.begin(), over.end(), r.blk) != over.end()))
+                    if (r.blk->loop == L && (!atUse || std::find(over.begin(), over.end(), r.blk) != over.end())) {
+                        keepLoopRows(r.blk);
                         foldPoolOperand(*r.in, c, bcastBits[c], bcastF32[c]);
+                    }
                 ++folded;
                 ++byPressure;
                 CFG_DEBUG_PRINT("FpConstFold", "%s: vector constant v%d (bits 0x%llx, %zu reader(s)) folded into the "

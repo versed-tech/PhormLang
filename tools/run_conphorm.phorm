@@ -330,6 +330,8 @@ function build_legs() -> void {
     // What LICM keeps across a hoist compared with a rebuild, over its ordinary cases too.
     add_leg(LegKind::Targeted, "licm-updates-verified", "", "licm_updates_verified", "", "-O2",
             "[licm-updates-verified],[licm]", "PHORM_VERIFY_LICM_UPDATES", "1", WARM_SHARED);
+    // Every liveness answer compared with the flat rows.
+    targeted("regional-verified",           "", "-O2", "PHORM_REGIONAL_VERIFY", "1");
     // A carried reduction's exit tree computes the same bits without the lane repack.
     targeted("slp-lane-repack-off",         "", "-O2", "PHORM_SLP_LANE_REPACK", "0");
     // A select's global-load arm not if-converted, so a constant's load would show.

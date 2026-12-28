@@ -35,6 +35,41 @@ void throwStaleLivenessQuery(const char* who, size_t blockId, size_t idx, size_t
 }
 
 
+void StreamSig::mix(uint64_t x) {
+    value ^= x + 0x9e3779b97f4a7c15ULL;
+    value *= 1099511628211ULL;
+}
+
+void StreamSig::step(const Instruction& instr, VReg def, const VRegList& uses) {
+    mix(uint64_t(instr.op) * 131 + 7);
+    mix(uint64_t(int64_t(def.num())) + 3);
+    if (instr.op == OpRegistry::PHI) {
+        for (VReg pv : instr.callArgs) mix(uint64_t(int64_t(pv.num())) + 9);
+        mix(0xB0Du);  // instruction boundary
+        return;
+    }
+    if (instr.hasFlag(FLAG_PARALLEL_COPY)) mix(instr.hasFlag(FLAG_PM_LAST) ? 13 : 11);
+    if (isJumpOp(instr.op)) mix(reinterpret_cast<uintptr_t>(instr.targetBlock));
+    for (VReg u : uses) mix(uint64_t(int64_t(u.num())) + 5);
+    mix(0xE0Du);  // instruction boundary so [a][b] != [ab]
+}
+
+uint64_t phiStreamSig(const std::vector<Instruction>& instrs) {
+    StreamSig sig;
+    const VRegList none;
+    for (const Instruction& instr : instrs) {
+        if (instr.op != OpRegistry::PHI) break;   // phis lead the block
+        sig.step(instr, InstrAccess::getDef(instr), none);
+    }
+    return sig.value;
+}
+
+size_t parallelCopyRunStart(const std::vector<Instruction>& instrs, size_t last) {
+    size_t s = last;
+    while (s > 0 && instrs[s - 1].hasFlag(FLAG_PARALLEL_COPY) && !instrs[s - 1].hasFlag(FLAG_PM_LAST)) --s;
+    return s;
+}
+
 std::vector<DependencyRunner> SsaLivenessAnalysis::dependencies() {
     return { CFG2_ANALYSIS_DEP(ReachabilityAnalysis) };
 }
@@ -122,27 +157,14 @@ void computeBlockGenKill(SsaLivenessResult& R, CFGBlock& block, BitVector& live,
     // (they seed liveness at predecessors) even though they are not block-local
     // uses. Backward order is fine: streamSig is only compared to itself across
     // builds.
-    uint64_t sig = 1469598103934665603ULL;  // FNV-1a offset basis
-    auto mix = [&sig](uint64_t x) { sig ^= x + 0x9e3779b97f4a7c15ULL; sig *= 1099511628211ULL; };
+    StreamSig sig;
     VRegList everSet;   // every register the walk set: the final set is among them
-    for (size_t i = instrs.size(); i-- > 0; ) {
-        const Instruction& instr = instrs[i];
-        mix(uint64_t(instr.op) * 131 + 7);
-        mix(uint64_t(int64_t(InstrAccess::getDef(instr).num())) + 3);
-        if (instr.op == OpRegistry::PHI) {
-            for (VReg pv : instr.callArgs) mix(uint64_t(int64_t(pv.num())) + 9);
-            mix(0xB0Du);  // instruction boundary
-            VReg def = InstrAccess::getDef(instr);
-            if (def != NO_REG && def.num() < numVars) {
-                live.clear(def.num());
-            }
-            continue;
-        }
-        killDefsLive(live, instr, numVars);
-        VRegList uses;
+    VRegList uses;
+    auto addUses = [&](const Instruction& instr) {
+        uses.clear();
         InstrAccess::getUses(instr, uses);
+        sig.step(instr, InstrAccess::getDef(instr), uses);
         for (VReg u : uses) {
-            mix(uint64_t(int64_t(u.num())) + 5);
             if (u != NO_REG && u.num() < numVars) {
                 live.set(u.num());
                 everSet.push_back(u);
@@ -153,9 +175,25 @@ void computeBlockGenKill(SsaLivenessResult& R, CFGBlock& block, BitVector& live,
             live.set(r.num());
             everSet.push_back(r);
         });
-        mix(0xE0Du);  // instruction boundary so [a][b] != [ab]
+    };
+    for (size_t i = instrs.size(); i-- > 0; ) {
+        const Instruction& instr = instrs[i];
+        if (instr.op == OpRegistry::PHI) {
+            uses.clear();
+            VReg def = InstrAccess::getDef(instr);
+            sig.step(instr, def, uses);
+            if (def != NO_REG && def.num() < numVars) {
+                live.clear(def.num());
+            }
+            continue;
+        }
+        const size_t first = instr.hasFlag(FLAG_PARALLEL_COPY) ? parallelCopyRunStart(instrs, i) : i;
+        for (size_t j = first; j <= i; ++j) killDefsLive(live, instrs[j], numVars);
+        for (size_t j = i + 1; j-- > first; ) addUses(instrs[j]);
+        i = first;
     }
-    R.streamSig_[bid] = sig;
+    R.streamSig_[bid] = sig.value;
+    R.phiSig_[bid] = phiStreamSig(instrs);
     std::sort(everSet.begin(), everSet.end());
     everSet.erase(std::unique(everSet.begin(), everSet.end()), everSet.end());
     for (VReg v : everSet) {
@@ -428,6 +466,7 @@ std::shared_ptr<SsaLivenessResult> SsaLivenessAnalysis::runAnalysis(
     R->defsList_.assign(nblocks, {});
     R->useBeforeDefList_.assign(nblocks, {});
     R->streamSig_.assign(nblocks, 0);
+    R->phiSig_.assign(nblocks, 0);
 
     if (R->numVars == 0) return R;
 
