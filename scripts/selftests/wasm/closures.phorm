@@ -1,0 +1,59 @@
+import string;
+
+using Counter = closure(int) -> int;
+function counter(int start) -> Counter {
+    int n = start;
+    return closure(int step) -> int { n += step; return n; };
+}
+
+export function independent(int start) -> int {
+    Counter a = counter(start);
+    Counter b = a;
+    int p = a(3);
+    int q = b(2);
+    return p * 100 + q + a(1);
+}
+
+function decorate(Counter inner) -> Counter {
+    string suffix = "a string long enough to need its own heap allocation";
+    return closure(int n) -> int {
+        suffix += "!";
+        return inner(n) + int(len(suffix));
+    };
+}
+
+export function nested(int start) -> int {
+    Counter a = decorate(counter(start));
+    Counter b = a;
+    int p = a(3);
+    int q = b(2);
+    return p * 100 + q + a(1);
+}
+
+export function optional(int x) -> int {
+    Counter empty;
+    Counter copy = empty;
+    if (copy !=@ null) { return -1; }
+    Counter plain = closure(int n) -> int { return n * 2; };
+    copy = plain;
+    return copy(x);
+}
+
+int log_value;
+struct Watch { int id; };
+destructor Watch { log_value = log_value * 10 + this.id; }
+export function record() -> int { return log_value; }
+
+export function interrupted(int n) -> int {
+    log_value = 0;
+    Watch outer;
+    outer.id = 1;
+    string text = "panic inside captured closure";
+    Counter run = closure(int x) -> int {
+        Watch inner;
+        inner.id = 2;
+        if (x < 0) { panic(text); }
+        return x;
+    };
+    return run(n);
+}

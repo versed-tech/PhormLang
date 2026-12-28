@@ -330,6 +330,33 @@ TEST_CASE("Wasm retains address-only targets and emits typed indirect calls", "[
     CHECK(readWasmTestFile(output) == first);
 }
 
+TEST_CASE("Wasm reserves closure storage internally and rejects exported handles", "[wasm]") {
+    const auto source = testTempDir() / "wclosure.phorm";
+    const auto output = testTempDir() / "wclosure.wasm";
+    std::ofstream(source) << R"(
+        using Counter = closure(int) -> int;
+        function make(int n) -> Counter {
+            int total = n;
+            return closure(int x) -> int { total += x; return total; };
+        }
+        export function run(int n) -> int {
+            Counter a = make(n);
+            Counter b = a;
+            return b(3);
+        }
+    )";
+    REQUIRE(compileWasmFile(source, output, g_testOptLevel));
+    const auto first = readWasmTestFile(output);
+    CHECK(first.find("buffer_end") != std::string::npos);
+    REQUIRE(compileWasmFile(source, output, g_testOptLevel));
+    CHECK(readWasmTestFile(output) == first);
+    std::ofstream(source) << "export function f(int n) -> closure(int) -> int { "
+                             "return closure(int x) -> int { return n + x; }; }";
+    REQUIRE_THROWS_WITH(compileWasmFile(source, output, g_testOptLevel),
+                        Catch::Matchers::Contains("unsupported return type"));
+    CHECK(readWasmTestFile(output) == first);
+}
+
 TEST_CASE("Wasm rejects unsupported signatures before touching output", "[wasm]") {
     auto source = testTempDir() / "wasmbad.phorm";
     auto output = testTempDir() / "wasmbad.wasm";

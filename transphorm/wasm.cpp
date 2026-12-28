@@ -8,6 +8,7 @@
 
 #include <platphorm/flag_registry.h>
 #include <platphorm/runtime_flags.h>
+#include <platphorm/runtime_helpers.h>
 
 #include <transphorm/ast.h>
 #include <transphorm/basic_block.h>
@@ -30,6 +31,7 @@
 
 #include <transphorm/cfg/analysis.h>
 #include <transphorm/cfg/cfg.h>
+#include <transphorm/cfg/frame_layout.h>
 #include <transphorm/cfg/transforms/cfg_edit.h>
 #include <transphorm/cfg/transforms/drop_elaboration.h>
 #include <transphorm/cfg/transforms/kill_unwind.h>
@@ -97,7 +99,7 @@ bool byteValue(const TypeRegistry& types, const TypeInfo* t) {
 
 uint8_t parameter(const TypeRegistry& types, const TypeInfo* t) {
     if (byteValue(types, t)) return I32;
-    if (t->unwrap()->isPointer() || t->isFunctionPtr() || types.passByPointer(t)) return I64;
+    if (t->unwrap()->isPointer() || t->isFunctionPtr() || t->isClosure() || types.passByPointer(t)) return I64;
     // Empty dispatch tags still occupy an argument slot before inlining.
     // Preserve the raw register bits of small plain aggregates internally.
     if (t->unwrap()->isStruct() && plainElement(types, t)) return I64;
@@ -111,7 +113,7 @@ size_t argumentCount(const Function& f) {
 
 uint8_t callResultType(const TypeRegistry& types, const TypeInfo* t, bool hidden) {
     if (byteValue(types, t)) return I32;
-    if (hidden || t->unwrap()->isPointer() || t->isFunctionPtr()) return I64;
+    if (hidden || t->unwrap()->isPointer() || t->isFunctionPtr() || t->isClosure()) return I64;
     if (t == types.builtins().t_void) return Void;
     return scalar(types, t);
 }
@@ -162,9 +164,12 @@ struct Bytes {
 
 using Indices = std::map<const Function*, size_t>;
 
+enum class ClosureOp { None, Create, Copy, Drop };
+
 // Only address-taken functions get a slot. Slot zero remains null, even
 // when the first function in the module is itself used as a callback.
 struct Callbacks {
+    std::map<ClosureOp, size_t> closures;
     Indices slots;
     std::vector<size_t> targets;
     std::map<std::vector<uint8_t>, size_t> signatures;
@@ -434,12 +439,109 @@ HeapOp heapCall(IR& ir, const Instruction& in) {
     const auto* callee = callTargetOf(in, ir.callables);
     if (!callee) return HeapOp::None;
     const auto& b = ir.callables.builtins();
-    if (callee == b.mem_heap_alloc) return HeapOp::Alloc;
+    if (callee == b.mem_heap_alloc || callee == b.env_alloc) return HeapOp::Alloc;
     if (callee == b.mem_alloc) return HeapOp::Malloc;
     if (callee == b.mem_realloc) return HeapOp::Resize;
     if (callee == b.mem_free) return HeapOp::Free;
     return HeapOp::None;
 }
+
+ClosureOp closureCall(IR& ir, const Instruction& in) {
+    if (in.op != OpRegistry::CALL) return ClosureOp::None;
+    const auto* target = callTargetOf(in, ir.callables);
+    if (!target) return ClosureOp::None;
+    const auto& b = ir.callables.builtins();
+    if (target == b.closure_create) return ClosureOp::Create;
+    if (target == b.destroy_closure) return ClosureOp::Drop;
+    // Each concrete closure type gets its own registered constructor and
+    // destructor. Match the implementation, never the source spelling.
+    if (target->kind == CallableInfo::ImplKind::NATIVE) {
+        if (target->nativeFunc == reinterpret_cast<void*>(&phorm_copy_closure)) return ClosureOp::Copy;
+        if (target->nativeFunc == reinterpret_cast<void*>(&phorm_destroy_closure)) return ClosureOp::Drop;
+    }
+    return ClosureOp::None;
+}
+
+// Match the five words loaded by IRGen. The two optional lifecycle
+// callbacks are table slots, just like the closure's entry point.
+struct ClosureCode : Bytes {
+    enum Field { Entry, Env, Size, Drop, Copy };
+    static_assert(CLOSURE_WORDS == 5);
+    void get(size_t n) { local(0x20, n); }
+    void set(size_t n) { local(0x21, n); }
+    void number(int64_t n) { byte(0x42); literal(n); }
+    void load(size_t src, size_t field) { get(src); byte(0x29); byte(3); count(field * 8); }
+    void store(size_t field) { byte(0x37); byte(3); count(field * 8); }
+    void when() { byte(0x04); byte(Void); }
+    void end() { byte(0x0b); }
+    void copyBytes() { byte(0xfc); byte(10); byte(0); byte(0); }
+
+    ClosureCode(ClosureOp op, size_t heap, bool stack, Callbacks& callbacks, size_t pending) {
+        auto allocate = [&] { constant(int32_t(HeapOp::Alloc)); byte(0x10); count(heap); };
+        auto release = [&](size_t p) {
+            get(p); number(0); constant(int32_t(HeapOp::Free)); byte(0x10); count(heap); byte(0x1a);
+        };
+        if (op == ClosureOp::Create) {
+            const size_t dest = CLOSURE_WORDS;
+            byte(1); byte(1); byte(I64);
+            number(0); number(CLOSURE_SIZE); allocate(); set(dest);
+            for (size_t i = 0; i < CLOSURE_WORDS; ++i) { get(dest); get(i); store(i); }
+            get(dest); end();
+            return;
+        }
+
+        // Copy and drop take a pointer to the handle. Only the generated
+        // environment helpers use the caller's remaining stack.
+        const bool copy = op == ClosureOp::Copy;
+        const size_t src = stack ? 2 : 1, env = src + 1, helper = env + 1, dest = helper + 1;
+        byte(1); byte(4); byte(I64);
+        auto returnIfNull = [&](size_t p) {
+            get(p); byte(0x50); when();
+            if (copy) number(0);
+            byte(0x0f); end();
+        };
+        returnIfNull(0);
+        load(0, 0); set(src);
+        returnIfNull(src);
+        load(src, Env); set(env);
+        load(src, copy ? Copy : Drop); set(helper);
+        get(env); byte(0x50); byte(0x45); when();
+        get(helper); byte(0x50); when();
+        if (copy) {
+            number(0); load(src, Size); allocate(); set(dest);
+            get(dest); get(env); load(src, Size); copyBytes();
+            get(dest); set(env);
+        }
+        byte(0x05); // else: a generated helper knows how to handle owning fields
+        Bytes sig;
+        sig.byte(0x60); sig.count(stack ? 2 : 1); sig.byte(I64);
+        if (stack) sig.byte(I64);
+        sig.count(copy ? 1 : 0);
+        if (copy) sig.byte(I64);
+        if (pending) { byte(0x23); count(pending); set(dest); }
+        get(helper); number(UINT32_MAX); byte(0x56); when(); byte(0x00); end();
+        get(env);
+        if (stack) get(1);
+        get(helper); byte(0xa7); byte(0x11); count(callbacks.intern(sig)); byte(0);
+        if (copy) set(env);
+        if (pending) {
+            get(dest); byte(0x23); count(pending); byte(0x52); when();
+            if (copy) { number(0); byte(0x0f); }
+            else byte(0x00); // panic at a destructor boundary
+            end();
+        }
+        end();
+        if (!copy) release(env);
+        end();
+        if (copy) {
+            number(0); number(CLOSURE_SIZE); allocate(); set(dest);
+            get(dest); get(src); number(CLOSURE_SIZE); copyBytes();
+            get(dest); get(env); store(Env);
+            get(dest);
+        } else release(src);
+        end();
+    }
+};
 
 // Private Wasm helper (old pointer, requested bytes, operation) -> pointer.
 // Each 16-byte header holds the aligned span including the header, then
@@ -608,7 +710,8 @@ struct PanicPaths {
         for (auto [fn, ir] : sources.owner) {
             for (const auto& b : fn->blocks) {
                 for (const auto& in : b->instructions) {
-                    if (in.op == OpRegistry::CALL_INDIRECT) indirect.push_back(fn);
+                    if (in.op == OpRegistry::CALL_INDIRECT || closureCall(*ir, in) == ClosureOp::Copy)
+                        indirect.push_back(fn);
                     if (in.op == OpRegistry::FUNC_ADDR) addressed.insert(sources.resolve(*ir, in));
                     if (in.op != OpRegistry::CALL) continue;
                     if (panicCall(*ir, in)) work.push_back(fn);
@@ -682,7 +785,7 @@ struct PanicPaths {
                     auto it = std::find(open.rbegin(), open.rend(), in.imm);
                     if (it != open.rend()) open.erase(std::next(it).base());
                 }
-                if (in.op != OpRegistry::CALL_INDIRECT &&
+                if (in.op != OpRegistry::CALL_INDIRECT && closureCall(ir, in) != ClosureOp::Copy &&
                     (in.op != OpRegistry::CALL || (!panicCall(ir, in) && !frames.count(sources.resolve(ir, in))))) continue;
                 size_t cut = j + 1;
                 // A returned owner is already in caller storage. Include
@@ -1132,6 +1235,18 @@ struct Body {
                 code.byte(0x10); code.count(sums.at(kind));
                 return;
             }
+            if (auto kind = closureCall(ir, in); kind != ClosureOp::None) {
+                if (in.callArgs.size() != (kind == ClosureOp::Create ? CLOSURE_WORDS : 1))
+                    fail("invalid closure call ABI");
+                for (auto r : in.callArgs) get(r, true);
+                if (stack && kind != ClosureOp::Create) frameAddress(-int64_t(fn.stackSize));
+                code.byte(0x10); code.count(callbacks.closures.at(kind));
+                if (kind != ClosureOp::Drop) {
+                    if (in.callResult == NO_REG) code.byte(0x1a);
+                    else put(in.callResult, true);
+                }
+                return;
+            }
             const auto heap = heapCall(ir, in);
             if (heap != HeapOp::None) {
                 const bool resize = heap == HeapOp::Resize;
@@ -1502,7 +1617,8 @@ Bytes encode(const Sources& sources, const Runtime::ModuleCompileState& root) {
         if (!f->callable || f->callable->module != root.moduleNameSym ||
             !checker.getExports().callables.count(f->declaredName)) continue;
         if (!sources.owner.count(f.get())) throw std::runtime_error("Wasm export requires early IR");
-        if (f->returnType->unwrap()->isPointer() || f->returnType->isFunctionPtr() || f->hiddenRetPtrVReg != NO_REG ||
+        if (f->returnType->unwrap()->isPointer() || f->returnType->isFunctionPtr() ||
+            f->returnType->isClosure() || f->hiddenRetPtrVReg != NO_REG ||
             byteValue(root.ir->types, f->returnType))
             throw std::runtime_error("Wasm unsupported return type");
         for (const auto& p : f->params)
@@ -1575,9 +1691,15 @@ Bytes encode(const Sources& sources, const Runtime::ModuleCompileState& root) {
             if (!cfg) throw std::runtime_error("Wasm cannot build cleanup CFG");
             AnalysisManager analyses(sources.owner.at(funcs[i])->callables);
             cfg->rebuildEdges();
+            const size_t originalFrame = funcs[i]->stackSize;
             paths.prepare(sources, *cfg);
             analyses.runTransform<DropElaboration>(*cfg);
             expandDropsToCalls(*cfg, analyses);
+            // Handle drops can add a slot after IRGen finalized the frame.
+            // Wasm skips the native register allocator's prologue update.
+            const size_t frame = funcs[i]->stackSize;
+            if (frame != originalFrame)
+                FrameLayout::patchPrologue(*funcs[i], int64_t(frame), int32_t(frame), true);
             if (kDumpIr.asBool()) {
                 std::fprintf(stderr, "Wasm IR after cleanup: %s\n", funcs[i]->name.c_str());
                 for (const auto& block : funcs[i]->blocks) {
@@ -1626,7 +1748,10 @@ Bytes encode(const Sources& sources, const Runtime::ModuleCompileState& root) {
                     }
                     const auto bulk = bulkCall(ir, in);
                     if (auto kind = weightedSum(ir, in); kind != SumKind::None) sums.emplace(kind, 0);
-                    else if (heapCall(ir, in) != HeapOp::None) heap = true;
+                    else if (auto op = closureCall(ir, in); op != ClosureOp::None) {
+                        heap = true;
+                        callbacks.closures.emplace(op, 0);
+                    } else if (heapCall(ir, in) != HeapOp::None) heap = true;
                     else if (bulk == BulkOp::Compare) compare = true;
                     else if (bulk == BulkOp::None) {
                         try {
@@ -1657,6 +1782,7 @@ Bytes encode(const Sources& sources, const Runtime::ModuleCompileState& root) {
     const size_t savePanicIndex = compareIndex + (compare ? 1 : 0);
     size_t count = savePanicIndex + (panic ? 1 : 0);
     for (auto& entry : sums) entry.second = count++;
+    for (auto& entry : callbacks.closures) entry.second = count++;
     count += (wrap ? exports.size() : 0) + (needsStart ? 1 : 0);
     callbacks.firstType = count;
     functions.count(count);
@@ -1740,6 +1866,16 @@ Bytes encode(const Sources& sources, const Runtime::ModuleCompileState& root) {
         types.count(0);
         functions.count(wrapper++);
         bodies.sized(WeightedSumCode(entry.first));
+    }
+    for (const auto& entry : callbacks.closures) {
+        const auto op = entry.first;
+        const size_t args = op == ClosureOp::Create ? CLOSURE_WORDS : (stack ? 2 : 1);
+        types.byte(0x60); types.count(args);
+        for (size_t j = 0; j < args; ++j) types.byte(I64);
+        types.count(op == ClosureOp::Drop ? 0 : 1);
+        if (op != ClosureOp::Drop) types.byte(I64);
+        functions.count(wrapper++);
+        bodies.sized(ClosureCode(op, funcs.size(), stack, callbacks, panic ? baseGlobals : 0));
     }
     auto trapPending = [&](Bytes& entry) {
         if (!panic) return;

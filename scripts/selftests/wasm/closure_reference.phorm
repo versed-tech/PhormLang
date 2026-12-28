@@ -1,0 +1,10 @@
+import closures;
+import string;
+
+function main() -> int {
+    for (int i = -20; i <= 20; ++i) {
+        int a = independent(i), b = nested(i), c = optional(i);
+        print(`{a} {b} {c}`);
+    }
+    return 0;
+}

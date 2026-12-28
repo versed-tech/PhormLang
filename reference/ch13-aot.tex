@@ -229,6 +229,31 @@ an invalid index or an incompatible WebAssembly signature causes an
 engine trap. A Phorm panic inside a callback follows the same scope
 cleanup rules as a direct call.
 
+For a callback with private state, use a \texttt{closure}. Captured values
+live in the instance heap and can outlive the function that created the
+closure. Calling the same closure again sees changes to its captures.
+Copying the closure makes a separate copy of that state.
+
+\begin{lstlisting}
+using Counter = closure(int) -> int;
+function counter(int start) -> Counter {
+    int n = start;
+    return closure(int step) -> int { n += step; return n; };
+}
+export function example(int start) -> int {
+    Counter a = counter(start);
+    Counter b = a;
+    int first = a(3);
+    int second = b(2);
+    return first * 100 + second + a(1);
+}
+\end{lstlisting}
+
+For \texttt{example(1)}, the calls return 4, 3 and 5 respectively, giving
+408. Both closures are destroyed when the function returns. Keep closure
+parameters and results inside the module. They cannot cross the host
+boundary.
+
 The \texttt{math} module supports scalar square roots in both precisions.
 For \texttt{double}, \texttt{math.fma} uses software arithmetic to round
 the product and sum just once. This allows routines such as

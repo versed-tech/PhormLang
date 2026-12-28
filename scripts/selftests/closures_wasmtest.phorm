@@ -1,0 +1,35 @@
+// The child compiles run at all three levels. The host driver runs once.
+// selftest-configs: jit-O2
+import array;
+import string;
+import fs;
+import result;
+import test_env;
+import testkit;
+import wasm_host;
+
+function main() -> int {
+    int fails = 0;
+    string[] levels = ["-O0", "-O1", "-O2"];
+    for levels : opt {
+        string level = *opt;
+        string dir = scratch_dir("wasm_closures" + level);
+        string output;
+        int errors = wasm_build("closures", dir, level);
+        must(write_text(join(dir, "closures.phorm"), must(read_text(wasm_fixture("closures.phorm")))));
+        string ref_path = join(dir, "closure_reference.phorm");
+        must(write_text(ref_path, must(read_text(wasm_fixture("closure_reference.phorm")))));
+        string[] args_ = [level, ref_path];
+        PhormRun native_run = run_phorm(args_);
+        errors += ok("native closure reference", native_run.ran && native_run.exitCode == 0);
+        if (errors == 0) { must(write_text(join(dir, "native.txt"), native_run.out)); }
+        else { print(native_run.err); }
+        if (errors == 0) { errors += wasm_host("closures", dir, level, &output); }
+        if (errors == 0) {
+            errors += ok("closures checks completed " + level, contains(output, string("closure comparisons passed")));
+        }
+        fails += errors;
+        if (errors == 0) { must(remove_all(dir)); }
+    }
+    return fails;
+}
