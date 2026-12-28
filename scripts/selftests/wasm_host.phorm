@@ -1,0 +1,44 @@
+// Each host runs in a private directory. GATE_PHORM_BIN selects the exact
+// compiler under test, including when the runner uses a stable driver.
+import array;
+import string;
+import fs;
+import result;
+import process;
+import test_env;
+import testkit;
+
+export function wasm_fixture(const string name) -> string {
+    return join([scripts_dir(), "selftests", "wasm", name]);
+}
+
+export function wasm_host(const string name, const string dir, const string level,
+                          string* output) -> int {
+    string host = wasm_fixture(name + ".cjs");
+    if (!is_absolute(host)) { host = join(cwd(), host); }
+    string bin = phorm_bin();
+    if (len(bin) == 0) { return ok("GATE_PHORM_BIN is set", false); }
+    if (!is_absolute(bin)) { bin = join(cwd(), bin); }
+    string[] argv = ["node", host, bin, level];
+    RunOpts opts = RunOpts();
+    opts.cwd = dir;
+    opts.timeout_ms = 30000;
+    ProcResult<ProcessResult> ran = process.run(&argv, opts);
+    if (ran.tag != ProcResult<ProcessResult>::ok) {
+        print(ran.error);
+        return ok("start Node with memory64 support", false);
+    }
+    *output = bytes_to_string(ran.ok.stdout);
+    int fails = eq_i(name + " host " + level, ran.ok.exit_code, 0);
+    if (fails != 0) { print(bytes_to_string(ran.ok.stderr)); }
+    return fails;
+}
+
+export function wasm_build(const string name, const string dir, const string level) -> int {
+    string[] args_ = [level, "--wasm", wasm_fixture(name + ".phorm"), "-o", join(dir, "program.wasm")];
+    PhormRun built = run_phorm(args_);
+    if (!built.ran) { return ok("compiler started", false); }
+    int fails = eq_i(name + " compile " + level, built.exitCode, 0);
+    if (fails != 0) { print(built.out + built.err); }
+    return fails;
+}

@@ -1,0 +1,50 @@
+export function grid(int* dst, const int* src, int rows, int cols) -> int {
+    int total = 0;
+    for (int i = 0; i < rows; ++i) {
+        for (int j = 0; j < cols; ++j) {
+            int k = i * cols + j;
+            dst[k] = src[k] * 3 - j;
+            total += dst[k];
+        }
+    }
+    return total;
+}
+
+#noinline function mul(double x, double y) -> double { return x * y; }
+export function scale(double* data, int n, double factor) -> void {
+    for (int i = 0; i < n; ++i) { data[i] = mul(data[i], factor); }
+}
+
+export function affine(float* data, int i, float a, float b) -> float {
+    data[i] = data[i] * a + b;
+    return data[i];
+}
+
+export function large(i64* data, int i, i64 limit) -> i64 {
+    if (data[i] < limit) { data[i] = limit; }
+    return data[i] * i64(3);
+}
+
+export function narrow(i16* dst, const i8* src, int i) -> int {
+    dst[i] = src[i];
+    return dst[i];
+}
+
+export function bytesum(u8* dst, const u16* src, int i) -> int {
+    dst[i] = u8(src[i]);
+    return dst[i];
+}
+
+export function factor(double x) -> double { return x * 2.5; }
+
+export function dot(const double* a, const double* b, int n) -> double {
+    double total = 0.0;
+    for (int i = 0; i < n; ++i) { total += a[i] * b[i]; }
+    return total;
+}
+
+export function widen(int x) -> i64 { return x; }
+export function wideadd(int x, i64 y) -> i64 { return x + y; }
+export function widecalc(int x, int y) -> i64 { return x - y; }
+export function wideindex(const int* data, int i) -> i64 { return data[i]; }
+export function unsignedwide(u32 x) -> u64 { return x; }

@@ -1,0 +1,20 @@
+import string;
+import buffers;
+function main() -> int {
+    int<48> data;
+    for (int rows = 0; rows <= 4; ++rows) {
+        for (int cols = 0; cols <= 5; ++cols) {
+            for (int mode = 0; mode < 4; ++mode) {
+                for (int i = 0; i < 48; ++i) { data[i] = i * 7 - 103; }
+                int start = mode == 3 ? 24 : mode;
+                int total = grid(&data[start], &data[1], rows, cols);
+                print(`{total}`);
+                for (int i = 0; i < 48; ++i) {
+                    int value = data[i];
+                    print(`{value}`);
+                }
+            }
+        }
+    }
+    return 0;
+}

@@ -1,0 +1,60 @@
+export struct Pair { int x; int y; };
+#noinline function shift(Pair* p, int n) -> int {
+    p.x += n;
+    return p.x - p.y;
+}
+export function pair(int a, int b) -> int {
+    Pair p = Pair{a, b};
+    int d = shift(&p, 3);
+    return d + p.x;
+}
+export function edit(Pair* p, int n) -> int { return shift(p, n); }
+
+#noinline function adjustLocal(int* p) -> void { *p += 3; }
+export function recurse(int n) -> int {
+    int x = n;
+    adjustLocal(&x);
+    if (n <= 0) { return x; }
+    int t = recurse(n - 1);
+    return t + x;
+}
+
+export function localArray(int n) -> int {
+    int<256> data;
+    data[0] = n;
+    data[255] = n * 2;
+    if (n <= 0) { return 1; }
+    int t = localArray(n - 1);
+    return t + data[0] + data[255];
+}
+
+export function nested(int n, int m) -> int {
+    int answer = 0;
+    for (int i = 0; i < n; ++i) {
+        if (i == 2) { continue; }
+        for (int j = 0; j < m; ++j) {
+            if (j >= 7) { break; }
+            if (i > 10) { return answer; }
+            if (j < i) { answer += j; }
+            else { answer -= i; }
+        }
+    }
+    return answer;
+}
+
+export function flat(int x, int y) -> int { return x * 5 + y; }
+
+export function copied(int a, int index) -> int {
+    int<256> data;
+    data[index] = a;
+    int<256> second = data;
+    data[index] = 5;
+    return second[index] + data[index] + second[255];
+}
+
+export struct Record { int key; double value; };
+export function update(Record* entry, int k, double factor) -> double {
+    entry.key = k;
+    entry.value = entry.value * factor;
+    return entry.value;
+}

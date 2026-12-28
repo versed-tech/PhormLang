@@ -1,0 +1,814 @@
+#include <transphorm/wasm.h>
+
+#include <inphorm/encoder_instruction.h>
+#include <inphorm/ir_ops.h>
+#include <inphorm/vreg.h>
+#include <inphorm/x64_regs.h>
+
+#include <transphorm/ISymbol.h>
+#include <transphorm/ast.h>
+#include <transphorm/basic_block.h>
+#include <transphorm/callable_registry.h>
+#include <transphorm/frame_slot.h>
+#include <transphorm/ir_core.h>
+#include <transphorm/ir_instruction.h>
+#include <transphorm/irgen.h>
+#include <transphorm/module_loader.h>
+#include <transphorm/op_registry.h>
+#include <transphorm/parallel_compiler.h>
+#include <transphorm/phorm_runtime.h>
+#include <transphorm/type_checker.h>
+#include <transphorm/type_info.h>
+#include <transphorm/type_registry.h>
+
+#include <algorithm>
+#include <cstdint>
+#include <filesystem>
+#include <fstream>
+#include <map>
+#include <stdexcept>
+#include <string>
+#include <utility>
+#include <variant>
+#include <vector>
+
+namespace {
+
+constexpr uint8_t I32 = 0x7f;
+constexpr uint8_t I64 = 0x7e;
+constexpr uint8_t F32 = 0x7d;
+constexpr uint8_t F64 = 0x7c;
+constexpr uint8_t Void = 0x40;
+constexpr int64_t stackTop = 65536;
+constexpr int64_t lowGuard = 1024;
+
+uint8_t scalar(const TypeRegistry& types, const TypeInfo* t) {
+    const auto& b = types.builtins();
+    t = t->unwrap();
+    if (t == b.t_int || t == b.t_i32 || t == b.t_u32 || t == b.t_uint) return I32;
+    if (t == b.t_i64 || t == b.t_u64 || t == b.t_size_t) return I64;
+    if (t == b.t_float || t == b.t_f32) return F32;
+    if (t == b.t_double || t == b.t_f64) return F64;
+    return 0;
+}
+
+bool plainElement(const TypeRegistry& types, const TypeInfo* element) {
+    element = element->unwrap();
+    const auto& b = types.builtins();
+    if (scalar(types, element) || element == b.t_i8 || element == b.t_u8 ||
+        element == b.t_i16 || element == b.t_u16) return true;
+    if (!element->isStruct() || types.needsCleanup(element) || !types.isCopyable(element)) return false;
+    for (auto* field : element->fields.types)
+        if (!field || !plainElement(types, field)) return false;
+    return true;
+}
+
+uint8_t parameter(const TypeRegistry& types, const TypeInfo* t) {
+    t = t->unwrap();
+    if (!t->isPointer()) return scalar(types, t);
+    return plainElement(types, t->base) ? I64 : 0;
+}
+
+uint8_t resultType(const TypeRegistry& types, const Function& f) {
+    if (f.returnType == types.builtins().t_void) return Void;
+    return scalar(types, f.returnType);
+}
+
+// Sections and function bodies are length-prefixed. Build each before
+// appending it so no patching or host-endian writes are necessary.
+struct Bytes {
+    std::vector<uint8_t> data;
+
+    void byte(uint8_t x) { data.push_back(x); }
+
+    void count(size_t n) {
+        if (n > UINT32_MAX) throw std::runtime_error("Wasm section or index too large");
+        while (n >= 128) {
+            byte(uint8_t(n | 128));
+            n >>= 7;
+        }
+        byte(uint8_t(n));
+    }
+
+    void literal(int64_t n) {
+        for (;;) {
+            uint8_t low = uint8_t(n & 127);
+            n >>= 7;
+            if (n == ((low & 64) ? -1 : 0)) {
+                byte(low);
+                return;
+            }
+            byte(low | 128);
+        }
+    }
+
+    void name(const std::string& s) {
+        count(s.size());
+        data.insert(data.end(), s.begin(), s.end());
+    }
+
+    void append(const Bytes& b) { data.insert(data.end(), b.data.begin(), b.data.end()); }
+    void sized(const Bytes& b) { count(b.data.size()); append(b); }
+    void section(uint8_t id, const Bytes& b) { byte(id); sized(b); }
+    void local(uint8_t op, size_t id) { byte(op); count(id); }
+    void constant(int32_t n) { byte(0x41); literal(n); }
+};
+
+using Indices = std::map<const Function*, size_t>;
+
+// An imported declaration is typed in the caller's registry. Its body is
+// typed in its own registry. Only the qualified symbol crosses that boundary.
+struct Sources {
+    std::map<const Function*, IR*> owner;
+    std::map<ISymbol, const Function*> definitions;
+
+    void add(Runtime::ModuleCompileState& unit) {
+        for (const auto& f : unit.ir->functions) {
+            if (!f->callable || f->isPipelined()) continue;
+            owner.emplace(f.get(), unit.ir.get());
+            if (f->callable->module == unit.moduleNameSym)
+                definitions.emplace(qualifiedCallName(f->callable), f.get());
+        }
+    }
+
+    const Function* callee(IR& ir, const Instruction& in) const {
+        auto* ci = callTargetOf(in, ir.callables);
+        // A generic body can be instantiated in the consumer.
+        if (ci && ci->function && owner.count(ci->function)) return ci->function;
+        ISymbol name = ci ? qualifiedCallName(ci) : in.funcName;
+        auto found = definitions.find(name);
+        if (found != definitions.end()) return found->second;
+        throw std::runtime_error("Wasm needs a source body for " + std::string(name.c_str()));
+    }
+};
+
+uint8_t comparison(Op op) {
+    switch (op) {
+    case Op::X86_JE:  return 0x46;
+    case Op::X86_JNE: return 0x47;
+    case Op::X86_JL:  return 0x48;
+    case Op::X86_JB:  return 0x49;
+    case Op::X86_JG:  return 0x4a;
+    case Op::X86_JA:  return 0x4b;
+    case Op::X86_JLE: return 0x4c;
+    case Op::X86_JBE: return 0x4d;
+    case Op::X86_JGE: return 0x4e;
+    case Op::X86_JAE: return 0x4f;
+    default: return 0;
+    }
+}
+
+// Reverse postorder puts the targets of non-back edges after their sources.
+// A loop spans its header through its last back edge. A forward destination
+// needs a block ending just before it, opened inside its enclosing loop.
+struct Control {
+    std::vector<const BasicBlock*> order;
+    std::map<const BasicBlock*, size_t> index;
+    std::vector<size_t> loopEnd;
+    std::vector<std::vector<size_t>> exits;
+
+    void visit(const BasicBlock* b, const std::map<const BasicBlock*, int32_t>& members) {
+        if (!members.count(b)) throw std::runtime_error("Wasm branch outside function");
+        if (!index.emplace(b, 0).second) return;
+        for (const auto& in : b->instructions)
+            if (in.op == Op::X86_JMP || comparison(in.op)) visit(in.targetBlock, members);
+        order.push_back(b);
+    }
+
+    bool plan(const Function& fn, const std::map<const BasicBlock*, int32_t>& members) {
+        // Bound recursive traversal and Wasm nesting on very large functions.
+        if (members.size() > 512) return false;
+        visit(fn.entryOrFirst(), members);
+        std::reverse(order.begin(), order.end());
+        const size_t n = order.size();
+        loopEnd.resize(n);
+        exits.resize(n + 1);
+        std::vector<size_t> first(n, n);
+        for (size_t i = 0; i < n; ++i) index[order[i]] = i;
+        for (size_t i = 0; i < n; ++i) {
+            for (const auto& in : order[i]->instructions) {
+                if (in.op != Op::X86_JMP && !comparison(in.op)) continue;
+                size_t target = index.at(in.targetBlock);
+                if (target <= i) loopEnd[target] = i + 1;
+                else if (target != i + 1 || in.op != Op::X86_JMP)
+                    first[target] = std::min(first[target], i);
+            }
+        }
+        std::vector<size_t> loops;
+        for (size_t i = 0; i < n; ++i) {
+            while (!loops.empty() && loopEnd[loops.back()] == i) loops.pop_back();
+            if (first[i] != n) {
+                // An edge entering the middle of a loop needs the dispatcher.
+                size_t start = loops.empty() ? 0 : loops.back() + 1;
+                if (first[i] < (loops.empty() ? 0 : loops.back())) return false;
+                exits[start].push_back(i);
+            }
+            if (loopEnd[i]) {
+                if (!loops.empty() && loopEnd[i] > loopEnd[loops.back()]) return false;
+                loops.push_back(i);
+            }
+        }
+        return true;
+    }
+};
+
+struct Body {
+    IR& ir;
+    const Function& fn;
+    const Indices& indices;
+    const Sources& sources;
+    Bytes code;
+    std::map<VReg, size_t> locals;
+    std::map<const BasicBlock*, int32_t> blocks;
+    size_t pc;
+    bool stack;
+    bool structured = false;
+    std::vector<const BasicBlock*> labels;
+    const BasicBlock* next = nullptr;
+
+    Body(const Sources& units, const Function& f, const Indices& ids, bool withStack)
+        : ir(*units.owner.at(&f)), fn(f), indices(ids), sources(units),
+          pc(f.params.size() + (withStack ? 1 : 0)), stack(withStack) {}
+
+    [[noreturn]] void fail(const std::string& reason) const {
+        throw std::runtime_error("Wasm " + std::string(fn.name.c_str()) + ": " + reason);
+    }
+
+    size_t slot(VReg r) {
+        if (r == NO_REG || r.num() < kFirstVirtualNum || fn.isMask(r))
+            fail("expected a virtual scalar register");
+        // Keep register bits in i64 locals. An in-place MOVX can widen an
+        // index without changing its register number.
+        return locals.emplace(r, pc + (structured ? 0 : 1) + locals.size()).first->second;
+    }
+
+    void get(VReg r, bool wide) {
+        code.local(0x20, slot(r));
+        if (!wide) code.byte(0xa7); // i32.wrap_i64
+    }
+
+    void put(VReg r, bool wide) {
+        if (!wide) code.byte(0xad); // i64.extend_i32_u
+        code.local(0x21, slot(r));
+    }
+
+    // Bit casts preserve negative zero and NaN payloads on moves. The
+    // arithmetic operations themselves use the original float precision.
+    void readValue(VReg r, uint8_t type) {
+        get(r, type == I64 || type == F64);
+        if (type == F32) code.byte(0xbe);
+        if (type == F64) code.byte(0xbf);
+    }
+
+    void writeValue(VReg r, uint8_t type) {
+        if (type == F32) code.byte(0xbc);
+        if (type == F64) code.byte(0xbd);
+        put(r, type == I64 || type == F64);
+    }
+
+    void frameAddress(int64_t offset) {
+        code.local(0x20, fn.params.size());
+        if (offset) {
+            code.byte(0x42); code.literal(offset);
+            code.byte(0x7c);
+        }
+    }
+
+    void checkPointer(VReg base) {
+        get(base, true);
+        code.byte(0x50); // i64.eqz
+        code.byte(0x04); code.byte(Void); code.byte(0x00); code.byte(0x0b);
+    }
+
+    void address(const Instruction& in, VReg base, int bytes) {
+        if (auto* local = std::get_if<OpndSlot>(&in.operand)) {
+            if (!local->slot.valid() || frameSlotKind(local->slot) != FrameSlotKind::Local ||
+                base != NO_REG || in.rs2 != NO_REG || !fn.stackSize) fail("unsupported frame operand");
+            // Local ids are distances in bytes below the incoming frame top.
+            int64_t offset = int64_t(local->offset) - frameSlotIndex(local->slot);
+            if (offset < -int64_t(fn.stackSize) || offset + bytes > 0) fail("local outside frame");
+            frameAddress(offset);
+            return;
+        }
+        auto* addr = std::get_if<OpndAddr>(&in.operand);
+        if (!addr || addr->seg || addr->scale || in.rs2 != NO_REG)
+            fail("unsupported memory operand");
+        if (bytes) checkPointer(base);
+        get(base, true);
+        if (addr->disp) {
+            code.byte(0x42); code.literal(addr->disp);
+            code.byte(0x7c); // i64.add
+        }
+    }
+
+    void memory(const Instruction& in, bool store, int bytes) {
+        address(in, store ? in.rd : in.rs1, bytes);
+        // Integer transfers also carry the raw bits of float and double.
+        // Use extending i64 loads so narrow signed elements keep their sign.
+        const bool sign = in.op == Op::MOVX_RM && in.hasFlag(FLAG_SIGNED);
+        if (store) get(in.rs1, true);
+        switch (bytes) {
+        case 1: code.byte(store ? 0x3c : sign ? 0x30 : 0x31); code.byte(0); break;
+        case 2: code.byte(store ? 0x3d : sign ? 0x32 : 0x33); code.byte(1); break;
+        case 4: code.byte(store ? 0x3e : sign ? 0x34 : 0x35); code.byte(2); break;
+        case 8: code.byte(store ? 0x37 : 0x29); code.byte(3); break;
+        default: fail("unsupported memory width");
+        }
+        code.byte(0); // displacement already applied
+        if (!store) put(in.rd, true);
+    }
+
+    void floating(const Instruction& in, uint8_t type, uint8_t opcode) {
+        readValue(in.rs1, type);
+        readValue(in.rs2, type);
+        code.byte(opcode);
+        writeValue(in.rd, type);
+    }
+
+    void extend(const Instruction& in) {
+        const bool sign = in.hasFlag(FLAG_SIGNED);
+        get(in.rs1, false);
+        switch (in.extendSourceBytes()) {
+        case 1: case 2:
+            if (sign) code.byte(in.size == 1 ? 0xc0 : 0xc1); // i32.extend8_s / extend16_s
+            else {
+                code.constant(in.size == 1 ? 0xff : 0xffff);
+                code.byte(0x71); // i32.and
+            }
+            break;
+        case 4: break;
+        default: fail("unsupported extension");
+        }
+        code.byte(sign ? 0xac : 0xad);
+        put(in.rd, true);
+    }
+
+    void jump(const Instruction& in, bool conditional) {
+        if (structured) {
+            if (!conditional && in.targetBlock == next) return;
+            auto dest = std::find(labels.rbegin(), labels.rend(), in.targetBlock);
+            if (dest == labels.rend()) fail("missing structured branch label");
+            code.byte(conditional ? 0x0d : 0x0c);
+            code.count(size_t(dest - labels.rbegin()));
+            return;
+        }
+        if (!blocks.count(in.targetBlock)) fail("branch outside function");
+        if (conditional) { code.byte(0x04); code.byte(Void); }
+        code.constant(blocks.at(in.targetBlock));
+        code.local(0x21, pc);
+        code.byte(0x0c);
+        code.byte(conditional ? 2 : 1);
+        if (conditional) code.byte(0x0b);
+    }
+
+    void emit(const Instruction& in) {
+        const Op op = in.op;
+        if (op == OpRegistry::MEM_ZERO || op == OpRegistry::MEM_COPY) {
+            if (in.imm < 0) fail("invalid memory transfer size");
+            if (!in.imm) return;
+            const bool copy = op == OpRegistry::MEM_COPY;
+            checkPointer(in.rs1);
+            if (copy) checkPointer(in.rs2);
+            get(in.rs1, true);
+            if (copy) get(in.rs2, true);
+            else code.constant(0);
+            code.byte(0x42); code.literal(in.imm);
+            code.byte(0xfc);
+            code.byte(copy ? 10 : 11); // memory.copy or memory.fill
+            code.byte(0);
+            if (copy) code.byte(0);
+            return;
+        }
+        if (op == OpRegistry::STACK_ALLOC) {
+            if (in.callArgTypes.empty() || !in.callArgTypes[0] || ir.types.needsCleanup(in.callArgTypes[0]))
+                fail("local requires lifetime handling");
+            return; // layout marker only, storage already included in stackSize
+        }
+        if (op == OpRegistry::SCOPE_BEGIN || op == OpRegistry::SCOPE_END ||
+            (op == OpRegistry::ALLOC_LOCALS && (!in.imm || in.imm == int64_t(fn.stackSize)))) return;
+        // Frame scaffolding emitted even for a function with no stack slots.
+        const auto d = in.rd.num(), s = in.rs1.num();
+        if ((op == Op::PUSH_R && s == x64::RBP) ||
+            (op == Op::POP_R && d == x64::RBP) ||
+            (op == Op::SUB_RI && d == x64::RSP && s == x64::RSP && in.imm == int64_t(fn.stackSize)) ||
+            (op == Op::LEA_R && d == x64::RBP && s == x64::RSP) ||
+            (op == Op::MOV_RR && d == x64::RSP && s == x64::RBP)) return;
+        if (op == OpRegistry::CALL) {
+            auto* target = sources.callee(ir, in);
+            auto& types = sources.owner.at(target)->types;
+            if (in.callArgs.size() != target->params.size()) fail("unsupported call ABI");
+            for (size_t j = 0; j < in.callArgs.size(); ++j)
+                readValue(in.callArgs[j], parameter(types, target->params[j].second));
+            if (stack) frameAddress(-int64_t(fn.stackSize));
+            code.byte(0x10);
+            code.count(indices.at(target));
+            uint8_t type = resultType(types, *target);
+            if (type != Void) {
+                if (in.callResult == NO_REG) code.byte(0x1a);
+                else writeValue(in.callResult, type);
+            }
+            return;
+        }
+        switch (op) {
+        case Op::LEA_R:
+            address(in, in.rs1, 0);
+            put(in.rd, true);
+            return;
+        case Op::MOV_RI:
+            if (!std::holds_alternative<OpndAddr>(in.operand)) fail("relocatable literal");
+            code.byte(0x42); code.literal(in.imm);
+            put(in.rd, true);
+            return;
+        case Op::MOVD_XR: case Op::MOVD_RX:
+            get(in.rs1, false);
+            put(in.rd, false);
+            return;
+        case Op::XORPS_RR: case Op::VXORPS_ZERO_RR:
+            if (in.rs1 != NO_REG || in.rs2 != NO_REG) fail("unsupported vector XOR");
+            code.byte(0x42); code.literal(0);
+            put(in.rd, true);
+            return;
+        case Op::MOVQ_XR: case Op::MOVQ_RX:
+        case Op::MOVSS_RR: case Op::MOVSD_RR:
+        case Op::MOV_RR: case Op::COPY:
+            if (d == x64::RAX) fail("unexpected result move");
+            get(in.rs1, true);
+            put(in.rd, true);
+            return;
+        case Op::MOVX_RR: return extend(in);
+        case Op::MOVX_RM: case Op::MOV_RM: return memory(in, false, in.size);
+        case Op::MOV_MR: return memory(in, true, in.size);
+        case Op::MOVSS_RM: return memory(in, false, 4);
+        case Op::MOVSS_MR: return memory(in, true, 4);
+        case Op::MOVSD_RM: return memory(in, false, 8);
+        case Op::MOVSD_MR: return memory(in, true, 8);
+        case Op::ADDSS_RR: return floating(in, F32, 0x92);
+        case Op::SUBSS_RR: return floating(in, F32, 0x93);
+        case Op::MULSS_RR: return floating(in, F32, 0x94);
+        case Op::DIVSS_RR: return floating(in, F32, 0x95);
+        case Op::ADDSD_RR: return floating(in, F64, 0xa0);
+        case Op::SUBSD_RR: return floating(in, F64, 0xa1);
+        case Op::MULSD_RR: return floating(in, F64, 0xa2);
+        case Op::DIVSD_RR: return floating(in, F64, 0xa3);
+        case Op::ADD_RR: case Op::SUB_RR: case Op::IMUL_RR:
+        case Op::ADD_RI: case Op::SUB_RI: case Op::IMUL_RI: case Op::SHL_RI: {
+            if (in.size != 4 && in.size != 8) fail("unsupported arithmetic width");
+            bool wide = in.size == 8;
+            get(in.rs1, wide);
+            if (op == Op::ADD_RR || op == Op::SUB_RR || op == Op::IMUL_RR)
+                get(in.rs2, wide);
+            else if (wide) { code.byte(0x42); code.literal(in.imm); }
+            else code.constant(int32_t(in.imm));
+            uint8_t base = (op == Op::ADD_RR || op == Op::ADD_RI) ? 0x6a :
+                           (op == Op::SUB_RR || op == Op::SUB_RI) ? 0x6b :
+                           op == Op::SHL_RI ? 0x74 : 0x6c;
+            code.byte(uint8_t(base + (wide ? 0x12 : 0)));
+            put(in.rd, wide);
+            return;
+        }
+        default: fail(std::string("unsupported instruction ") + opToString(op));
+        }
+    }
+
+    void block(const BasicBlock& b) {
+        VReg result = NO_REG;
+        const Instruction* cmp = nullptr;
+        bool done = false;
+        for (const auto& in : b.instructions) {
+            if (done) fail("instruction after terminator in " + std::string(b.label.c_str()) +
+                           ": " + renderInstr(in));
+            if (cmp) {
+                uint8_t test = comparison(in.op);
+                if (!test || (cmp->size != 4 && cmp->size != 8)) fail("unsupported compare/branch pair");
+                bool wide = cmp->size == 8;
+                get(cmp->rs1, wide);
+                if (cmp->op == Op::CMP_RR) get(cmp->rs2, wide);
+                else if (wide) { code.byte(0x42); code.literal(cmp->imm); }
+                else code.constant(int32_t(cmp->imm));
+                code.byte(uint8_t(test + (wide ? 0x0b : 0)));
+                jump(in, true);
+                cmp = nullptr;
+            } else if (in.op == Op::CMP_RR || in.op == Op::CMP_RI) {
+                cmp = &in;
+            } else if (in.op == Op::X86_JMP) {
+                jump(in, false);
+                done = true;
+            } else if ((in.op == Op::COPY || in.op == Op::MOV_RR) &&
+                       (in.rd == physGpr(x64::RAX) || in.rd == physVec(x64::XMM_RET_REG))) {
+                result = in.rs1;
+            } else if (in.op == Op::X86_RET) {
+                const auto type = resultType(ir.types, fn);
+                if (type != Void) readValue(result, type);
+                code.byte(0x0f);
+                done = true;
+            } else {
+                try {
+                    emit(in);
+                } catch (const std::runtime_error& e) {
+                    throw std::runtime_error(std::string(e.what()) + " in " + b.label.c_str() +
+                                             " at " + renderInstr(in));
+                }
+            }
+        }
+        if (!done) fail("missing control flow terminator");
+    }
+
+    void dispatch() {
+        // A loop containing one if per block. Each taken edge writes the next
+        // block number and branches to the loop head. No fall-through edges.
+        code.constant(blocks.at(fn.entryOrFirst()));
+        code.local(0x21, pc);
+        code.byte(0x03); code.byte(0x40);
+        for (const auto& b : fn.blocks) {
+            code.local(0x20, pc);
+            code.constant(blocks.at(b.get()));
+            code.byte(0x46);
+            code.byte(0x04); code.byte(0x40);
+            block(*b);
+            code.byte(0x0b);
+        }
+        code.byte(0x0b);
+        code.byte(0x00); // invalid pc
+    }
+
+    void sequence(const Control& flow) {
+        std::vector<size_t> ends;
+        auto open = [&](uint8_t opcode, size_t label, size_t end) {
+            code.byte(opcode); code.byte(Void);
+            labels.push_back(flow.order[label]);
+            ends.push_back(end);
+        };
+        auto openExits = [&](size_t start) {
+            const auto& targets = flow.exits[start];
+            for (auto it = targets.rbegin(); it != targets.rend(); ++it) open(0x02, *it, *it);
+        };
+        openExits(0);
+        for (size_t i = 0; i <= flow.order.size(); ++i) {
+            while (!ends.empty() && ends.back() == i) {
+                ends.pop_back();
+                labels.pop_back();
+                code.byte(0x0b);
+            }
+            if (i == flow.order.size()) break;
+            if (flow.loopEnd[i]) {
+                open(0x03, i, flow.loopEnd[i]);
+                openExits(i + 1);
+            }
+            next = i + 1 < flow.order.size() ? flow.order[i + 1] : nullptr;
+            block(*flow.order[i]);
+        }
+        if (!labels.empty()) fail("unbalanced control scopes");
+        if (flow.loopEnd.end() != std::find(flow.loopEnd.begin(), flow.loopEnd.end(), flow.order.size()))
+            code.byte(0x00); // no reachable fall-through after a terminal loop
+    }
+
+    Bytes lower() {
+        if (fn.params.size() != fn.paramVirtRegs.size()) fail("unsupported parameter ABI");
+        for (const auto& b : fn.blocks) blocks.emplace(b.get(), int32_t(blocks.size()));
+        if (!blocks.count(fn.entryOrFirst())) fail("missing entry");
+        Control flow;
+        structured = flow.plan(fn, blocks);
+        if (fn.stackSize) {
+            if (fn.stackSize > size_t(stackTop - lowGuard)) fail("frame exceeds Wasm stack");
+            frameAddress(0);
+            code.byte(0x42); code.literal(int64_t(fn.stackSize) + lowGuard);
+            code.byte(0x54); // i64.lt_u
+            code.byte(0x04); code.byte(Void); code.byte(0x00); code.byte(0x0b);
+        }
+        for (size_t j = 0; j < fn.params.size(); ++j) {
+            code.local(0x20, j);
+            writeValue(fn.paramVirtRegs[j], parameter(ir.types, fn.params[j].second));
+        }
+        if (structured) sequence(flow);
+        else dispatch();
+        code.byte(0x0b);
+        Bytes body;
+        body.count((structured ? 0 : 1) + (locals.empty() ? 0 : 1));
+        if (!structured) { body.count(1); body.byte(I32); }
+        if (!locals.empty()) { body.count(locals.size()); body.byte(I64); }
+        body.append(code);
+        return body;
+    }
+};
+
+Bytes encode(const Sources& sources, const Runtime::ModuleCompileState& root) {
+    const auto& checker = *root.checker;
+    std::map<std::string, const Function*> exports;
+    for (auto& f : root.ir->functions) {
+        if (!f->callable || f->callable->module != root.moduleNameSym ||
+            !checker.getExports().callables.count(f->declaredName)) continue;
+        if (!sources.owner.count(f.get())) throw std::runtime_error("Wasm export requires early IR");
+        std::string name = f->declaredName.c_str();
+        if (name == "memory" || name == "buffer_start" || !exports.emplace(name, f.get()).second)
+            throw std::runtime_error("Wasm reserved or overloaded export: " + name);
+    }
+    if (exports.empty() || exports.size() != checker.getExports().callables.size())
+        throw std::runtime_error("Wasm requires concrete exported functions");
+    Indices ids;
+    std::vector<const Function*> funcs;
+    auto add = [&](const Function* f) {
+        if (ids.emplace(f, funcs.size()).second) funcs.push_back(f);
+    };
+    for (auto& e : exports) add(e.second);
+    for (size_t i = 0; i < funcs.size(); ++i) {
+        for (auto& b : funcs[i]->blocks) {
+            // Match CFG::rebuildEdges before discovering callees or ordering
+            // blocks. IRGen can append a join jump after a break or continue.
+            auto& ins = b->instructions;
+            for (size_t j = 0; j < ins.size(); ++j) {
+                const auto& in = ins[j];
+                if (in.op == OpRegistry::CALL) add(sources.callee(*sources.owner.at(funcs[i]), in));
+                if (endsBlockUnconditionally(in.op)) {
+                    ins.erase(ins.begin() + (j + 1), ins.end());
+                    break;
+                }
+            }
+        }
+    }
+
+    Bytes types, functions, bodies;
+    const bool stack = std::any_of(funcs.begin(), funcs.end(), [](auto* f) { return f->stackSize != 0; });
+    size_t count = funcs.size() + (stack ? exports.size() : 0);
+    types.count(count);
+    functions.count(count);
+    bodies.count(count);
+    auto signature = [&](const Function* f, bool internal) {
+        Body body(sources, *f, ids, stack);
+        auto result = resultType(body.ir.types, *f);
+        if (!result) body.fail("unsupported return type");
+        types.byte(0x60);
+        types.count(f->params.size() + (internal ? 1 : 0));
+        for (auto& p : f->params) {
+            auto type = parameter(body.ir.types, p.second);
+            if (!type) body.fail("unsupported parameter type");
+            types.byte(type);
+        }
+        if (internal) types.byte(I64);
+        types.count(result == Void ? 0 : 1);
+        if (result != Void) types.byte(result);
+    };
+    for (auto* f : funcs) {
+        signature(f, stack);
+        functions.count(ids.at(f));
+        bodies.sized(Body(sources, *f, ids, stack).lower());
+    }
+
+    Bytes module{{0, 'a', 's', 'm', 1, 0, 0, 0}};
+    Bytes globals{{1, I64, 0, 0x42}};
+    globals.literal(stack ? stackTop : lowGuard);
+    globals.byte(0x0b);
+    Bytes names;
+    names.count(exports.size() + 2);
+    names.name("memory"); names.byte(2); names.count(0);
+    names.name("buffer_start"); names.byte(3); names.count(0);
+    size_t wrapper = funcs.size();
+    for (auto& e : exports) {
+        names.name(e.first);
+        names.byte(0);
+        const size_t id = ids.at(e.second);
+        if (!stack) {
+            names.count(id);
+            continue;
+        }
+        // A public entry supplies the initial top. A trap unwinds the hidden
+        // parameter automatically, leaving no instance-global cursor to reset.
+        signature(e.second, false);
+        names.count(wrapper);
+        functions.count(wrapper++);
+        Bytes entry;
+        entry.count(0);
+        for (size_t i = 0; i < e.second->params.size(); ++i) entry.local(0x20, i);
+        entry.byte(0x42); entry.literal(stackTop);
+        entry.byte(0x10); entry.count(id);
+        entry.byte(0x0b);
+        bodies.sized(entry);
+    }
+    module.section(1, types);
+    module.section(3, functions);
+    module.section(5, Bytes{{1, 4, uint8_t(stack ? 2 : 1)}});
+    module.section(6, globals);
+    module.section(7, names);
+    module.section(10, bodies);
+    return module;
+}
+
+void checkSource(const Node& node) {
+    if (node.kind == NodeKind::ASM_BLOCK)
+        throw std::runtime_error("Wasm cannot emit inline assembly");
+    node.forEachChild(checkSource);
+}
+
+void finishSource(Runtime& rt, Sources& sources, bool root) {
+    auto& state = *rt.compileState();
+    for (const auto& stmt : state.program->statements) {
+        const auto& decl = stmt->kind == NodeKind::EXPORT_DECL ? stmt->exportDecl.declaration : stmt;
+        if (decl->kind == NodeKind::IMPORT_DECL) continue;
+        if (decl->kind == NodeKind::STRUCT_DECL) {
+            checkSource(*decl);
+            continue;
+        }
+        if (decl->kind != NodeKind::FUNCTION_DECL)
+            throw std::runtime_error("Wasm supports source imports, functions and plain structs in " +
+                                     rt.sourcePath.string());
+        if (root && stmt->kind == NodeKind::EXPORT_DECL &&
+            (!decl->functionDecl.typeParams.empty() || !decl->functionDecl.valueParams.empty()))
+            throw std::runtime_error("Wasm requires concrete exports. Wrap the generic in a typed function");
+        if (decl->functionDecl.onEntry || decl->functionDecl.onExit)
+            throw std::runtime_error("Wasm does not support module lifecycle hooks");
+        checkSource(*decl);
+    }
+    state.gen->settleDeferredSpecs(*state.ir);
+    sources.add(state);
+}
+
+void loadInterface(Runtime& rt, ISymbol dep) {
+    if (!ModuleLoader::importDependency(dep, rt.ctx))
+        throw std::runtime_error("Wasm missing source interface for " + std::string(dep.c_str()));
+}
+
+bool frontEnd(Runtime& rt, OptLevel level) {
+    // runFrontEnd owns its native output and removes it on a failed
+    // compile. No file belongs to this front end, even on failure.
+    rt.setCompileState(rt.compileModuleFrontEnd({}, level));
+    return rt.compileState() != nullptr;
+}
+
+// A surrounding CompileSession (for example conphorm) can outlive this
+// compilation. Interface-only entries must never look like finished native
+// modules to the next compile. Retirement preserves existing consumers.
+struct SourcePublications {
+    std::vector<ISymbol> published;
+
+    ~SourcePublications() {
+        for (auto it = published.rbegin(); it != published.rend(); ++it)
+            ModuleLoader::retireStoreEntry(*it);
+    }
+};
+
+} // namespace
+
+bool compileWasmFile(const std::filesystem::path& source, const std::filesystem::path& output,
+                     OptLevel level) {
+    auto protect = [&](const std::filesystem::path& path) {
+        if (std::filesystem::exists(output) && std::filesystem::exists(path) &&
+            std::filesystem::equivalent(path, output))
+            throw std::runtime_error("--wasm: output would overwrite " + path.string());
+    };
+    protect(source);
+    ModuleLoader::clear();
+    CompileSession session;
+    SourcePublications interfaces;
+    Runtime rt;
+    rt.sourcePath = std::filesystem::absolute(source);
+    rt.addModuleSearchPath(rt.sourcePath.parent_path());
+    ModuleLoader::setOptLevel(static_cast<int>(level));
+    Sources sources;
+    std::vector<std::pair<ISymbol, std::filesystem::path>> roots;
+    for (ISymbol dep : ModuleLoader::scanSourceImports(rt.sourcePath)) {
+        if (ModuleLoader::findSource(dep, rt.sourcePath).empty())
+            throw std::runtime_error("--wasm requires module source for " + std::string(dep.c_str()));
+        roots.emplace_back(dep, rt.sourcePath);
+    }
+    if (!roots.empty()) {
+        ModuleLoader::storeSeedBuiltinEntry();
+        ParallelCompiler graph;
+        graph.discover(roots);
+        for (const auto& [q, nominalPath] : graph.orderedSourceModules()) {
+            const auto& path = graph.sourceFile(q);
+            protect(path);
+            protect(nominalPath);
+            if (q == ISymbol::intern(rt.sourcePath.stem().string()))
+                throw std::runtime_error("Wasm root imports itself: " + path.string());
+            if (ModuleLoader::storeFullyBuilt(q)) ModuleLoader::retireStoreEntry(q);
+            auto& dep = ModuleLoader::storeBirthRuntime(q);
+            dep.sourcePath = std::filesystem::absolute(path);
+            dep.addModuleSearchPath(dep.sourcePath.parent_path());
+            // Only interface bytes enter the session store. Never run the
+            // native backend or serialize target bodies to the pmod path.
+            try {
+                for (ISymbol child : graph.transitiveDepsLeavesFirst(q)) loadInterface(dep, child);
+                if (!frontEnd(dep, level)) {
+                    ModuleLoader::storeFrontEndFailed(q);
+                    return false;
+                }
+                finishSource(dep, sources, false);
+                auto& state = *dep.compileState();
+                ModuleLoader::storeModuleInterface(q, *state.ir, nominalPath, dep.publishModuleInterface(state));
+                interfaces.published.push_back(q);
+            } catch (...) {
+                ModuleLoader::storeFrontEndFailed(q);
+                throw;
+            }
+            ModuleLoader::markBackendTailDone(q);
+            loadInterface(rt, q);
+        }
+    }
+    if (!frontEnd(rt, level)) return false;
+    finishSource(rt, sources, true);
+    auto module = encode(sources, *rt.compileState());
+    std::ofstream out(output, std::ios::binary);
+    out.write(reinterpret_cast<const char*>(module.data.data()), std::streamsize(module.data.size()));
+    out.close();
+    if (!out) throw std::runtime_error("cannot write " + output.string());
+    return true;
+}

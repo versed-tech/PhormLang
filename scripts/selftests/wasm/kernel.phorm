@@ -1,0 +1,14 @@
+#noinline function adjust(int x, int scale) -> int {
+    if (x < 0) { return 0; }
+    return x * scale;
+}
+export function sum(const int* data, int n, int scale) -> int {
+    int total = 0;
+    for (int i = 0; i < n; ++i) { total += adjust(data[i], scale); }
+    return total;
+}
+export function plus(int x, int y) -> int { return x + y; }
+export function factorial(int n) -> int {
+    if (n <= 1) { return 1; }
+    return n * factorial(n - 1);
+}

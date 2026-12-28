@@ -289,6 +289,7 @@
     <ClCompile Include="borrow_infer.cpp" />
     <ClCompile Include="compile_timing.cpp" />
     <ClCompile Include="phorm_runtime.cpp" />
+    <ClCompile Include="wasm.cpp" />
     <ClCompile Include="op_registry.cpp" />
     <ClCompile Include="crash_diagnostics.cpp" />
     <ClCompile Include="interpreter.cpp" />

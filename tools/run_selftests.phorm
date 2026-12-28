@@ -44,7 +44,7 @@
 // longest first, by the times the last sweep recorded (schedule_order).
 //
 // Usage:  phorm tools/run_selftests.phorm [--workers N] [--threads N]
-//                                         [--set core|ui|numerics|mcp|all]... [--cold] [--glob PAT] [--aot]
+//                                         [--set core|ui|numerics|mcp|wasm|all]... [--cold] [--glob PAT] [--aot]
 //         PHORM_MODULES_PATH must point at scripts/modules (as for the bat).
 //
 // `--set` repeats, a test running when its set is any of those named. It DEFAULTS TO
@@ -699,6 +699,7 @@ const TestSet[] TEST_SETS = [
     TestSet{"core", "_selftest.phorm"},
     TestSet{"ui", "_uitest.phorm"},
     TestSet{"numerics", "_numtest.phorm"},
+    TestSet{"wasm", "_wasmtest.phorm"},
     TestSet{"mcp", "_mcptest.phorm"},
 ];
 
@@ -726,8 +727,8 @@ function main(int argc, char** argv) -> int {
         with_default(int_opt("workers", 0,
             "concurrent test processes (default 7)"), "0"),
         repeatable(with_choices(str_opt("set", 0,
-            "which suite; repeat for several (default: core, as the gate): core = the language, ui = the UI application kit, numerics = the numerics library, mcp = an application's MCP servers"),
-            ["core", "ui", "numerics", "mcp", "all"])),
+            "which suite; repeat for several (default: core, as the gate): core = the language, ui = the UI application kit, numerics = the numerics library, wasm = WebAssembly (requires Node with memory64), mcp = an application's MCP servers"),
+            ["core", "ui", "numerics", "mcp", "wasm", "all"])),
         with_default(str_opt("phorm", 0,
             "phorm to test (default: the cwd tree's, x64/Release on Windows, its Linux build elsewhere)"), ""),
         with_default(int_opt("timeout-ms", 0,

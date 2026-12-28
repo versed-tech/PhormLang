@@ -51,6 +51,7 @@
     <ClCompile Include="test_mach_buffer.cpp" />
     <ClCompile Include="test_coff_object.cpp" />
     <ClCompile Include="test_aot_image.cpp" />
+    <ClCompile Include="test_wasm.cpp" />
     <ClCompile Include="test_allocator_bench.cpp" />
     <ClCompile Include="test_phorm_allocator.cpp" />
     <ClCompile Include="test_phorm_allocator_threads.cpp" />

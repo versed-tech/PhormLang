@@ -60,7 +60,7 @@ function _tk_derive_name(string path) -> string {
     size_t cut = slash;
     if (bslash != NPOS && (cut == NPOS || bslash > cut)) { cut = bslash; }
     if (cut != NPOS) { s = substr(s, cut + 1); }
-    return s.strip_suffix("_selftest.phorm").strip_suffix("_uitest.phorm");
+    return s.strip_suffix("_selftest.phorm").strip_suffix("_uitest.phorm").strip_suffix("_wasmtest.phorm");
 }
 
 // Startup: name the test, reset counters, start the timer.

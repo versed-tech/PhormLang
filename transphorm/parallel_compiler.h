@@ -44,6 +44,12 @@ public:
     // flight at once cannot replace each other's module Runtimes (storeBirthRuntime).
     void discover(const std::vector<std::pair<ISymbol, std::filesystem::path>>& roots);
 
+    // A source-only target uses the same resolution and per-unit visibility
+    // as the native driver's front end, without running its backend jobs.
+    const std::filesystem::path& sourceFile(ISymbol q) const { return dag_.at(q).sourcePath; }
+    // Full transitive dependency closure, leaves first, each module once.
+    std::vector<ISymbol> transitiveDepsLeavesFirst(ISymbol q) const;
+
 private:
     // One module in the driver's own dependency DAG, discovered from source import
     // preambles (NOT pmod headers). Keyed by module qualifier in `dag_`.
@@ -69,12 +75,6 @@ private:
     // PHORM_DUMP_DAG: nodes leaves->roots with wave level + deps + the parallelism ceiling
     // (critical-path depth vs max width).
     void dumpDag(const std::vector<ISymbol>& order) const;
-
-    // The full transitive dependency closure of q, leaves-first, each module once. ALL of it is
-    // loaded into q's registry before q's front-end (the parser drives no loading), because a
-    // module may reference symbols from a transitive dep -- e.g. structs uses array's `push` via
-    // string/macro.
-    std::vector<ISymbol> transitiveDepsLeavesFirst(ISymbol q) const;
 
     // Run one module's front-end (parse -> typecheck -> IRGen), birthing its Runtime in the store.
     // The unit the scheduler spawns as an FE task. Throws on soft FE failure (runFrontEnd returned

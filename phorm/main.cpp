@@ -24,6 +24,7 @@
 #include <transphorm/read_file.h>
 #include <transphorm/target_isa.h>
 #include <transphorm/type_registry.h>      // --list-keywords: the primitive types
+#include <transphorm/wasm.h>
 
 #include <phorm/phorm_version.h>         // kPhormVersion: --help, --version
 
@@ -128,6 +129,7 @@ void printUsage(std::ostream& out) {
         << "       phorm [options] --aot <script.phorm> -o <program> [--subsystem windows]\n"
         << "       phorm [options] --aot-static <module.phorm> -o <mod.lib|libmod.a> [--preempt]\n"
         << "       phorm [options] --aot-shared <module.phorm> -o <mod.dll|libmod.so>\n"
+        << "       phorm [options] --wasm <module.phorm> -o <module.wasm>\n"
         << "\nModes:\n"
         << "  <script.phorm>   Compile the script and run its main\n"
         << "  -e <code>        Run inline code: a whole program, or statements, which run as main's\n"
@@ -140,6 +142,8 @@ void printUsage(std::ostream& out) {
         << "                   into the library are preempted inside it\n"
         << "  --aot-shared     Build a module as a shared library for C callers: its exports, plus\n"
         << "                   <mod>_init and <mod>_shutdown\n"
+        << "  --wasm           Experimental memory64 library for scalar and buffer kernels.\n"
+        << "                   Source modules and concrete exports, no native optimization passes.\n"
         << "\nOptions:\n"
         << "  -O0              What correctness needs and nothing more (the default)\n"
         << "  -O1              Adds cheap local cleanups: constant and copy propagation, dead code,\n"
@@ -502,6 +506,7 @@ int main(int argc, char* argv[]) {
     // Once a script file or -e code is found, remaining args are user arguments.
     bool compileMode = false;
     bool aotMode = false;
+    bool wasmMode = false;
     bool aotStaticMode = false;
     bool aotSharedMode = false;
     bool preempt = false;
@@ -527,6 +532,8 @@ int main(int argc, char* argv[]) {
             aotMode = true;
         } else if (strcmp(argv[i], "--aot-static") == 0) {
             aotStaticMode = true;
+        } else if (strcmp(argv[i], "--wasm") == 0) {
+            wasmMode = true;
         } else if (strcmp(argv[i], "--aot-shared") == 0) {
             aotSharedMode = true;
         } else if (strcmp(argv[i], "--preempt") == 0) {
@@ -577,7 +584,7 @@ int main(int argc, char* argv[]) {
             norun = true;
         } else if (strcmp(argv[i], "--expand-macros") == 0) {
             g_expand_macros = true;
-        } else if ((aotMode || aotStaticMode || aotSharedMode || compileMode) &&
+        } else if ((aotMode || aotStaticMode || aotSharedMode || compileMode || wasmMode) &&
                    strcmp(argv[i], "-o") == 0) {
             // `phorm --aot prog.phorm -o prog.exe`: nothing runs, so there are no user args
             // for -o to be mistaken for.
@@ -598,6 +605,20 @@ int main(int argc, char* argv[]) {
 
     if (norun) {
         g_norun = true;
+    }
+
+    if (wasmMode) {
+        if (!inputFile || !outputFile || !userArgs.empty() || aotMode || aotStaticMode ||
+            aotSharedMode || compileMode || inlineCode || subsystemGiven || preempt || g_expand_macros) {
+            std::cerr << "Error: --wasm requires a single module.phorm -o module.wasm\n";
+            return 1;
+        }
+        try {
+            return compileWasmFile(inputFile, outputFile, optLevel) ? 0 : 1;
+        } catch (const std::exception& e) {
+            std::cerr << "Error: " << e.what() << "\n";
+            return 1;
+        }
     }
 
     if (aotMode) {
