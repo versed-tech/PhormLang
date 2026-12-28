@@ -435,6 +435,14 @@ function _cpus_capped(u64 mask) -> bool {
     return true;
 }
 
+// The machine to this run alone, its clock left as it is: for the time a user sees, turbo and all.
+// The token goes to powercfg_restore, as powercfg_pin's does.
+export function cpu_hold() -> string {
+    if (!_cpu_lock("-Acquire")) { panic("pipeline: could not take the local CPU lock"); }
+    g_turbo_uncapped = true;
+    return "";
+}
+
 // `cpus`: the mask the run pins its work to, the CPUs capped off Windows (on Windows the
 // power scheme caps the machine). 0 for a run pinned to no CPUs, which off Windows is uncapped.
 export function powercfg_pin(u64 cpus) -> string {
