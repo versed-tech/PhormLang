@@ -695,6 +695,68 @@ BulkOp bulkCall(IR& ir, const Instruction& in) {
     return BulkOp::None;
 }
 
+// Only these exact declarations in the reserved Wasm namespace are intrinsics.
+// Leave every other external call on the normal rejection path.
+uint8_t weightedSum(IR& ir, const Instruction& in) {
+    const auto* ci = callTargetOf(in, ir.callables);
+    if (!ci || ci->kind != CallableInfo::ImplKind::EXTERN) return 0;
+    const auto& ext = *ci->externFunc;
+    if (ext.isVariadic || std::string(ext.libraryPath.c_str()) != "wasm:simd128") return 0;
+    const auto type = ext.symbolName == ISYM("f32x4_weighted_sum") ? F32 :
+                      ext.symbolName == ISYM("f64x2_weighted_sum") ? F64 : 0;
+    const auto& s = ci->signature;
+    const auto& b = ir.types.builtins();
+    if (!type || s.size() != 7 || s[0] != b.t_void || s[3] != b.t_i64 ||
+        s[5] != b.t_i64 || s[6] != b.t_i64 || in.callArgs.size() != 6) return 0;
+    for (int i : {1, 2, 4}) {
+        const auto* t = s[i]->unwrap();
+        if (!t->isPointer() || t->base->isConst() != (i != 1) ||
+            scalar(ir.types, t->base) != type) return 0;
+    }
+    return uint8_t(type);
+}
+
+// dst = sum_i weights[i * sw] * rows[i * sr .. i * sr + lanes).
+// Strides count elements. Accumulate in one v128 local, then store once.
+struct WeightedSumCode : Bytes {
+    enum Local { Dst, Weights, SW, Rows, SR, N, Sum };
+    void get(Local x) { local(0x20, x); }
+    void simd(size_t op) { byte(0xfd); count(op); }
+    void memory(size_t op) { simd(op); byte(0); byte(0); } // unaligned, offset zero
+    void nonnull(Local x) {
+        get(x); byte(0x50); byte(0x04); byte(Void); byte(0x00); byte(0x0b);
+    }
+    void advance(Local p, Local stride) {
+        get(p); get(stride); byte(0x7c); local(0x21, p);
+    }
+    explicit WeightedSumCode(uint8_t type) {
+        const bool wide = type == F64;
+        byte(1); byte(1); byte(0x7b); // zero-initialized v128
+        nonnull(Dst);
+        get(N); byte(0x42); literal(0); byte(0x55); // i64.gt_s
+        byte(0x04); byte(Void);
+            for (Local stride : {SW, SR}) {
+                get(stride); byte(0x42); literal(wide ? 3 : 2);
+                byte(0x86); local(0x21, stride);
+            }
+            byte(0x03); byte(Void);
+                nonnull(Weights); nonnull(Rows);
+                get(Sum);
+                get(Weights); memory(wide ? 10 : 9); // load64_splat or load32_splat
+                get(Rows); memory(0);
+                simd(wide ? 0xf2 : 0xe6); // mul
+                simd(wide ? 0xf0 : 0xe4); // add
+                local(0x21, Sum);
+                advance(Weights, SW); advance(Rows, SR);
+                get(N); byte(0x42); literal(1); byte(0x7d); local(0x22, N);
+                byte(0x50); byte(0x45); byte(0x0d); byte(0);
+            byte(0x0b);
+        byte(0x0b);
+        get(Dst); get(Sum); memory(11);
+        byte(0x0b);
+    }
+};
+
 struct Body {
     IR& ir;
     const Function& fn;
@@ -709,14 +771,16 @@ struct Body {
     size_t compareIndex = 0;
     size_t panicGlobal = 0;
     size_t savePanic = 0;
+    const std::map<uint8_t, size_t>& sums;
     PanicPaths::Frame frame;
     bool structured = false;
     std::vector<const BasicBlock*> labels;
     const BasicBlock* next = nullptr;
 
-    Body(const Sources& units, const Function& f, const Indices& ids, bool withStack, StaticData& data)
+    Body(const Sources& units, const Function& f, const Indices& ids, bool withStack, StaticData& data,
+         const std::map<uint8_t, size_t>& sumIndices)
         : ir(*units.owner.at(&f)), fn(f), indices(ids), sources(units), storage(data),
-          pc(argumentCount(f) + (withStack ? 1 : 0)), stack(withStack) {}
+          pc(argumentCount(f) + (withStack ? 1 : 0)), stack(withStack), sums(sumIndices) {}
 
     [[noreturn]] void fail(const std::string& reason) const {
         throw std::runtime_error("Wasm " + std::string(fn.name.c_str()) + ": " + reason);
@@ -925,6 +989,11 @@ struct Body {
             (op == Op::LEA_R && d == x64::RBP && s == x64::RSP) ||
             (op == Op::MOV_RR && d == x64::RSP && s == x64::RBP)) return;
         if (op == OpRegistry::CALL) {
+            if (auto type = weightedSum(ir, in)) {
+                for (auto arg : in.callArgs) get(arg, true);
+                code.byte(0x10); code.count(sums.at(type));
+                return;
+            }
             const auto heap = heapCall(ir, in);
             if (heap != HeapOp::None) {
                 const bool resize = heap == HeapOp::Resize;
@@ -1321,6 +1390,7 @@ Bytes encode(const Sources& sources, const Runtime::ModuleCompileState& root) {
     };
     bool heap = false;
     bool compare = false;
+    std::map<uint8_t, size_t> sums;
     bool panic = false;
     PanicPaths paths(sources);
     for (size_t i = 0; i < funcs.size(); ++i) {
@@ -1375,7 +1445,8 @@ Bytes encode(const Sources& sources, const Runtime::ModuleCompileState& root) {
                         break;
                     }
                     const auto bulk = bulkCall(ir, in);
-                    if (heapCall(ir, in) != HeapOp::None) heap = true;
+                    if (auto type = weightedSum(ir, in)) sums.emplace(type, 0);
+                    else if (heapCall(ir, in) != HeapOp::None) heap = true;
                     else if (bulk == BulkOp::Compare) compare = true;
                     else if (bulk == BulkOp::None) {
                         try {
@@ -1402,14 +1473,16 @@ Bytes encode(const Sources& sources, const Runtime::ModuleCompileState& root) {
     if (panic && exports.count("panic_message")) throw std::runtime_error("Wasm reserved export: panic_message");
     const size_t baseGlobals = heap ? 3 : 1;
     const bool wrap = stack || panic;
-    size_t count = funcs.size() + (wrap ? exports.size() : 0) + (needsStart ? 1 : 0) + (heap ? 1 : 0);
-    if (compare) ++count;
-    if (panic) ++count;
+    const size_t compareIndex = funcs.size() + (heap ? 1 : 0);
+    const size_t savePanicIndex = compareIndex + (compare ? 1 : 0);
+    size_t count = savePanicIndex + (panic ? 1 : 0);
+    for (auto& entry : sums) entry.second = count++;
+    count += (wrap ? exports.size() : 0) + (needsStart ? 1 : 0);
     types.count(count);
     functions.count(count);
     bodies.count(count);
     auto signature = [&](const Function* f, bool internal) {
-        Body body(sources, *f, ids, stack, storage);
+        Body body(sources, *f, ids, stack, storage, sums);
         auto result = resultType(body.ir.types, *f);
         if (!result) body.fail("unsupported return type");
         types.byte(0x60);
@@ -1428,10 +1501,10 @@ Bytes encode(const Sources& sources, const Runtime::ModuleCompileState& root) {
         try {
             signature(f, stack);
             functions.count(ids.at(f));
-            Body body(sources, *f, ids, stack, storage);
-            body.compareIndex = funcs.size() + (heap ? 1 : 0);
+            Body body(sources, *f, ids, stack, storage, sums);
+            body.compareIndex = compareIndex;
             body.panicGlobal = panic ? baseGlobals : 0;
-            body.savePanic = body.compareIndex + (compare ? 1 : 0);
+            body.savePanic = savePanicIndex;
             if (paths.frames.count(f)) body.frame = paths.frames.at(f);
             bodies.sized(body.lower());
         } catch (const std::runtime_error& e) {
@@ -1480,6 +1553,13 @@ Bytes encode(const Sources& sources, const Runtime::ModuleCompileState& root) {
         types.byte(0x60); types.count(1); types.byte(I64); types.count(0);
         functions.count(wrapper++);
         bodies.sized(SavePanic(funcs.size(), baseGlobals, baseGlobals + 1));
+    }
+    for (const auto& entry : sums) {
+        types.byte(0x60); types.count(6);
+        for (int j = 0; j < 6; ++j) types.byte(I64);
+        types.count(0);
+        functions.count(wrapper++);
+        bodies.sized(WeightedSumCode(entry.first));
     }
     auto trapPending = [&](Bytes& entry) {
         if (!panic) return;

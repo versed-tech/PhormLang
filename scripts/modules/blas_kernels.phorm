@@ -15,7 +15,15 @@
 // have no transpose cases.
 
 #if (PLATFORM == "Wasm")
-// Both packed and unpacked panels use the same scalar strided product.
+// Both packed and unpacked panels use the same strided product.
+#if (!#defined(WASM_BLAS_SCALAR))
+#from "wasm:simd128" {
+    extern function f32x4_weighted_sum(float* dst, const float* weights, i64 sw,
+                                       const float* rows, i64 sr, i64 count) -> void;
+    extern function f64x2_weighted_sum(double* dst, const double* weights, i64 sw,
+                                       const double* rows, i64 sr, i64 count) -> void;
+}
+#endif
 export const i64 DGEMM_MR = 4;
 export const i64 DGEMM_NR = 4;
 export const i64 SGEMM_MR = 4;
@@ -33,6 +41,7 @@ function<T> product(i64 m, i64 n, i64 count, i64 k, const T* a, i64 rsa, i64 csa
             // Full panels reuse each A element for four independent sums.
             // Keep the reduction order and never load C when beta is zero.
             if (n == 4 && csb == 1) {
+                #if (#defined(WASM_BLAS_SCALAR))
                 T s0 = T(0);
                 T s1 = T(0);
                 T s2 = T(0);
@@ -45,6 +54,21 @@ function<T> product(i64 m, i64 n, i64 count, i64 k, const T* a, i64 rsa, i64 csa
                     s2 += x * b[r + 2];
                     s3 += x * b[r + 3];
                 }
+                #else
+                T<4> sums;
+                const T* weights = a +@ (q * sa + i * rsa);
+                const T* rows = b +@ (q * sb);
+                #if (T == double)
+                    f64x2_weighted_sum(&sums[0], weights, csa, rows, rsb, k);
+                    f64x2_weighted_sum(&sums[2], weights, csa, rows +@ 2, rsb, k);
+                #else
+                    f32x4_weighted_sum(&sums[0], weights, csa, rows, rsb, k);
+                #endif
+                T s0 = sums[0];
+                T s1 = sums[1];
+                T s2 = sums[2];
+                T s3 = sums[3];
+                #endif
                 i64 d = q * sc + i * rsc;
                 T alpha = coef[0];
                 T beta = coef[1];

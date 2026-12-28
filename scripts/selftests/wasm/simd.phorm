@@ -1,0 +1,16 @@
+#from "wasm:simd128" {
+    extern function f32x4_weighted_sum(float* dst, const float* weights, i64 sw,
+                                       const float* rows, i64 sr, i64 count) -> void;
+    extern function f64x2_weighted_sum(double* dst, const double* weights, i64 sw,
+                                       const double* rows, i64 sr, i64 count) -> void;
+}
+
+export function sum32(float* dst, const float* weights, i64 sw,
+                      const float* rows, i64 sr, i64 count) -> void {
+    f32x4_weighted_sum(dst, weights, sw, rows, sr, count);
+}
+
+export function sum64(double* dst, const double* weights, i64 sw,
+                      const double* rows, i64 sr, i64 count) -> void {
+    f64x2_weighted_sum(dst, weights, sw, rows, sr, count);
+}

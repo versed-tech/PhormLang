@@ -187,6 +187,30 @@ TEST_CASE("Wasm strings use portable dependencies and reject reachable native co
     CHECK(readWasmTestFile(output) == bytes);
 }
 
+TEST_CASE("Wasm SIMD weighted sums require the reserved library and exact signature", "[wasm]") {
+    auto source = testTempDir() / "wsimd.phorm";
+    auto output = testTempDir() / "wsimd.wasm";
+    auto write = [&](const char* library, const char* stride) {
+        std::ofstream(source) << "#from \"" << library << R"(" {
+            extern function f32x4_weighted_sum(float* d, const float* w, )" << stride << R"( sw,
+                                               const float* r, i64 sr, i64 n) -> void;
+        }
+        export function test(float* d, const float* w, const float* r, i64 n) -> void {
+            f32x4_weighted_sum(d, w, 1, r, 4, n);
+        })";
+    };
+    write("wasm:simd128", "i64");
+    REQUIRE(compileWasmFile(source, output, g_testOptLevel));
+    const auto bytes = readWasmTestFile(output);
+    CHECK(bytes.find("\xfd\xe6\x01\xfd\xe4\x01") != std::string::npos);
+    write("other", "i64");
+    REQUIRE_THROWS_WITH(compileWasmFile(source, output, g_testOptLevel),
+                        Catch::Matchers::Contains("cannot call external function"));
+    write("wasm:simd128", "int");
+    REQUIRE_THROWS_WITH(compileWasmFile(source, output, g_testOptLevel),
+                        Catch::Matchers::Contains("cannot call external function"));
+}
+
 TEST_CASE("Wasm publishes the panic offset only for reachable intrinsic calls", "[wasm]") {
     const auto source = testTempDir() / "wpanic.phorm";
     const auto output = testTempDir() / "wpanic.wasm";

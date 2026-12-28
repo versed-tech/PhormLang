@@ -186,10 +186,27 @@ Pass the element count and both byte offsets as JavaScript
 above. For matrix products, handle the \texttt{BlasResult} inside Phorm.
 The \texttt{products.phorm} fixture in \texttt{scripts/selftests/wasm}
 shows wrappers for \texttt{sgemm} and \texttt{dgemm}.
-The \texttt{blas\_kernels} module selects scalar kernels when
-\texttt{PLATFORM} is \texttt{"Wasm"}. Products and sums
-round separately, so results can differ from native fused operations.
-Only a subset of BLAS has been tested.
+Keep \texttt{import blas;} on both targets. When \texttt{PLATFORM} is
+\texttt{"Wasm"}, \texttt{blas\_kernels} uses SIMD for four contiguous
+output columns at a time. It accumulates one vector of four floats or
+two vectors of two doubles. Narrow panels and noncontiguous rows use
+scalar arithmetic. Products and sums round separately, so results can
+differ from native fused operations. Only a subset of BLAS has been tested.
+
+The engine must support SIMD to load a module containing these operations,
+even if a particular call uses only the scalar path. To compile the BLAS
+kernels for an engine without SIMD, use \texttt{--define=WASM\_BLAS\_SCALAR}.
+This setting leaves other explicit SIMD calls in the program unchanged.
+
+The \texttt{simd.phorm} fixture in the same directory shows the two
+experimental declarations under \texttt{\#from "wasm:simd128"}.
+The compiler emits private functions for reachable calls. No host library
+is required. Each function computes a weighted sum of rows, using one
+scalar weight per row. Strides count elements and can be negative or
+zero. The caller supplies the starting pointers. The function reads
+all rows before writing the 16-byte result, so the destination may
+overlap a source. A nonpositive count writes zeros without reading
+either source.
 
 This target supports a subset of Phorm for scalar and buffer kernels.
 It compiles imported functions from source. Native assembly, actors and
