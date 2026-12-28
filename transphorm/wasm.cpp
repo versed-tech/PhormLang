@@ -13,7 +13,10 @@
 #include <transphorm/callable_registry.h>
 #include <transphorm/cfg/analysis.h>
 #include <transphorm/cfg/cfg.h>
+#include <transphorm/cfg/transforms/cfg_edit.h>
 #include <transphorm/cfg/transforms/drop_elaboration.h>
+#include <transphorm/cfg/transforms/kill_unwind.h>
+#include <transphorm/cfg/vreg_minter.h>
 #include <transphorm/comptime_defines.h>
 #include <transphorm/frame_slot.h>
 #include <transphorm/ir_core.h>
@@ -35,6 +38,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <filesystem>
+#include <iterator>
 #include <map>
 #include <stdexcept>
 #include <string>
@@ -190,16 +194,23 @@ struct Sources {
         }
     }
 
-    Function* callee(IR& ir, const Instruction& in) const {
+    Function* resolve(IR& ir, const Instruction& in) const {
         auto* ci = callTargetOf(in, ir.callables);
-        if (ci && ci->kind == CallableInfo::ImplKind::EXTERN)
-            throw std::runtime_error("Wasm cannot call external function " + std::string(qualifiedCallName(ci).c_str()));
+        if (ci && ci->kind == CallableInfo::ImplKind::EXTERN) return nullptr;
         // A generic body can be instantiated in the consumer.
         if (ci && ci->kind == CallableInfo::ImplKind::FUNCTION && ci->function &&
             owner.count(ci->function)) return ci->function;
         ISymbol name = ci ? qualifiedCallName(ci) : in.funcName;
         auto found = definitions.find(name);
-        if (found != definitions.end()) return found->second;
+        return found == definitions.end() ? nullptr : found->second;
+    }
+
+    Function* callee(IR& ir, const Instruction& in) const {
+        if (auto* f = resolve(ir, in)) return f;
+        auto* ci = callTargetOf(in, ir.callables);
+        ISymbol name = ci ? qualifiedCallName(ci) : in.funcName;
+        if (ci && ci->kind == CallableInfo::ImplKind::EXTERN)
+            throw std::runtime_error("Wasm cannot call external function " + std::string(name.c_str()));
         throw std::runtime_error("Wasm needs a source body for " + std::string(name.c_str()));
     }
 };
@@ -508,6 +519,151 @@ bool noReturnCall(IR& ir, const Instruction& in) {
     return target && target->noReturn;
 }
 
+// Follow ordinary calls before drop elaboration. A recursive component
+// needs checks if any member can reach a Phorm panic. Raw engine traps
+// cannot take these edges.
+struct PanicPaths {
+    struct Frame {
+        VReg entered = NO_REG;
+        VReg pending = NO_REG;
+    };
+    std::map<const Function*, Frame> frames;
+
+    explicit PanicPaths(const Sources& sources) {
+        std::map<const Function*, std::vector<const Function*>> callers;
+        std::vector<const Function*> work;
+        for (auto [fn, ir] : sources.owner) {
+            for (const auto& b : fn->blocks) {
+                for (const auto& in : b->instructions) {
+                    if (in.op != OpRegistry::CALL) continue;
+                    if (panicCall(*ir, in)) work.push_back(fn);
+                    else if (auto* target = sources.resolve(*ir, in)) callers[target].push_back(fn);
+                }
+            }
+        }
+        while (!work.empty()) {
+            auto* fn = work.back();
+            work.pop_back();
+            if (!frames.try_emplace(fn).second) continue;
+            for (auto* caller : callers[fn]) work.push_back(caller);
+        }
+    }
+
+    // Like actor kill edges, close the active scopes before collecting
+    // allocations. The shared pass decides what each exit still owns.
+    void prepare(const Sources& sources, CFG& cfg) {
+        auto* fn = cfg.function;
+        IR& ir = *sources.owner.at(fn);
+        // A panic raised by a destructor is fatal at the drop boundary.
+        // Keep that boundary visible for these templates. Ordinary drops
+        // may still inline, including those on the new exits.
+        for (auto it = fn->dropTemplates.begin(); it != fn->dropTemplates.end();) {
+            bool canPanic = false;
+            for (const auto& b : it->second.blocks) {
+                if (!b) continue;
+                for (const auto& in : b->instructions) {
+                    if (in.op == OpRegistry::CALL &&
+                        (panicCall(ir, in) || frames.count(sources.resolve(ir, in)))) canPanic = true;
+                }
+            }
+            if (canPanic) it = fn->dropTemplates.erase(it);
+            else ++it;
+        }
+        if (!frames.count(fn)) return;
+        VRegMinter minter(cfg);
+        Frame& frame = frames.at(fn);
+        frame.entered = minter.mint(8, false);
+        frame.pending = minter.mint(8, false);
+        auto result = killUnwindReturnValue(*fn, ir.types, minter);
+        if (result.empty() && resultType(ir.types, *fn) != Void && fn->hiddenRetPtrVReg == NO_REG) {
+            // The caller branches before using this value, but Wasm
+            // requires every return to satisfy the function signature.
+            auto zero = minter.mint(8, false);
+            result.push_back(Instr::mov_ri(zero, 0));
+            result.push_back(Instr::copy(physGpr(x64::RAX), zero));
+        }
+        using Scopes = std::vector<int64_t>;
+        struct Site { BasicBlock* bb; size_t cut; Scopes open; bool terminal; };
+        std::vector<Site> sites;
+        std::map<CFGBlock*, Scopes> entries;
+        std::vector<CFGBlock*> work{cfg.entry};
+        entries[cfg.entry] = {};
+        while (!work.empty()) {
+            auto* block = work.back();
+            work.pop_back();
+            Scopes open = entries.at(block);
+            auto& ins = block->irBlock->instructions;
+            for (size_t j = 0; j < ins.size(); ++j) {
+                const auto& in = ins[j];
+                if (in.op == OpRegistry::SCOPE_BEGIN) open.push_back(in.imm);
+                if (in.op == OpRegistry::SCOPE_END) {
+                    auto it = std::find(open.rbegin(), open.rend(), in.imm);
+                    if (it != open.rend()) open.erase(std::next(it).base());
+                }
+                if (in.op != OpRegistry::CALL) continue;
+                if (!panicCall(ir, in) && !frames.count(sources.resolve(ir, in))) continue;
+                size_t cut = j + 1;
+                // A returned owner is already in caller storage. Include
+                // its layout marker, but never execute the next expression.
+                if (in.callReturnType && cut < ins.size() && ins[cut].op == OpRegistry::STACK_ALLOC &&
+                    ir.types.needsCleanup(in.callReturnType)) ++cut;
+                sites.push_back({block->irBlock, cut, open, noReturnCall(ir, in)});
+                if (sites.back().terminal) break;
+            }
+            for (auto* succ : block->successors)
+                if (entries.emplace(succ, open).second) work.push_back(succ);
+        }
+        // Early IR has no phis. Split from the end to keep indices valid.
+        while (!sites.empty()) {
+            auto& site = sites.back();
+            const auto n = std::to_string(sites.size());
+            auto* exit = cfgMakeBlock(cfg, ("panic.exit." + n).c_str()).ir;
+            auto& out = exit->instructions;
+            for (auto it = site.open.rbegin(); it != site.open.rend(); ++it)
+                out.push_back(Instr::scope_end(*it));
+            out.insert(out.end(), result.begin(), result.end());
+            out.push_back(Instr::ret());
+            auto& ins = site.bb->instructions;
+            if (site.terminal) {
+                ins.resize(site.cut);
+                ins.push_back(Instr::jmp(exit));
+            } else {
+                auto* cont = cfgMakeBlock(cfg, ("panic.cont." + n).c_str()).ir;
+                cont->instructions.assign(ins.begin() + site.cut, ins.end());
+                ins.resize(site.cut);
+                ins.push_back(Instr::cmp_rr(frame.pending, frame.entered));
+                ins.push_back(Instr::jne(exit));
+                ins.push_back(Instr::jmp(cont));
+            }
+            sites.pop_back();
+        }
+        killUnwindZeroNrvoAtEntry(cfg, ir.types, minter);
+        cfg.rebuildEdges();
+    }
+};
+
+// Save the NUL-terminated text before cleanup can free or overwrite it.
+// The private offset owns the copy. The host sees only a diagnostic view.
+struct SavePanic : Bytes {
+    SavePanic(size_t heapIndex, size_t pending, size_t message) {
+        byte(1); byte(2); byte(I64); // src=0, count=1, copy=2
+        byte(0x23); count(pending); byte(0x50); byte(0x45);
+        byte(0x04); byte(Void); byte(0x00); byte(0x0b); // double panic
+        byte(0x03); byte(Void);
+        local(0x20, 0); local(0x20, 1); byte(0x7c);
+        byte(0x2d); byte(0); byte(0);
+        local(0x20, 1); byte(0x42); literal(1); byte(0x7c); local(0x21, 1);
+        byte(0x0d); byte(0); byte(0x0b);
+        byte(0x42); literal(0); local(0x20, 1); constant(int32_t(HeapOp::Malloc));
+        byte(0x10); count(heapIndex); local(0x22, 2);
+        local(0x20, 0); local(0x20, 1);
+        byte(0xfc); byte(10); byte(0); byte(0);
+        local(0x20, 2); byte(0x24); count(pending);
+        local(0x20, 2); byte(0x24); count(message);
+        byte(0x0b);
+    }
+};
+
 enum class BulkOp { None, Copy, Fill, Compare };
 
 BulkOp bulkCall(IR& ir, const Instruction& in) {
@@ -534,6 +690,8 @@ struct Body {
     bool stack;
     size_t compareIndex = 0;
     size_t panicGlobal = 0;
+    size_t savePanic = 0;
+    PanicPaths::Frame frame;
     bool structured = false;
     std::vector<const BasicBlock*> labels;
     const BasicBlock* next = nullptr;
@@ -555,7 +713,9 @@ struct Body {
     }
 
     void get(VReg r, bool wide) {
-        code.local(0x20, slot(r));
+        if (r != NO_REG && r == frame.pending) {
+            code.byte(0x23); code.count(panicGlobal);
+        } else code.local(0x20, slot(r));
         if (!wide) code.byte(0xa7); // i32.wrap_i64
     }
 
@@ -765,6 +925,8 @@ struct Body {
             }
             auto* target = sources.callee(ir, in);
             auto& types = sources.owner.at(target)->types;
+            const bool drop = panicGlobal && in.hasFlag(FLAG_DROP_CALL);
+            if (drop) { code.byte(0x23); code.count(panicGlobal); }
             if (in.callArgs.size() != argumentCount(*target)) fail("unsupported call ABI");
             size_t arg = 0;
             if (target->hiddenRetPtrVReg != NO_REG) get(in.callArgs[arg++], true);
@@ -777,6 +939,12 @@ struct Body {
             if (type != Void) {
                 if (in.callResult == NO_REG) code.byte(0x1a);
                 else writeValue(in.callResult, type);
+            }
+            if (drop) {
+                // A destructor returning during an existing panic is fine.
+                // A newly raised panic must not resume the interrupted code.
+                code.byte(0x23); code.count(panicGlobal); code.byte(0x52);
+                code.byte(0x04); code.byte(Void); code.byte(0x00); code.byte(0x0b);
             }
             return;
         }
@@ -911,13 +1079,10 @@ struct Body {
                        (in.rd == physGpr(x64::RAX) || in.rd == physVec(x64::XMM_RET_REG))) {
                 result = in.rs1;
             } else if (panicCall(ir, in)) {
-                // The message may be in a local frame. A trap leaves its
-                // bytes intact until the host re-enters the instance.
                 if (in.callArgs.size() != 1 || !panicGlobal) fail("invalid panic call");
                 get(in.callArgs[0], true);
-                code.byte(0x24); code.count(panicGlobal);
-                code.byte(0x00); // unreachable
-                done = true;
+                code.byte(0x10); code.count(savePanic);
+                if (frame.pending == NO_REG) { code.byte(0x00); done = true; }
             } else if (in.op == Op::X86_RET) {
                 const auto type = resultType(ir.types, fn);
                 if (fn.hiddenRetPtrVReg != NO_REG) get(fn.hiddenRetPtrVReg, true);
@@ -930,7 +1095,7 @@ struct Body {
                     // A diverging helper can be followed by a synthetic
                     // frame exit with no return value. Wasm call signatures
                     // cannot express divergence, so terminate explicitly.
-                    if (noReturnCall(ir, in)) {
+                    if (frame.pending == NO_REG && noReturnCall(ir, in)) {
                         code.byte(0x00);
                         done = true;
                     }
@@ -998,6 +1163,10 @@ struct Body {
         if (!blocks.count(fn.entryOrFirst())) fail("missing entry");
         Control flow;
         structured = flow.plan(fn, blocks);
+        if (frame.pending != NO_REG) {
+            get(frame.pending, true);
+            put(frame.entered, true);
+        }
         if (fn.stackSize) {
             if (fn.stackSize > size_t(stackTop - lowGuard)) fail("frame exceeds Wasm stack");
             frameAddress(0);
@@ -1081,6 +1250,7 @@ Bytes encode(const Sources& sources, const Runtime::ModuleCompileState& root) {
     bool heap = false;
     bool compare = false;
     bool panic = false;
+    PanicPaths paths(sources);
     for (size_t i = 0; i < funcs.size(); ++i) {
         IR& ir = *sources.owner.at(funcs[i]);
         // Discover calls only after the shared lifetime passes have added
@@ -1090,6 +1260,7 @@ Bytes encode(const Sources& sources, const Runtime::ModuleCompileState& root) {
             if (!cfg) throw std::runtime_error("Wasm cannot build cleanup CFG");
             AnalysisManager analyses(sources.owner.at(funcs[i])->callables);
             cfg->rebuildEdges();
+            paths.prepare(sources, *cfg);
             analyses.runTransform<DropElaboration>(*cfg);
             expandDropsToCalls(*cfg, analyses);
             if (kDumpIr.asBool()) {
@@ -1114,6 +1285,7 @@ Bytes encode(const Sources& sources, const Runtime::ModuleCompileState& root) {
                 if (in.op == OpRegistry::CALL) {
                     if (panicCall(ir, in)) {
                         panic = true;
+                        if (paths.frames.count(funcs[i])) continue;
                         ins.erase(ins.begin() + (j + 1), ins.end());
                         break;
                     }
@@ -1128,7 +1300,7 @@ Bytes encode(const Sources& sources, const Runtime::ModuleCompileState& root) {
                         }
                     }
                 }
-                if (endsBlockUnconditionally(in.op) || noReturnCall(ir, in)) {
+                if (endsBlockUnconditionally(in.op) || (!paths.frames.count(funcs[i]) && noReturnCall(ir, in))) {
                     ins.erase(ins.begin() + (j + 1), ins.end());
                     break;
                 }
@@ -1140,12 +1312,14 @@ Bytes encode(const Sources& sources, const Runtime::ModuleCompileState& root) {
     const bool stack = std::any_of(funcs.begin(), funcs.end(), [](auto* f) { return f->stackSize != 0; });
     StaticData storage(stack);
     const bool needsStart = !sources.initializers.empty();
+    if (panic) heap = true;
     if (heap && exports.count("buffer_end")) throw std::runtime_error("Wasm reserved export: buffer_end");
     if (panic && exports.count("panic_message")) throw std::runtime_error("Wasm reserved export: panic_message");
     const size_t baseGlobals = heap ? 3 : 1;
     const bool wrap = stack || panic;
     size_t count = funcs.size() + (wrap ? exports.size() : 0) + (needsStart ? 1 : 0) + (heap ? 1 : 0);
     if (compare) ++count;
+    if (panic) ++count;
     types.count(count);
     functions.count(count);
     bodies.count(count);
@@ -1172,6 +1346,8 @@ Bytes encode(const Sources& sources, const Runtime::ModuleCompileState& root) {
             Body body(sources, *f, ids, stack, storage);
             body.compareIndex = funcs.size() + (heap ? 1 : 0);
             body.panicGlobal = panic ? baseGlobals : 0;
+            body.savePanic = body.compareIndex + (compare ? 1 : 0);
+            if (paths.frames.count(f)) body.frame = paths.frames.at(f);
             bodies.sized(body.lower());
         } catch (const std::runtime_error& e) {
             throw diagnostic(ids.at(f), e);
@@ -1183,7 +1359,7 @@ Bytes encode(const Sources& sources, const Runtime::ModuleCompileState& root) {
     const auto hostBytes = stack ? page : page - lowGuard;
     const auto pages = (storage.bufferStart() + hostBytes + page - 1) / page;
     Bytes globals;
-    globals.count(baseGlobals + (panic ? 1 : 0));
+    globals.count(baseGlobals + (panic ? 2 : 0));
     globals.byte(I64); globals.byte(0); globals.byte(0x42);
     globals.literal(storage.bufferStart());
     globals.byte(0x0b);
@@ -1204,8 +1380,10 @@ Bytes encode(const Sources& sources, const Runtime::ModuleCompileState& root) {
         names.name("buffer_end"); names.byte(3); names.count(1);
     }
     if (panic) {
-        globals.byte(I64); globals.byte(1); globals.byte(0x42); globals.literal(0); globals.byte(0x0b);
-        names.name("panic_message"); names.byte(3); names.count(baseGlobals);
+        for (int i = 0; i < 2; ++i) {
+            globals.byte(I64); globals.byte(1); globals.byte(0x42); globals.literal(0); globals.byte(0x0b);
+        }
+        names.name("panic_message"); names.byte(3); names.count(baseGlobals + 1);
     }
     if (compare) {
         types.byte(0x60); types.count(3); types.byte(I64); types.byte(I64); types.byte(I64);
@@ -1213,6 +1391,16 @@ Bytes encode(const Sources& sources, const Runtime::ModuleCompileState& root) {
         functions.count(wrapper++);
         bodies.sized(CompareCode());
     }
+    if (panic) {
+        types.byte(0x60); types.count(1); types.byte(I64); types.count(0);
+        functions.count(wrapper++);
+        bodies.sized(SavePanic(funcs.size(), baseGlobals, baseGlobals + 1));
+    }
+    auto trapPending = [&](Bytes& entry) {
+        if (!panic) return;
+        entry.byte(0x23); entry.count(baseGlobals); entry.byte(0x50); entry.byte(0x45);
+        entry.byte(0x04); entry.byte(Void); entry.byte(0x00); entry.byte(0x0b);
+    };
     for (auto& e : exports) {
         names.name(e.first);
         names.byte(0);
@@ -1231,12 +1419,19 @@ Bytes encode(const Sources& sources, const Runtime::ModuleCompileState& root) {
         if (panic) {
             // Clear only at the host boundary so an unrelated trap cannot
             // be mistaken for the previous call's panic.
-            entry.byte(0x42); entry.literal(0);
-            entry.byte(0x24); entry.count(baseGlobals);
+            entry.byte(0x23); entry.count(baseGlobals); entry.byte(0x50); entry.byte(0x45);
+            entry.byte(0x04); entry.byte(Void);
+            entry.byte(0x23); entry.count(baseGlobals);
+            entry.byte(0x42); entry.literal(0); entry.constant(int32_t(HeapOp::Free));
+            entry.byte(0x10); entry.count(funcs.size()); entry.byte(0x1a);
+            entry.byte(0x42); entry.literal(0); entry.byte(0x24); entry.count(baseGlobals);
+            entry.byte(0x0b);
+            entry.byte(0x42); entry.literal(0); entry.byte(0x24); entry.count(baseGlobals + 1);
         }
         for (size_t i = 0; i < e.second->params.size(); ++i) entry.local(0x20, i);
         if (stack) { entry.byte(0x42); entry.literal(stackTop); }
         entry.byte(0x10); entry.count(id);
+        trapPending(entry);
         entry.byte(0x0b);
         bodies.sized(entry);
     }
@@ -1253,6 +1448,7 @@ Bytes encode(const Sources& sources, const Runtime::ModuleCompileState& root) {
             if (stack) { entry.byte(0x42); entry.literal(stackTop); }
             entry.byte(0x10);
             entry.count(ids.at(init));
+            trapPending(entry);
         }
         entry.byte(0x0b);
         bodies.sized(entry);

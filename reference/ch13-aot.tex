@@ -25,8 +25,9 @@ memory64 support. The module exports its linear memory and a
 Pointer arguments are 64-bit offsets in that memory. In JavaScript, pass
 these offsets as \texttt{BigInt} values.
 
-Modules that use \texttt{alloc}, \texttt{malloc}, \texttt{realloc} or
-\texttt{free} also export an immutable \texttt{buffer\_end}. Keep host
+Modules that use \texttt{alloc}, \texttt{malloc}, \texttt{realloc},
+\texttt{free} or \texttt{panic} also export an immutable
+\texttt{buffer\_end}. Keep host
 buffers below this exclusive limit, even after memory grows. The heap
 starts at that boundary. Without this export the host may use the rest
 of linear memory. In JavaScript, recreate views from \texttt{memory.buffer}
@@ -97,8 +98,7 @@ export function last(int n) -> int {
 Internal helpers may take arrays and return them to their caller.
 For the host interface, use a pointer to a plain buffer and a length.
 Array arguments and array results are unsupported on exported functions.
-Automatic cleanup runs on normal control flow. A Wasm trap does not
-unwind Phorm scopes.
+Automatic cleanup runs on normal scope exits and on Phorm panics.
 
 \paragraph{Checked array access and panics.}
 Use \texttt{*at(values, index)} to read with a bounds check. To check
@@ -111,11 +111,15 @@ index can still fall inside linear memory.
 phorm --target wasm64 --define=ARRAY_CHECKED kernels.phorm -o kernels.wasm
 \end{lstlisting}
 
-A call to \texttt{panic} traps. Modules with a reachable panic export
+A call to \texttt{panic} saves a copy of the message, runs destructors
+for live locals from the innermost scope out through the callers, then
+traps at the module boundary. This also applies to a failed Phorm bounds
+check. The message survives destruction of the string that supplied it.
+Modules with a reachable panic export
 an extra 64-bit global named \texttt{panic\_message}. A nonzero value
 points to the zero-terminated message in the instance's linear memory.
 Read it immediately after catching the trap. The next exported function
-clears the offset on entry and can overwrite the bytes. A zero or absent
+clears the offset and frees the copy on entry. A zero or absent
 offset means there is no message to read. For example, with the instance
 exports in \texttt{w}, a JavaScript host can use this helper.
 
@@ -130,8 +134,11 @@ function panicMessage(w) {
 }
 \end{lstlisting}
 
-Discard the instance after a panic if the call could have left live
-allocations or partially updated state. A trap during module initialization
+An engine trap, such as integer division by zero or a linear memory
+violation, bypasses cleanup. A panic in a destructor can also interrupt
+cleanup. A second panic preserves the first message. Cleanup does not
+undo writes to shared state. Discard the instance if cleanup was interrupted
+or the call could have left inconsistent state. A trap during module initialization
 prevents the host from obtaining the instance.
 
 \paragraph{Strings.}

@@ -54,7 +54,7 @@ for (const [method, args, message] of [
     assert.equal(w.panic_message.value, 0n);
 }
 
-// No stack or heap. Exercise the wrapper on a scalar function.
+// No local frame. Exercise the wrapper on a scalar function.
 fs.writeFileSync('guard.phorm', 'export function guard(int n) -> int { if (n < 0) { panic("negative"); } return n; }');
 compile('guard.phorm', 'guard.wasm', []);
 const guard = load('guard.wasm');

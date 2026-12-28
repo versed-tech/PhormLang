@@ -186,6 +186,16 @@ TEST_CASE("Wasm publishes the panic offset only for reachable intrinsic calls", 
     CHECK(readWasmTestFile(output) == bytes);
 }
 
+TEST_CASE("Wasm panic paths through recursive calls produce deterministic modules", "[wasm]") {
+    const auto output = testTempDir() / "wunwind.wasm";
+    const auto fixture = repoRoot() + "scripts/selftests/wasm/unwind.phorm";
+    REQUIRE(compileWasmFile(fixture, output, g_testOptLevel));
+    const auto bytes = readWasmTestFile(output);
+    CHECK(bytes.find("panic_message") != std::string::npos);
+    REQUIRE(compileWasmFile(fixture, output, g_testOptLevel));
+    CHECK(readWasmTestFile(output) == bytes);
+}
+
 TEST_CASE("Wasm lowers nested control directly and bounds large graphs", "[wasm]") {
     auto output = testTempDir() / "control.wasm";
     REQUIRE(compileWasmFile(repoRoot() + "scripts/selftests/wasm/control.phorm", output, g_testOptLevel));

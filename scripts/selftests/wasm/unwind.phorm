@@ -1,0 +1,115 @@
+import array;
+import string;
+
+int log_value;
+struct Watch { int id; };
+destructor Watch { log_value = log_value * 10 + this.id; }
+
+export function record() -> int { return log_value; }
+
+#noinline function inner(int i) -> int {
+    Watch w;
+    w.id = 3;
+    string msg = "a message that lives on the heap";
+    if (i < 0) { panic(msg); }
+    return i;
+}
+
+export function run(int i) -> int {
+    log_value = 0;
+    Watch first;
+    first.id = 1;
+    int[] items = [1, 2, 3];
+    {
+        Watch second;
+        second.id = 2;
+        int result = inner(i);
+        log_value = 9;
+        return result + items[0];
+    }
+}
+#noinline function recurse(int n) -> int {
+    Watch w;
+    w.id = n + 1;
+    int[] a = [1, 2, 3];
+    if (n == 0) { return *at(a, 4); }
+    return recurse(n - 1) + 5;
+}
+export function chain(int n) -> int {
+    log_value = 0;
+    return recurse(n);
+}
+
+#noinline function build(int i) -> int[] {
+    int[] r;
+    push(r, 43);
+    if (i < 0) { panic("return slot"); }
+    return r;
+}
+
+export function build_test(int i) -> int {
+    log_value = 0;
+    Watch w;
+    w.id = 6;
+    int[] result = build(i);
+    log_value = 7;
+    return result[0];
+}
+
+export function later(int i) -> int {
+    log_value = 0;
+    Watch w;
+    w.id = 1;
+    for (int j = 1; j <= 3; ++j) {
+        Watch x;
+        x.id = j + 1;
+        if (i == j) { panic("in loop"); }
+    }
+    Watch last;
+    last.id = 5;
+    return 11;
+}
+
+struct Broken { int n; };
+destructor Broken {
+    if (this.n > 0) { panic("in destructor"); }
+}
+#noinline function fault(int n) -> int {
+    Broken b;
+    b.n = 1;
+    if (n < 0) { panic("first panic"); }
+    return n;
+}
+export function dtor(int n) -> int {
+    log_value = 0;
+    Watch w;
+    w.id = 4;
+    int result = fault(n);
+    log_value = 8;
+    return result;
+}
+#noinline function drop_only(int n) -> void {
+    Broken b;
+    b.n = n;
+}
+
+export function normal_exit(int n) -> void {
+    log_value = 0;
+    drop_only(n);
+    log_value = 8;
+}
+
+#noinline function maybe_fail(int id) -> int {
+    if (id < 0) { panic("bad id"); }
+    return id;
+}
+
+struct Logger { int id; };
+destructor Logger { log_value = maybe_fail(this.id) + 1; }
+
+export function cleanup_call() -> void {
+    log_value = 0;
+    Logger x;
+    x.id = 5;
+    panic("outer");
+}
