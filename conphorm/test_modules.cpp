@@ -2580,6 +2580,25 @@ TEST_CASE("Module Serialization - Primitive const global with data", "[modules]"
     }
 }
 
+TEST_CASE("Fixed literals do not alias writable module images", "[modules][rodata]") {
+    RodataSegment segment;
+    const size_t image = segment.addUnshared("", 1);
+    const size_t empty = segment.getStringOffset("", 0);
+    CHECK(empty != image);
+    CHECK(segment.getStringOffset("", 0) == empty);
+
+    const char bytes[] = {1, 0, 2};
+    const size_t writable = segment.addUnshared(bytes, sizeof(bytes));
+    const size_t literal = segment.getDataOffset(bytes, sizeof(bytes));
+    CHECK(literal != writable);
+    CHECK(segment.getDataOffset(bytes, sizeof(bytes)) == literal);
+
+    segment.data[image] = 'x';
+    segment.data[writable] = 3;
+    CHECK(segment.data[empty] == 0);
+    CHECK(segment.data[literal] == 1);
+}
+
 TEST_CASE("Module Serialization - Rodata roundtrip", "[modules]") {
     Runtime rt;
     rt.precompileImports("import string;");

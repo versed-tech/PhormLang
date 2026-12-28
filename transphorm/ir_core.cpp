@@ -770,9 +770,10 @@ GlobalVariable& GlobalVariable::operator=(GlobalVariable&&) noexcept = default;
 size_t RodataSegment::getStringOffset(const char* str, size_t len) {
     size_t storageLen = len + 1;  // Include null terminator
 
-    // Check for existing identical content
+    // A module's private image may have identical bytes until its
+    // initializer patches them. Only fixed entries can back a literal.
     for (const auto& e : entries) {
-        if (e.size == storageLen && e.offset + storageLen <= data.size()) {
+        if (!e.mutableBytes && e.size == storageLen && e.offset + storageLen <= data.size()) {
             if (std::memcmp(data.data() + e.offset, str, len) == 0 &&
                 data[e.offset + len] == '\0') {
                 return e.offset;
@@ -786,7 +787,7 @@ size_t RodataSegment::getStringOffset(const char* str, size_t len) {
 size_t RodataSegment::getDataOffset(const char* bytes, size_t len) {
     // Check for existing identical content
     for (const auto& e : entries) {
-        if (e.size == len && e.offset + len <= data.size()) {
+        if (!e.mutableBytes && e.size == len && e.offset + len <= data.size()) {
             if (std::memcmp(data.data() + e.offset, bytes, len) == 0) {
                 return e.offset;
             }

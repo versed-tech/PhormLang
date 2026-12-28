@@ -1,6 +1,18 @@
 import array;
 import string;
 
+export function decimal_text(double v, int mode, size_t precision, char* dst) -> size_t {
+    string s;
+    if (mode == 0) { s = to_string(v); }
+    else if (mode == 1) { s = to_precision(v, precision); }
+    else if (mode == 2) { s = to_fixed(v, precision); }
+    else if (mode == 3) { s = to_string_exact(v); }
+    else if (mode == 4) { s = to_string_shortest(v); }
+    else { s = to_string(float(v)); }
+    memcpy(dst, data(s), len(s));
+    return len(s);
+}
+
 const char*<3> days = ["Sunday", "Monday", "Friday"];
 export function day_initial(int i) -> int { return days[i][0]; }
 

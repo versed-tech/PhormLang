@@ -146,10 +146,10 @@ const u64<18> _U64_POW10 = [1, 10, 100, 1000, 10000, 100000, 1000000, 10000000, 
                             100000000000000, 1000000000000000, 10000000000000000,
                             100000000000000000];
 
-// The exact quotient y = m * 2^e2 * 10^k, as its integer part `*q` and the rounding its fraction
+// The exact quotient y = m * 2^e2 * 10^k, as its integer part `*quot` and the rounding its fraction
 // calls for (`*up`, to nearest, ties to even): by big integers, the fallback for what the 128-bit
 // product leaves undecided.
-function _round_exact(u64 m, i64 e2, i64 k, u64* q, bool* up) -> void {
+function _scaled_quotient(u64 m, i64 e2, i64 k, BigNat* quot, bool* up) -> void {
     BigNat num = bignat(m);
     BigNat den = bignat(1);
     if (k >= 0) {
@@ -158,13 +158,17 @@ function _round_exact(u64 m, i64 e2, i64 k, u64* q, bool* up) -> void {
         den = pow_small(10, -k);
     }
     if (e2 >= 0) { shl(&num, e2); } else { shl(&den, -e2); }
-    BigNat quot;
     BigNat rem;
-    divmod(num, den, &quot, &rem);
-    *q = to_u64(quot);
+    divmod(num, den, quot, &rem);
     shl1(&rem);
     const int c = cmp(rem, den);
-    *up = c > 0 || (c == 0 && (*q & 1) == 1);
+    *up = c > 0 || (c == 0 && bit(*quot, 0));
+}
+
+function _round_exact(u64 m, i64 e2, i64 k, u64* q, bool* up) -> void {
+    BigNat quot;
+    _scaled_quotient(m, e2, k, &quot, up);
+    *q = to_u64(quot);
 }
 
 // y = m * 2^e2 * 10^k by the 128-bit power of five: the integer part into `*q` and the rounding into
@@ -266,11 +270,15 @@ export function f64_round_digits(double v, i64 p, u64* digits, i64* e10) -> void
 // e10 >= precision, else plain. Into `buf`; returns its length.
 function _format_g(u64 digits, i64 p, i64 e10, i64 precision, bool negative, char* buf) -> size_t {
     char<17> d;
-    i64 n = p;
     for 0..p : i {
         d[p - 1 - i] = char('0' + digits % 10);
         digits /= 10;
     }
+    return _write_g(&d[0], p, e10, precision, negative, buf);
+}
+
+function _write_g(const char* d, i64 p, i64 e10, i64 precision, bool negative, char* buf) -> size_t {
+    i64 n = p;
     while (n > 1 && d[n - 1] == '0') { n -= 1; }
     size_t at = 0;
     if (negative) {
@@ -334,6 +342,75 @@ function _format_g(u64 digits, i64 p, i64 e10, i64 precision, bool negative, cha
     }
     return at;
 }
+
+#if (PLATFORM == "Wasm")
+// Write round(abs(v) * 10^k) backwards from end, with ties to even.
+// The largest fixed result needs 309 integer and 30 fractional digits.
+function _scaled_digits(u64 bits, i64 k, char* end) -> i64 {
+    const i64 be = i64((bits >> 52) & 0x7ff);
+    const u64 frac = bits & ((u64(1) << 52) - 1);
+    const u64 m = be == 0 ? frac : frac | (u64(1) << 52);
+    BigNat q;
+    bool up = false;
+    _scaled_quotient(m, be == 0 ? -1074 : be - 1075, k, &q, &up);
+    if (up) { add_small(&q, 1); }
+    i64 n = 0;
+    i64 count = i64(len(q.limbs));
+    while (count > 0) {
+        u64 rem = 0;
+        i64 i = count;
+        while (i > 0) {
+            --i;
+            const u64 word = (rem << 32) | q.limbs[i];
+            q.limbs[i] = u32(word / 10);
+            rem = word % 10;
+        }
+        if (q.limbs[count - 1] == 0) { --count; }
+        ++n;
+        end[-n] = char('0' + rem);
+    }
+    return n;
+}
+
+// 400-byte output buffer. Fixed uses 0..30 decimal places, general
+// uses 1..30 significant digits. Return the length without a terminator.
+export function f64_format_text(double v, i64 p, bool fixed, char* buf) -> size_t {
+    if (p < 0 || p > 30 || (!fixed && p == 0)) { panic("invalid decimal precision"); }
+    const u64 bits = bit_cast<u64>(v);
+    const bool negative = (bits >> 63) != 0;
+    size_t at = 0;
+    if (negative) { buf[at++] = '-'; }
+    if (((bits >> 52) & 0x7ff) == 0x7ff) {
+        const char* text = (bits << 12) == 0 ? "inf" : "nan";
+        memcpy(buf +@ at, text, 3);
+        return at + 3;
+    }
+    char<340> digits;
+    const i64 end = 339;
+    if (fixed) {
+        i64 n = v == 0.0 ? 0 : _scaled_digits(bits, p, &digits[end]);
+        while (n <= p) { ++n; digits[end - n] = '0'; }
+        for 0..n : i {
+            if (i == n - p) { buf[at++] = '.'; }
+            buf[at++] = digits[end - n + i];
+        }
+        return at;
+    }
+    if (v == 0.0) { buf[at] = '0'; return at + 1; }
+    u64 sig = 0;
+    i64 e = 0;
+    f64_round_digits(negative ? -v : v, p <= 17 ? p : 17, &sig, &e);
+    if (p <= 17) { return _format_g(sig, p, e, p, negative, buf); }
+    // Rounding at 17 digits can carry into the next decade. If that
+    // happened, recompute from the original bits at the finer scale.
+    i64 n = _scaled_digits(bits, p - 1 - e, &digits[end]);
+    if (n < p) {
+        --e;
+        n = _scaled_digits(bits, p - 1 - e, &digits[end]);
+    }
+    return _write_g(&digits[end - n], n, e + n - p, p, negative, buf);
+}
+#endif
 
 // v (finite) as string's to_string_shortest writes it: C's %.15g, %.16g or %.17g, the first that
 // reads back to v. Into `buf` (32 bytes at least); returns its length. The digits are rounded and

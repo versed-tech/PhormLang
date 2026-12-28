@@ -1754,6 +1754,16 @@ export function to_string(i64 val) -> string {
     return string(begin(buf) +@ at, 21 - at);
 }
 
+#if (PLATFORM == "Wasm")
+function _format_decimal(double v, i64 precision, bool fixed) -> string {
+    char<400> buf;
+    return string(begin(buf), f64_format_text(v, precision, fixed, begin(buf)));
+}
+
+export function to_string(float val) -> string { return _format_decimal(val, 6, false); }
+export function to_string(double val) -> string { return _format_decimal(val, 6, false); }
+export function to_string_exact(double val) -> string { return _format_decimal(val, 17, false); }
+#else
 // `%g`-family formatting, the same on every platform. msvcrt prints a three-digit exponent
 // (`1e-007`) where C99 and glibc print at least two (`1e-07`), so the leading zero is dropped.
 // UCRT prints two as well, but exports no snprintf to bind: it is an inline in the headers.
@@ -1787,6 +1797,7 @@ export function to_string(double val) -> string {
 export function to_string_exact(double val) -> string {
     return _format_g("%.17g", val);
 }
+#endif
 
 // Parse a double from a string, correctly rounded (C's strtod). Returns true on success,
 // writes the result to *out; rejects an empty string, no number, and trailing
@@ -1819,12 +1830,18 @@ export function to_string_shortest(double val) -> string {
 // printf's %.15g, %.16g or %.17g, the first strtod reads back to `val`, as the C runtime rounds
 // them: how a NaN or an infinity is written, and float_decimal_selftest's comparison.
 export function to_string_shortest_printf(double val) -> string {
+    #if (PLATFORM == "Wasm")
+    if (val - val != 0.0) { return to_string(val); }
+    char<32> buf;
+    return string(begin(buf), f64_shortest_text(val, begin(buf)));
+    #else
     for ["%.15g", "%.16g"] : fmt {
         string s = _format_g(*fmt, val);
         double back = 0.0;
         if (parse_double(s, &back) && back == val) { return s; }
     }
     return _format_g("%.17g", val);
+    #endif
 }
 
 export function to_string(bool val) -> string {
@@ -1857,11 +1874,15 @@ export function pad_right(string_view s, size_t width) -> string {
 export function to_fixed(double v, size_t decimals) -> string {
     size_t d = decimals;
     if (d > 30) { d = 30; }
+    #if (PLATFORM == "Wasm")
+    return _format_decimal(v, i64(d), true);
+    #else
     string fmt = string("%.") + to_string(d) + string("f");
     // The widest %f of a double: 309 integer digits, a sign, the point and 30 decimals.
     char<400> buf;
     int n = _snprintf_double(begin(buf), 400, data(fmt), v);
     return string(begin(buf), size_t(n));
+    #endif
 }
 
 // `v` to `digits` SIGNIFICANT digits, rounded (`%.Ng`): scientific past the range `%g` keeps
@@ -1870,8 +1891,12 @@ export function to_precision(double v, size_t digits) -> string {
     size_t d = digits;
     if (d < 1) { d = 1; }
     if (d > 30) { d = 30; }
+    #if (PLATFORM == "Wasm")
+    return _format_decimal(v, i64(d), false);
+    #else
     string fmt = string("%.") + to_string(d) + string("g");
     return _format_g(data(fmt), v);
+    #endif
 }
 
 // Bit-reinterpret helpers used by the to_hex(float) / to_hex(double)

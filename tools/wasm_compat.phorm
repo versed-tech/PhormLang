@@ -8,9 +8,9 @@ import process;
 import result;
 import string;
 
-function invoke(string[] cmd, const string log) -> bool {
+function invoke(string[] cmd, const string log, int timeout_ms) -> bool {
     RunOpts opts = RunOpts();
-    opts.timeout_ms = 45000;
+    opts.timeout_ms = timeout_ms;
     ProcResult<ProcessResult> child = process.run(&cmd, opts);
     if (child.tag != ProcResult<ProcessResult>::ok) {
         must(write_text(log, child.error));
@@ -42,10 +42,18 @@ function blocker(const string log) -> string {
 function main(int argc, char** argv) -> int {
     ArgSpec[] specs = [
         with_default(str_opt("glob", 0, "match test stem including _selftest or _numtest"), "*"),
+        with_default(int_opt("compile-ms", 0, "time limit per compiler process"), "45000"),
+        with_default(int_opt("run-ms", 0, "time limit per Node process"), "360000"),
         with_default(with_choices(str_opt("level", 0, "optimization level"), ["0", "1", "2"]), "2"),
         with_default(str_opt("out", 0, "run name under trace/"), "wasm_compat")
     ];
     ArgResult opts = must(parse_args_strict(args_view(argc, argv), specs));
+    const int compile_ms = get_int_or(&opts, "compile-ms", 45000);
+    const int run_ms = get_int_or(&opts, "run-ms", 360000);
+    if (compile_ms <= 0 || run_ms <= 0) {
+        print("--compile-ms and --run-ms must be positive");
+        return 2;
+    }
     string pattern = get_str_or(&opts, "glob", "*");
     string level = "-O" + get_str_or(&opts, "level", "2");
     string run_name = get_str_or(&opts, "out", "wasm_compat");
@@ -102,13 +110,15 @@ function main(int argc, char** argv) -> int {
         must(write_text(base + ".phorm", program));
         string[] build = [executable_path(), level, "--target", "wasm64", base + ".phorm", "-o", base + ".wasm"];
         string status = "compile";
-        if (invoke(build, base + ".compile.log")) {
+        if (invoke(build, base + ".compile.log", compile_ms)) {
             ++compiled;
             status = "run";
             string[] host = ["node", "tools/wasm_compat.cjs", base + ".wasm"];
-            if (invoke(host, base + ".run.log")) {
+            if (invoke(host, base + ".run.log", run_ms)) {
                 status = "pass";
                 ++passed;
+            } else if (starts_with(must(read_text(base + ".run.log")), "timeout after ")) {
+                status += "\ttimeout";
             }
         } else {
             status += "\t" + blocker(base + ".compile.log");

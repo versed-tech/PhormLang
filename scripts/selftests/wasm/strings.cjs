@@ -7,6 +7,26 @@ const a = w.buffer_start.value;
 const b = a + 4096n;
 const dst = b + 4096n;
 const memory = () => Buffer.from(w.memory.buffer);
+function decimal(x, mode, precision) {
+    const size = Number(w.decimal_text(x, mode, BigInt(precision), dst));
+    assert.ok(size > 0 && size <= 341);
+    return memory().toString('ascii', Number(dst), Number(dst) + size);
+}
+for (const [value, mode, digits, expected] of [
+    [1234567, 0, 0, '1.23457e+06'], [0.0001, 0, 0, '0.0001'],
+    [999999.5, 0, 0, '1e+06'], [1e-5, 0, 0, '1e-05'],
+    [1.25, 1, 2, '1.2'], [1.75, 1, 2, '1.8'], [7.25, 1, 0, '7'],
+    [0.1, 1, 31, '0.100000000000000005551115123126'],
+    [1e23, 1, 30, '99999999999999991611392'],
+    [Number.MIN_VALUE, 1, 30, '4.94065645841246544176568792868e-324'],
+    [-0, 2, 2, '-0.00'], [-0.5, 2, 0, '-0'], [2.5, 2, 0, '2'],
+    [-3.5, 2, 0, '-4'], [0.125, 2, 2, '0.12'], [0.375, 2, 2, '0.38'],
+    [9.999, 2, 2, '10.00'], [0.1, 2, 40, '0.100000000000000005551115123126'],
+    [Number.MAX_VALUE, 2, 0, BigInt(Number.MAX_VALUE).toString()],
+    [0.1, 3, 0, '0.10000000000000001'], [0.1, 4, 0, '0.1'],
+    [Infinity, 4, 0, 'inf'], [-Infinity, 2, 3, '-inf'], [NaN, 0, 0, 'nan'],
+    [1 / 3, 5, 0, '0.333333']
+]) assert.equal(decimal(value, mode, digits), expected);
 function write(ptr, s) {
     s.copy(memory(), Number(ptr));
     memory()[ptr + BigInt(s.length)] = 0;
