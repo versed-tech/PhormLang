@@ -212,6 +212,23 @@ of elements read per row and the number written. For example,
 \texttt{f32x3\_weighted\_sum} reads and writes just three floats per
 vector, with no padding required.
 
+You can pass a Phorm function to another function inside the module.
+The compiler includes the callback body even if no direct call names it.
+
+\begin{lstlisting}
+using Unary = function_ptr(int) -> int;
+function twice(int x) -> int { return x * 2; }
+function apply(Unary f, int x) -> int { return f(x); }
+export function double_value(int x) -> int { return apply(twice, x); }
+\end{lstlisting}
+
+The host calls \texttt{double\_value} with an integer. The callback stays
+inside the module. Function pointers refer to slots in a private table
+and cannot be parameters or results of exported functions. A null slot,
+an invalid index or an incompatible WebAssembly signature causes an
+engine trap. A Phorm panic inside a callback follows the same scope
+cleanup rules as a direct call.
+
 The \texttt{math} module supports scalar square roots in both precisions.
 For \texttt{double}, \texttt{math.fma} uses software arithmetic to round
 the product and sum just once. This allows routines such as

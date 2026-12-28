@@ -19,6 +19,7 @@ std::string readWasmTestFile(const std::filesystem::path& path) {
 }
 
 struct CodeShape {
+    unsigned indirect = 0;
     unsigned loops = 0;
     unsigned branches = 0;
     unsigned copies = 0;
@@ -63,6 +64,10 @@ CodeShape codeShape(const std::string& bytes) {
                 if (op == 13) ++shape.branches;
                 if (op >= 2 && op <= 4) {
                     if (byte() != 0x40) throw std::runtime_error("unexpected block type");
+                } else if (op == 0x11) {
+                    ++shape.indirect;
+                    leb();
+                    if (leb() != 0) throw std::runtime_error("unexpected callback table");
                 } else if (op == 12 || op == 13 || op == 16 || op == 32 || op == 33 ||
                            op == 65 || op == 66) {
                     leb();
@@ -303,6 +308,26 @@ TEST_CASE("Wasm exports only the public kernel and emits deterministic memory64 
     CHECK(bytes.find("unused") == std::string::npos);
     REQUIRE(compileWasmFile(source, output, g_testOptLevel));
     CHECK(readWasmTestFile(output) == bytes);
+}
+
+TEST_CASE("Wasm retains address-only targets and emits typed indirect calls", "[wasm]") {
+    const auto source = testTempDir() / "wdispatch.phorm";
+    const auto output = testTempDir() / "wdispatch.wasm";
+    std::ofstream(source) << R"(
+        using Callback = function_ptr(int) -> int;
+        function inc(int x) -> int { return x + 1; }
+        function apply(Callback f, int x) -> int { return f(x); }
+        export function invoke(int x) -> int { return apply(inc, x); }
+    )";
+    REQUIRE(compileWasmFile(source, output, g_testOptLevel));
+    const auto first = readWasmTestFile(output);
+    CHECK(codeShape(first).indirect == 1);
+    REQUIRE(compileWasmFile(source, output, g_testOptLevel));
+    CHECK(readWasmTestFile(output) == first);
+    std::ofstream(source) << "export function f(function_ptr(int) -> int cb) -> int { return cb(1); }";
+    REQUIRE_THROWS_WITH(compileWasmFile(source, output, g_testOptLevel),
+                        Catch::Matchers::Contains("unsupported parameter type"));
+    CHECK(readWasmTestFile(output) == first);
 }
 
 TEST_CASE("Wasm rejects unsupported signatures before touching output", "[wasm]") {

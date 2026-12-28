@@ -1,0 +1,16 @@
+const assert = require('node:assert/strict');
+const mod = new WebAssembly.Module(require('node:fs').readFileSync('program.wasm'));
+assert.deepEqual(WebAssembly.Module.imports(mod), []);
+const w = new WebAssembly.Instance(mod).exports;
+assert.equal(w.scaled(3.25, -1.5), -4.875);
+assert.throws(() => w.missing(1), WebAssembly.RuntimeError);
+assert.equal(w.updated(-9), 8);
+assert.equal(w.paired(5000000000n), 10000000001n);
+assert.equal(w.startup(), 42);
+assert.equal(w.invoke(8), 10);
+w.change();
+assert.equal(w.invoke(8), 6);
+assert.equal(new WebAssembly.Instance(mod).exports.invoke(8), 10);
+for (const mode of [0, 1]) assert.throws(() => w.damaged(mode), WebAssembly.RuntimeError);
+assert.equal(w.invoke(8), 6);
+console.log('callbacks checks passed');

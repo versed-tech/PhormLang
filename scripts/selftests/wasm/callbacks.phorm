@@ -1,0 +1,55 @@
+using Numeric = function_ptr(double, float) -> double;
+function scale(double x, float factor) -> double { return x * double(factor); }
+struct Handler { Numeric operation; };
+function through_field(Handler* handler, double x, float factor) -> double {
+    Numeric op = handler.operation;
+    return op(x, factor);
+}
+export function scaled(double x, float factor) -> double {
+    Handler handler;
+    handler.operation = scale;
+    return through_field(&handler, x, factor);
+}
+export function missing(int x) -> int {
+    function_ptr(int) -> int absent;
+    return absent(x);
+}
+function add_to(int* n, int delta) -> void { *n += delta; }
+export function updated(int x) -> int {
+    function_ptr(int*, int) -> void update = add_to;
+    update(&x, 17);
+    return x;
+}
+
+using Unary = function_ptr(int) -> int;
+struct Pair { i64 left; i64 right; };
+function make_pair(i64 x) -> Pair { return Pair{x, x + 1}; }
+export function paired(i64 n) -> i64 {
+    function_ptr(i64) -> Pair make = make_pair;
+    Pair p = make(n);
+    return p.left + p.right;
+}
+function plus_two(int n) -> int { return n + 2; }
+function minus_two(int n) -> int { return n - 2; }
+Unary handler = plus_two;
+int initial = handler(40);
+
+export function startup() -> int { return initial; }
+export function invoke(int n) -> int { return handler(n); }
+export function change() -> void { handler = minus_two; }
+
+// Simulate damaged storage. A high bit must not disappear during
+// conversion to a table index. A mismatched signature must trap too.
+export function damaged(int mode) -> int {
+    Unary target = handler;
+    if (mode == 0) {
+        u64 bits = 0;
+        memcpy(&bits, &target, 8);
+        bits |= u64(1) << 32;
+        memcpy(&target, &bits, 8);
+    } else {
+        Numeric other = scale;
+        memcpy(&target, &other, 8);
+    }
+    return target(1);
+}

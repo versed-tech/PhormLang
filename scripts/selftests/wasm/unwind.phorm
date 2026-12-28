@@ -7,6 +7,21 @@ destructor Watch { log_value = log_value * 10 + this.id; }
 
 export function record() -> int { return log_value; }
 
+using Action = function_ptr(int) -> int;
+function via_callback(Action f, int value) -> int {
+    Watch w;
+    w.id = 2;
+    int result = f(value);
+    log_value = 9;
+    return result;
+}
+export function callback(int value) -> int {
+    log_value = 0;
+    Watch w;
+    w.id = 1;
+    return via_callback(inner, value);
+}
+
 #noinline function inner(int i) -> int {
     Watch w;
     w.id = 3;

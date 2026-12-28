@@ -18,6 +18,7 @@ function run(args, success = true) {
 const leaf = `export function<T> times(T a, T b) -> T { return a * b; }
 #noinline function bias(int x) -> int { return x + 7; }
 export function bump(int x) -> int { return bias(x); }
+export function callbackOnly(int x) -> int { return bias(x) - 17; }
 export function notNeeded(int x) -> int { return x / 5; }`;
 fs.writeFileSync(file('wleaf.phorm'), leaf);
 fs.writeFileSync(file('wmiddle.phorm'), `import wleaf;
@@ -26,10 +27,21 @@ export function twiceBumped(int x) -> int { return times(bump(x), 2) + bias(x); 
 fs.writeFileSync(file('wroot.phorm'), `import wmiddle;
 import wleaf as leaf;
 function<T> square(T x) -> T { return x * x; }
+using Unary = function_ptr(int) -> int;
+function negate(int x) -> int { return -x; }
+function choose(int x) -> Unary {
+    if (x < 0) { return negate; }
+    return leaf.callbackOnly;
+}
+function invoke(Unary f, int x) -> int { return f(x); }
+export function dispatch(int x) -> int { return invoke(choose(x), x); }
 export function apply(int x) -> int { return twiceBumped(x) + leaf.times(x, 3) + square(x); }
 export function product(double x, double y) -> double { return leaf.times(x, y); }`);
 fs.writeFileSync(file('wmain.phorm'), `import wroot;
-function main() -> int { return apply(5) - 67; }`);
+function main() -> int {
+    if (dispatch(-5) != 5 || dispatch(5) != -5) { return 1; }
+    return apply(5) - 67;
+}`);
 fs.writeFileSync(file('target.flags'), 'define=WASM_TEST_VALUE=42\n');
 fs.writeFileSync(file('configured.phorm'), `export function configured() -> int {
     #if (WASM_TEST_VALUE == 42)
@@ -157,9 +169,10 @@ function compile(level, delta) {
     const mod = new WebAssembly.Module(bytes);
     assert.deepEqual(WebAssembly.Module.imports(mod), []);
     const w = new WebAssembly.Instance(mod).exports;
-    assert.deepEqual(Object.keys(w).sort(), ['apply', 'buffer_start', 'memory', 'product']);
+    assert.deepEqual(Object.keys(w).sort(), ['apply', 'buffer_start', 'dispatch', 'memory', 'product']);
     for (let i = -32; i <= 32; ++i) {
         assert.equal(w.apply(i), i*i + 6*i + 2*delta - 2);
+        assert.equal(w.dispatch(i), i < 0 ? -i : i + delta - 17);
         assert.equal(w.product(i, 1.25), i * 1.25);
     }
     return bytes;

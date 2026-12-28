@@ -11,6 +11,9 @@ function test(name, arg, message, order) {
     assert.equal(w.panic_message.value, 0n);
 }
 function round() {
+    test('callback', -1, 'a message that lives on the heap', 321);
+    assert.equal(w.callback(17), 17);
+    assert.equal(w.record(), 921);
     test('run', -1, 'a message that lives on the heap', 321);
     test('chain', 3, 'array at: index 4 out of range, length 3', 1234);
     test('later', 2, 'in loop', 231);

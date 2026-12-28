@@ -44,6 +44,7 @@
 #include <iterator>
 #include <map>
 #include <memory>
+#include <set>
 #include <stdexcept>
 #include <string>
 #include <system_error>
@@ -96,7 +97,7 @@ bool byteValue(const TypeRegistry& types, const TypeInfo* t) {
 
 uint8_t parameter(const TypeRegistry& types, const TypeInfo* t) {
     if (byteValue(types, t)) return I32;
-    if (t->unwrap()->isPointer() || types.passByPointer(t)) return I64;
+    if (t->unwrap()->isPointer() || t->isFunctionPtr() || types.passByPointer(t)) return I64;
     // Empty dispatch tags still occupy an argument slot before inlining.
     // Preserve the raw register bits of small plain aggregates internally.
     if (t->unwrap()->isStruct() && plainElement(types, t)) return I64;
@@ -108,12 +109,15 @@ size_t argumentCount(const Function& f) {
     return f.params.size() + (f.hiddenRetPtrVReg != NO_REG ? 1 : 0);
 }
 
+uint8_t callResultType(const TypeRegistry& types, const TypeInfo* t, bool hidden) {
+    if (byteValue(types, t)) return I32;
+    if (hidden || t->unwrap()->isPointer() || t->isFunctionPtr()) return I64;
+    if (t == types.builtins().t_void) return Void;
+    return scalar(types, t);
+}
+
 uint8_t resultType(const TypeRegistry& types, const Function& f) {
-    if (byteValue(types, f.returnType)) return I32;
-    if (f.hiddenRetPtrVReg != NO_REG) return I64;
-    if (f.returnType == types.builtins().t_void) return Void;
-    if (f.returnType->unwrap()->isPointer()) return I64;
-    return scalar(types, f.returnType);
+    return callResultType(types, f.returnType, f.hiddenRetPtrVReg != NO_REG);
 }
 
 // Sections and function bodies are length-prefixed. Build each before
@@ -158,6 +162,40 @@ struct Bytes {
 
 using Indices = std::map<const Function*, size_t>;
 
+// Only address-taken functions get a slot. Slot zero remains null, even
+// when the first function in the module is itself used as a callback.
+struct Callbacks {
+    Indices slots;
+    std::vector<size_t> targets;
+    std::map<std::vector<uint8_t>, size_t> signatures;
+    Bytes types;
+    size_t firstType = 0;
+
+    size_t intern(const Bytes& signature) {
+        auto [it, fresh] = signatures.emplace(signature.data, firstType + signatures.size());
+        if (fresh) types.append(signature);
+        return it->second;
+    }
+
+    void table(Bytes& module) const {
+        if (targets.empty() && signatures.empty()) return;
+        Bytes table;
+        table.count(1); table.byte(0x70); table.byte(0); // private funcref table
+        table.count(targets.size() + 1);
+        module.section(4, table);
+    }
+
+    void elements(Bytes& module) const {
+        if (targets.empty()) return;
+        Bytes entries;
+        entries.count(1); entries.byte(0); // active segment in table zero
+        entries.constant(1); entries.byte(0x0b);
+        entries.count(targets.size());
+        for (auto id : targets) entries.count(id);
+        module.section(9, entries);
+    }
+};
+
 std::string location(const std::filesystem::path& path, const Node* node) {
     auto text = path.string();
     if (node && node->line > 0) {
@@ -174,12 +212,15 @@ struct Sources {
     std::map<ISymbol, Function*> definitions;
     std::map<ISymbol, std::filesystem::path> paths;
     std::map<ISymbol, const GlobalDataSegment*> globals;
+    std::vector<ISymbol> globalCallbacks;
     std::vector<Function*> initializers;
     std::map<const Function*, ISymbol> initModules;
 
     void add(Runtime::ModuleCompileState& unit, const std::filesystem::path& path) {
         paths.emplace(unit.moduleNameSym, path);
         globals.emplace(unit.moduleNameSym, &unit.ir->globals);
+        for (const auto& gv : unit.ir->globals.variables)
+            if (gv.module.empty() && !gv.externInitName.empty()) globalCallbacks.push_back(gv.externInitName);
         // Sources arrive leaves first, once per module. Synthetic init
         // functions have no public callable and must keep their own IR.
         if (auto* init = unit.ir->initFunction) {
@@ -316,7 +357,7 @@ struct StaticData {
 
     // Keep the producer's layout intact, including padding and interior
     // addresses. An inlined caller may refer to another module's storage.
-    int64_t globalAddress(const Sources& sources, const OpndGlobal& ref) {
+    int64_t globalAddress(const Sources& sources, const OpndGlobal& ref, const Indices& slots) {
         const auto found = sources.globals.find(ref.module);
         if (found == sources.globals.end() || ref.offset < 0 ||
             !found->second->containing(size_t(ref.offset)))
@@ -327,7 +368,18 @@ struct StaticData {
             while (bytes.data.size() % 64) bytes.byte(0);
             it->second = base + int64_t(bytes.data.size());
             const auto& data = segment.initialData;
+            const auto start = bytes.data.size();
             bytes.data.insert(bytes.data.end(), data.begin(), data.end());
+            // A named initializer has no FUNC_ADDR instruction. Relocate
+            // its slot before the instance runs any module initializer.
+            for (const auto& gv : segment.variables) {
+                if (!gv.module.empty() || gv.externInitName.empty()) continue;
+                if (gv.size != 8 || gv.offset > data.size() || data.size() - gv.offset < 8)
+                    throw std::runtime_error("Wasm invalid global callback storage");
+                uint64_t slot = slots.at(sources.definitions.at(gv.externInitName));
+                for (size_t j = 0; j < 8; ++j)
+                    bytes.data[start + gv.offset + j] = uint8_t(slot >> (8 * j));
+            }
         }
         return it->second + ref.offset;
     }
@@ -547,12 +599,17 @@ struct PanicPaths {
     };
     std::map<const Function*, Frame> frames;
 
-    explicit PanicPaths(const Sources& sources) {
+    PanicPaths(const Sources& sources, const Indices& globalSlots) {
         std::map<const Function*, std::vector<const Function*>> callers;
+        std::vector<const Function*> indirect;
+        std::set<const Function*> addressed;
+        for (const auto& entry : globalSlots) addressed.insert(entry.first);
         std::vector<const Function*> work;
         for (auto [fn, ir] : sources.owner) {
             for (const auto& b : fn->blocks) {
                 for (const auto& in : b->instructions) {
+                    if (in.op == OpRegistry::CALL_INDIRECT) indirect.push_back(fn);
+                    if (in.op == OpRegistry::FUNC_ADDR) addressed.insert(sources.resolve(*ir, in));
                     if (in.op != OpRegistry::CALL) continue;
                     if (panicCall(*ir, in)) work.push_back(fn);
                     else if (auto* target = sources.resolve(*ir, in)) callers[target].push_back(fn);
@@ -563,6 +620,12 @@ struct PanicPaths {
             auto* fn = work.back();
             work.pop_back();
             if (!frames.try_emplace(fn).second) continue;
+            // Conservatively propagate a possible callback panic to all
+            // indirect callers, including calls through a stored pointer.
+            if (addressed.count(fn)) {
+                work.insert(work.end(), indirect.begin(), indirect.end());
+                indirect.clear();
+            }
             for (auto* caller : callers[fn]) work.push_back(caller);
         }
     }
@@ -580,6 +643,7 @@ struct PanicPaths {
             for (const auto& b : it->second.blocks) {
                 if (!b) continue;
                 for (const auto& in : b->instructions) {
+                    if (in.op == OpRegistry::CALL_INDIRECT) canPanic = true;
                     if (in.op == OpRegistry::CALL &&
                         (panicCall(ir, in) || frames.count(sources.resolve(ir, in)))) canPanic = true;
                 }
@@ -618,8 +682,8 @@ struct PanicPaths {
                     auto it = std::find(open.rbegin(), open.rend(), in.imm);
                     if (it != open.rend()) open.erase(std::next(it).base());
                 }
-                if (in.op != OpRegistry::CALL) continue;
-                if (!panicCall(ir, in) && !frames.count(sources.resolve(ir, in))) continue;
+                if (in.op != OpRegistry::CALL_INDIRECT &&
+                    (in.op != OpRegistry::CALL || (!panicCall(ir, in) && !frames.count(sources.resolve(ir, in))))) continue;
                 size_t cut = j + 1;
                 // A returned owner is already in caller storage. Include
                 // its layout marker, but never execute the next expression.
@@ -794,6 +858,7 @@ struct Body {
     IR& ir;
     const Function& fn;
     const Indices& indices;
+    Callbacks& callbacks;
     const Sources& sources;
     StaticData& storage;
     Bytes code;
@@ -811,8 +876,8 @@ struct Body {
     const BasicBlock* next = nullptr;
 
     Body(const Sources& units, const Function& f, const Indices& ids, bool withStack, StaticData& data,
-         const std::map<SumKind, size_t>& sumIndices)
-        : ir(*units.owner.at(&f)), fn(f), indices(ids), sources(units), storage(data),
+         const std::map<SumKind, size_t>& sumIndices, Callbacks& dispatch)
+        : ir(*units.owner.at(&f)), fn(f), indices(ids), callbacks(dispatch), sources(units), storage(data),
           pc(argumentCount(f) + (withStack ? 1 : 0)), stack(withStack), sums(sumIndices) {}
 
     [[noreturn]] void fail(const std::string& reason) const {
@@ -829,7 +894,8 @@ struct Body {
 
     void get(VReg r, bool wide) {
         if (r != NO_REG && r == frame.pending) {
-            code.byte(0x23); code.count(panicGlobal);
+            if (panicGlobal) { code.byte(0x23); code.count(panicGlobal); }
+            else { code.byte(0x42); code.literal(0); } // only unreachable targets could panic
         } else code.local(0x20, slot(r));
         if (!wide) code.byte(0xa7); // i32.wrap_i64
     }
@@ -989,7 +1055,7 @@ struct Body {
             const auto* ref = std::get_if<OpndGlobal>(&in.operand);
             if (!ref) fail("missing global offset");
             code.byte(0x42);
-            code.literal(storage.globalAddress(sources, *ref));
+            code.literal(storage.globalAddress(sources, *ref, callbacks.slots));
             put(in.rd, true);
             return;
         }
@@ -1021,6 +1087,45 @@ struct Body {
             (op == Op::SUB_RI && d == x64::RSP && s == x64::RSP && in.imm == int64_t(fn.stackSize)) ||
             (op == Op::LEA_R && d == x64::RBP && s == x64::RSP) ||
             (op == Op::MOV_RR && d == x64::RSP && s == x64::RBP)) return;
+        if (op == OpRegistry::FUNC_ADDR) {
+            code.byte(0x42); code.literal(callbacks.slots.at(sources.callee(ir, in)));
+            put(in.rd, true);
+            return;
+        }
+        if (op == OpRegistry::CALL_INDIRECT) {
+            if (!in.callReturnType || in.callArgTypes.size() != in.callArgs.size())
+                fail("missing indirect call signature");
+            Bytes signature;
+            signature.byte(0x60);
+            signature.count(in.callArgs.size() + (stack ? 1 : 0));
+            for (size_t i = 0; i < in.callArgs.size(); ++i) {
+                auto* arg = in.callArgTypes[i];
+                if (!arg) fail("missing indirect parameter type");
+                auto type = parameter(ir.types, arg);
+                if (!type) fail("unsupported indirect parameter type");
+                signature.byte(type);
+                readValue(in.callArgs[i], type);
+            }
+            if (stack) {
+                signature.byte(I64);
+                frameAddress(-int64_t(fn.stackSize));
+            }
+            const auto* ret = in.callReturnType;
+            auto result = callResultType(ir.types, ret, ret->returnByAddress());
+            if (!result) fail("unsupported indirect result type");
+            signature.count(result == Void ? 0 : 1);
+            if (result != Void) signature.byte(result);
+            // Do not let a corrupt 64-bit handle alias a valid 32-bit index.
+            get(in.rs1, true); code.byte(0x42); code.literal(UINT32_MAX); code.byte(0x56);
+            code.byte(0x04); code.byte(Void); code.byte(0x00); code.byte(0x0b);
+            get(in.rs1, false);
+            code.byte(0x11); code.count(callbacks.intern(signature)); code.byte(0);
+            if (result != Void) {
+                if (in.callResult == NO_REG) code.byte(0x1a);
+                else writeValue(in.callResult, result);
+            }
+            return;
+        }
         if (op == OpRegistry::CALL) {
             if (auto kind = weightedSum(ir, in); kind != SumKind::None) {
                 for (auto arg : in.callArgs) get(arg, true);
@@ -1397,7 +1502,7 @@ Bytes encode(const Sources& sources, const Runtime::ModuleCompileState& root) {
         if (!f->callable || f->callable->module != root.moduleNameSym ||
             !checker.getExports().callables.count(f->declaredName)) continue;
         if (!sources.owner.count(f.get())) throw std::runtime_error("Wasm export requires early IR");
-        if (f->returnType->unwrap()->isPointer() || f->hiddenRetPtrVReg != NO_REG ||
+        if (f->returnType->unwrap()->isPointer() || f->returnType->isFunctionPtr() || f->hiddenRetPtrVReg != NO_REG ||
             byteValue(root.ir->types, f->returnType))
             throw std::runtime_error("Wasm unsupported return type");
         for (const auto& p : f->params)
@@ -1409,6 +1514,7 @@ Bytes encode(const Sources& sources, const Runtime::ModuleCompileState& root) {
     if (exports.empty() || exports.size() != checker.getExports().callables.size())
         throw std::runtime_error("Wasm requires concrete exported functions");
     Indices ids;
+    Callbacks callbacks;
     std::vector<Function*> funcs;
     // Breadth-first discovery starts at public entries and module initializers.
     std::vector<size_t> callers;
@@ -1420,6 +1526,17 @@ Bytes encode(const Sources& sources, const Runtime::ModuleCompileState& root) {
     };
     for (auto& e : exports) add(e.second, funcs.size());
     for (auto* init : sources.initializers) add(init, funcs.size());
+    auto addressTaken = [&](Function* target, size_t caller) {
+        add(target, caller);
+        if (callbacks.slots.emplace(target, callbacks.targets.size() + 1).second)
+            callbacks.targets.push_back(ids.at(target));
+    };
+    for (auto name : sources.globalCallbacks) {
+        auto it = sources.definitions.find(name);
+        if (it == sources.definitions.end())
+            throw std::runtime_error("Wasm needs a source body for global callback " + std::string(name.c_str()));
+        addressTaken(it->second, funcs.size());
+    }
     auto diagnostic = [&](size_t i, const std::runtime_error& error) {
         const auto* ci = funcs[i]->callable;
         const auto init = sources.initModules.find(funcs[i]);
@@ -1433,7 +1550,9 @@ Bytes encode(const Sources& sources, const Runtime::ModuleCompileState& root) {
             if (callers[i] == i) break;
             i = callers[i];
         }
-        message += sources.initModules.count(funcs[i]) ? "\n  from initializer " : "\n  from export ";
+        if (sources.initModules.count(funcs[i])) message += "\n  from initializer ";
+        else if (i >= exports.size()) message += "\n  from global callback ";
+        else message += "\n  from export ";
         for (auto it = chain.rbegin(); it != chain.rend(); ++it) {
             if (it != chain.rbegin()) message += " -> ";
             const auto module = sources.initModules.find(funcs[*it]);
@@ -1446,7 +1565,7 @@ Bytes encode(const Sources& sources, const Runtime::ModuleCompileState& root) {
     bool compare = false;
     std::map<SumKind, size_t> sums;
     bool panic = false;
-    PanicPaths paths(sources);
+    PanicPaths paths(sources, callbacks.slots);
     for (size_t i = 0; i < funcs.size(); ++i) {
         IR& ir = *sources.owner.at(funcs[i]);
         // Discover calls only after the shared lifetime passes have added
@@ -1491,6 +1610,13 @@ Bytes encode(const Sources& sources, const Runtime::ModuleCompileState& root) {
                 const auto& in = ins[j];
                 if (in.op == Op::ASM_BLOCK)
                     throw diagnostic(i, std::runtime_error("Wasm cannot emit inline assembly"));
+                if (in.op == OpRegistry::FUNC_ADDR) {
+                    try {
+                        addressTaken(sources.callee(ir, in), i);
+                    } catch (const std::runtime_error& e) {
+                        throw diagnostic(i, e);
+                    }
+                }
                 if (in.op == OpRegistry::CALL) {
                     if (panicCall(ir, in)) {
                         panic = true;
@@ -1532,11 +1658,11 @@ Bytes encode(const Sources& sources, const Runtime::ModuleCompileState& root) {
     size_t count = savePanicIndex + (panic ? 1 : 0);
     for (auto& entry : sums) entry.second = count++;
     count += (wrap ? exports.size() : 0) + (needsStart ? 1 : 0);
-    types.count(count);
+    callbacks.firstType = count;
     functions.count(count);
     bodies.count(count);
     auto signature = [&](const Function* f, bool internal) {
-        Body body(sources, *f, ids, stack, storage, sums);
+        Body body(sources, *f, ids, stack, storage, sums, callbacks);
         auto result = resultType(body.ir.types, *f);
         if (!result) body.fail("unsupported return type");
         types.byte(0x60);
@@ -1555,7 +1681,7 @@ Bytes encode(const Sources& sources, const Runtime::ModuleCompileState& root) {
         try {
             signature(f, stack);
             functions.count(ids.at(f));
-            Body body(sources, *f, ids, stack, storage, sums);
+            Body body(sources, *f, ids, stack, storage, sums, callbacks);
             body.compareIndex = compareIndex;
             body.panicGlobal = panic ? baseGlobals : 0;
             body.savePanic = savePanicIndex;
@@ -1672,8 +1798,13 @@ Bytes encode(const Sources& sources, const Runtime::ModuleCompileState& root) {
         entry.byte(0x0b);
         bodies.sized(entry);
     }
-    module.section(1, types);
+    Bytes allTypes;
+    allTypes.count(count + callbacks.signatures.size());
+    allTypes.append(types);
+    allTypes.append(callbacks.types);
+    module.section(1, allTypes);
     module.section(3, functions);
+    callbacks.table(module);
     Bytes memory{{1, 4}};
     // Leave at least as much host buffer space as a module without static data.
     memory.count(size_t(pages));
@@ -1681,6 +1812,7 @@ Bytes encode(const Sources& sources, const Runtime::ModuleCompileState& root) {
     module.section(6, globals);
     module.section(7, names);
     if (needsStart) module.section(8, start);
+    callbacks.elements(module);
     module.section(10, bodies);
     storage.appendTo(module);
     return module;
@@ -1716,8 +1848,10 @@ void finishSource(Runtime& rt, Sources& sources, bool root) {
                 var.init->kind == NodeKind::STRING_LITERAL && gv->needsRuntimeInit();
             const bool buffer = gv->type && gv->type->isBuffer() &&
                 plainElement(state.ir->types, gv->type->unwrap()->base);
-            if (!gv->type || (!literal && !buffer && !plainElement(state.ir->types, gv->type)) || !gv->externInitName.empty())
-                reject("expected plain numeric storage without pointers");
+            const bool callback = gv->type && gv->type->isFunctionPtr();
+            if (!callback && (!gv->type || (!literal && !buffer && !plainElement(state.ir->types, gv->type)) ||
+                              !gv->externInitName.empty()))
+                reject("expected plain numeric storage without pointers or an internal function pointer");
             if (gv->initFromData || (gv->needsRuntimeInit() && (!gv->initNode || !state.ir->initFunction)))
                 reject("missing a supported initializer body");
             checkSource(*decl, rt.sourcePath);
