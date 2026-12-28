@@ -1029,6 +1029,22 @@ export function next(Stmt* q) -> OdbcResult<bool> {
     return OdbcResult<bool>::ok(true);
 }
 
+// The next statement's result, after `query` ran several separated by `;`: ok(true) when there
+// is one, its columns ready for `next` (none for a statement that returns no rows); ok(false) when
+// the batch is done. A later statement's failure is its diagnostic here, not the end.
+export function more_results(Stmt* q) -> OdbcResult<bool> {
+    if (q.handle ==@ null) { return OdbcResult<bool>::ok(false); }
+    int rc = _SQLMoreResults(q.handle);
+    if (rc == ODBC_NO_DATA) {
+        q.has_results = false;
+        return OdbcResult<bool>::ok(false);
+    }
+    if (!_odbc_ok(rc)) { return OdbcResult<bool>::error(_get_diag(ODBC_HANDLE_STMT, q.handle)); }
+    _populate_columns(q);
+    q.has_results = true;
+    return OdbcResult<bool>::ok(true);
+}
+
 // ============================================================================
 // Stmt — Cell access (current row)
 // ============================================================================
