@@ -229,6 +229,16 @@ Reentering the same instance from a host function traps. If a host
 exception escapes through Wasm, discard that instance. Phorm cleanup
 cannot run on this path and subsequent calls trap.
 
+\paragraph{Numeric conversions.}
+
+Converting a \texttt{float} or \texttt{double} to an integer truncates
+toward zero. As on native x64, the conversion first produces a signed
+32-bit or 64-bit result. If the truncated value is outside that signed
+range, or the input is NaN or infinite, the result is the signed minimum
+for that width. For example, converting \(3\times10^9\) to \texttt{i32}
+gives \(-2147483648\). An unsigned destination interprets the same bits
+as unsigned. The conversion does not trap.
+
 \paragraph{Numerical libraries.}
 
 Use ordinary \texttt{import blas;} and export a small wrapper with

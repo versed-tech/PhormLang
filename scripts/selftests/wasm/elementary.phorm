@@ -1,4 +1,12 @@
 import math;
+export function i32f(float x) -> i32 { return i32(x); }
+export function i32d(double x) -> i32 { return i32(x); }
+export function i64f(float x) -> i64 { return i64(x); }
+export function i64d(double x) -> i64 { return i64(x); }
+export function widen_signed(double x) -> i64 { return i32(x); }
+export function widen_unsigned(double x) -> u64 { return u32(x); }
+export function left32(u32 x, int n) -> u32 { return x << n; }
+export function right64(u64 x, int n) -> u64 { return x >> n; }
 export function fused(double a, double b, double c) -> double { return fma(a,b,c); }
 export function root(double x) -> double { return sqrt(x); }
 export function root32(float x) -> float { return sqrt(x); }

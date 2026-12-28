@@ -580,6 +580,10 @@ TEST_CASE("Wasm preserves scalar widths in exported signatures", "[wasm]") {
         export function widen(float x) -> double { return x; }
         export function root(double x) -> double { return __sqrt(x); }
         export function root32(float x) -> float { return __sqrt(x); }
+        export function trunc32f(float x) -> int { return int(x); }
+        export function trunc32d(double x) -> int { return int(x); }
+        export function trunc64f(float x) -> i64 { return i64(x); }
+        export function trunc64d(double x) -> i64 { return i64(x); }
         export function diff(i64 x, i64 y) -> i64 { return x - y; }
     )";
     REQUIRE(compileWasmFile(source, output, g_testOptLevel));
@@ -590,6 +594,11 @@ TEST_CASE("Wasm preserves scalar widths in exported signatures", "[wasm]") {
     CHECK(bytes.find("\x60\x01\x7d\x01\x7c") != std::string::npos);
     CHECK(bytes.find("\x9f\xbd") != std::string::npos);
     CHECK(bytes.find("\x91\xbc") != std::string::npos);
+    // The guarded conversions use trunc_s in the true arm.
+    CHECK(bytes.find("\xa8\x05") != std::string::npos);
+    CHECK(bytes.find("\xaa\x05") != std::string::npos);
+    CHECK(bytes.find("\xae\x05") != std::string::npos);
+    CHECK(bytes.find("\xb0\x05") != std::string::npos);
     CHECK(bytes.find("\x60\x02\x7e\x7e\x01\x7e") != std::string::npos);
 }
 

@@ -55,6 +55,8 @@ assert.deepEqual(Array.from(new Float32Array(w.memory.buffer, Number(c), 8)), [1
 assert.equal(w.signed_div(-13, 3), -4);
 assert.equal(w.signed_mod(-13n, 3n), -1n);
 assert.throws(() => w.signed_div(7, 0), WebAssembly.RuntimeError);
+assert.throws(() => w.signed_div(-2147483648, -1), WebAssembly.RuntimeError);
+assert.throws(() => w.signed_mod(1n, 0n), WebAssembly.RuntimeError);
 assert.equal(w.panic_message.value, 0n);
 assert.deepEqual([-7, 5, 11].map(w.select_case), [1, 2, 3]);
 assert.equal(w.payload(42), 42);

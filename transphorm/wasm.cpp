@@ -1170,6 +1170,31 @@ struct Body {
         writeValue(in.rd, type);
     }
 
+    void truncateToInt(const Instruction& in, uint8_t from, uint8_t to) {
+        // CVTT returns the signed minimum on overflow or NaN. Wasm
+        // trunc_s traps instead. The minimum itself (and values just
+        // below it that truncate to it) can take the fallback too.
+        const bool wide = to == I64;
+        const bool dbl = from == F64;
+        auto minimum = [&] {
+            code.byte(wide ? 0x42 : 0x41);
+            code.literal(wide ? INT64_MIN : INT32_MIN);
+        };
+        readValue(in.rs1, from);
+        code.byte(dbl ? 0x99 : 0x8b); // abs
+        minimum();
+        // Unsigned conversion of the sign bit gives exactly 2^31 or 2^63.
+        code.byte(dbl ? (wide ? 0xba : 0xb8) : (wide ? 0xb5 : 0xb3));
+        code.byte(dbl ? 0x63 : 0x5d); // ordered less than
+        code.byte(0x04); code.byte(to);
+        readValue(in.rs1, from);
+        code.byte(wide ? (dbl ? 0xb0 : 0xae) : (dbl ? 0xaa : 0xa8));
+        code.byte(0x05);
+        minimum();
+        code.byte(0x0b);
+        writeValue(in.rd, to);
+    }
+
     void extend(const Instruction& in) {
         const bool sign = in.hasFlag(FLAG_SIGNED);
         get(in.rs1, false);
@@ -1444,6 +1469,10 @@ struct Body {
             put(in.rd, wide);
             return;
         }
+        case Op::CVTTSS2SI_R32_RR: return truncateToInt(in, F32, I32);
+        case Op::CVTTSD2SI_R32_RR: return truncateToInt(in, F64, I32);
+        case Op::CVTTSS2SI_RR: return truncateToInt(in, F32, I64);
+        case Op::CVTTSD2SI_RR: return truncateToInt(in, F64, I64);
         case Op::CVTSI2SS_R32_RR: return unary(in, I32, F32, 0xb2);
         case Op::CVTSI2SS_RR: return unary(in, I64, F32, 0xb4);
         case Op::CVTSD2SS_RR: return unary(in, F64, F32, 0xb6);

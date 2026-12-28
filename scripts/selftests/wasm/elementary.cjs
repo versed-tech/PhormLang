@@ -2,6 +2,34 @@ const assert = require('node:assert/strict');
 const mod = new WebAssembly.Module(require('node:fs').readFileSync('program.wasm'));
 assert.deepEqual(WebAssembly.Module.imports(mod), []);
 const w = new WebAssembly.Instance(mod).exports;
+// Use BigInt to compare the exact truncated integer with signed bounds.
+// Round the float input before computing that reference.
+for (const [convert, bits, round] of [
+    [w.i32f, 32, Math.fround], [w.i32d, 32, Number],
+    [w.i64f, 64, Math.fround], [w.i64d, 64, Number]
+]) {
+    const limit = 2 ** (bits - 1);
+    const bound = BigInt(limit);
+    for (const value of [0, -0, 0.99, -0.99, 17.9, -17.9, NaN, Infinity, -Infinity,
+        Number.MIN_VALUE, Number.MAX_VALUE, limit - 0.25, -limit - 0.9,
+        limit, -limit, limit + 1, -limit - 1,
+        limit - limit * 2 ** -53, limit - limit * 2 ** -24,
+        -limit + limit * 2 ** -53, -limit + limit * 2 ** -24]) {
+        const x = round(value);
+        const n = Number.isFinite(x) ? BigInt(Math.trunc(x)) : -bound;
+        const expected = n >= -bound && n < bound ? n : -bound;
+        assert.equal(convert(value), bits === 32 ? Number(expected) : expected,
+            convert.name + ' input ' + value);
+    }
+}
+assert.equal(w.widen_signed(-3.75), -3n);
+assert.equal(w.widen_unsigned(-3.75), 4294967293n);
+assert.equal(w.widen_unsigned(NaN), 2147483648n);
+for (const n of [-1, 0, 1, 31, 32, 33, 63, 64, 65, 127]) {
+    assert.equal(w.left32(3, n), 3 << n);
+    const shifted = 0x8000000000000001n >> BigInt(n & 63);
+    assert.equal(w.right64(0x8000000000000001n, n), BigInt.asIntN(64, shifted));
+}
 for (const x of [-1, -0, 0, 2, 4, Infinity, NaN]) {
     assert.equal(w.root(x), Math.sqrt(x));
     assert.equal(w.root32(x), Math.fround(Math.sqrt(x)));
