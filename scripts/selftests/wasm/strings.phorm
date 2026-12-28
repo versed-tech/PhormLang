@@ -1,0 +1,65 @@
+import array;
+import string;
+
+export function work(const char* src) -> size_t {
+    string s = src;
+    s += "!";
+    return len(s);
+}
+
+#noinline function decorate(const string s) -> string {
+    string result = s;
+    result += "!";
+    return result;
+}
+
+export function render(const char* src, size_t n, char* dst) -> size_t {
+    string s = string(src, n);
+    string t = decorate(s);
+    if (n > 0) { t[0] = '#'; }
+    memcpy(dst, data(s), n);
+    memcpy(dst +@ n, data(t), len(t) + 1);
+    return len(t);
+}
+
+export function twice(const char* src, char* dst) -> size_t {
+    string s = src;
+    append(&s, data(s), len(s));
+    memcpy(dst, data(s), len(s) + 1);
+    return len(s);
+}
+
+export function cmp(const char* a, const char* b) -> int {
+    string x = a;
+    string y = b;
+    return compare(x, y);
+}
+
+export function ccmp(const char* a, const char* b) -> int {
+    return strcmp(a, b);
+}
+
+export function bytes_cmp(const u8* a, const u8* b, size_t n) -> int {
+    return memcmp(a, b, n);
+}
+
+export function sliced(const char* src, size_t offset, size_t n, char* dst) -> size_t {
+    string s = src;
+    string[] parts;
+    push(parts, substr(s, offset, n));
+    push(parts, s);
+    clear(s);
+    string result = parts[0] + parts[1];
+    memcpy(dst, data(result), len(result) + 1);
+    return len(result);
+}
+
+export function byte_at(const char* src, size_t n) -> int {
+    string s = src;
+    push_back(&s, 'x');
+    return u8(charAt(s, n));
+}
+
+export function bounded(const char* a, const char* b, size_t n) -> int {
+    return strncmp(a, b, n);
+}

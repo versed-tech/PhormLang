@@ -79,7 +79,14 @@ uint8_t publicParameter(const TypeRegistry& types, const TypeInfo* t) {
     return plainElement(types, t->base) ? I64 : 0;
 }
 
+bool byteValue(const TypeRegistry& types, const TypeInfo* t) {
+    const auto& b = types.builtins();
+    t = t->unwrap();
+    return t == b.t_bool || t == b.t_char || t == b.t_u8 || t == b.t_i8;
+}
+
 uint8_t parameter(const TypeRegistry& types, const TypeInfo* t) {
+    if (byteValue(types, t)) return I32;
     if (t->unwrap()->isPointer() || types.passByPointer(t)) return I64;
     return scalar(types, t);
 }
@@ -89,6 +96,7 @@ size_t argumentCount(const Function& f) {
 }
 
 uint8_t resultType(const TypeRegistry& types, const Function& f) {
+    if (byteValue(types, f.returnType)) return I32;
     if (f.hiddenRetPtrVReg != NO_REG) return I64;
     if (f.returnType == types.builtins().t_void) return Void;
     if (f.returnType->unwrap()->isPointer()) return I64;
@@ -173,21 +181,43 @@ struct Sources {
             if (f.get() == unit.ir->initFunction) continue;
             if (!f->callable || f->isPipelined()) continue;
             owner.emplace(f.get(), unit.ir.get());
-            if (f->callable->module == unit.moduleNameSym)
+            // A dependency can instantiate a foreign generic before the
+            // caller. Preserve the template's qualified identity while
+            // lowering its body against the instantiating unit's registry.
+            if (f->callable->module == unit.moduleNameSym || f->callable->instantiation)
                 definitions.emplace(qualifiedCallName(f->callable), f.get());
         }
     }
 
     Function* callee(IR& ir, const Instruction& in) const {
         auto* ci = callTargetOf(in, ir.callables);
+        if (ci && ci->kind == CallableInfo::ImplKind::EXTERN)
+            throw std::runtime_error("Wasm cannot call external function " + std::string(qualifiedCallName(ci).c_str()));
         // A generic body can be instantiated in the consumer.
-        if (ci && ci->function && owner.count(ci->function)) return ci->function;
+        if (ci && ci->kind == CallableInfo::ImplKind::FUNCTION && ci->function &&
+            owner.count(ci->function)) return ci->function;
         ISymbol name = ci ? qualifiedCallName(ci) : in.funcName;
         auto found = definitions.find(name);
         if (found != definitions.end()) return found->second;
         throw std::runtime_error("Wasm needs a source body for " + std::string(name.c_str()));
     }
 };
+
+uint8_t setComparison(Op op) {
+    switch (op) {
+    case Op::SETE_R:  return 0x46;
+    case Op::SETNE_R: return 0x47;
+    case Op::SETL_R:  return 0x48;
+    case Op::SETB_R:  return 0x49;
+    case Op::SETG_R:  return 0x4a;
+    case Op::SETA_R:  return 0x4b;
+    case Op::SETLE_R: return 0x4c;
+    case Op::SETBE_R: return 0x4d;
+    case Op::SETGE_R: return 0x4e;
+    case Op::SETAE_R: return 0x4f;
+    default: return 0;
+    }
+}
 
 uint8_t comparison(Op op) {
     switch (op) {
@@ -445,7 +475,27 @@ struct HeapCode : Bytes {
     }
 };
 
-enum class BulkOp { None, Copy, Fill };
+// (left, right, count) -> signed difference of the first unequal bytes.
+struct CompareCode : Bytes {
+    CompareCode() {
+        byte(1); byte(1); byte(I32); // difference
+        byte(0x03); byte(Void); // loop
+        local(0x20, 2); byte(0x50); byte(0x04); byte(Void);
+        constant(0); byte(0x0f); byte(0x0b);
+        for (int p = 0; p < 2; ++p) {
+            local(0x20, p); byte(0x50); byte(0x04); byte(Void); byte(0x00); byte(0x0b);
+            local(0x20, p); byte(0x2d); byte(0); byte(0); // i32.load8_u
+        }
+        byte(0x6b); local(0x22, 3); byte(0x04); byte(Void);
+        local(0x20, 3); byte(0x0f); byte(0x0b);
+        for (int p = 0; p < 3; ++p) {
+            local(0x20, p); byte(0x42); literal(p == 2 ? -1 : 1); byte(0x7c); local(0x21, p);
+        }
+        byte(0x0c); byte(0); byte(0x0b); byte(0x00); byte(0x0b);
+    }
+};
+
+enum class BulkOp { None, Copy, Fill, Compare };
 
 BulkOp bulkCall(IR& ir, const Instruction& in) {
     const auto* callee = callTargetOf(in, ir.callables);
@@ -453,6 +503,8 @@ BulkOp bulkCall(IR& ir, const Instruction& in) {
     const auto& builtins = ir.callables.builtins();
     if (callee == builtins.mem_copy || callee == builtins.mem_move) return BulkOp::Copy;
     if (callee == builtins.mem_set) return BulkOp::Fill;
+    if (callee->kind == CallableInfo::ImplKind::INTRINSIC && callee->name == ISYM("memcmp"))
+        return BulkOp::Compare;
     return BulkOp::None;
 }
 
@@ -467,6 +519,7 @@ struct Body {
     std::map<const BasicBlock*, int32_t> blocks;
     size_t pc;
     bool stack;
+    size_t compareIndex = 0;
     bool structured = false;
     std::vector<const BasicBlock*> labels;
     const BasicBlock* next = nullptr;
@@ -687,6 +740,13 @@ struct Body {
             const auto operation = bulkCall(ir, in);
             if (operation != BulkOp::None) {
                 if (in.callArgs.size() != 3) fail("invalid bulk memory call");
+                if (operation == BulkOp::Compare) {
+                    for (auto arg : in.callArgs) get(arg, true);
+                    code.byte(0x10); code.count(compareIndex);
+                    if (in.callResult == NO_REG) code.byte(0x1a);
+                    else put(in.callResult, false);
+                    return;
+                }
                 return bulk(operation, in.callArgs[0], in.callArgs[1], in.callArgs[2], 0);
             }
             auto* target = sources.callee(ir, in);
@@ -757,19 +817,26 @@ struct Body {
             put(in.rd, wide);
             return;
         }
+        case Op::AND_RR: case Op::AND_RI: case Op::OR_RR: case Op::OR_RI:
+        case Op::XOR_RR: case Op::XOR_RI:
         case Op::ADD_RR: case Op::SUB_RR: case Op::IMUL_RR:
         case Op::ADD_RI: case Op::SUB_RI: case Op::IMUL_RI: case Op::SHL_RI: {
-            if (in.size != 4 && in.size != 8) fail("unsupported arithmetic width");
+            if (in.size != 1 && in.size != 2 && in.size != 4 && in.size != 8) fail("unsupported arithmetic width");
             bool wide = in.size == 8;
             get(in.rs1, wide);
-            if (op == Op::ADD_RR || op == Op::SUB_RR || op == Op::IMUL_RR)
+            if (op == Op::ADD_RR || op == Op::SUB_RR || op == Op::IMUL_RR ||
+                op == Op::AND_RR || op == Op::OR_RR || op == Op::XOR_RR)
                 get(in.rs2, wide);
             else if (wide) { code.byte(0x42); code.literal(in.imm); }
             else code.constant(int32_t(in.imm));
             uint8_t base = (op == Op::ADD_RR || op == Op::ADD_RI) ? 0x6a :
                            (op == Op::SUB_RR || op == Op::SUB_RI) ? 0x6b :
+                           (op == Op::AND_RR || op == Op::AND_RI) ? 0x71 :
+                           (op == Op::OR_RR || op == Op::OR_RI) ? 0x72 :
+                           (op == Op::XOR_RR || op == Op::XOR_RI) ? 0x73 :
                            op == Op::SHL_RI ? 0x74 : 0x6c;
             code.byte(uint8_t(base + (wide ? 0x12 : 0)));
+            if (in.size < 4) { code.constant(in.size == 1 ? 255 : 65535); code.byte(0x71); }
             put(in.rd, wide);
             return;
         }
@@ -785,17 +852,34 @@ struct Body {
             if (done) fail("instruction after terminator in " + std::string(b.label.c_str()) +
                            ": " + renderInstr(in));
             if (cmp) {
-                uint8_t test = comparison(in.op);
-                if (!test || (cmp->size != 4 && cmp->size != 8)) fail("unsupported compare/branch pair");
+                const auto set = setComparison(in.op);
+                const auto test = set ? set : comparison(in.op);
+                if (!test || (cmp->size != 1 && cmp->size != 2 && cmp->size != 4 && cmp->size != 8))
+                    fail("unsupported comparison at " + renderInstr(*cmp) + " then " + renderInstr(in));
                 bool wide = cmp->size == 8;
+                auto narrow = [&] {
+                    if (cmp->size >= 4) return;
+                    if (test >= 0x48 && !(test & 1)) code.byte(cmp->size == 1 ? 0xc0 : 0xc1);
+                    else { code.constant(cmp->size == 1 ? 255 : 65535); code.byte(0x71); }
+                };
                 get(cmp->rs1, wide);
-                if (cmp->op == Op::CMP_RR) get(cmp->rs2, wide);
+                narrow();
+                if (cmp->op == Op::CMP_RR || cmp->op == Op::TEST_RR) get(cmp->rs2, wide);
                 else if (wide) { code.byte(0x42); code.literal(cmp->imm); }
                 else code.constant(int32_t(cmp->imm));
+                narrow();
+                if (cmp->op == Op::TEST_RR || cmp->op == Op::TEST_RI) {
+                    if (test > 0x47) fail("unsupported bit test condition");
+                    code.byte(wide ? 0x83 : 0x71);
+                    if (wide) { code.byte(0x42); code.literal(0); }
+                    else code.constant(0);
+                }
                 code.byte(uint8_t(test + (wide ? 0x0b : 0)));
-                jump(in, true);
+                if (set) put(in.rd, false);
+                else jump(in, true);
                 cmp = nullptr;
-            } else if (in.op == Op::CMP_RR || in.op == Op::CMP_RI) {
+            } else if (in.op == Op::CMP_RR || in.op == Op::CMP_RI ||
+                       in.op == Op::TEST_RR || in.op == Op::TEST_RI) {
                 cmp = &in;
             } else if (in.op == Op::X86_JMP) {
                 jump(in, false);
@@ -911,7 +995,8 @@ Bytes encode(const Sources& sources, const Runtime::ModuleCompileState& root) {
         if (!f->callable || f->callable->module != root.moduleNameSym ||
             !checker.getExports().callables.count(f->declaredName)) continue;
         if (!sources.owner.count(f.get())) throw std::runtime_error("Wasm export requires early IR");
-        if (f->returnType->unwrap()->isPointer() || f->hiddenRetPtrVReg != NO_REG)
+        if (f->returnType->unwrap()->isPointer() || f->hiddenRetPtrVReg != NO_REG ||
+            byteValue(root.ir->types, f->returnType))
             throw std::runtime_error("Wasm unsupported return type");
         for (const auto& p : f->params)
             if (!publicParameter(root.ir->types, p.second)) throw std::runtime_error("Wasm unsupported parameter type");
@@ -956,6 +1041,7 @@ Bytes encode(const Sources& sources, const Runtime::ModuleCompileState& root) {
         return std::runtime_error(message);
     };
     bool heap = false;
+    bool compare = false;
     for (size_t i = 0; i < funcs.size(); ++i) {
         // Discover calls only after the shared lifetime passes have added
         // destructors. Keep the early IR calling convention for Wasm.
@@ -975,8 +1061,12 @@ Bytes encode(const Sources& sources, const Runtime::ModuleCompileState& root) {
             auto& ins = b->instructions;
             for (size_t j = 0; j < ins.size(); ++j) {
                 const auto& in = ins[j];
+                if (in.op == Op::ASM_BLOCK)
+                    throw diagnostic(i, std::runtime_error("Wasm cannot emit inline assembly"));
                 if (in.op == OpRegistry::CALL && heapCall(*sources.owner.at(funcs[i]), in) != HeapOp::None) {
                     heap = true;
+                } else if (in.op == OpRegistry::CALL && bulkCall(*sources.owner.at(funcs[i]), in) == BulkOp::Compare) {
+                    compare = true;
                 } else if (in.op == OpRegistry::CALL && bulkCall(*sources.owner.at(funcs[i]), in) == BulkOp::None) {
                     try {
                         add(sources.callee(*sources.owner.at(funcs[i]), in), i);
@@ -998,6 +1088,7 @@ Bytes encode(const Sources& sources, const Runtime::ModuleCompileState& root) {
     const bool needsStart = !sources.initializers.empty();
     if (heap && exports.count("buffer_end")) throw std::runtime_error("Wasm reserved export: buffer_end");
     size_t count = funcs.size() + (stack ? exports.size() : 0) + (needsStart ? 1 : 0) + (heap ? 1 : 0);
+    if (compare) ++count;
     types.count(count);
     functions.count(count);
     bodies.count(count);
@@ -1021,7 +1112,9 @@ Bytes encode(const Sources& sources, const Runtime::ModuleCompileState& root) {
         try {
             signature(f, stack);
             functions.count(ids.at(f));
-            bodies.sized(Body(sources, *f, ids, stack, storage).lower());
+            Body body(sources, *f, ids, stack, storage);
+            body.compareIndex = funcs.size() + (heap ? 1 : 0);
+            bodies.sized(body.lower());
         } catch (const std::runtime_error& e) {
             throw diagnostic(ids.at(f), e);
         }
@@ -1051,6 +1144,12 @@ Bytes encode(const Sources& sources, const Runtime::ModuleCompileState& root) {
             globals.literal(pages * page); globals.byte(0x0b);
         }
         names.name("buffer_end"); names.byte(3); names.count(1);
+    }
+    if (compare) {
+        types.byte(0x60); types.count(3); types.byte(I64); types.byte(I64); types.byte(I64);
+        types.count(1); types.byte(I32);
+        functions.count(wrapper++);
+        bodies.sized(CompareCode());
     }
     for (auto& e : exports) {
         names.name(e.first);
@@ -1116,7 +1215,11 @@ void finishSource(Runtime& rt, Sources& sources, bool root) {
         throw std::runtime_error(rt.sourcePath.string() + ": Wasm cannot relocate frozen host images");
     for (const auto& stmt : state.program->statements) {
         const auto& decl = stmt->kind == NodeKind::EXPORT_DECL ? stmt->exportDecl.declaration : stmt;
-        if (decl->kind == NodeKind::IMPORT_DECL || decl->kind == NodeKind::TYPESUFFIX_DECL) continue;
+        if (decl->kind == NodeKind::IMPORT_DECL || decl->kind == NodeKind::TYPESUFFIX_DECL ||
+            decl->kind == NodeKind::EXTERN_DECL || decl->kind == NodeKind::ENUM_DECL) continue;
+        if (decl->kind == NodeKind::BLOCK && std::all_of(decl->block.statements.begin(),
+                decl->block.statements.end(), [](const auto& s) { return s->kind == NodeKind::EXTERN_DECL; }))
+            continue;
         if (decl->kind == NodeKind::GLOBAL_VAR_DECL) {
             const auto& var = decl->globalVarDecl;
             auto reject = [&](const char* why) {
@@ -1128,7 +1231,9 @@ void finishSource(Runtime& rt, Sources& sources, bool root) {
             if (!gv || !gv->module.empty()) reject("missing module storage");
             const bool literal = gv->type && gv->type->isPointer() && var.init &&
                 var.init->kind == NodeKind::STRING_LITERAL && gv->needsRuntimeInit();
-            if (!gv->type || (!literal && !plainElement(state.ir->types, gv->type)) || !gv->externInitName.empty())
+            const bool buffer = gv->type && gv->type->isBuffer() &&
+                plainElement(state.ir->types, gv->type->unwrap()->base);
+            if (!gv->type || (!literal && !buffer && !plainElement(state.ir->types, gv->type)) || !gv->externInitName.empty())
                 reject("expected plain numeric storage without pointers");
             if (gv->initFromData || (gv->needsRuntimeInit() && (!gv->initNode || !state.ir->initFunction)))
                 reject("missing a supported initializer body");
@@ -1141,7 +1246,7 @@ void finishSource(Runtime& rt, Sources& sources, bool root) {
         }
         if (decl->kind != NodeKind::FUNCTION_DECL)
             throw std::runtime_error(location(rt.sourcePath, decl.get()) +
-                                     "Wasm supports source imports, functions, plain structs and static data");
+                                     "unsupported Wasm declaration " + nodeKindName(decl->kind));
         if (root && stmt->kind == NodeKind::EXPORT_DECL &&
             (!decl->functionDecl.typeParams.empty() || !decl->functionDecl.valueParams.empty()))
             throw std::runtime_error(location(rt.sourcePath, decl.get()) +
@@ -1149,7 +1254,8 @@ void finishSource(Runtime& rt, Sources& sources, bool root) {
         if (decl->functionDecl.onEntry || decl->functionDecl.onExit)
             throw std::runtime_error(location(rt.sourcePath, decl.get()) +
                                      "Wasm does not support module lifecycle hooks");
-        checkSource(*decl, rt.sourcePath);
+        // Check assembly during reachable call discovery. An imported
+        // library can also contain native-only functions that never run.
     }
     state.gen->settleDeferredSpecs(*state.ir);
     sources.add(state, rt.sourcePath);

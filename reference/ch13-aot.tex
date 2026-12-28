@@ -100,6 +100,31 @@ Array arguments and array results are unsupported on exported functions.
 Automatic cleanup runs on normal control flow. A Wasm trap does not
 unwind Phorm scopes.
 
+Use \texttt{import string;} for local strings, including strings in
+dynamic arrays. This example accepts a byte offset and a byte count,
+appends a character, and copies the result to a host buffer.
+
+\begin{lstlisting}
+import string;
+
+export function decorate(const char* src, size_t n, char* dst) -> size_t {
+    string text = string(src, n);
+    text += "!";
+    memcpy(dst, data(text), len(text) + 1);
+    return len(text);
+}
+\end{lstlisting}
+
+Reserve at least \texttt{n + 2} bytes at \texttt{dst} for the appended
+character and trailing zero. The returned length excludes the trailing
+zero. The counted constructor preserves embedded zeros. The single-pointer
+constructor reads up to the first zero. Keep owning strings inside the
+module and pass results back through host buffers.
+
+Byte comparison, copying, concatenation and substring extraction work
+without host imports. A reachable call to an external function such as
+\texttt{snprintf}, or to a helper using x86 assembly, is a compile error.
+
 This target supports a subset of Phorm for scalar and buffer kernels.
 It compiles imported functions from source. Native assembly, actors and
 other services of the native runtime are unavailable. The Wasm compiler

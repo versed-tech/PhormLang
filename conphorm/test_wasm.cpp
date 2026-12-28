@@ -149,6 +149,25 @@ TEST_CASE("Wasm keeps array ownership internal to the module", "[wasm]") {
     CHECK(readWasmTestFile(output) == bytes);
 }
 
+TEST_CASE("Wasm strings use portable dependencies and reject reachable native code", "[wasm]") {
+    const auto source = testTempDir() / "wnative.phorm";
+    const auto output = testTempDir() / "wnative.wasm";
+    const auto fixture = repoRoot() + "scripts/selftests/wasm/strings.phorm";
+    REQUIRE(compileWasmFile(fixture, output, g_testOptLevel));
+    const auto bytes = readWasmTestFile(output);
+    CHECK(bytes.find("libc.so") == std::string::npos);
+    std::ofstream(source) << "import hash; export function bad(u64 x) -> u64 { return mix64(x, x); }";
+    REQUIRE_THROWS_WITH(compileWasmFile(source, output, g_testOptLevel),
+                        Catch::Matchers::Contains("cannot emit inline assembly"));
+    std::ofstream(source) << R"(
+        #from "libc.so.6" { extern function puts(const char* p) -> int; }
+        export function bad(const char* p) -> int { return puts(p); }
+    )";
+    REQUIRE_THROWS_WITH(compileWasmFile(source, output, g_testOptLevel),
+                        Catch::Matchers::Contains("cannot call external function"));
+    CHECK(readWasmTestFile(output) == bytes);
+}
+
 TEST_CASE("Wasm lowers nested control directly and bounds large graphs", "[wasm]") {
     auto output = testTempDir() / "control.wasm";
     REQUIRE(compileWasmFile(repoRoot() + "scripts/selftests/wasm/control.phorm", output, g_testOptLevel));
@@ -287,8 +306,8 @@ TEST_CASE("Wasm global initial bytes are deterministic and unsupported initializ
     REQUIRE(compileWasmFile(source, output, g_testOptLevel));
     CHECK(readWasmTestFile(output) == bytes);
     std::ofstream(source) << "int base = 7;\n"
-                            "#noinline function bad(int* p) -> bool { return *p > 0; }\n"
-                            "int counter = bad(&base) ? 1 : 0; export function readCount() -> int { return counter; }";
+                            "#noinline function bad(int* p) -> i16 { return i16(*p); }\n"
+                            "int counter = bad(&base); export function readCount() -> int { return counter; }";
     REQUIRE_THROWS_WITH(compileWasmFile(source, output, g_testOptLevel),
         Catch::Matchers::Contains("wglobals.phorm:2:") &&
         Catch::Matchers::Contains("from initializer wglobals") &&
@@ -307,8 +326,8 @@ TEST_CASE("Wasm diagnoses an imported function along its public call path", "[wa
     std::filesystem::create_directories(dir);
     const auto source = dir / "wentry.phorm";
     std::ofstream(dir / "whelper.phorm") <<
-        "\n#noinline function unsupported(int* p) -> bool { return *p > 0; }\n"
-        "export #noinline function middle(int* p) -> int { return unsupported(p) ? 1 : 0; }\n";
+        "\n#noinline function unsupported(int* p) -> i16 { return i16(*p); }\n"
+        "export #noinline function middle(int* p) -> int { return unsupported(p); }\n";
     std::ofstream(source) <<
         "import whelper;\nexport function outer(int* p) -> int { return middle(p); }\n";
     REQUIRE_THROWS_WITH(compileWasmFile(source, dir / "wentry.wasm", g_testOptLevel),

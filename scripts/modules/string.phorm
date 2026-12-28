@@ -30,10 +30,14 @@ const u64 _HASH_P1   = 0xE7037ED1A0B428DB;
     extern function _snprintf(char* buf, size_t n, char* fmt, double val, ...) -> int as _snprintf_double;
 }
 #else
+#if (PLATFORM != "Wasm")
 #from "libc.so.6" {
     extern function strlen(const char* s) -> size_t as _c_strlen;
     extern function strcmp(const char* a, const char* b) -> int as _c_strcmp;
     extern function strncmp(const char* a, const char* b, size_t n) -> int as _c_strncmp;
+}
+#endif
+#from "libc.so.6" {
     extern function strtod(const char* str, const char** endptr) -> double as _c_strtod;
     extern function snprintf(char* buf, size_t n, char* fmt, int val, ...) -> int as _snprintf_int;
     extern function snprintf(char* buf, size_t n, char* fmt, size_t val, ...) -> int as _snprintf_uint;
@@ -41,9 +45,35 @@ const u64 _HASH_P1   = 0xE7037ED1A0B428DB;
 }
 #endif
 
+#if (PLATFORM == "Wasm")
+// Linear memory has no host libc. Use byte offsets and unsigned ordering.
+function _c_strlen(const char* s) -> size_t {
+    size_t n = 0;
+    while (s[n] != 0) { ++n; }
+    return n;
+}
+
+export function strlen(const char* s) -> size_t {
+    return _c_strlen(s);
+}
+
+export function strncmp(const char* a, const char* b, size_t n) -> int {
+    for (size_t i = 0; i < n; ++i) {
+        int x = u8(a[i]);
+        int y = u8(b[i]);
+        if (x != y || x == 0) { return x - y; }
+    }
+    return 0;
+}
+
+export function strcmp(const char* a, const char* b) -> int {
+    return strncmp(a, b, size_t(0) - 1);
+}
+#else
 export function_ptr(const char*) -> size_t strlen = _c_strlen;
 export function_ptr(const char*, const char*) -> int strcmp = _c_strcmp;
 export function_ptr(const char*, const char*, size_t) -> int strncmp = _c_strncmp;
+#endif
 
 // =============================================================================
 // string — SSO (Small string Optimization) string type
