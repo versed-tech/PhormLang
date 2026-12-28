@@ -120,6 +120,35 @@ TEST_CASE("Wasm reserves a host buffer limit only for reachable heap calls", "[w
                         Catch::Matchers::Contains("reserved export: buffer_end"));
 }
 
+TEST_CASE("Wasm discovers heap dependencies introduced only by drop elaboration", "[wasm]") {
+    const auto source = testTempDir() / "wdrops.phorm";
+    const auto output = testTempDir() / "wdrops.wasm";
+    std::ofstream(source) << R"(
+        struct Owner { u8* ptr; };
+        destructor Owner { free(this.ptr); }
+        export function example() -> int { Owner local; return 7; }
+    )";
+    REQUIRE(compileWasmFile(source, output, g_testOptLevel));
+    CHECK(readWasmTestFile(output).find("buffer_end") != std::string::npos);
+}
+
+TEST_CASE("Wasm keeps array ownership internal to the module", "[wasm]") {
+    const auto source = testTempDir() / "warrays.phorm";
+    const auto output = testTempDir() / "warrays.wasm";
+    const auto fixture = repoRoot() + "scripts/selftests/wasm/arrays.phorm";
+    REQUIRE(compileWasmFile(fixture, output, g_testOptLevel));
+    const auto bytes = readWasmTestFile(output);
+    REQUIRE(compileWasmFile(fixture, output, g_testOptLevel));
+    CHECK(readWasmTestFile(output) == bytes);
+    std::ofstream(source) << "import array; export function readFirst(int[] a) -> int { return a[0]; }";
+    REQUIRE_THROWS_WITH(compileWasmFile(source, output, g_testOptLevel),
+                        Catch::Matchers::Contains("unsupported parameter type"));
+    std::ofstream(source) << "import array; export function makeList() -> int[] { return [1,2]; }";
+    REQUIRE_THROWS_WITH(compileWasmFile(source, output, g_testOptLevel),
+                        Catch::Matchers::Contains("unsupported return type"));
+    CHECK(readWasmTestFile(output) == bytes);
+}
+
 TEST_CASE("Wasm lowers nested control directly and bounds large graphs", "[wasm]") {
     auto output = testTempDir() / "control.wasm";
     REQUIRE(compileWasmFile(repoRoot() + "scripts/selftests/wasm/control.phorm", output, g_testOptLevel));
@@ -258,8 +287,8 @@ TEST_CASE("Wasm global initial bytes are deterministic and unsupported initializ
     REQUIRE(compileWasmFile(source, output, g_testOptLevel));
     CHECK(readWasmTestFile(output) == bytes);
     std::ofstream(source) << "int base = 7;\n"
-                            "#noinline function bad(int* p) -> int* { return p; }\n"
-                            "int counter = *bad(&base); export function readCount() -> int { return counter; }";
+                            "#noinline function bad(int* p) -> bool { return *p > 0; }\n"
+                            "int counter = bad(&base) ? 1 : 0; export function readCount() -> int { return counter; }";
     REQUIRE_THROWS_WITH(compileWasmFile(source, output, g_testOptLevel),
         Catch::Matchers::Contains("wglobals.phorm:2:") &&
         Catch::Matchers::Contains("from initializer wglobals") &&
@@ -278,8 +307,8 @@ TEST_CASE("Wasm diagnoses an imported function along its public call path", "[wa
     std::filesystem::create_directories(dir);
     const auto source = dir / "wentry.phorm";
     std::ofstream(dir / "whelper.phorm") <<
-        "\n#noinline function unsupported(int* p) -> int* { return p; }\n"
-        "export #noinline function middle(int* p) -> int { return *unsupported(p); }\n";
+        "\n#noinline function unsupported(int* p) -> bool { return *p > 0; }\n"
+        "export #noinline function middle(int* p) -> int { return unsupported(p) ? 1 : 0; }\n";
     std::ofstream(source) <<
         "import whelper;\nexport function outer(int* p) -> int { return middle(p); }\n";
     REQUIRE_THROWS_WITH(compileWasmFile(source, dir / "wentry.wasm", g_testOptLevel),

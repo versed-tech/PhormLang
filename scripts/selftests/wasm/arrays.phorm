@@ -1,0 +1,70 @@
+import array;
+
+const char* digits = "0123456789";
+
+#noinline function select_digit(int i) -> const char* {
+    return digits +@ i;
+}
+
+export function digit_at(int i) -> int {
+    return *select_digit(i);
+}
+
+export function sum(int n) -> int {
+    int[] values;
+    for (int i = 0; i < n; ++i) { push(values, i); }
+    int total = 0;
+    for (int i = 0; i < n; ++i) { total += values[i]; }
+    return total;
+}
+
+export function copy_test(int n) -> int {
+    int[] a = [1, 2, 3];
+    int[] b = a;
+    b[1] = n;
+    return a[1] * 10 + b[1];
+}
+
+int drops;
+struct Probe { int id; };
+destructor Probe { drops += this.id; }
+export function count_drops() -> int { return drops; }
+export function early(int n) -> int {
+    Probe p;
+    p.id = 1;
+    int[] a;
+    push(a, n);
+    if (n < 0) { return a[0]; }
+    return a[0] + 2;
+}
+
+export function nested(int n) -> int {
+    int[][] values;
+    int[] row;
+    push(row, n);
+    push(values, row);
+    row[0] = 9;
+    return values[0][0];
+}
+
+export function loops(int n) -> int {
+    int result = 0;
+    for (int i = 0; i < n; ++i) {
+        int[] a;
+        push(a, i);
+        if (i == 3) { continue; }
+        if (i == 7) { break; }
+        result += a[0];
+    }
+    return result;
+}
+
+#noinline function build(int n) -> int[] {
+    int[] a;
+    push(a, n);
+    return a;
+}
+export function run(int n) -> int {
+    int[] a = build(n);
+    return a[0];
+}

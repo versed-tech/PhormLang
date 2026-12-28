@@ -74,9 +74,31 @@ export function next() -> int {
 }
 \end{lstlisting}
 
-Access globals through exported functions. The backend rejects pointer
-globals, thread-local storage, module lifecycle hooks and values that
-require destruction.
+Access globals through exported functions. A global character pointer
+may be initialized from a string literal. Other pointer globals,
+thread-local storage, module lifecycle hooks and globals that need
+destruction are unsupported.
+
+Import \texttt{array} to use dynamic arrays inside a Wasm module. For
+example, the array below grows as values are appended. Its storage is
+released automatically on either return.
+
+\begin{lstlisting}
+import array;
+
+export function last(int n) -> int {
+    int[] values;
+    for (int i = 0; i < n; ++i) { push(values, i); }
+    if (n <= 0) { return -1; }
+    return values[n - 1];
+}
+\end{lstlisting}
+
+Internal helpers may take arrays and return them to their caller.
+For the host interface, use a pointer to a plain buffer and a length.
+Array arguments and array results are unsupported on exported functions.
+Automatic cleanup runs on normal control flow. A Wasm trap does not
+unwind Phorm scopes.
 
 This target supports a subset of Phorm for scalar and buffer kernels.
 It compiles imported functions from source. Native assembly, actors and

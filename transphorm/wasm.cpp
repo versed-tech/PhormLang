@@ -11,6 +11,9 @@
 #include <transphorm/ast.h>
 #include <transphorm/basic_block.h>
 #include <transphorm/callable_registry.h>
+#include <transphorm/cfg/analysis.h>
+#include <transphorm/cfg/cfg.h>
+#include <transphorm/cfg/transforms/drop_elaboration.h>
 #include <transphorm/comptime_defines.h>
 #include <transphorm/frame_slot.h>
 #include <transphorm/ir_core.h>
@@ -70,14 +73,25 @@ bool plainElement(const TypeRegistry& types, const TypeInfo* element) {
     return true;
 }
 
-uint8_t parameter(const TypeRegistry& types, const TypeInfo* t) {
+uint8_t publicParameter(const TypeRegistry& types, const TypeInfo* t) {
     t = t->unwrap();
     if (!t->isPointer()) return scalar(types, t);
     return plainElement(types, t->base) ? I64 : 0;
 }
 
+uint8_t parameter(const TypeRegistry& types, const TypeInfo* t) {
+    if (t->unwrap()->isPointer() || types.passByPointer(t)) return I64;
+    return scalar(types, t);
+}
+
+size_t argumentCount(const Function& f) {
+    return f.params.size() + (f.hiddenRetPtrVReg != NO_REG ? 1 : 0);
+}
+
 uint8_t resultType(const TypeRegistry& types, const Function& f) {
+    if (f.hiddenRetPtrVReg != NO_REG) return I64;
     if (f.returnType == types.builtins().t_void) return Void;
+    if (f.returnType->unwrap()->isPointer()) return I64;
     return scalar(types, f.returnType);
 }
 
@@ -136,10 +150,10 @@ std::string location(const std::filesystem::path& path, const Node* node) {
 // typed in its own registry. Only the qualified symbol crosses that boundary.
 struct Sources {
     std::map<const Function*, IR*> owner;
-    std::map<ISymbol, const Function*> definitions;
+    std::map<ISymbol, Function*> definitions;
     std::map<ISymbol, std::filesystem::path> paths;
     std::map<ISymbol, const GlobalDataSegment*> globals;
-    std::vector<const Function*> initializers;
+    std::vector<Function*> initializers;
     std::map<const Function*, ISymbol> initModules;
 
     void add(Runtime::ModuleCompileState& unit, const std::filesystem::path& path) {
@@ -164,7 +178,7 @@ struct Sources {
         }
     }
 
-    const Function* callee(IR& ir, const Instruction& in) const {
+    Function* callee(IR& ir, const Instruction& in) const {
         auto* ci = callTargetOf(in, ir.callables);
         // A generic body can be instantiated in the consumer.
         if (ci && ci->function && owner.count(ci->function)) return ci->function;
@@ -459,7 +473,7 @@ struct Body {
 
     Body(const Sources& units, const Function& f, const Indices& ids, bool withStack, StaticData& data)
         : ir(*units.owner.at(&f)), fn(f), indices(ids), sources(units), storage(data),
-          pc(f.params.size() + (withStack ? 1 : 0)), stack(withStack) {}
+          pc(argumentCount(f) + (withStack ? 1 : 0)), stack(withStack) {}
 
     [[noreturn]] void fail(const std::string& reason) const {
         throw std::runtime_error("Wasm " + std::string(fn.name.c_str()) + ": " + reason);
@@ -498,7 +512,7 @@ struct Body {
     }
 
     void frameAddress(int64_t offset) {
-        code.local(0x20, fn.params.size());
+        code.local(0x20, argumentCount(fn));
         if (offset) {
             code.byte(0x42); code.literal(offset);
             code.byte(0x7c);
@@ -643,8 +657,7 @@ struct Body {
                         copy ? in.rs2 : NO_REG, NO_REG, in.imm);
         }
         if (op == OpRegistry::STACK_ALLOC) {
-            if (in.callArgTypes.empty() || !in.callArgTypes[0] || ir.types.needsCleanup(in.callArgTypes[0]))
-                fail("local requires lifetime handling");
+            if (in.callArgTypes.empty() || !in.callArgTypes[0]) fail("missing local type");
             return; // layout marker only, storage already included in stackSize
         }
         if (op == OpRegistry::SCOPE_BEGIN || op == OpRegistry::SCOPE_END ||
@@ -678,9 +691,11 @@ struct Body {
             }
             auto* target = sources.callee(ir, in);
             auto& types = sources.owner.at(target)->types;
-            if (in.callArgs.size() != target->params.size()) fail("unsupported call ABI");
-            for (size_t j = 0; j < in.callArgs.size(); ++j)
-                readValue(in.callArgs[j], parameter(types, target->params[j].second));
+            if (in.callArgs.size() != argumentCount(*target)) fail("unsupported call ABI");
+            size_t arg = 0;
+            if (target->hiddenRetPtrVReg != NO_REG) get(in.callArgs[arg++], true);
+            for (const auto& p : target->params)
+                readValue(in.callArgs[arg++], parameter(types, p.second));
             if (stack) frameAddress(-int64_t(fn.stackSize));
             code.byte(0x10);
             code.count(indices.at(target));
@@ -790,7 +805,8 @@ struct Body {
                 result = in.rs1;
             } else if (in.op == Op::X86_RET) {
                 const auto type = resultType(ir.types, fn);
-                if (type != Void) readValue(result, type);
+                if (fn.hiddenRetPtrVReg != NO_REG) get(fn.hiddenRetPtrVReg, true);
+                else if (type != Void) readValue(result, type);
                 code.byte(0x0f);
                 done = true;
             } else {
@@ -867,8 +883,13 @@ struct Body {
             code.byte(0x54); // i64.lt_u
             code.byte(0x04); code.byte(Void); code.byte(0x00); code.byte(0x0b);
         }
+        size_t arg = 0;
+        if (fn.hiddenRetPtrVReg != NO_REG) {
+            code.local(0x20, arg++);
+            put(fn.hiddenRetPtrVReg, true);
+        }
         for (size_t j = 0; j < fn.params.size(); ++j) {
-            code.local(0x20, j);
+            code.local(0x20, arg++);
             writeValue(fn.paramVirtRegs[j], parameter(ir.types, fn.params[j].second));
         }
         if (structured) sequence(flow);
@@ -885,11 +906,15 @@ struct Body {
 
 Bytes encode(const Sources& sources, const Runtime::ModuleCompileState& root) {
     const auto& checker = *root.checker;
-    std::map<std::string, const Function*> exports;
+    std::map<std::string, Function*> exports;
     for (auto& f : root.ir->functions) {
         if (!f->callable || f->callable->module != root.moduleNameSym ||
             !checker.getExports().callables.count(f->declaredName)) continue;
         if (!sources.owner.count(f.get())) throw std::runtime_error("Wasm export requires early IR");
+        if (f->returnType->unwrap()->isPointer() || f->hiddenRetPtrVReg != NO_REG)
+            throw std::runtime_error("Wasm unsupported return type");
+        for (const auto& p : f->params)
+            if (!publicParameter(root.ir->types, p.second)) throw std::runtime_error("Wasm unsupported parameter type");
         std::string name = f->declaredName.c_str();
         if (name == "memory" || name == "buffer_start" || !exports.emplace(name, f.get()).second)
             throw std::runtime_error("Wasm reserved or overloaded export: " + name);
@@ -897,10 +922,10 @@ Bytes encode(const Sources& sources, const Runtime::ModuleCompileState& root) {
     if (exports.empty() || exports.size() != checker.getExports().callables.size())
         throw std::runtime_error("Wasm requires concrete exported functions");
     Indices ids;
-    std::vector<const Function*> funcs;
+    std::vector<Function*> funcs;
     // Breadth-first discovery starts at public entries and module initializers.
     std::vector<size_t> callers;
-    auto add = [&](const Function* f, size_t caller) {
+    auto add = [&](Function* f, size_t caller) {
         if (ids.emplace(f, funcs.size()).second) {
             funcs.push_back(f);
             callers.push_back(caller);
@@ -932,6 +957,18 @@ Bytes encode(const Sources& sources, const Runtime::ModuleCompileState& root) {
     };
     bool heap = false;
     for (size_t i = 0; i < funcs.size(); ++i) {
+        // Discover calls only after the shared lifetime passes have added
+        // destructors. Keep the early IR calling convention for Wasm.
+        try {
+            auto cfg = CFG::build(*funcs[i]);
+            if (!cfg) throw std::runtime_error("Wasm cannot build cleanup CFG");
+            AnalysisManager analyses(sources.owner.at(funcs[i])->callables);
+            cfg->rebuildEdges();
+            analyses.runTransform<DropElaboration>(*cfg);
+            expandDropsToCalls(*cfg, analyses);
+        } catch (const std::runtime_error& e) {
+            throw diagnostic(i, e);
+        }
         for (auto& b : funcs[i]->blocks) {
             // Match CFG::rebuildEdges before discovering callees or ordering
             // blocks. IRGen can append a join jump after a break or continue.
@@ -969,7 +1006,8 @@ Bytes encode(const Sources& sources, const Runtime::ModuleCompileState& root) {
         auto result = resultType(body.ir.types, *f);
         if (!result) body.fail("unsupported return type");
         types.byte(0x60);
-        types.count(f->params.size() + (internal ? 1 : 0));
+        types.count(argumentCount(*f) + (internal ? 1 : 0));
+        if (f->hiddenRetPtrVReg != NO_REG) types.byte(I64);
         for (auto& p : f->params) {
             auto type = parameter(body.ir.types, p.second);
             if (!type) body.fail("unsupported parameter type");
@@ -1078,7 +1116,7 @@ void finishSource(Runtime& rt, Sources& sources, bool root) {
         throw std::runtime_error(rt.sourcePath.string() + ": Wasm cannot relocate frozen host images");
     for (const auto& stmt : state.program->statements) {
         const auto& decl = stmt->kind == NodeKind::EXPORT_DECL ? stmt->exportDecl.declaration : stmt;
-        if (decl->kind == NodeKind::IMPORT_DECL) continue;
+        if (decl->kind == NodeKind::IMPORT_DECL || decl->kind == NodeKind::TYPESUFFIX_DECL) continue;
         if (decl->kind == NodeKind::GLOBAL_VAR_DECL) {
             const auto& var = decl->globalVarDecl;
             auto reject = [&](const char* why) {
@@ -1088,7 +1126,9 @@ void finishSource(Runtime& rt, Sources& sources, bool root) {
             if (var.isThreadlocal) reject("thread-local storage is unsupported");
             const auto* gv = state.ir->globals.find(var.name);
             if (!gv || !gv->module.empty()) reject("missing module storage");
-            if (!gv->type || !plainElement(state.ir->types, gv->type) || !gv->externInitName.empty())
+            const bool literal = gv->type && gv->type->isPointer() && var.init &&
+                var.init->kind == NodeKind::STRING_LITERAL && gv->needsRuntimeInit();
+            if (!gv->type || (!literal && !plainElement(state.ir->types, gv->type)) || !gv->externInitName.empty())
                 reject("expected plain numeric storage without pointers");
             if (gv->initFromData || (gv->needsRuntimeInit() && (!gv->initNode || !state.ir->initFunction)))
                 reject("missing a supported initializer body");
