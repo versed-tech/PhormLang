@@ -27,7 +27,7 @@
 
 TEST_CASE("NRVO - small struct with dtor (Array, no NRVO)", "[nrvo][exec]") {
     // Array<T> is 8 bytes (thin pointer) — no hidden return pointer, NRVO can't apply.
-    // Count DROP executions: expect drops for the array in both makeArray and main.
+    // Count the frees: the one array's buffer, freed once whatever form its drop takes.
     Runtime rt;
     IR* ir = generateTestIR(rt, R"(
         import array;
@@ -46,10 +46,8 @@ TEST_CASE("NRVO - small struct with dtor (Array, no NRVO)", "[nrvo][exec]") {
     )");
     REQUIRE(ir);
     rt.runPipeline(*ir, g_testOptLevel);
-    std::string trace = executeWithTrace(*ir);
-    int drops = countExecutedDrops(trace);
     // makeArray: local consumed by return (no DROP) + main: a gets DROP at scope exit = 1
-    REQUIRE(drops == 1);
+    REQUIRE(executedFreeCount(*ir) == 1);
 }
 
 // ============================================================================

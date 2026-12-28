@@ -181,11 +181,10 @@ void forEachInstr(const IR& ir, std::function<void(const Instruction&)> callback
 // Count executed instructions matching a pattern in trace output using regex
 [[nodiscard]] int countExecutedPattern(const std::string& trace, const std::string& pattern);
 
-// Count executed drop sites in trace output (either drop form -- see droppedType)
-[[nodiscard]] int countExecutedDrops(const std::string& trace);
-
-// Execute `ir` with tracing and count the drop sites that ran.
-[[nodiscard]] int executedDropCount(IR& ir);
+// Execute `ir` with tracing and count the heap buffers it freed: how many owners were dropped,
+// when each holds one. Every form of a drop runs the free -- a DROP, its destructor call, or the
+// destructor's body expanded in place, which executes no drop instruction.
+[[nodiscard]] int executedFreeCount(IR& ir);
 
 // The type a drop site destroys, or null when `in` is not a drop site. A drop has two forms:
 // a DROP instruction before expandDropsToCalls, and the CALL of the type's destructor that

@@ -1684,11 +1684,10 @@ public:
                               TypeInfo::ConstPointer funcType,
                               const FlatMap<ISymbol, TypeInfo::ConstPointer>& bindings,
                               Node* specializedAst);
-    // finalizeSpecialization phase: decide whether the specialization inlines and stamp its size facts.
-    void chooseSpecializationInline(CallableInfo* generic, CallableInfo* specializedCallable,
-                                    bool servedExpandable, bool servedVerdictInline,
-                                    Node* specializedAst);
-    // finalizeSpecialization phase: queue the body for IRGen, or keep the AST alive for inline expansion.
+    // Decide whether a checked specialization inlines and stamp its size facts: for
+    // finalizeSpecialization and processPendingCtorDtorSpecializations alike.
+    void chooseSpecializationInline(CallableInfo* specializedCallable, Node* specializedAst);
+    // Then queue the body for IRGen, or keep the AST alive for inline expansion.
     void queueSpecialization(CallableInfo* specializedCallable, ISymbol genericModule,
                              std::unique_ptr<Node> specializedAst);
     bool inferTypeParams(const TypeInfo::Signature& genericSig,

@@ -7325,7 +7325,9 @@ void TypeChecker::processPendingCtorDtorSpecializations() {
         // locals still on the scope stack. It must not see them -- everything it
         // may legitimately reach is injected immediately below.
         enterTransportedScope();
-        CheckedAsModule asTemplateModule(*this, spec.module, &bindings, &ast->functionDecl.typeParams);
+        insideInlineFunction_ = ast->functionDecl.isInline;   // its own, not the instantiating site's
+        std::optional<CheckedAsModule> asTemplateModule;
+        asTemplateModule.emplace(*this, spec.module, &bindings, &ast->functionDecl.typeParams);
 
         // Inject module globals needed by template body (e.g., non-exported globals from defining module)
         for (const auto& [gname, gtype] : spec.globals) {
@@ -7344,19 +7346,17 @@ void TypeChecker::processPendingCtorDtorSpecializations() {
                                    "function '" + std::string(ast->functionDecl.name.c_str()) + "'");
             warnFlow(*ast->functionDecl.body);
             noteInstantiation(diag, errorsBefore, *ast, spec.site);
-            stampSelfCost(*callable, ast->functionDecl);
             noteBorrowBody(callable, ast.get());
         }
 
         leaveScope();
         bodyContext.reset();
+        asTemplateModule.reset();
 
-        // Queue for IRGen compilation, or just keep the AST alive for declAst.
-        if (linkedFunction(callable)) {
-            callables.ownAst(std::move(ast));
-        } else {
-            callables.addPendingSpecialization(std::move(ast), spec.module, false);
-        }
+        // Decided and queued as the on-demand path does (finalizeSpecialization): which of the
+        // two reaches a constructor first depends on the module, and its verdict must not.
+        if (ast->functionDecl.body) chooseSpecializationInline(callable, ast.get());
+        queueSpecialization(callable, spec.module, std::move(ast));
     }
     pending.clear();
     recursionDepth--;
@@ -17753,7 +17753,7 @@ void TypeChecker::checkSpecializedBody(
     // same type.
     std::optional<BodyContextScope> bodyContext;
     bodyContext.emplace(*this, specializedAst);
-    if (generic->isInline) insideInlineFunction_ = true;
+    insideInlineFunction_ = specializedAst->functionDecl.isInline;   // its own, not the instantiating site's
     // TRANSPORTED. This body was written in the template's module and is being
     // checked HERE, at the site that instantiated it, with that site's locals
     // still on the scope stack -- which is why the injection below exists at
@@ -17802,17 +17802,20 @@ void TypeChecker::checkSpecializedBody(
 }
 
 void TypeChecker::chooseSpecializationInline(
-    CallableInfo* generic,
     CallableInfo* specializedCallable,
-    bool servedExpandable,
-    bool servedVerdictInline,
     Node* specializedAst) {
 
-    // Propagate inline flag from generic template — but check per-
-    // specialization for return-alias risk. The generic-level isInline
-    // says "the body shape is small enough to inline"; whether this
-    // specific specialization is safe depends on its concrete return
-    // type (clone<int> safe; clone<string> would alias data_ptr).
+    // A body another module built keeps its builder's verdict: taken below while this module
+    // still needs an AST to expand, and already settled otherwise.
+    const Function* served = linkedFunction(specializedCallable);
+    const bool servedExpandable = servedSpecializationAwaitingAst(specializedCallable);
+    if (served && !servedExpandable) return;
+
+    // From the declaration and this specialization's own body, nothing else: every module that
+    // builds it must reach the same verdict, whatever other specializations of the template it
+    // met first, since whichever builds it first publishes the body for all of them. The
+    // concrete types matter too (clone<int> is safe to expand; clone<string> would alias
+    // data_ptr).
     // shouldAutoInline prints only from inside itself, so a specialization that never
     // reaches it prints nothing and "no line" reads the same as "evaluated and declined".
     // `facts` is hoisted out of the else-if init-statement so the trace can read it on
@@ -17835,14 +17838,14 @@ void TypeChecker::chooseSpecializationInline(
         // SIZE facts the callsite price reads are measured here, where the expansion happens.
         inlineArm = "served-verdict";
         shouldAutoInline(*specializedAst, true, false, /*alwaysMeasure=*/true, facts);
-        if (servedVerdictInline)
+        if (served->inlineVerdict == Function::InlineVerdict::Inline)
             specializedCallable->isInline = true;
         else
             specializedCallable->inlineHotOnly = true;
         specializedCallable->declAst = specializedAst;
         stampSpecFacts();
-    } else if (generic->isInline) {
-        inlineArm = "generic-isInline";
+    } else if (specializedAst->functionDecl.isInline) {
+        inlineArm = "declared-inline";
         specializedCallable->isInline = true;
         specializedCallable->declAst = specializedAst;
         // Measured though the verdict is fixed: a caller's price expands it in place (see the
@@ -17852,7 +17855,6 @@ void TypeChecker::chooseSpecializationInline(
     } else if (!specializedCallable->isInline &&
                shouldAutoInline(*specializedAst, true, false, /*alwaysMeasure=*/false, facts)) {
         inlineArm = "auto";
-        generic->isInline = true;  // propagate to future specializations
         specializedCallable->isInline = true;
         specializedCallable->declAst = specializedAst;
         stampSpecFacts();
@@ -17862,10 +17864,6 @@ void TypeChecker::chooseSpecializationInline(
         // out-of-line body for the cold callsites, which a hot-only function still needs.
         // `declAst` is required either way: canExpandInline cannot expand without it, and the
         // Node keeps its address across the unique_ptr move below.
-        //
-        // NOT propagated to `generic->isInline`: that flag means "every specialization
-        // inlines everywhere", which is the opposite of a per-callsite decision. Each
-        // specialization re-evaluates, as it already does for return-alias risk.
         inlineArm = "hot-only";
         specializedCallable->inlineHotOnly = true;
         specializedCallable->declAst = specializedAst;
@@ -17875,9 +17873,9 @@ void TypeChecker::chooseSpecializationInline(
         // otherwise look like a silent decline.
         inlineArm = "already-isInline";
     }
-    INLINE_DEBUG_PRINT("[spec] '%s': arm=%s stmts=%d hotOnly=%d isInline=%d\n",
-                       specializedCallable->name.c_str(), inlineArm,
-                       facts.bodyStmts, facts.hotOnly ? 1 : 0,
+    INLINE_DEBUG_PRINT("[spec] '%s' home=%s by=%s: arm=%s stmts=%d hotOnly=%d isInline=%d\n",
+                       specializedCallable->mangledName.c_str(), specializedCallable->module.c_str(),
+                       unitModule_.c_str(), inlineArm, facts.bodyStmts, facts.hotOnly ? 1 : 0,
                        specializedCallable->isInline ? 1 : 0);
 }
 
@@ -17966,9 +17964,7 @@ TypeChecker::OverloadMatch TypeChecker::finalizeSpecialization(
     // A body another module built arrives linked with its BUILDER's inline verdict. With
     // nothing to expand it is reused as is; an expandable one falls through to be checked
     // here, since expanding needs this consumer's checked AST, and keeps that verdict below.
-    const Function* servedBody = linkedFunction(existingCallable);
-    const bool servedExpandable = servedSpecializationAwaitingAst(existingCallable);
-    if (servedBody && !servedExpandable) {
+    if (linkedFunction(existingCallable) && !servedSpecializationAwaitingAst(existingCallable)) {
         // Already compiled/linked (e.g. an imported specialization whose body
         // the module did serialize) -- reuse, no recompile.
         generic->specializations[specKey] = existingCallable;
@@ -17981,10 +17977,7 @@ TypeChecker::OverloadMatch TypeChecker::finalizeSpecialization(
                                specializedAst.get());
     specializedCallable->typeArgsInName = typeArgsInName;
     checkSpecializedBody(generic, specializedCallable, funcType, bindings, specializedAst.get());
-    const bool servedVerdictInline = servedExpandable &&
-        servedBody->inlineVerdict == Function::InlineVerdict::Inline;
-    chooseSpecializationInline(generic, specializedCallable, servedExpandable,
-                               servedVerdictInline, specializedAst.get());
+    chooseSpecializationInline(specializedCallable, specializedAst.get());
     queueSpecialization(specializedCallable, genericModule, std::move(specializedAst));
 
     return { concreteSig[0], specializedCallable };

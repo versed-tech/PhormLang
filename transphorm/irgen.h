@@ -401,9 +401,18 @@ public:
     // a fixpoint. Run on an IR after its last synthesis and before its pipeline, or a pmod ships
     // a caller whose callee is resident nowhere. Full narrative at the definition.
     void buildLifecycleClosure(IR& target, LifecycleHome home);
-    // One walk of that closure: the types whose members `target` needs and lacks. Under
-    // InTarget a member whose body sits in another IR is unlinked, so the drain rebuilds it here.
-    std::vector<TypeInfo::ConstPointer> missingLifecycleTypes(IR& target, LifecycleHome home);
+    // A compiler-built lifecycle member and the type it belongs to.
+    struct LifecycleMember {
+        TypeInfo::ConstPointer type;
+        const CallableInfo* callable;
+        using Vector = std::vector<LifecycleMember>;
+    };
+    // One walk of that closure: the members `target` needs and lacks. Under InTarget a member
+    // whose body sits in another IR is unlinked, so the closure rebuilds it here.
+    LifecycleMember::Vector missingLifecycleMembers(IR& target, LifecycleHome home);
+    // `member`'s body, which `target` does not have linked: the one already in `target`, or the
+    // one another build published, or a new one.
+    void linkOrBuildLifecycle(const LifecycleMember& member, IR& target);
     void synthesizeEnumDestructor(TypeInfo::ConstPointer enumType, IR& target);
     void synthesizeEnumCopyCtor(TypeInfo::ConstPointer enumType, IR& target);
     // Struct "drop glue" __dtor_<name>: user dtor first, then leaf-DROP each managed

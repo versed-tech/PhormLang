@@ -230,6 +230,79 @@ TEST_CASE("InlineCensus: a specialization built elsewhere keeps its builder's in
     std::filesystem::remove_all(dir);
 }
 
+// The inline decision the compile of `src` reaches for the specialization `name` of a template in
+// `vtmpl`, in `dir`.
+static Function::InlineVerdict verdictIn(const std::filesystem::path& dir, const char* src, ISymbol name) {
+    Runtime rt;
+    searchModuleDir(rt, dir);
+    REQUIRE(generateTestIR(rt, src));
+    const CallableInfo* ci = rt.callables.get(name, ISYM("vtmpl"));
+    REQUIRE(ci);
+    return ci->isInline ? Function::InlineVerdict::Inline
+         : ci->inlineHotOnly ? Function::InlineVerdict::HotOnly
+                             : Function::InlineVerdict::None;
+}
+
+// Whichever module builds a specialization first publishes it, verdict included, for all of them:
+// the verdict may depend on nothing but the function, or a pmod follows the job order.
+TEST_CASE("InlineCensus: a specialization's verdict does not depend on how the module reached it",
+          "[inline][census][modules][regression]") {
+    const auto dir = testTempDir() / "phorm_spec_verdict_test";
+    std::filesystem::remove_all(dir);
+    std::filesystem::create_directories(dir);
+    {
+        std::ofstream m(dir / "vtmpl.phorm");
+        m << "export struct<T> GBox { T* ptr; size_t n; }\n"
+             "export function<T> GBox(T* p, size_t n) -> GBox<T> {\n"
+             "    GBox<T> b; b.ptr =@ p; b.n = n; return b;\n"
+             "}\n"
+             "export function<T> weigh(T v) -> int {\n"
+             "    #if (T == int)\n"
+             "        return v;\n"
+             "    #else\n"
+             "        int t = 0;\n"
+             "        for (int i = 0; i < 9; ++i) { t += i; if (t > 7) { t -= 3; } t = t ^ i; t += 2; t -= i; }\n"
+             "        for (int i = 0; i < 9; ++i) { t += i; if (t > 5) { t -= 2; } t = t ^ i; t += 7; t -= i; }\n"
+             "        return t;\n"
+             "    #endif\n"
+             "}\n";
+    }
+    SECTION("a constructor called, and one its type brings in") {
+        const ISymbol ctor = ISYM("GBox@double*@size_t");
+        const auto called = verdictIn(dir,
+            "import vtmpl;\n"
+            "function main() -> int { double d = 1.0; auto b = GBox(&d, 2); return int(b.n); }\n", ctor);
+        const auto named = verdictIn(dir,
+            "import vtmpl;\n"
+            "function main() -> int { double d = 1.0; GBox<double> b; b.ptr =@ &d; b.n = 2; return int(b.n); }\n",
+            ctor);
+        CHECK(called == named);
+        if (testAutoInlines()) CHECK(named == Function::InlineVerdict::Inline);
+    }
+    SECTION("alone, and after a smaller specialization of its template") {
+        const ISymbol large = ISYM("weigh@double");
+        const auto alone = verdictIn(dir, "import vtmpl;\nfunction main() -> int { return weigh(2.0); }\n", large);
+        const auto after = verdictIn(dir, "import vtmpl;\nfunction main() -> int { return weigh(1) + weigh(2.0); }\n",
+                                     large);
+        CHECK(alone == after);
+        CHECK(after != Function::InlineVerdict::Inline);
+    }
+    std::filesystem::remove_all(dir);
+}
+
+// A template's body is checked where it is instantiated, but as itself: `#return` belongs to an
+// `#inline` body, and instantiating this one from inside such a body does not make it one.
+TEST_CASE("InlineCensus: #return in a template that is not #inline is refused from an #inline caller",
+          "[inline][census][regression]") {
+    Runtime rt;
+    CHECK(generateTestIR(rt, R"(
+        function<T> leaves(T v) -> int { #return 1; }
+        #inline function outer(int x) -> int { return leaves(x); }
+        function main() -> int { return outer(3); }
+    )") == nullptr);
+    CHECK(rt.diag.hasError("'#return' can only be used inside #inline function bodies"));
+}
+
 // A recursive function: a body calling it keeps a surviving call, so that body is hot-only rather
 // than always-inline. The called-once tests below build on it.
 static const std::string kRecursiveSink = R"(

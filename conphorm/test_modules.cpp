@@ -5066,6 +5066,40 @@ TEST_CASE("Modules: an image decode registers only the served function's types",
     std::filesystem::remove_all(dir);
 }
 
+// A module carries the buffer glue its bodies reach and no other member of the buffer's type. The
+// array literal's constructor drops the `const string<5>` it takes, so gluemod needs that type's
+// destructor alone. Which module builds such glue first depends on the job order, so a copy and
+// move built along with it would follow that order from one pmod to another.
+TEST_CASE("Module Export - buffer glue is built member by member", "[modules][lifecycle][regression]") {
+    const auto dir = testTempDir() / "phorm_buffer_glue_test";
+    std::filesystem::remove_all(dir);
+    std::filesystem::create_directories(dir);
+    {
+        std::ofstream m(dir / "gluemod.phorm");
+        m << "import array;\n"
+             "import string;\n"
+             "export function glue_count(string s) -> int { string[] v = [s, s, s, s, s]; return int(len(v)); }\n";
+    }
+    {
+        Runtime rt;
+        searchModuleDir(rt, dir);
+        auto result = rt.run(Strng("import string;\n"
+                                   "import gluemod;\n"
+                                   "function main() -> int { return glue_count(\"a\"); }\n"),
+                             g_testOptLevel);   // builds gluemod's pmod
+        REQUIRE(result.has_value());
+        CHECK(*result == 5);
+    }
+    Runtime rt;
+    ModuleReader reader(rt.ctx);
+    reader.resolveTypesOnDemand();
+    REQUIRE(reader.open((dir / getModuleFilename("gluemod", static_cast<int>(g_testOptLevel))).string()));
+    CHECK(reader.loadIRFunction(ISYM("string.__dtor_const string<5>")));
+    CHECK_FALSE(reader.loadIRFunction(ISYM("string.__copy_const string<5>")));
+    CHECK_FALSE(reader.loadIRFunction(ISYM("string.__move_const string<5>")));
+    std::filesystem::remove_all(dir);
+}
+
 // A specialization SERVED from the module that published it keeps the facts that module recorded
 // -- here `noReturn`, which nothing in the consumer re-derives: it is not type-checked there (the
 // checker sets noReturn on a body it checks), and the served copy's facts come only from the

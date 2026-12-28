@@ -904,16 +904,8 @@ int countExecutedPattern(const std::string& trace, const std::string& pattern) {
     return static_cast<int>(std::distance(begin, end));
 }
 
-// Count executed DROP instructions in trace output. The canonical renderer
-// (renderInstr) emits DROP as the asm-comment marker `; drop type=<idx>`
-// (jit_emitter_self.cpp).
-int countExecutedDrops(const std::string& trace) {
-    // Either drop form: a DROP, or its explicit CALL -- see droppedType.
-    return countExecutedPattern(trace, R"(; drop type=|; drop-call)");
-}
-
-int executedDropCount(IR& ir) {
-    return countExecutedDrops(executeWithTrace(ir));
+int executedFreeCount(IR& ir) {
+    return countExecutedPattern(executeWithTrace(ir), R"(call __builtin__\.free@u8\*)");
 }
 
 int countExecutedDropsOf(const std::string& trace, const std::string& typeName) {

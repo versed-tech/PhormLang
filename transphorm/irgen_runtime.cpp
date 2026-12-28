@@ -851,33 +851,32 @@ void IRGen::synthesizePendingLifecycle() {
 // buffer of buffers), and a DROP becomes its destructor's CALL only mid-pipeline, after this has
 // run -- so the walk reads the destructors drop elaboration will call (forEachDropImpliedCallee,
 // the edges the flood orders by) and repeats until a walk finds nothing missing.
+//
+// ONLY THE MEMBERS FOUND, never the rest of their type's. A member served from another build is
+// not missing, so the module that reached a type first would carry members nothing in it calls
+// and a later one would not: its pmod would follow the job order.
 void IRGen::buildLifecycleClosure(IR& target, LifecycleHome home) {
-    FlatSet<const TypeInfo*> built;
+    FlatSet<const CallableInfo*> built;
     for (;;) {
-        std::vector<TypeInfo::ConstPointer> fresh;
-        for (TypeInfo::ConstPointer t : missingLifecycleTypes(target, home)) {
-            // A type queued once and still missing a body means the drain cannot build that
-            // member; going round again would never end.
-            if (!built.insert(t).second)
-                throw std::runtime_error(std::string("buildLifecycleClosure: '") + t->traceName()
-                    + "' still lacks a lifecycle body its callers need after the drain built it");
-            fresh.push_back(t);
+        const LifecycleMember::Vector missing = missingLifecycleMembers(target, home);
+        if (missing.empty()) return;
+        Function* savedFunc = currentFunc_;
+        for (const LifecycleMember& m : missing) {
+            // Built once and still missing means it cannot be built; going round again would
+            // never end.
+            if (!built.insert(m.callable).second)
+                throw std::runtime_error(std::string("buildLifecycleClosure: '") + m.callable->mangledName.c_str()
+                    + "' of '" + m.type->traceName() + "' still has no body its callers can reach after it was built");
+            if (needsBody(m.callable)) linkOrBuildLifecycle(m, target);
         }
-        if (fresh.empty()) return;
-        if (home != LifecycleHome::Anywhere) {
-            callables_.requeuePendingLifecycle(fresh);
-            synthesizeLifecycle(target);
-        } else {
-            // Only the types found: a comptime eval IR over a base IR must not drain the queue,
-            // which is the base's (setBaseHasLifecycle).
-            Function* savedFunc = currentFunc_;
-            for (TypeInfo::ConstPointer t : fresh) synthesizeTypeLifecycle(t, target);
-            currentFunc_ = savedFunc;
-        }
+        currentFunc_ = savedFunc;
+        // What building those bodies queued. Not for a comptime eval IR over a base IR, whose
+        // queue is the base's (setBaseHasLifecycle).
+        if (home != LifecycleHome::Anywhere) synthesizeLifecycle(target);
     }
 }
 
-std::vector<TypeInfo::ConstPointer> IRGen::missingLifecycleTypes(IR& target, LifecycleHome home) {
+IRGen::LifecycleMember::Vector IRGen::missingLifecycleMembers(IR& target, LifecycleHome home) {
     // ci -> owning type, for the four synthesized members and a buffer's glue. Built once; a type
     // carries at most one of each, so the map is small and unambiguous. A member exported by its
     // home is in the home's pmod, never this one's.
@@ -897,10 +896,10 @@ std::vector<TypeInfo::ConstPointer> IRGen::missingLifecycleTypes(IR& target, Lif
                 && ci->kind == CallableInfo::ImplKind::FUNCTION)
                 memberOf.emplace(ci, t);
     });
-    std::vector<TypeInfo::ConstPointer> missing;
+    LifecycleMember::Vector missing;
     if (memberOf.empty()) return missing;
 
-    FlatSet<const TypeInfo*> seen;
+    FlatSet<const CallableInfo*> seen;
     auto check = [&](const CallableInfo* callee) {
         auto it = memberOf.find(callee);
         if (it == memberOf.end()) return;
@@ -914,19 +913,19 @@ std::vector<TypeInfo::ConstPointer> IRGen::missingLifecycleTypes(IR& target, Lif
             // anywhere), the case described above. A non-null `function` means the body sits in
             // an IR this one will not write -- a discarded specialization scratch or a comptime
             // evalIR, all of which share this Runtime's one registry -- and then the pointer has
-            // to be cleared or the drain's own `function == nullptr` guard skips the type. Both
+            // to be cleared or the closure's own `needsBody` guard skips the member. Both
             // states get the same repair, and the log distinguishes them.
             if (target.getFunctionById(ci->funcId)) return;
             const_cast<CallableInfo*>(ci)->function = nullptr;
         }
-        if (seen.insert(it->second).second) missing.push_back(it->second);
+        if (seen.insert(ci).second) missing.push_back({it->second, ci});
         if (kLifecycleDebug)
             fprintf(stderr, "[LIFECYCLE]   missing body for '%s' (type '%s') -- not in"
-                            " IR=%p (%s), requeued\n",
+                            " IR=%p (%s), to build\n",
                     ci->mangledName.c_str(), it->second->name.c_str(), (void*)&target,
                     hadForeignBody ? "pointer into another IR" : "no body anywhere");
     };
-    // Indexed, because the drain this feeds appends to target.functions; the walk itself only
+    // Indexed, because the closure this feeds appends to target.functions; the walk itself only
     // reads, so a snapshot of the current size is the right bound.
     const size_t nFns = target.functions.size();
     std::vector<const CallableInfo*> callees;
@@ -1029,9 +1028,64 @@ void IRGen::synthesizeTypeLifecycle(TypeInfo::ConstPointer t, IR& target) {
     // NOT widened to a per-IR test here: this drain also runs ON those scratch IRs, and a
     // per-IR test then makes each of them rebuild bodies the module IR already owns, which
     // is the "SECOND, differently-optimized body that wins at serialization" hazard the
-    // Dedup note below describes. The per-IR question is asked once, at the one place that knows its IR is the one
+    // Dedup note in linkOrBuildLifecycle describes. The per-IR question is asked once, at the one place that knows its IR is the one
     // being serialized -- see buildLifecycleClosure.
     //
+    // A synthesized ctor this module still has to build. One exported by its home is
+    // built there (or on a body miss, by materializeImportedFunction), never into
+    // `target`: it would land in this module's pmod beside the home's copy.
+    auto ownUnbuilt = [](const CallableInfo* ci) {
+        return ci && ci->synthesized && !ci->homeExport && needsBody(ci);
+    };
+    if (t->kind == TypeInfo::Kind::STRUCT) {
+        // Dtor: build only a real __dtor_ glue (destructor_ set and NOT the
+        // user-dtor alias); an aliased destructor_ points at the user's own body
+        // and must not be rebuilt.
+        if (t->destructor_ && t->destructor_ != t->userDestructor_
+            && needsBody(t->destructor_)) {
+            if (kLifecycleDebug)
+                fprintf(stderr, "[LIFECYCLE]   build __dtor_%s (struct glue)\n", t->name.c_str());
+            linkOrBuildLifecycle({t, t->destructor_}, target);
+        }
+        // The synthesized copy, move and default ctors, identified by the `synthesized`
+        // flag, NOT a name: each carries the regular type name, so it is
+        // indistinguishable from a hand-written one at every call site. The default
+        // ctor is queued on demand by synthesizeDefaultCtor rather than by the
+        // lifecycle sweep, so it also reaches structs that need no cleanup at all.
+        for (const CallableInfo* ci : {t->copyCtor, t->moveCtor, t->defaultCtor}) {
+            if (!ownUnbuilt(ci)) continue;
+            if (kLifecycleDebug)
+                fprintf(stderr, "[LIFECYCLE]   build %s (synthesized)\n", ci->mangledName.c_str());
+            linkOrBuildLifecycle({t, ci}, target);
+        }
+    } else {
+        // ENUM and BUFFER: the two kinds whose members are mangled glue rather
+        // than regular-named ctors. Their guard is `function == nullptr` alone
+        // -- glue is compiler-built by definition, so there is no
+        // hand-written-vs-synthesized question to ask, which is what the
+        // struct arms use `synthesized` for.
+        //
+        // ROUTED THROUGH linkOrBuildLifecycle like every struct arm: registerGlueLifecycle
+        // re-queues a type that is back for a member it lacked, so an unguarded
+        // call here would build a second, differently-optimized body for one
+        // already in `target`.
+        const bool isBuf = t->isBuffer();
+        auto buildIfMissing = [&](const CallableInfo* ci, const char* what) {
+            if (!needsBody(ci)) return;
+            if (kLifecycleDebug)
+                fprintf(stderr, "[LIFECYCLE]   build %s_%s (%s glue)\n",
+                        what, t->name.c_str(), isBuf ? "buffer" : "enum");
+            linkOrBuildLifecycle({t, ci}, target);
+        };
+        buildIfMissing(t->destructor_, "__dtor");
+        buildIfMissing(t->copyCtor, "__copy");
+        // One byte-steal body for all three kinds; see
+        // synthesizeAggregateMoveCtor.
+        buildIfMissing(t->moveCtor, "__move");
+    }
+}
+
+void IRGen::linkOrBuildLifecycle(const LifecycleMember& member, IR& target) {
     // Dedup: a prior pass (genSpecializations) may have already emitted this glue
     // body into `target` WITHOUT linking it back to the CI -- e.g. under deferGlueBuild_
     // the lifecycle CI is registered after the spec is built, so finalizeFunction never
@@ -1047,63 +1101,17 @@ void IRGen::synthesizeTypeLifecycle(TypeInfo::ConstPointer t, IR& target) {
     // Shared by the struct, enum and buffer arms: calling a synthesizer directly
     // is safe only while a type can be queued exactly once.
     // A body another build has made is consumed, not built again here (consumeBuiltLifecycle).
-    auto linkOrBuild = [&](const CallableInfo* ci, void (IRGen::*build)(TypeInfo::ConstPointer, IR&)) {
-        Function* existing = target.getFunctionById(ci->funcId);
-        if (existing) const_cast<CallableInfo*>(ci)->function = existing;
-        else if (!consumeBuiltLifecycle(ci, target)) (this->*build)(t, target);
-    };
-    // A synthesized ctor this module still has to build. One exported by its home is
-    // built there (or on a body miss, by materializeImportedFunction), never into
-    // `target`: it would land in this module's pmod beside the home's copy.
-    auto ownUnbuilt = [](const CallableInfo* ci) {
-        return ci && ci->synthesized && !ci->homeExport && needsBody(ci);
-    };
-    if (t->kind == TypeInfo::Kind::STRUCT) {
-        // Dtor: build only a real __dtor_ glue (destructor_ set and NOT the
-        // user-dtor alias); an aliased destructor_ points at the user's own body
-        // and must not be rebuilt.
-        if (t->destructor_ && t->destructor_ != t->userDestructor_
-            && needsBody(t->destructor_)) {
-            if (kLifecycleDebug)
-                fprintf(stderr, "[LIFECYCLE]   build __dtor_%s (struct glue)\n", t->name.c_str());
-            linkOrBuild(t->destructor_, lifecycleBuilderOf(t, t->destructor_));
-        }
-        // The synthesized copy, move and default ctors, identified by the `synthesized`
-        // flag, NOT a name: each carries the regular type name, so it is
-        // indistinguishable from a hand-written one at every call site. The default
-        // ctor is queued on demand by synthesizeDefaultCtor rather than by the
-        // lifecycle sweep, so it also reaches structs that need no cleanup at all.
-        for (const CallableInfo* ci : {t->copyCtor, t->moveCtor, t->defaultCtor}) {
-            if (!ownUnbuilt(ci)) continue;
-            if (kLifecycleDebug)
-                fprintf(stderr, "[LIFECYCLE]   build %s (synthesized)\n", ci->mangledName.c_str());
-            linkOrBuild(ci, lifecycleBuilderOf(t, ci));
-        }
-    } else {
-        // ENUM and BUFFER: the two kinds whose members are mangled glue rather
-        // than regular-named ctors. Their guard is `function == nullptr` alone
-        // -- glue is compiler-built by definition, so there is no
-        // hand-written-vs-synthesized question to ask, which is what the
-        // struct arms use `synthesized` for.
-        //
-        // ROUTED THROUGH linkOrBuild like every struct arm: registerGlueLifecycle
-        // re-queues a type that is back for a member it lacked, so an unguarded
-        // call here would build a second, differently-optimized body for one
-        // already in `target`.
-        const bool isBuf = t->isBuffer();
-        auto buildIfMissing = [&](const CallableInfo* ci, const char* what) {
-            if (!needsBody(ci)) return;
-            if (kLifecycleDebug)
-                fprintf(stderr, "[LIFECYCLE]   build %s_%s (%s glue)\n",
-                        what, t->name.c_str(), isBuf ? "buffer" : "enum");
-            linkOrBuild(ci, lifecycleBuilderOf(t, ci));
-        };
-        buildIfMissing(t->destructor_, "__dtor");
-        buildIfMissing(t->copyCtor, "__copy");
-        // One byte-steal body for all three kinds; see
-        // synthesizeAggregateMoveCtor.
-        buildIfMissing(t->moveCtor, "__move");
+    const CallableInfo* ci = member.callable;
+    if (Function* existing = target.getFunctionById(ci->funcId)) {
+        const_cast<CallableInfo*>(ci)->function = existing;
+        return;
     }
+    if (consumeBuiltLifecycle(ci, target)) return;
+    const MemberBuilder build = lifecycleBuilderOf(member.type, ci);
+    if (!build)
+        throw std::runtime_error(std::string("linkOrBuildLifecycle: '") + ci->mangledName.c_str() + "' is no "
+                                 "compiler-built lifecycle member of '" + member.type->traceName() + "'");
+    (this->*build)(member.type, target);
 }
 
 // The synthesized lifecycle members this module EXPORTS -- the default, copy and move ctors and
