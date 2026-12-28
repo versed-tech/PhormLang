@@ -5138,6 +5138,8 @@ void TypeChecker::registerDeclarations(Node& stmt) {
         // Global variables are declared in global scope
         // For now, just declare with the specified type
         auto& gv = stmt.globalVarDecl;
+        // Accepted, the last one's value reached every reader, those before it included.
+        if (rejectRedeclaration(stmt, gv.name, ScopeSet())) return;
         if (gv.isConst && gv.init) constGlobalInits_[gv.name] = gv.init.get();
         // A buffer length the parser could not read as a literal (`double<256 * 12>`) is a
         // deferred type of length ZERO until folded. Fold it HERE, before the global is
@@ -7730,23 +7732,24 @@ void TypeChecker::checkByValueArgsCopyable(const CallableInfo* ci,
 // Whether `decl` declares a name this scope already declared, reporting it if so. Two
 // declarations of one name conflict when their hygienic scope sets are equal: a macro's
 // expansion carries its own, so two expansions of one macro in a block do not. The same node
-// checked again is not a second declaration.
-bool TypeChecker::rejectRedeclaration(const Node& decl) {
-    std::vector<std::pair<const Node*, ScopeSet>>& seen = currentScope().localDecls[decl.varDecl.name];
+// checked again is not a second declaration. `name` and `scopes` are the declaration's own; a
+// global carries no scope set, so its is empty.
+bool TypeChecker::rejectRedeclaration(const Node& decl, ISymbol name, const ScopeSet& scopes) {
+    std::vector<std::pair<const Node*, ScopeSet>>& seen = currentScope().varDecls[name];
     for (const auto& [node, scopeSet] : seen) {
         if (node == &decl) return false;
-        if (scopeSet != decl.varDecl.scopeSet) continue;
-        diag.error(Strng("'") + decl.varDecl.name.c_str() + "' is already declared in this scope (line " +
+        if (scopeSet != scopes) continue;
+        diag.error(Strng("'") + name.c_str() + "' is already declared in this scope (line " +
                        std::to_string(node->getLocation().startLine).c_str() + ")",
                    decl.getLocation(), "");
         return true;
     }
-    seen.push_back({&decl, decl.varDecl.scopeSet});
+    seen.push_back({&decl, scopes});
     return false;
 }
 
 void TypeChecker::checkVarDecl(Node& decl) {
-    if (rejectRedeclaration(decl)) return;
+    if (rejectRedeclaration(decl, decl.varDecl.name, decl.varDecl.scopeSet)) return;
     // Resolve a deferred buffer-size expression *before* anything else
     // touches `typeInfo` — for non-generic code we never go through
     // substituteTypesInNode, so this is the only place that folds

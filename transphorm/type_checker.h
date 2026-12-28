@@ -106,11 +106,11 @@ public:
         // Names that are the defining module's GLOBALS, handed to a transported body beside its
         // parameters (enterTransportedScope): bound here, but no local (isGlobalBinding).
         FlatSet<ISymbol> moduleGlobals;
-        // The local declarations (`T x ...;`) checked in this scope, by name: which node, and
-        // its hygienic scope set. A second declaration of a name in one scope is refused
-        // (checkVarDecl) -- unless its scope set differs (a macro's expansion is its own) or it
-        // is the same node checked again.
-        FlatMap<ISymbol, std::vector<std::pair<const Node*, ScopeSet>>> localDecls;
+        // The variable declarations (`T x ...;`) checked in this scope, a file's globals in the
+        // outermost, by name: which node, and its hygienic scope set. A second declaration of a
+        // name in one scope is refused (rejectRedeclaration) -- unless its scope set differs (a
+        // macro's expansion is its own) or it is the same node checked again.
+        FlatMap<ISymbol, std::vector<std::pair<const Node*, ScopeSet>>> varDecls;
         // A LOOKUP BARRIER: `lookup` stops here instead of walking on to the
         // scopes outside. Set for the scope a GENERIC or INLINE body is
         // re-checked in, because that body is being checked at its
@@ -1066,7 +1066,7 @@ public:
 
     // Statements
     void checkVarDecl(Node& decl);
-    bool rejectRedeclaration(const Node& decl);
+    bool rejectRedeclaration(const Node& decl, ISymbol name, const ScopeSet& scopes);
 
     void checkGlobalVarDecl(Node& decl);
 

@@ -149,8 +149,6 @@ const int ODBC_SQL_LONGVARBINARY  = -4;
 // C data types (for SQLGetData / SQLBindParameter)
 const int ODBC_C_CHAR    = 1;
 const int ODBC_C_WCHAR   = -8;
-const int ODBC_SQL_WVARCHAR = -9;
-const int ODBC_SUCCESS_WITH_INFO = 1;
 const int ODBC_NO_TOTAL = -4;
 const int ODBC_C_SLONG   = 4;
 const int ODBC_C_DOUBLE  = 8;
