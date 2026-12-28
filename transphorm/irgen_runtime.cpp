@@ -1002,6 +1002,9 @@ void IRGen::discardPendingLifecycle() {
 }
 
 bool IRGen::consumeBuiltLifecycle(const CallableInfo* ci, IR& target) {
+    // The specialization store publishes native codegen IR. Build the
+    // target's lifecycle functions with the same ABI as their callers.
+    if (!nativeCallAbi_) return false;
     const FunctionPayload* payload = awaitSpecPayload(ci->mangledName, ci->module);
     if (!payload) return false;
     IR* savedIr = ir_;
@@ -1135,7 +1138,9 @@ std::vector<Function*> IRGen::synthesizeExportedLifecycle(IR& moduleIR,
     // dependent may run one of those bodies at compile time as soon as it is published, which
     // is before the backend tail would build them (the pmod's repair, applied at publish).
     synthesizeLifecycle(moduleIR);
-    buildLifecycleClosure(moduleIR, LifecycleHome::InTarget);
+    // A non-native consumer skips the backend tail. Include implicit
+    // struct and enum drops even when no pending queue entry remains.
+    buildLifecycleClosure(moduleIR, nativeCallAbi_ ? LifecycleHome::InTarget : LifecycleHome::Program);
     currentFunc_ = savedFunc;
     ir_ = savedIr;
     std::vector<Function*> members;

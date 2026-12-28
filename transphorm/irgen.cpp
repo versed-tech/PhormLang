@@ -755,6 +755,11 @@ CallableInfo* IRGen::resolveOrServeCallName(ISymbol name) {
 // no producer is keyed to fill it. An UNFILLED keyed entry is driven to completion here rather than
 // waited on. Shared by every consumer of the spec store, so there is one wait protocol.
 const FunctionPayload* IRGen::awaitSpecPayload(ISymbol mangledName, ISymbol templateModule) {
+    // The store contains native, pipelined bodies, including ones compiled
+    // for host evaluation during a Wasm build. A target body must be lowered
+    // from its typed declaration before native ABI and register assignment.
+    // BodyNeededNow temporarily leaves this window for actual host work.
+    if (!nativeCallAbi_ && deferGlueBuild_) return nullptr;
     ModuleLoader::specHoldServe(templateModule, mangledName, moduleName_);   // test hook; no-op unset
     const SpecEntry* e = ModuleLoader::specGetForWait(templateModule, mangledName);
     if (kLazyIrDebug)

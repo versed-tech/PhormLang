@@ -1,0 +1,26 @@
+import array;
+import optional;
+import string;
+import uset;
+import umap;
+
+uset<int> seeds = [10, 20, 30];
+
+struct Entry { Optional<string> label; int[] values; };
+struct Record { Entry item; int code; };
+
+export function live() -> u64 { return alloc_live_count(); }
+
+export function exercise(int x) -> int {
+    Record a;
+    a.item.label = Optional<string>::value(string("long enough for a heap allocation in every invocation"));
+    a.item.values = [2, 3, 5];
+    a.code = 7;
+    Record b = a;
+    b.item.values[1] = x;
+    b.item.label = Optional<string>::none();
+    umap<int, int> index;
+    set(index, 10, a.item.values[1]);
+    if (!contains(seeds, 20)) { return -1; }
+    return index[10] * b.code + b.item.values[1];
+}
