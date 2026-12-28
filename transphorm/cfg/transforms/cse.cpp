@@ -250,8 +250,9 @@ struct CseRun {
     // loop below runs once per block, and computePressure walks every point in
     // the region.
     FlatMap<LoopInfo*, int> loopPressure{};
-    // exprId -> the one decline decision that applies to ALL of its reuse sites.
-    FlatMap<size_t, bool> exprDecline{};
+    // exprId -> the loop of its first reuse in a deeper loop than its def. That loop's
+    // pressure is the one decline decision that applies to ALL of its reuse sites.
+    FlatMap<size_t, LoopInfo*> exprFirstLoop{};
     size_t eliminated = 0;
 
     // Track which register holds each expression's value
@@ -551,6 +552,54 @@ struct CseRun {
         return staleReach.emplace(key, std::move(stale)).first->second.count(block->id) != 0;
     }
 
+    // Whether declining the expression's reuse in deeper loops would ACTUALLY FIX the
+    // loop it is first reused in.
+    //
+    // Recompute frees exactly ONE register -- the one the reuse
+    // would have pinned across the loop. So it helps only when
+    // one register is precisely what the loop is missing. Over
+    // budget by more than that, you pay the recompute AND still
+    // spill, which is strictly worse than keeping the CSE.
+    //
+    // Measured, and it is why "no headroom" was the wrong rule:
+    // matmul's two kernels decline the SAME IMUL_RR at the SAME
+    // depths with the SAME operands live, and differ only here --
+    //   tiled          loop pressure 15/14   declining -4.94%
+    //   tiled_unroll4  loop pressure 18/14   declining +16.92%
+    // The LESS pressured loop is the one recompute rescues. A
+    // plain over-budget test declines both and takes the 16.92%.
+    //
+    // Memoized per loop: computePressure walks every point in the
+    // region, and the seeding loop runs once per block.
+    // ONE DECISION PER EXPRESSION, not per seed site. An
+    // expression is typically reused in several blocks at
+    // different pressures, and declining SOME of them is the
+    // worst outcome available: the register stays pinned for the
+    // sites that still reuse it, and the declined site pays a
+    // recompute for nothing. Measured -- tiled_unroll4 seeds
+    // expr8 into b22 (18), b24 (18) and b25 (15); allowing the
+    // first two and declining the third cost +17.9%. Decide on
+    // first encounter (RPO order, so deterministic) and hold.
+    bool loopShortOneRegister(size_t exprId) {
+        LoopInfo* L = exprFirstLoop.at(exprId);
+        auto pit = loopPressure.find(L);
+        if (pit == loopPressure.end()) {
+            CFG_PASS_TIME("CSE::Seed.LoopPressure");
+            pit = loopPressure.emplace(L, cseLoopPressureGpr(cfg, L, am)).first;
+        }
+        // Over budget (the reuse's +1 does not fit) AND freeing
+        // that one register is enough to get back inside it.
+        const int p = pit->second;
+        const int budget = cseGprBudget(cfg);
+        const bool noHeadroom = (p + 1 > budget) && (p - 1 <= budget);
+        CFG_DEBUG_PRINT("CSE", "  cross-loop seed expr%zu into loop@%s: loop pressure %d/%d -> %s\n",
+                        exprId, blockId(L->header).c_str(), p, budget,
+                        noHeadroom ? "DECLINE (one register short)"
+                                   : (p + 1 > budget ? "allow (over by more than one)"
+                                                     : "allow (headroom)"));
+        return noHeadroom;
+    }
+
     // Track locally available expressions
     ExprRegs localExprToReg = ExprRegs(aea.expressions().size());
 
@@ -625,73 +674,10 @@ struct CseRun {
                         loopDepthGate && site &&
                         LoopAnalysis::loopDepth(block) >
                             LoopAnalysis::loopDepth(site->block);
-                    // ...and only when declining would ACTUALLY FIX the loop.
-                    //
-                    // Recompute frees exactly ONE register -- the one the reuse
-                    // would have pinned across the loop. So it helps only when
-                    // one register is precisely what the loop is missing. Over
-                    // budget by more than that, you pay the recompute AND still
-                    // spill, which is strictly worse than keeping the CSE.
-                    //
-                    // Measured, and it is why "no headroom" was the wrong rule:
-                    // matmul's two kernels decline the SAME IMUL_RR at the SAME
-                    // depths with the SAME operands live, and differ only here --
-                    //   tiled          loop pressure 15/14   declining -4.94%
-                    //   tiled_unroll4  loop pressure 18/14   declining +16.92%
-                    // The LESS pressured loop is the one recompute rescues. A
-                    // plain over-budget test declines both and takes the 16.92%.
-                    //
-                    // Memoized per loop: computePressure walks every point in the
-                    // region, and the seeding loop runs once per block.
-                    // ONE DECISION PER EXPRESSION, not per seed site. An
-                    // expression is typically reused in several blocks at
-                    // different pressures, and declining SOME of them is the
-                    // worst outcome available: the register stays pinned for the
-                    // sites that still reuse it, and the declined site pays a
-                    // recompute for nothing. Measured -- tiled_unroll4 seeds
-                    // expr8 into b22 (18), b24 (18) and b25 (15); allowing the
-                    // first two and declining the third cost +17.9%. Decide on
-                    // first encounter (RPO order, so deterministic) and hold.
-                    bool noHeadroom = false;
-                    if (crossLoopDeeper) {
-                        auto ed = exprDecline.find(i);
-                        if (ed != exprDecline.end()) {
-                            noHeadroom = ed->second;
-                        } else {
-                        LoopInfo* L = block->loop;
-                        auto pit = loopPressure.find(L);
-                        if (pit == loopPressure.end()) {
-                            CFG_PASS_TIME("CSE::Seed.LoopPressure");
-                            pit = loopPressure.emplace(
-                                      L, cseLoopPressureGpr(cfg, L, am)).first;
-                        }
-                        // Over budget (the reuse's +1 does not fit) AND freeing
-                        // that one register is enough to get back inside it.
-                        const int p = pit->second;
-                        const int budget = cseGprBudget(cfg);
-                        noHeadroom = (p + 1 > budget) &&
-                                     (p - 1 <= budget);
-                        CFG_DEBUG_PRINT("CSE",
-                            "  cross-loop seed expr%zu into %s: loop pressure "
-                            "%d/%d -> %s\n", i, blockId(block).c_str(), p, budget,
-                            noHeadroom ? "DECLINE (one register short)"
-                                       : (p + 1 > budget
-                                              ? "allow (over by more than one)"
-                                              : "allow (headroom)"));
-                        exprDecline.emplace(i, noHeadroom);
-                        }
-                    }
-                    if (crossLoopDeeper && noHeadroom) {
-                        auto dop = defOp.find(held);
-                        CFG_DEBUG_PRINT("CSE",
-                            "  decline cross-loop-level reuse: expr%zu reg v%d "
-                            "op=%s (def %s depth %zu) into %s depth %zu\n",
-                            i, static_cast<int>(held.num()),
-                            dop != defOp.end() ? desc(dop->second).mnemonic : "?",
-                            blockId(site->block).c_str(),
-                            LoopAnalysis::loopDepth(site->block),
-                            blockId(block).c_str(), LoopAnalysis::loopDepth(block));
-                    } else if (site && site->severalBlocks) {
+                    // The first such loop decides for the expression, whichever test
+                    // settles this reuse (loopShortOneRegister).
+                    if (crossLoopDeeper) exprFirstLoop.emplace(i, block->loop);
+                    if (site && site->severalBlocks) {
                         // Defined in several blocks, so `site` is an arbitrary one of
                         // them and dominating it says nothing about the def that
                         // actually reaches here. Refuse; see defSite.
@@ -733,6 +719,19 @@ struct CseRun {
                             i, static_cast<int>(held.num()), blockId(site->block).c_str(),
                             defAt, defAt >= 0 ? "comp" : "transp/no-index",
                             blockId(block).c_str());
+                    } else if (crossLoopDeeper && loopShortOneRegister(i)) {
+                        // Asked last: the answer needs liveness, which nothing else here
+                        // reads, so a run's first question usually builds it, for the
+                        // whole function.
+                        auto dop = defOp.find(held);
+                        CFG_DEBUG_PRINT("CSE",
+                            "  decline cross-loop-level reuse: expr%zu reg v%d "
+                            "op=%s (def %s depth %zu) into %s depth %zu\n",
+                            i, static_cast<int>(held.num()),
+                            dop != defOp.end() ? desc(dop->second).mnemonic : "?",
+                            blockId(site->block).c_str(),
+                            LoopAnalysis::loopDepth(site->block),
+                            blockId(block).c_str(), LoopAnalysis::loopDepth(block));
                     } else {
                         // RESCUED reuses are the point of the occurrence-level
                         // rule, and they are invisible otherwise: the refusal
