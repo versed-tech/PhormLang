@@ -418,7 +418,7 @@ export function isamax(i64 n, const float* x, i64 incx) -> i64 { return iamax<fl
     const T none = T(-1) / T(0);
     T best = none;
     i64 lanes = 0;
-    if (inc == 1) {
+    if (inc == 1 && n >= i64(L)) {
         const i64 step = i64(L);
         lanes = n - n % step;
         T<L> s;
