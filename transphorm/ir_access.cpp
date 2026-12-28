@@ -32,12 +32,9 @@
 // =========================================================================
 
 VReg InstrAccess::getDef(const Instruction& instr) {
-    // Ops where rd is actually a USE (base address or value to drop)
-    if (isRdUse(instr.op))
-        return NO_REG;
-
-    // Ops that don't define any register
-    if (isNoDef(instr.op))
+    // Ops where rd is actually a USE (base address or value to drop), and
+    // ops that don't define any register
+    if ((opFacts(instr.op) & (kOpRdUse | kOpNoDef)) != 0)
         return NO_REG;
 
     // CALL/CALL_INDIRECT/CLOSURE_CALL define callResult, not rd
@@ -45,13 +42,8 @@ VReg InstrAccess::getDef(const Instruction& instr) {
         return instr.callResult;
     }
 
-    // POP_R defines rd
-    if (instr.op == Op::POP_R) return instr.rd;
-
-    // PHI defines rd (the per-predecessor inputs in callArgs are uses,
-    // handled in getUses below).
-    if (instr.op == OpRegistry::PHI) return instr.rd;
-
+    // Everything else defines rd: POP_R does, and PHI (the per-predecessor
+    // inputs in callArgs are uses, handled in getUses below).
     return instr.rd;
 }
 
@@ -230,7 +222,7 @@ void InstrAccess::getXmmUses(const Instruction& instr, VRegList& uses) {
         if (instr.isRsFP()) push(instr.rs1);
         return;
     }
-    const uint8_t mask = inphorm::implicitOperands(instr.op).xmmUseSlots;
+    const uint8_t mask = desc(instr.op).xmm_use_slots;
     if (mask & 0b001) push(instr.rs1);
     if (mask & 0b010) push(instr.rs2);
     if (mask & 0b100) push(instr.rs3);
@@ -381,7 +373,7 @@ VReg InstrAccess::firstVirtualReg(const Function& fn, const Instruction*& outIns
 // =========================================================================
 
 bool InstrAccess::isFullClobberCall(Op op) {
-    return desc(op).is_full_clobber_call;
+    return (opFacts(op) & kOpFullClobber) != 0;
 }
 
 bool InstrAccess::clobbersMaskFile(Op op) {
@@ -452,11 +444,11 @@ bool InstrAccess::isFrameManagement(const Instruction& in) {
 // =========================================================================
 
 bool InstrAccess::hasSideEffects(Op op) {
-    return desc(op).has_side_effects || desc(op).may_trap;
+    return (opFacts(op) & kOpSideEffects) != 0;
 }
 
 bool InstrAccess::isPure(Op op) {
-    return desc(op).is_pure;
+    return (opFacts(op) & kOpPure) != 0;
 }
 
 bool InstrAccess::isCompareOnly(Op op) {

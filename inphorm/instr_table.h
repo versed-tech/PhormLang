@@ -846,6 +846,11 @@ struct InstrDesc {
     // refused by the encoder and the interpreter alike: the op's EVEX form can read those bits
     // (VRNDSCALE's scale), so the same instruction would differ by its registers.
     uint8_t     imm_defined_bits  = 0;
+
+    // `clobbers_by_operand`: the op also writes a register that depends on the instruction's
+    // operands, which `clobbers` cannot name: a shift by register its RCX, a gather its mask.
+    // implicitOperands(instr) works out which.
+    bool        clobbers_by_operand = false;
 };
 
 // The case labels of the FasmKinds with no VEX form (their one cell is EVEX: prephorm's
@@ -965,6 +970,37 @@ inline const InstrDesc& desc(Op op) {
     const size_t rt = i - MAX_BUILTIN_OPS;
     if (rt < g_runtimeInstrCount) return g_runtimeInstrs[rt];
     descOutOfRange(op);
+}
+
+// The yes/no columns of an op's row that the passes ask of every instruction, packed: a row is
+// 160 bytes, so a walk that reads one flag of each instruction's row misses the cache on most
+// of them, where all the packed words fit in 2 KB.
+enum OpFact : uint16_t {
+    kOpKnown          = 1u << 0,   // the op has a row
+    kOpRdUse          = 1u << 1,   // is_rd_use
+    kOpNoDef          = 1u << 2,   // is_no_def
+    kOpPure           = 1u << 3,   // is_pure
+    kOpSideEffects    = 1u << 4,   // has_side_effects or may_trap
+    kOpFullClobber    = 1u << 5,   // is_full_clobber_call
+    kOpImplicitDefs   = 1u << 6,   // clobbers is not empty, or clobbers_by_operand
+    kOpImplicitUses   = 1u << 7,   // implicit_uses is not empty
+};
+// mem_base_pos, in the bits above them.
+constexpr uint32_t kOpMemBaseShift = 8;
+
+// Every op's facts, indexed by Op: 0 for a value no op has. Worked out from the rows, the
+// builtin ones at compile time and a runtime op's as registerInstr stores its row.
+struct OpFactTable {
+    uint16_t of[MAX_OPS];
+};
+extern OpFactTable g_opFacts;
+
+// The OpFact bits of `op`. Throws on an out-of-range Op, as desc does. Inline for desc's reason.
+inline uint32_t opFacts(Op op) {
+    const size_t i = static_cast<size_t>(op);
+    const uint32_t f = i < MAX_OPS ? g_opFacts.of[i] : 0u;
+    if (f == 0) descOutOfRange(op);
+    return f;
 }
 
 // The assemblers' spelling for the VEX encoding of an instruction they write in EVEX by default

@@ -1,6 +1,6 @@
 #include <inphorm/mem_access.h>
 
-#include <inphorm/instr_table.h>   // desc(op).mem_base_pos / is_pure
+#include <inphorm/instr_table.h>   // opFacts, desc
 
 #include <stdexcept>
 #include <string>
@@ -23,7 +23,7 @@ static_assert(static_cast<int>(MemBasePos::Rs2) == 3,
 }
 
 MemBasePos memBasePos(Op op) {
-    return desc(op).mem_base_pos;
+    return static_cast<MemBasePos>(opFacts(op) >> kOpMemBaseShift);
 }
 
 // The index sits one operand slot past the base: base rs1 (loads / LEA) or rd
@@ -88,7 +88,7 @@ bool accessesMemory(Op op) {
     // which computes an address rather than dereferencing it). This deliberately
     // includes MemBasePos::Rs2 -- the ARITH_RM family -- which isMemLoad and
     // isMemStore both answer false for.
-    return memBasePos(op) != MemBasePos::None && !desc(op).is_pure;
+    return memBasePos(op) != MemBasePos::None && (opFacts(op) & kOpPure) == 0;
 }
 
 bool readsConstantPool(Op op) { return desc(op).self_emit_kind == SelfEmitKind::SSE_RM_FP_CONST; }
@@ -99,7 +99,7 @@ bool isMemLoad(Op op) {
     // is PURE -- it computes an address without touching memory -- so
     // purity cleanly separates the two. Stores (rd base) and the ARITH_RM
     // read-modify-write family (rs2 base) are excluded by MemBasePos.
-    return memBasePos(op) == MemBasePos::Rs1 && !desc(op).is_pure;
+    return memBasePos(op) == MemBasePos::Rs1 && (opFacts(op) & kOpPure) == 0;
 }
 
 bool isMemStore(Op op) {

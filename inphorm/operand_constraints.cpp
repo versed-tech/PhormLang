@@ -34,6 +34,7 @@ ImplicitOperands implicitOperands(Op op) {
 
 ImplicitOperands implicitOperands(const InstrCore& instr) {
     ImplicitOperands r = implicitOperands(instr.op);
+    if (!desc(instr.op).clobbers_by_operand) return r;
     // Runtime adjustment : shift/rotate by-register adds RCX to GPR
     // defs only when rs1 isn't already RCX (the emitter materializes
     // the count into CL only in that case).
@@ -54,10 +55,26 @@ ImplicitOperands implicitOperands(const InstrCore& instr) {
     return r;
 }
 
+// The register walks ask these of every instruction, and most instructions have neither: the
+// packed facts answer that without the op's row.
+PhysRegSet implicitDefs(Op op) {
+    return (opFacts(op) & kOpImplicitDefs) != 0 ? desc(op).clobbers : PhysRegSet{};
+}
+
+PhysRegSet implicitUses(Op op) {
+    return (opFacts(op) & kOpImplicitUses) != 0 ? desc(op).implicit_uses : PhysRegSet{};
+}
+
+PhysRegSet implicitDefs(const InstrCore& instr) {
+    return (opFacts(instr.op) & kOpImplicitDefs) != 0 ? implicitOperands(instr).defs : PhysRegSet{};
+}
+
+// No operand changes what an op reads beyond its slots.
+PhysRegSet implicitUses(const InstrCore& instr) { return implicitUses(instr.op); }
+
 PhysRegSet registerWrites(const InstrCore& instr) {
     PhysRegSet s = implicitDefs(instr);
-    const InstrDesc& d = desc(instr.op);
-    if (!d.is_rd_use && !d.is_no_def && (x64::isPhysicalReg(instr.rd) || x64::isPhysicalXmm(instr.rd)))
+    if ((opFacts(instr.op) & (kOpRdUse | kOpNoDef)) == 0 && (x64::isPhysicalReg(instr.rd) || x64::isPhysicalXmm(instr.rd)))
         s.add(instr.rd);
     return s;
 }
