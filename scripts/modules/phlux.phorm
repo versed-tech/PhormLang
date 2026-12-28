@@ -1,0 +1,258 @@
+// Phlux protocol 1. Register a JSON literal from a module initializer.
+// For values calls, the root module exports the two heap adapters shown
+// in scripts/selftests/wasm/provider.phorm. All reads borrow call storage.
+import array;
+import unicode_utf8;
+
+#from "wasm:host/v1/phlux" {
+    extern function register(const u8* manifest, i64 length) -> void as register_provider;
+}
+
+// The host reads the literal only after the start function returns.
+export function phlux_register(const char* manifest) -> int {
+    i64 n = 0;
+    while (manifest[n] != 0) { ++n; }
+    register_provider(manifest, n);
+    return 1;
+}
+
+// The Wasm allocator allows at most 4 GiB. Keep the byte count in
+// a private word before the aligned protocol payload.
+const u64 LIMIT = 0xfffffff8;
+function block(size_t n) -> u8* {
+    if (n > LIMIT || (n & 7) != 0) { panic("Phlux: invalid buffer size"); }
+    u64* header = malloc(n + 8);
+    *header = n;
+    u8* bytes = header;
+    return bytes +@ 8;
+}
+export function phlux_allocate(i64 bytes) -> i64 {
+    return bit_cast<i64>(block(bytes));
+}
+export function phlux_release(u8* at) -> void {
+    free(at -@ 8);
+}
+
+export const u64 PHLUX_BLANK = 0;
+export const u64 PHLUX_NUMBER = 1;
+export const u64 PHLUX_INTEGER = 2;
+export const u64 PHLUX_BOOLEAN = 3;
+export const u64 PHLUX_TEXT = 4;
+export const u64 PHLUX_DATE = 5;
+export const u64 PHLUX_LIST = 6;
+export const u64 PHLUX_TABLE = 7;
+export const u64 PHLUX_ERROR = 8;
+const u64 TRUE_WORD = 0x100000003;
+
+export struct PhluxReader { const u8* ptr; size_t left; }
+export struct PhluxText { const u8* bytes; size_t length; }
+export struct PhluxTable { size_t columns; size_t rows; }
+
+function take(PhluxReader* r, size_t n) -> const u8* {
+    if (n > r.left) { panic("Phlux: truncated value"); }
+    const u8* p = r.ptr;
+    r.ptr =@ p +@ n;
+    r.left -= n;
+    return p;
+}
+function word(PhluxReader* r) -> u64 {
+    const u64* p = take(r, 8);
+    return *p;
+}
+function expect(PhluxReader* r, u64 tag) -> void {
+    if (word(r) != tag) { panic("Phlux: unexpected value type"); }
+}
+function padded(size_t n) -> size_t {
+    if (n > LIMIT) { panic("Phlux: text too long"); }
+    return (n + 7) & ~u64(7);
+}
+function text_body(PhluxReader* r) -> PhluxText {
+    size_t n = word(r);
+    size_t span = padded(n);
+    const u8* p = take(r, span);
+    if (!utf8_valid(p, n)) { panic("Phlux: invalid UTF-8"); }
+    for n..span : i {
+        if (p[i] != 0) { panic("Phlux: invalid text padding"); }
+    }
+    return PhluxText{p, n};
+}
+function count(PhluxReader* r) -> size_t {
+    size_t n = word(r);
+    if (n > r.left / 8) { panic("Phlux: invalid count"); }
+    return n;
+}
+function column_bytes(size_t rows) -> size_t {
+    if (rows > LIMIT / 8) { panic("Phlux: column too long"); }
+    return rows * 8;
+}
+
+// Validate the entire message, even values a provider never examines.
+// Untrusted counts are bounded before multiplication or iteration.
+function skip_value(PhluxReader* r, int depth, bool allow_error) -> void {
+    if (depth > 64) { panic("Phlux: nesting too deep"); }
+    u64 tag = word(r);
+    if (tag == PHLUX_BLANK || tag == PHLUX_BOOLEAN || tag == TRUE_WORD) { return; }
+    if (tag == PHLUX_NUMBER || tag == PHLUX_INTEGER || tag == PHLUX_DATE) {
+        take(r, 8);
+        return;
+    }
+    if (tag == PHLUX_TEXT || (allow_error && tag == PHLUX_ERROR)) {
+        text_body(r);
+        return;
+    }
+    if (tag == PHLUX_LIST) {
+        size_t n = count(r);
+        for 0..n : i { skip_value(r, depth + 1, false); }
+        return;
+    }
+    if (tag != PHLUX_TABLE) { panic("Phlux: invalid value header"); }
+    size_t cols = count(r);
+    size_t rows = word(r);
+    size_t span = column_bytes(rows);
+    for 0..cols : i { text_body(r); }
+    for 0..cols : i {
+        u64 kind = word(r);
+        if (kind == 1) { take(r, span); }
+        else if (kind == 0) {
+            if (span > r.left) { panic("Phlux: truncated column"); }
+            for 0..rows : j { skip_value(r, depth + 1, false); }
+        } else { panic("Phlux: invalid column kind"); }
+    }
+}
+
+export function phlux_arguments(const u8* args, size_t expected) -> PhluxReader {
+    const u64* header = args -@ 8;
+    if (*header > LIMIT || (*header & 7) != 0) { panic("Phlux: invalid argument size"); }
+    PhluxReader r = PhluxReader{args, *header};
+    if (count(&r) != expected) { panic("Phlux: wrong argument count"); }
+    PhluxReader check = r;
+    for 0..expected : i { skip_value(&check, 0, false); }
+    if (check.left != 0) { panic("Phlux: trailing argument data"); }
+    return r;
+}
+
+export function phlux_tag(const PhluxReader* r) -> u64 {
+    if (r.left < 8) { panic("Phlux: missing value"); }
+    const u32* p = r.ptr;
+    return *p;
+}
+export function phlux_skip(PhluxReader* r) -> void { skip_value(r, 0, false); }
+export function phlux_number(PhluxReader* r) -> double {
+    expect(r, PHLUX_NUMBER);
+    return bit_cast<double>(word(r));
+}
+export function phlux_integer(PhluxReader* r) -> i64 {
+    expect(r, PHLUX_INTEGER);
+    return i64(word(r));
+}
+export function phlux_boolean(PhluxReader* r) -> bool {
+    u64 w = word(r);
+    if (w != PHLUX_BOOLEAN && w != TRUE_WORD) { panic("Phlux: expected boolean"); }
+    return w == TRUE_WORD;
+}
+export function phlux_date(PhluxReader* r) -> i64 {
+    expect(r, PHLUX_DATE);
+    return i64(word(r));
+}
+export function phlux_text(PhluxReader* r) -> PhluxText {
+    expect(r, PHLUX_TEXT);
+    return text_body(r);
+}
+export function phlux_list(PhluxReader* r) -> size_t {
+    expect(r, PHLUX_LIST);
+    return count(r);
+}
+export function phlux_table(PhluxReader* r) -> PhluxTable {
+    expect(r, PHLUX_TABLE);
+    size_t cols = count(r);
+    return PhluxTable{cols, word(r)};
+}
+export function phlux_column_name(PhluxReader* r) -> PhluxText { return text_body(r); }
+// A null pointer means an entries column. Consume rows tagged values next.
+export function phlux_column(PhluxReader* r, size_t rows) -> const double* {
+    u64 kind = word(r);
+    if (kind == 0) { return null; }
+    if (kind != 1) { panic("Phlux: invalid column kind"); }
+    const double* data = take(r, column_bytes(rows));
+    return data;
+}
+
+// Build a result in a fresh local u8[]. Only phlux_result transfers
+// storage to the host. Input references must not alias this array.
+function append_space(u8[] buf, size_t n) -> u8* {
+    size_t start = len(buf);
+    if (start > LIMIT || n > LIMIT - start) { panic("Phlux: result too large"); }
+    resize(buf, start + n);
+    return begin(buf) +@ start;
+}
+function put_word(u8[] buf, u64 w) -> void {
+    u64* p = append_space(buf, 8);
+    *p = w;
+}
+function put_text(u8[] buf, const u8* text, size_t n) -> void {
+    put_word(buf, n);
+    if (n != 0) { memcpy(append_space(buf, padded(n)), text, n); }
+}
+export function phlux_write_blank(u8[] buf) -> void { put_word(buf, PHLUX_BLANK); }
+export function phlux_write_number(u8[] buf, double x) -> void {
+    put_word(buf, PHLUX_NUMBER);
+    put_word(buf, bit_cast<u64>(x));
+}
+export function phlux_write_integer(u8[] buf, i64 x) -> void {
+    put_word(buf, PHLUX_INTEGER);
+    put_word(buf, x);
+}
+export function phlux_write_boolean(u8[] buf, bool x) -> void {
+    put_word(buf, x ? TRUE_WORD : PHLUX_BOOLEAN);
+}
+export function phlux_write_date(u8[] buf, i64 days) -> void {
+    put_word(buf, PHLUX_DATE);
+    put_word(buf, days);
+}
+export function phlux_write_text(u8[] buf, const u8* text, size_t n) -> void {
+    put_word(buf, PHLUX_TEXT);
+    put_text(buf, text, n);
+}
+export function phlux_write_list(u8[] buf, size_t n) -> void {
+    put_word(buf, PHLUX_LIST);
+    put_word(buf, n);
+}
+export function phlux_write_table(u8[] buf, size_t cols, size_t rows) -> void {
+    put_word(buf, PHLUX_TABLE);
+    put_word(buf, cols);
+    put_word(buf, rows);
+}
+export function phlux_write_name(u8[] buf, const u8* name, size_t n) -> void {
+    put_text(buf, name, n);
+}
+export function phlux_write_entries(u8[] buf) -> void { put_word(buf, 0); }
+// Fill before appending anything else. Another append may move the array.
+export function phlux_write_numbers(u8[] buf, size_t rows) -> double* {
+    put_word(buf, 1);
+    double* p = append_space(buf, column_bytes(rows));
+    return p;
+}
+export function phlux_copy_value(u8[] buf, PhluxReader* r) -> void {
+    const u8* p = r.ptr;
+    size_t before = r.left;
+    skip_value(r, 0, false);
+    size_t n = before - r.left;
+    memcpy(append_space(buf, n), p, n);
+}
+export function phlux_result(const u8[] buf) -> i64 {
+    size_t n = len(buf);
+    PhluxReader r = PhluxReader{begin(buf), n};
+    skip_value(&r, 0, true);
+    if (r.left != 0) { panic("Phlux: expected one result"); }
+    u8* value = block(n);
+    memcpy(value, begin(buf), n);
+    return bit_cast<i64>(value);
+}
+export function phlux_error(const char* message) -> i64 {
+    u8[] buf;
+    put_word(buf, PHLUX_ERROR);
+    size_t n = 0;
+    while (message[n] != 0) { ++n; }
+    put_text(buf, message, n);
+    return phlux_result(buf);
+}

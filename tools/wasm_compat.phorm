@@ -1,0 +1,119 @@
+// Targeted compatibility inventory, separate from the Wasm regression gate.
+// Run from the public tree. Only test programs with a no-argument main
+// using testkit. No source rewrites, just append three host entry points.
+import args;
+import array;
+import fs;
+import process;
+import result;
+import string;
+
+function invoke(string[] cmd, const string log) -> bool {
+    RunOpts opts = RunOpts();
+    opts.timeout_ms = 15000;
+    ProcResult<ProcessResult> child = process.run(&cmd, opts);
+    if (child.tag != ProcResult<ProcessResult>::ok) {
+        must(write_text(log, child.error));
+        return false;
+    }
+    must(write_text(log, bytes_to_string(child.ok.stdout) + bytes_to_string(child.ok.stderr)));
+    return child.ok.exit_code == 0;
+}
+
+// Only classify the first failure. A successful fix may expose a second one.
+function blocker(const string log) -> string {
+    string msg = must(read_text(log));
+    if (contains(msg, "Wasm global '")) { return "global"; }
+    if (contains(msg, "module lifecycle hooks")) { return "lifecycle"; }
+    if (contains(msg, "function body not linked")) { return "host-link"; }
+    if (contains(msg, "__builtin__.print")) { return "print"; }
+    if (contains(msg, "COROUTINE") || contains(msg, "__coro_")) { return "coroutine"; }
+    if (contains(msg, "__builtin__.")) { return "builtin"; }
+    if (contains(msg, "needs a source body") || contains(msg, "materializeImportedFunction")) { return "body"; }
+    if (contains(msg, "inline assembly")) { return "asm"; }
+    if (contains(msg, "cannot call external")) { return "external"; }
+    if (contains(msg, "indirect call signature")) { return "indirect"; }
+    if (contains(msg, "unsupported parameter type") || contains(msg, "unsupported return type")) { return "signature"; }
+    if (contains(msg, "unsupported instruction")) { return "instruction"; }
+    return "other";
+}
+
+function main(int argc, char** argv) -> int {
+    ArgSpec[] specs = [
+        with_default(str_opt("glob", 0, "match test stem including _selftest or _numtest"), "*"),
+        with_default(with_choices(str_opt("level", 0, "optimization level"), ["0", "1", "2"]), "2"),
+        with_default(str_opt("out", 0, "run name under trace/"), "wasm_compat")
+    ];
+    ArgResult opts = must(parse_args_strict(args_view(argc, argv), specs));
+    string pattern = get_str_or(&opts, "glob", "*");
+    string level = "-O" + get_str_or(&opts, "level", "2");
+    string run_name = get_str_or(&opts, "out", "wasm_compat");
+    if (empty(run_name) || run_name == "." || run_name == ".." ||
+        contains(run_name, "/") || contains(run_name, "\\") || contains(run_name, ":")) {
+        print("--out requires a run name, without a path");
+        return 2;
+    }
+    string dir = join("trace", run_name);
+    must(mkdir(dir));
+    string src = "scripts/selftests";
+    // Recreate the sibling module search space beside the generated roots.
+    DirEntry[] files = must(list_dir(src));
+    for files : file {
+        if (!file.is_file || !ends_with(file.name, ".phorm") || ends_with(file.name, "test.phorm")) { continue; }
+        must(write_text(join(dir, file.name), must(read_text(file.path))));
+    }
+    string core =
+        "aho_corasick algorithm array array_from_const_enum bitset bit_cast buffers "
+        "buffer_dtor_glue buffer_literal_args buffer_nrvo callables cast_widen closures "
+        "closure_assign_capture closure_module_globals compare_result comprehension const "
+        "converting_assign converting_ctor_init converting_return copy_idiom ctor_dtor "
+        "datetime dd deque encoding enums floating_point float_decimal float_suffix "
+        "fnptr_alias fnptr_param foreach_index foreach_temp_source for_loops fp_compare "
+        "fp_default_init fp_select generics generic_default_ctor generic_union hash heap "
+        "integral json json_derive json_object json_schema lambdas math memory nested_types "
+        "omap operators optional oset pair pointer_ops priority_queue range_for_wide_bounds "
+        "result result_move ring_array rng rotate_constant sort_managed span stable_array string structs "
+        "struct_sizes switch switch_binding textdiff type_casting type_traits ufcs umap "
+        "unicode unidiff uset value_semantics";
+    string numerics =
+        "activations banded bidiag blas_gemm blas_low_bit blas colour downhill_simplex dual "
+        "eigen eigen_spectral float_decimal geom gram_schmidt householder iterative "
+        "least_squares lu matrix pca quasi_newton rng roots stats svd transformer_math";
+    string[] tests;
+    for split(core, ' ') : name { push(tests, string(*name) + "_selftest"); }
+    for split(numerics, ' ') : name { push(tests, string(*name) + "_numtest"); }
+    int total = 0;
+    int compiled = 0;
+    int passed = 0;
+    string report;
+    must(write_text(join(dir, "results.tsv"), report));
+    for tests : name {
+        if (!glob_match(pattern, *name)) { continue; }
+        ++total;
+        string base = join(dir, *name);
+        string program = must(read_text(join(src, *name + ".phorm")));
+        program += "\nexport function compat_run() -> int { return main(); }\n"
+                   "export function compat_checks() -> size_t { return wasm_checks(); }\n"
+                   "export function compat_failures() -> size_t { return wasm_failures(); }\n";
+        must(write_text(base + ".phorm", program));
+        string[] build = [executable_path(), level, "--target", "wasm64", base + ".phorm", "-o", base + ".wasm"];
+        string status = "compile";
+        if (invoke(build, base + ".compile.log")) {
+            ++compiled;
+            status = "run";
+            string[] host = ["node", "tools/wasm_compat.cjs", base + ".wasm"];
+            if (invoke(host, base + ".run.log")) {
+                status = "pass";
+                ++passed;
+            }
+        } else {
+            status += "\t" + blocker(base + ".compile.log");
+        }
+        string line = *name + "\t" + status;
+        print(line);
+        report += line + "\n";
+        must(write_text(join(dir, "results.tsv"), report));
+    }
+    print(`{total} selected, {compiled} compiled, {passed} passed`);
+    return total > 0 && total == passed ? 0 : 1;
+}

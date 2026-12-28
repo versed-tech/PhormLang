@@ -3849,7 +3849,8 @@ bool IRGen::tryEmitRotate(const Node& expr, TypeInfo::ConstPointer resultType, V
         if (lAmt + rAmt != width) return false;
         if (lAmt <= 0 || lAmt >= width) return false;
         if (rAmt <= 0 || rAmt >= width) return false;
-        int64_t rotateBy = isRol ? lAmt : rAmt;
+        // The first shift supplies both the direction and the distance.
+        // The second shift supplies only the wrapped bits.
         VReg x = genExpr(*L.binary.left, resultType, NO_REG);
         VReg rd = allocGprFor(resultType);
         emit(Instr::mov_rr(rd, x));
@@ -3858,7 +3859,7 @@ bool IRGen::tryEmitRotate(const Node& expr, TypeInfo::ConstPointer resultType, V
         rot.op = isRol ? Op::ROL_RI : Op::ROR_RI;
         rot.rd = rd;
         rot.rs1 = rd;
-        rot.imm = rotateBy;
+        rot.imm = lAmt;
         applySizedTrunc(rot, resultType);
         emit(rot);
         outReg = rd;

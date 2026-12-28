@@ -1,6 +1,16 @@
 import bits;
 import bitset;
+import hash;
 
+export function folded(u64 a, u64 b) -> u64 { return mix64(a, b); }
+export function negate8(u32 x) -> u32 { return -u8(x); }
+export function negate16(u32 x) -> u32 { return -u16(x); }
+export function invert8(u32 x) -> u32 { return ~u8(x); }
+export function invert16(u32 x) -> u32 { return ~u16(x); }
+export function rotate32(u32 x) -> u32 { return (x >> 7) | (x << 25); }
+export function rotate64(u64 x) -> u64 { return (x << 45) | (x >> 19); }
+export function invert32(u32 x) -> u32 { return ~x; }
+export function invert64(u64 x) -> u64 { return ~x; }
 export function leading(u64 x) -> u64 { return clz(x); }
 export function trailing(u64 x) -> u64 { return ctz(x); }
 export function ones(u64 x) -> u64 { return popcount(x); }

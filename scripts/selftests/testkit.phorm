@@ -33,6 +33,18 @@
 // importing test's directory.
 import string;
 import array;
+#if (PLATFORM == "Wasm")
+// One instance per run. The host checks the exit code and these counters.
+size_t g_tk_checks = 0;
+size_t g_tk_fails = 0;
+size_t g_tk_expect = 0;
+function _tk_count(const string label) -> void { ++g_tk_checks; }
+function _tk_failed() -> void { ++g_tk_fails; }
+export function wasm_checks() -> size_t { return g_tk_checks; }
+export function wasm_failures() -> size_t {
+    return g_tk_fails + (g_tk_checks < g_tk_expect ? 1 : 0);
+}
+#else
 import os;
 import atomic;
 
@@ -82,6 +94,7 @@ function _tk_count(const string label) -> void {
 }
 
 function _tk_failed() -> void { atomic_fetch_add_at(&g_tk_fails, size_t(1)); }
+#endif
 
 // HOW MANY CHECKS THIS FILE OWES. Called once, as the FIRST statement of `main`.
 //
@@ -94,6 +107,7 @@ function _tk_failed() -> void { atomic_fetch_add_at(&g_tk_fails, size_t(1)); }
 // to bump the number should not fail; only one that ran FEWER than it promised should,
 // because that is the direction that means something did not execute.
 export function expect_checks(size_t n) -> void { g_tk_expect = n; }
+#if (PLATFORM != "Wasm")
 // Exit: print the per-file result line (covers every return path automatically).
 #on_exit function _tk_end() -> void {
     i64 us = i64(timer_elapsed_us(g_tk_start));   // double -> i64: real narrow
@@ -121,11 +135,15 @@ export function expect_checks(size_t n) -> void { g_tk_expect = n; }
     }
 }
 
+#endif
+
 // Integer equality.
 export function eq_i(const string label, int got, int want) -> int {
     _tk_count(label);
     if (got == want) { return 0; }
+    #if (PLATFORM != "Wasm")
     print(`[FAIL] {label}: got {got} want {want}`);
+    #endif
     _tk_failed();
     return 1;
 }
@@ -134,7 +152,9 @@ export function eq_i(const string label, int got, int want) -> int {
 export function eq_z(const string label, size_t got, size_t want) -> int {
     _tk_count(label);
     if (got == want) { return 0; }
+    #if (PLATFORM != "Wasm")
     print(`[FAIL] {label}: got {got} want {want}`);
+    #endif
     _tk_failed();
     return 1;
 }
@@ -145,7 +165,9 @@ export function eq_z(const string label, size_t got, size_t want) -> int {
 export function eq_u64(const string label, u64 got, u64 want) -> int {
     _tk_count(label);
     if (got == want) { return 0; }
+    #if (PLATFORM != "Wasm")
     print(`[FAIL] {label}: got {got} want {want}`);
+    #endif
     _tk_failed();
     return 1;
 }
@@ -155,7 +177,9 @@ export function eq_u64(const string label, u64 got, u64 want) -> int {
 export function eq_i64(const string label, i64 got, i64 want) -> int {
     _tk_count(label);
     if (got == want) { return 0; }
+    #if (PLATFORM != "Wasm")
     print(`[FAIL] {label}: got {got} want {want}`);
+    #endif
     _tk_failed();
     return 1;
 }
@@ -164,7 +188,9 @@ export function eq_i64(const string label, i64 got, i64 want) -> int {
 export function eq_s(const string label, const string got, const string want) -> int {
     _tk_count(label);
     if (got == want) { return 0; }
+    #if (PLATFORM != "Wasm")
     print(`[FAIL] {label}: got '{got}' want '{want}'`);
+    #endif
     _tk_failed();
     return 1;
 }
@@ -173,7 +199,9 @@ export function eq_s(const string label, const string got, const string want) ->
 export function has_s(const string label, const string got, const string needle) -> int {
     _tk_count(label);
     if (contains(got, needle)) { return 0; }
+    #if (PLATFORM != "Wasm")
     print(`[FAIL] {label}: '{got}' does not contain '{needle}'`);
+    #endif
     _tk_failed();
     return 1;
 }
@@ -182,7 +210,9 @@ export function has_s(const string label, const string got, const string needle)
 export function eq_b(const string label, bool got, bool want) -> int {
     _tk_count(label);
     if (got == want) { return 0; }
+    #if (PLATFORM != "Wasm")
     print(`[FAIL] {label}: got {got} want {want}`);
+    #endif
     _tk_failed();
     return 1;
 }
@@ -193,7 +223,9 @@ export function eq_f(const string label, double got, double want, double eps) ->
     double d = got - want;
     if (d < 0.0) { d = -d; }
     if (d <= eps) { return 0; }
+    #if (PLATFORM != "Wasm")
     print(`[FAIL] {label}: got {got} want {want} (eps {eps})`);
+    #endif
     _tk_failed();
     return 1;
 }
@@ -202,7 +234,9 @@ export function eq_f(const string label, double got, double want, double eps) ->
 export function ok(const string label, bool cond) -> int {
     _tk_count(label);
     if (cond) { return 0; }
+    #if (PLATFORM != "Wasm")
     print(`[FAIL] {label}`);
+    #endif
     _tk_failed();
     return 1;
 }

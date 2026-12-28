@@ -2,6 +2,7 @@ const assert = require('node:assert/strict');
 const mod = new WebAssembly.Module(require('node:fs').readFileSync('program.wasm'));
 assert.deepEqual(WebAssembly.Module.imports(mod), []);
 const w = new WebAssembly.Instance(mod).exports;
+assert.deepEqual([0, 1, 2].map(i => w.day_initial(i)), [83, 77, 70]);
 const a = w.buffer_start.value;
 const b = a + 4096n;
 const dst = b + 4096n;
@@ -9,6 +10,12 @@ const memory = () => Buffer.from(w.memory.buffer);
 function write(ptr, s) {
     s.copy(memory(), Number(ptr));
     memory()[ptr + BigInt(s.length)] = 0;
+}
+for (const pattern of ['a', 'abc', 'abx', 'xyz', 'z', '']) {
+    const haystack = 'a'.repeat(1000) + 'abcxyz';
+    write(a, Buffer.from(haystack));
+    write(b, Buffer.from(pattern));
+    assert.equal(w.locate(a, b), BigInt(haystack.indexOf(pattern)));
 }
 function check(s) {
     write(a, s);

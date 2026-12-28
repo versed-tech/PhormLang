@@ -1,6 +1,13 @@
 import array;
 import string;
 
+const char*<3> days = ["Sunday", "Monday", "Friday"];
+export function day_initial(int i) -> int { return days[i][0]; }
+
+export function locate(const char* src, const char* needle) -> size_t {
+    return find(string(src), needle);
+}
+
 export function work(const char* src) -> size_t {
     string s = src;
     s += "!";

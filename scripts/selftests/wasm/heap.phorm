@@ -1,3 +1,5 @@
+export function live() -> u64 { return alloc_live_count(); }
+
 export function take(size_t n) -> u64 {
     u8* p = alloc(n);
     return bit_cast<u64>(p);

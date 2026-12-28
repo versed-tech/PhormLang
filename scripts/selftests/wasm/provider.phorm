@@ -1,0 +1,79 @@
+import phlux;
+import array;
+
+int ready = phlux_register(
+    "{\"protocol\":1,\"provider\":\"Phorm check\",\"functions\":["
+    "{\"name\":\"Add\",\"export\":\"plus\",\"call\":\"numbers\","
+    "\"output\":\"number\","
+    "\"inputs\":["
+    "{\"name\":\"x\",\"type\":\"number\",\"required\":true},"
+    "{\"name\":\"y\",\"type\":\"number\"}]},"
+    "{\"name\":\"Scale\",\"export\":\"scale\",\"call\":\"values\","
+    "\"output\":\"table\","
+    "\"inputs\":["
+    "{\"name\":\"factor\",\"type\":\"number\",\"required\":true},"
+    "{\"name\":\"t\",\"type\":\"table\",\"required\":true}]},"
+    "{\"name\":\"Pack\",\"export\":\"pack\",\"call\":\"values\","
+    "\"output\":\"list\","
+    "\"inputs\":["
+    "{\"name\":\"text\",\"type\":\"text\",\"required\":true},"
+    "{\"name\":\"integer\",\"type\":\"integer\",\"required\":true},"
+    "{\"name\":\"boolean\",\"type\":\"boolean\",\"required\":true},"
+    "{\"name\":\"date\",\"type\":\"date\",\"required\":true},"
+    "{\"name\":\"list\",\"type\":\"list\",\"required\":true},"
+    "{\"name\":\"pairs\",\"type\":\"number\",\"many\":true,\"named\":true},"
+    "{\"name\":\"extra\",\"type\":\"number\"}]}]}");
+
+export function phlux_alloc(i64 bytes) -> i64 { return phlux_allocate(bytes); }
+export function phlux_free(u8* at) -> void { phlux_release(at); }
+
+export function plus(double x, double y) -> double {
+    if (x < 0.0) { panic("negative input"); }
+    return y != y ? x : x + y;
+}
+
+export function scale(const u8* args) -> i64 {
+    PhluxReader r = phlux_arguments(args, 2);
+    double factor = phlux_number(&r);
+    if (factor < 0.0) { return phlux_error("negative factor"); }
+    PhluxTable t = phlux_table(&r);
+    u8[] buf;
+    phlux_write_table(buf, t.columns, t.rows);
+    for 0..t.columns : i {
+        PhluxText name = phlux_column_name(&r);
+        phlux_write_name(buf, name.bytes, name.length);
+    }
+    for 0..t.columns : i {
+        const double* src = phlux_column(&r, t.rows);
+        if (src ==@ null) {
+            phlux_write_entries(buf);
+            for 0..t.rows : row { phlux_copy_value(buf, &r); }
+        } else {
+            double* dst = phlux_write_numbers(buf, t.rows);
+            for 0..t.rows : row { dst[row] = src[row] * factor; }
+        }
+    }
+    return phlux_result(buf);
+}
+
+export function pack(const u8* args) -> i64 {
+    PhluxReader r = phlux_arguments(args, 7);
+    u8[] buf;
+    phlux_write_list(buf, 7);
+    PhluxText t = phlux_text(&r);
+    phlux_write_text(buf, t.bytes, t.length);
+    phlux_write_integer(buf, phlux_integer(&r));
+    phlux_write_boolean(buf, phlux_boolean(&r));
+    phlux_write_date(buf, phlux_date(&r));
+    size_t n = phlux_list(&r);
+    phlux_write_list(buf, n);
+    for 0..n : i { phlux_copy_value(buf, &r); }
+    phlux_copy_value(buf, &r);
+    if (phlux_tag(&r) == PHLUX_BLANK) {
+        phlux_skip(&r);
+        phlux_write_blank(buf);
+    } else {
+        phlux_write_number(buf, phlux_number(&r));
+    }
+    return phlux_result(buf);
+}

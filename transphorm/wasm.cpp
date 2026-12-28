@@ -437,7 +437,9 @@ struct StaticData {
     int64_t variantOffset = 0;
 };
 
-enum class HeapOp { None, Alloc, Malloc, Resize, Free };
+enum class HeapOp { None, Alloc, Malloc, Resize, Free, LiveCount };
+// The optional counter follows buffer_start, buffer_end and the heap frontier.
+constexpr size_t liveCountGlobal = 3;
 
 HeapOp heapCall(IR& ir, const Instruction& in) {
     const auto* callee = callTargetOf(in, ir.callables);
@@ -447,6 +449,8 @@ HeapOp heapCall(IR& ir, const Instruction& in) {
     if (callee == b.mem_alloc) return HeapOp::Malloc;
     if (callee == b.mem_realloc) return HeapOp::Resize;
     if (callee == b.mem_free) return HeapOp::Free;
+    if (callee->kind == CallableInfo::ImplKind::INTRINSIC && callee->name == ISYM("alloc_live_count"))
+        return HeapOp::LiveCount;
     return HeapOp::None;
 }
 
@@ -571,7 +575,12 @@ struct HeapCode : Bytes {
         read(base, 0); frontier(); get(base); byte(0x7d); byte(0x56); trapIf();
     }
 
-    void releaseOrResize() {
+    void changeCount(int delta) {
+        byte(0x23); count(liveCountGlobal); plus(delta);
+        byte(0x24); count(liveCountGlobal);
+    }
+
+    void releaseOrResize(bool track) {
         get(Old); byte(0x50); byte(0x45); when();
             get(Old); number(15); byte(0x83); byte(0x50); byte(0x45); trapIf();
             get(Old); byte(0x23); byte(1); plus(16); byte(0x54); trapIf(); // below heap
@@ -583,6 +592,7 @@ struct HeapCode : Bytes {
             get(Previous); read(Old, 0); plus(-16); byte(0x56); trapIf();
             get(Size); byte(0x50); when();
                 get(Old); number(0); store(8);
+                if (track) changeCount(-1);
                 number(0); byte(0x0f);
             end();
             get(Need); read(Old, 0); byte(0x58); when(); // fits in place
@@ -631,13 +641,13 @@ struct HeapCode : Bytes {
         end(); end();
     }
 
-    HeapCode() {
+    explicit HeapCode(bool track) {
         byte(1); byte(6); byte(I64); // six scratch locals
         const int mb = kAllocLimitMb.asInt();
         get(Size); number(mb > 0 ? int64_t(mb) << 20 : int64_t(1) << 32); byte(0x56); trapIf();
         get(Size); plus(31); number(-16); byte(0x83); set(Need);
         get(Size); byte(0x50); when(); number(32); set(Need); end();
-        releaseOrResize();
+        releaseOrResize(track);
         findSpace();
         // Split a large free block if the tail can hold another allocation.
         get(Span); get(Need); plus(32); byte(0x5a); when();
@@ -657,6 +667,10 @@ struct HeapCode : Bytes {
             get(Pos); get(Old); plus(16); get(Previous);
             byte(0xfc); byte(10); byte(0); byte(0);
             get(Old); number(0); store(8);
+        if (track) {
+            byte(0x05); // fresh allocation, not a move
+            changeCount(1);
+        }
         end();
         get(Pos); end();
     }
@@ -1388,6 +1402,14 @@ struct Body {
                 return;
             }
             const auto heap = heapCall(ir, in);
+            if (heap == HeapOp::LiveCount) {
+                if (!in.callArgs.empty()) fail("invalid alloc_live_count call");
+                if (in.callResult != NO_REG) {
+                    code.byte(0x23); code.count(liveCountGlobal);
+                    put(in.callResult, true);
+                }
+                return;
+            }
             if (heap != HeapOp::None) {
                 const bool resize = heap == HeapOp::Resize;
                 if (in.callArgs.size() != (resize ? 2u : 1u)) fail("invalid heap call");
@@ -1524,13 +1546,27 @@ struct Body {
         case Op::SUBSD_RR: return floating(in, F64, 0xa1);
         case Op::MULSD_RR: return floating(in, F64, 0xa2);
         case Op::DIVSD_RR: return floating(in, F64, 0xa3);
+        case Op::NOT_R: {
+            if (in.size != 1 && in.size != 2 && in.size != 4 && in.size != 8)
+                fail("unsupported bitwise complement width");
+            const bool wide = in.size == 8;
+            get(in.rs1, wide);
+            code.byte(wide ? 0x42 : 0x41);
+            code.literal(-1);
+            code.byte(wide ? 0x85 : 0x73); // xor with all ones
+            if (in.size < 4) { code.constant(in.size == 1 ? 255 : 65535); code.byte(0x71); }
+            put(in.rd, wide);
+            return;
+        }
         case Op::NEG_R: {
-            if (in.size != 4 && in.size != 8) fail("unsupported negation width");
+            if (in.size != 1 && in.size != 2 && in.size != 4 && in.size != 8)
+                fail("unsupported negation width");
             const bool wide = in.size == 8;
             code.byte(wide ? 0x42 : 0x41);
             code.literal(0);
             get(in.rs1, wide);
             code.byte(wide ? 0x7d : 0x6b); // 0 - value, wrapping at operand width
+            if (in.size < 4) { code.constant(in.size == 1 ? 255 : 65535); code.byte(0x71); }
             put(in.rd, wide);
             return;
         }
@@ -1543,6 +1579,18 @@ struct Body {
             const uint8_t base = op == Op::IDIV_RR ? 0x6d : op == Op::UDIV_RR ? 0x6e :
                                  op == Op::IMOD_RR ? 0x6f : 0x70;
             code.byte(uint8_t(base + (wide ? 0x12 : 0)));
+            put(in.rd, wide);
+            return;
+        }
+        case Op::ROL_RI: case Op::ROL_RR: case Op::ROR_RI: case Op::ROR_RR: {
+            if (in.size != 4 && in.size != 8) fail("unsupported rotation width");
+            const bool wide = in.size == 8;
+            get(in.rs1, wide);
+            if (op == Op::ROL_RR || op == Op::ROR_RR) get(in.rs2, wide);
+            else if (wide) { code.byte(0x42); code.literal(in.imm); }
+            else code.constant(int32_t(in.imm));
+            if (op == Op::ROL_RR || op == Op::ROL_RI) code.byte(wide ? 0x89 : 0x77);
+            else code.byte(wide ? 0x8a : 0x78);
             put(in.rd, wide);
             return;
         }
@@ -1840,6 +1888,7 @@ Bytes encode(const Sources& sources, const Runtime::ModuleCompileState& root,
         return std::runtime_error(message);
     };
     bool heap = false;
+    bool trackHeap = false;
     bool compare = false;
     std::map<SumKind, size_t> sums;
     bool panic = false;
@@ -1926,7 +1975,10 @@ Bytes encode(const Sources& sources, const Runtime::ModuleCompileState& root,
                     else if (auto op = closureCall(ir, in); op != ClosureOp::None) {
                         heap = true;
                         callbacks.closures.emplace(op, 0);
-                    } else if (heapCall(ir, in) != HeapOp::None) heap = true;
+                    } else if (auto action = heapCall(ir, in); action != HeapOp::None) {
+                        heap = true;
+                        if (action == HeapOp::LiveCount) trackHeap = true;
+                    }
                     else if (bulk == BulkOp::Compare) compare = true;
                     else if (bulk == BulkOp::None) {
                         try {
@@ -1961,7 +2013,7 @@ Bytes encode(const Sources& sources, const Runtime::ModuleCompileState& root,
     if (panic) heap = true;
     if (heap && exports.count("buffer_end")) throw std::runtime_error("Wasm reserved export: buffer_end");
     if (panic && exports.count("panic_message")) throw std::runtime_error("Wasm reserved export: panic_message");
-    const size_t baseGlobals = heap ? 3 : 1;
+    const size_t baseGlobals = trackHeap ? liveCountGlobal + 1 : (heap ? 3 : 1);
     const size_t closed = baseGlobals + (panic ? 2 : 0);
     host.busy = closed + (shutdown ? 1 : 0);
     const bool wrap = stack || panic || shutdown || imported;
@@ -2023,12 +2075,15 @@ Bytes encode(const Sources& sources, const Runtime::ModuleCompileState& root,
         types.byte(0x60); types.count(3); types.byte(I64); types.byte(I64); types.byte(I32);
         types.count(1); types.byte(I64);
         functions.count(wrapper++);
-        bodies.sized(HeapCode());
+        bodies.sized(HeapCode(trackHeap));
         for (uint8_t mut = 0; mut < 2; ++mut) {
             globals.byte(I64); globals.byte(mut); globals.byte(0x42);
             globals.literal(pages * page); globals.byte(0x0b);
         }
         names.name("buffer_end"); names.byte(3); names.count(1);
+        if (trackHeap) {
+            globals.byte(I64); globals.byte(1); globals.byte(0x42); globals.literal(0); globals.byte(0x0b);
+        }
     }
     if (panic) {
         for (int i = 0; i < 2; ++i) {
@@ -2196,8 +2251,14 @@ void finishSource(Runtime& rt, Sources& sources, bool root) {
             if (!gv || !gv->module.empty()) reject("missing module storage");
             const bool literal = gv->type && gv->type->isPointer() && var.init &&
                 var.init->kind == NodeKind::STRING_LITERAL && gv->needsRuntimeInit();
-            const bool buffer = gv->type && gv->type->isBuffer() &&
-                plainElement(state.ir->types, gv->type->unwrap()->base);
+            // The initializer materializes each literal from the instance's
+            // own data segment. Never copy a table of native addresses.
+            const auto* element = gv->type && gv->type->isBuffer() ? gv->type->unwrap()->base : nullptr;
+            const bool strings = element && element->isPointer() && var.init &&
+                var.init->kind == NodeKind::BUFFER_LITERAL && gv->needsRuntimeInit() &&
+                std::all_of(var.init->bufferLiteral.elements.begin(), var.init->bufferLiteral.elements.end(),
+                    [](const auto& e) { return e && e->kind == NodeKind::STRING_LITERAL; });
+            const bool buffer = element && (strings || plainElement(state.ir->types, element));
             const bool callback = gv->type && gv->type->isFunctionPtr();
             const bool owning = gv->type && state.ir->types.needsCleanup(gv->type) &&
                 (gv->type->isStruct() || gv->type->isEnum() || gv->type->isClosure());

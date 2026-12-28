@@ -1,0 +1,15 @@
+// The shift written first determines both the direction and the count.
+import testkit;
+
+#noinline function right32(u32 x) -> u32 { return (x >> 7) | (x << 25); }
+#noinline function right64(u64 x) -> u64 { return (x >> 13) | (x << 51); }
+#noinline function left64(u64 x) -> u64 { return (x << 13) | (x >> 51); }
+
+function main() -> int {
+    int fails = 0;
+    fails += eq_u64("ror32", right32(1), 33554432);
+    fails += eq_u64("ror64", right64(1), 0x8000000000000);
+    fails += eq_u64("rol64", left64(1), 8192);
+    fails += eq_u64("inverse", left64(right64(12345)), 12345);
+    return fails;
+}

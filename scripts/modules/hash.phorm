@@ -14,6 +14,10 @@
 // the same property `absl::Hash` relies on to let SwissTable take H1 from the low
 // end.
 
+#if (PLATFORM == "Wasm")
+import bits;
+#endif
+
 export const u64 HASH_GOLDEN = 0x9E3779B97F4A7C15;
 
 // hash_mix -- splitmix64's finalizer, the reference integer mixer: add the
@@ -32,12 +36,18 @@ export function hash_mix(u64 v) -> size_t {
 // One widening multiply, RDX:RAX = RAX * b (it was four 32x32 multiplies while
 // #asm could not spell `mul r`).
 export function mix64(u64 a, u64 b) -> u64 {
+    #if (PLATFORM == "Wasm")
+    u64 hi = 0;
+    u64 lo = mul_wide(a, b, &hi);
+    return lo ^ hi;
+    #else
     u64 r = 0;
     #asm out(rax, r), in(rax, a), in(rcx, b) {
         MUL rcx;
         XOR rax, rdx;
     }
     return r;
+    #endif
 }
 
 // --- What makes a type a key ---

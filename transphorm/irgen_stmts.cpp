@@ -3638,7 +3638,9 @@ void IRGen::genAsmBlock(const Node& stmt) {
     currentFunc_->asmBlockPayloads.push_back(std::move(payload));
 
     lowerAsmInstructions(data, localOffsets, payloadIdx);
-    if (tryLiftSingleAsmInstruction(payloadIdx, pendingOutIndexStores)) {
+    // A non-native backend must still see the assembly boundary so it can
+    // reject reachable x86 code, even for a single register instruction.
+    if (nativeCallAbi_ && tryLiftSingleAsmInstruction(payloadIdx, pendingOutIndexStores)) {
         currentFunc_->asmBlockPayloads.pop_back();   // the payload was this block's alone
         return;
     }

@@ -180,7 +180,15 @@ TEST_CASE("Wasm strings use portable dependencies and reject reachable native co
     REQUIRE(compileWasmFile(fixture, output, g_testOptLevel));
     const auto bytes = readWasmTestFile(output);
     CHECK(bytes.find("libc.so") == std::string::npos);
-    std::ofstream(source) << "import hash; export function bad(u64 x) -> u64 { return mix64(x, x); }";
+    // mix64 has a portable Wasm body. Keep the native rejection test
+    // independent of which standard library functions have been ported.
+    std::ofstream(source) << R"(
+        export function bad(u64 x) -> u64 {
+            u64 result = 0;
+            #asm out(rax, result), in(rax, x) { NOT rax; }
+            return result;
+        }
+    )";
     REQUIRE_THROWS_WITH(compileWasmFile(source, output, g_testOptLevel),
                         Catch::Matchers::Contains("cannot emit inline assembly"));
     std::ofstream(source) << R"(

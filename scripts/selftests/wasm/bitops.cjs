@@ -6,6 +6,16 @@ const addr = w.buffer_start.value;
 const high = new DataView(w.memory.buffer, Number(addr), 8);
 const mask = (1n << 64n) - 1n;
 function check(a, b) {
+    assert.equal(w.folded(a, b), BigInt.asIntN(64, (a * b) ^ ((a * b) >> 64n)));
+    const lo = Number(BigInt.asUintN(32, a));
+    assert.equal(w.negate8(lo), -lo & 255);
+    assert.equal(w.negate16(lo), -lo & 65535);
+    assert.equal(w.invert8(lo), ~lo & 255);
+    assert.equal(w.invert16(lo), ~lo & 65535);
+    assert.equal(w.rotate32(lo), (lo >>> 7) | (lo << 25));
+    assert.equal(w.rotate64(a), BigInt.asIntN(64, (a << 45n) | (a >> 19n)));
+    assert.equal(w.invert32(Number(BigInt.asUintN(32, a))), Number(BigInt.asIntN(32, ~a)));
+    assert.equal(w.invert64(a), BigInt.asIntN(64, ~a));
     const bits = a.toString(2);
     const width = a === 0n ? 0 : bits.length;
     assert.equal(w.leading(a), BigInt(64 - width));

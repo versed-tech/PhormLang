@@ -77,10 +77,12 @@ const size_t MEMCHR_NEAR = 128;
 // small enough to be inlined where hits are close together. A text shorter than a chunk goes a
 // byte at a time.
 export function memchr(const u8* src, size_t n, u8 target) -> size_t {
+    #if (PLATFORM != "Wasm")
     if (n >= 32) {
         const size_t first = _byte_mask32(src, target);
         return first != 0 ? ctz(first) : _memchr_rest(src, n, target);
     }
+    #endif
     size_t i = 0;
     while (i < n) {
         if (src[i] == target) { return i; }
@@ -416,6 +418,7 @@ export function memmem_sse(const u8* src, size_t n, const u8* needle, size_t m,
     const u8 first = needle[0];
     const u8 final = needle[m - 1];
     const size_t to_final = m - 1;
+    #if (PLATFORM != "Wasm")
     if (last >= 15) {
         const size_t simd_end = last - 15;
         while (i <= simd_end) {
@@ -433,7 +436,8 @@ export function memmem_sse(const u8* src, size_t n, const u8* needle, size_t m,
         }
         return n;
     }
-    // A haystack under 16 positions: byte at a time.
+    #endif
+    // Short haystacks and the portable Wasm path scan a byte at a time.
     while (i <= last) {
         if (src[i] == first && src[i + to_final] == final &&
             memmem_whole_at(src +@ i, needle, m, head, tail)) { return i; }
@@ -631,6 +635,9 @@ export function memmem_pair(const u8* data, size_t n, size_t pos, const u8* need
 // PRECONDITION : m >= 2.
 function _memmem_fl(const u8* src, size_t n, const u8* needle, size_t m,
                     size_t head, size_t tail) -> size_t {
+    #if (PLATFORM == "Wasm")
+    return memmem_sse(src, n, needle, m, head, tail);
+    #else
     // Threshold measured on Skylake-class hardware : inlined-asm SSE
     // variant matches C++ SSE through ~16KB and slightly wins at 4KB ;
     // AVX Muła kernel only pays off at ~64KB where its 2x throughput
@@ -651,6 +658,7 @@ function _memmem_fl(const u8* src, size_t n, const u8* needle, size_t m,
         lb[k] = lb0;
     }
     return memmem_avx(src, n, needle, m, &fb[0], &lb[0], head, tail);
+    #endif
 }
 
 // PRECONDITION : m >= 2. Callers pass m==1 to memchr directly. First position of the m-byte
