@@ -3,28 +3,33 @@
 // it compute the same thing. Its products, sums and maxima are blas's; the loops left here work number by
 // number. A result's last bits depend on the shapes a caller works in (a whole window, or a place at a time).
 import array;
-import blas;            // dgemm, sgemm, vgemv, vdot, vsum, vmax, vscal, Layout, Transpose
+import blas;            // vgemm, vgemv, vdot, vsum, vmax, vscal, vaxpy, vcopy, Layout, Transpose
 import math;            // sqrt, exp, pow, cos, sin
 import result;          // must: a product's sizes are the caller's, so a BLAS error is a bug
 
-// c = op(a) op(b) + beta c, row-major and without gaps, a m x k after op, b k x n after op. work grows to what the
-// product needs, so one array serves every product of a layer.
-export function matmul(Transpose ta, Transpose tb, i64 m, i64 n, i64 k, const double* a, const double* b, double beta,
-                       double* c, double[]* work) -> void {
-    const i64 lda = ta == Transpose::NoTrans ? k : m;
-    const i64 ldb = tb == Transpose::NoTrans ? n : k;
-    const i64 need = dgemm_work_size(Layout::RowMajor, ta, tb, m, n, k);
+// c = alpha op(a) op(b) + beta c, row-major, a m x k after op, b k x n after op, the rows of each lda, ldb and ldc
+// apart. work grows to what the product needs, so one array serves every product of a layer.
+export function<T> matmul(Transpose ta, Transpose tb, i64 m, i64 n, i64 k, T alpha, const T* a, i64 lda, const T* b, i64 ldb,
+                          T beta, T* c, i64 ldc, T[]* work) -> void {
+    const i64 need = vgemm_work(alpha, Layout::RowMajor, ta, tb, m, n, k);
     if (i64(len(*work)) < need) { resize(*work, need); }
-    must(dgemm(Layout::RowMajor, ta, tb, m, n, k, 1.0, a, lda, b, ldb, beta, c, n, &(*work)[0], i64(len(*work))));
+    must(vgemm(Layout::RowMajor, ta, tb, m, n, k, alpha, a, lda, b, ldb, beta, c, ldc, &(*work)[0], i64(len(*work))));
 }
 
-export function matmul(Transpose ta, Transpose tb, i64 m, i64 n, i64 k, const float* a, const float* b, float beta,
-                       float* c, float[]* work) -> void {
-    const i64 lda = ta == Transpose::NoTrans ? k : m;
-    const i64 ldb = tb == Transpose::NoTrans ? n : k;
-    const i64 need = sgemm_work_size(Layout::RowMajor, ta, tb, m, n, k);
-    if (i64(len(*work)) < need) { resize(*work, need); }
-    must(sgemm(Layout::RowMajor, ta, tb, m, n, k, 1.0f, a, lda, b, ldb, beta, c, n, &(*work)[0], i64(len(*work))));
+// c = op(a) op(b) + beta c, all three without gaps.
+export function<T> matmul(Transpose ta, Transpose tb, i64 m, i64 n, i64 k, const T* a, const T* b, T beta, T* c, T[]* work)
+    -> void {
+    matmul(ta, tb, m, n, k, T(1.0), a, ta == Transpose::NoTrans ? k : m, b, tb == Transpose::NoTrans ? n : k, beta, c, n, work);
+}
+
+// v (d numbers) into every one of x's rows (rows x d), a bias before the product that is added to it.
+export function<T> fill_rows(const T* v, i64 rows, i64 d, T* x) -> void {
+    for 0..rows : r { vcopy(d, v, 1, x +@ r * d, 1); }
+}
+
+// Every one of x's rows (rows x d) added to v (d numbers), a bias's gradient.
+export function<T> add_rows(const T* x, i64 rows, i64 d, T* v) -> void {
+    for 0..rows : r { vaxpy(d, T(1.0), x +@ r * d, 1, v, 1); }
 }
 
 // LayerNorm of x's rows (rows x d) into y, torch's: biased variance (its eps is 1e-5 unless told
@@ -40,6 +45,29 @@ export #noinline function<T> layer_norm(const T* x, const T* w, const T* b, i64 
         mu[r] = m;
         rs[r] = inv;
         for 0..d : i { yr[i] = yr[i] * inv * w[i] + b[i]; }
+    }
+}
+
+// layer_norm's backward: dy, the loss's gradient by its output, into dx, dw and db (each added to), mu and rs the
+// forward's.
+export function<T> layer_norm_back(const T* x, const T* w, const T* mu, const T* rs, const T* dy, i64 rows, i64 d, T* dx, T* dw,
+                                   T* db, T[]* work) -> void {
+    if (i64(len(*work)) < 2 * d) { resize(*work, 2 * d); }
+    T* xh = &(*work)[0];        // the row, normalized
+    T* g = xh +@ d;             // its gradient, by the normalized row
+    for 0..rows : r {
+        const T* xr = x +@ r * d;
+        const T* dr = dy +@ r * d;
+        T* to = dx +@ r * d;
+        for 0..d : i {
+            xh[i] = (xr[i] - mu[r]) * rs[r];
+            g[i] = dr[i] * w[i];
+            dw[i] += dr[i] * xh[i];
+        }
+        vaxpy(d, T(1.0), dr, 1, db, 1);
+        const T mean_g = vsum(d, g, 1) / T(d);
+        const T mean_gx = vdot(d, g, 1, xh, 1) / T(d);
+        for 0..d : i { to[i] += rs[r] * (g[i] - mean_g - xh[i] * mean_gx); }
     }
 }
 
@@ -96,6 +124,66 @@ export function<T> attend_place(const T* q, const T* k, const T* v, i64 stride, 
     if (wrapped > 0) {
         must(vgemv(Layout::RowMajor, Transpose::Trans, wrapped, hd, T(1.0), v, stride, s +@ direct, 1, T(1.0), out, 1));
     }
+}
+
+// The first place that place u attends to: 0, or with a window its first (u itself its last).
+export function first_attended(i64 window, i64 u) -> i64 { return window > 0 && u >= window ? u - window + 1 : 0; }
+
+// The places a caller of attend_places takes at a time. More make larger products and more scores that no place is to
+// see: a block of rows computes them for every place that one of its rows sees. 16, 32 and 64 are within a tenth of each
+// other, 64 the fastest for long windows (windows of 32 to 512 places, heads of 30 to 64, a Zen 5 core).
+export const i64 ATTEND_ROWS = 64;
+
+// One head's attention at `rows` places, the first of them `place`, each to the places up to itself, its last `window`
+// (0: all). The queries lie ldq apart from q on, place `place`'s first; keys and values as attend_place takes them, the
+// slots enough for every place seen. s gets a row of weights a place, lds apart, column j for place
+// first_attended(window, place) + j up to the last of these places, 0 where a row does not see it; out the results, ldo
+// apart.
+export function<T> attend_places(const T* q, i64 ldq, const T* k, const T* v, i64 stride, i64 slots, i64 window, i64 place,
+                                 i64 rows, i64 hd, T* s, i64 lds, T* out, i64 ldo, T[]* work) -> void {
+    const i64 first = first_attended(window, place), n = place + rows - first;
+    if (rows == 1) {
+        attend_place(q, k, v, stride, slots, first, n, hd, s, out);
+        return;
+    }
+    const T scale = T(1.0) / sqrt(T(hd));
+    const Transpose as_is = Transpose::NoTrans, turned = Transpose::Trans;
+    const i64 from = first % slots;
+    const i64 wrapped = from + n > slots ? from + n - slots : 0;
+    const i64 direct = n - wrapped;
+    const T* kf = k +@ from * stride;
+    const T* vf = v +@ from * stride;
+    matmul(as_is, turned, rows, direct, hd, scale, q, ldq, kf, stride, T(0.0), s, lds, work);
+    if (wrapped > 0) { matmul(as_is, turned, rows, wrapped, hd, scale, q, ldq, k, stride, T(0.0), s +@ direct, lds, work); }
+    for 0..rows : r {
+        T* row = s +@ r * lds;
+        const i64 lo = first_attended(window, place + r) - first, end = place + r + 1 - first;
+        for 0..lo : j { row[j] = T(0.0); }
+        softmax_row(row +@ lo, end - lo);
+        for end..n : j { row[j] = T(0.0); }
+    }
+    matmul(as_is, as_is, rows, hd, direct, T(1.0), s, lds, vf, stride, T(0.0), out, ldo, work);
+    if (wrapped > 0) { matmul(as_is, as_is, rows, hd, wrapped, T(1.0), s +@ direct, lds, v, stride, T(1.0), out, ldo, work); }
+}
+
+// attend_places' backward, for keys and values that lie in the places' order: s its weights (rows x n, lds apart), q its
+// first query, k and v the first of the n places it saw, all three in rows `stride` apart. dy, the loss's gradient by its
+// results (ldy apart), is added into dq, dk and dv, which lie as q, k and v do, `stride` apart. ds: room for rows x n.
+export function<T> attend_places_back(const T* s, i64 lds, const T* q, const T* k, const T* v, i64 stride, i64 rows, i64 n,
+                                      i64 hd, const T* dy, i64 ldy, T* dq, T* dk, T* dv, T* ds, T[]* work) -> void {
+    const T scale = T(1.0) / sqrt(T(hd));
+    const T one = T(1.0);
+    const Transpose as_is = Transpose::NoTrans, turned = Transpose::Trans;
+    matmul(turned, as_is, n, hd, rows, one, s, lds, dy, ldy, one, dv, stride, work);
+    matmul(as_is, turned, rows, n, hd, one, dy, ldy, v, stride, T(0.0), ds, n, work);
+    for 0..rows : r {       // through the softmax: a place not seen has weight 0, and so no gradient
+        const T* w = s +@ r * lds;
+        T* g = ds +@ r * n;
+        const T mean = vdot(n, w, 1, g, 1);
+        for 0..n : j { g[j] = w[j] * (g[j] - mean) * scale; }
+    }
+    matmul(as_is, as_is, rows, hd, n, one, ds, n, k, stride, one, dq, stride, work);
+    matmul(turned, as_is, n, hd, rows, one, ds, n, q, stride, one, dk, stride, work);
 }
 
 // s's softmax in place.
