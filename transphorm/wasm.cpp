@@ -219,25 +219,29 @@ struct Sources {
     std::map<ISymbol, const GlobalDataSegment*> globals;
     std::vector<ISymbol> globalCallbacks;
     std::vector<Function*> initializers;
-    std::map<const Function*, ISymbol> initModules;
+    std::vector<Function*> finalizers;
+    std::map<const Function*, ISymbol> lifecycleModules;
 
     void add(Runtime::ModuleCompileState& unit, const std::filesystem::path& path) {
         paths.emplace(unit.moduleNameSym, path);
         globals.emplace(unit.moduleNameSym, &unit.ir->globals);
         for (const auto& gv : unit.ir->globals.variables)
             if (gv.module.empty() && !gv.externInitName.empty()) globalCallbacks.push_back(gv.externInitName);
-        // Sources arrive leaves first, once per module. Synthetic init
-        // functions have no public callable and must keep their own IR.
-        if (auto* init = unit.ir->initFunction) {
-            if (!init->entryBlock || init->isPipelined() || !init->params.empty() ||
-                resultType(unit.ir->types, *init) != Void)
-                throw std::runtime_error(path.string() + ": unsupported Wasm initializer");
-            owner.emplace(init, unit.ir.get());
-            initializers.push_back(init);
-            initModules.emplace(init, unit.moduleNameSym);
-        }
+        // Sources arrive leaves first, once per module. Retain both
+        // synthetic bodies in their defining IR even without a callable.
+        auto retain = [&](Function* fn, std::vector<Function*>& list, const char* role) {
+            if (!fn) return;
+            if (!fn->entryBlock || fn->isPipelined() || !fn->params.empty() ||
+                resultType(unit.ir->types, *fn) != Void)
+                throw std::runtime_error(path.string() + ": unsupported Wasm " + role);
+            owner.emplace(fn, unit.ir.get());
+            list.push_back(fn);
+            lifecycleModules.emplace(fn, unit.moduleNameSym);
+        };
+        retain(unit.ir->initFunction, initializers, "initializer");
+        retain(unit.ir->finiFunction, finalizers, "finalizer");
         for (const auto& f : unit.ir->functions) {
-            if (f.get() == unit.ir->initFunction) continue;
+            if (lifecycleModules.count(f.get())) continue;
             if (!f->callable || f->isPipelined()) continue;
             owner.emplace(f.get(), unit.ir.get());
             // A dependency can instantiate a foreign generic before the
@@ -1632,7 +1636,7 @@ Bytes encode(const Sources& sources, const Runtime::ModuleCompileState& root) {
     Indices ids;
     Callbacks callbacks;
     std::vector<Function*> funcs;
-    // Breadth-first discovery starts at public entries and module initializers.
+    // Include destructors even if no exported function reads their globals.
     std::vector<size_t> callers;
     auto add = [&](Function* f, size_t caller) {
         if (ids.emplace(f, funcs.size()).second) {
@@ -1642,6 +1646,7 @@ Bytes encode(const Sources& sources, const Runtime::ModuleCompileState& root) {
     };
     for (auto& e : exports) add(e.second, funcs.size());
     for (auto* init : sources.initializers) add(init, funcs.size());
+    for (auto* fini : sources.finalizers) add(fini, funcs.size());
     auto addressTaken = [&](Function* target, size_t caller) {
         add(target, caller);
         if (callbacks.slots.emplace(target, callbacks.targets.size() + 1).second)
@@ -1655,8 +1660,8 @@ Bytes encode(const Sources& sources, const Runtime::ModuleCompileState& root) {
     }
     auto diagnostic = [&](size_t i, const std::runtime_error& error) {
         const auto* ci = funcs[i]->callable;
-        const auto init = sources.initModules.find(funcs[i]);
-        const auto path = sources.paths.find(init == sources.initModules.end() ? ci->module : init->second);
+        const auto role = sources.lifecycleModules.find(funcs[i]);
+        const auto path = sources.paths.find(role == sources.lifecycleModules.end() ? ci->module : role->second);
         std::string message;
         if (path != sources.paths.end()) message = location(path->second, ci ? ci->declAst : nullptr);
         message += error.what();
@@ -1666,13 +1671,14 @@ Bytes encode(const Sources& sources, const Runtime::ModuleCompileState& root) {
             if (callers[i] == i) break;
             i = callers[i];
         }
-        if (sources.initModules.count(funcs[i])) message += "\n  from initializer ";
+        if (sources.lifecycleModules.count(funcs[i]))
+            message += sources.owner.at(funcs[i])->finiFunction == funcs[i] ? "\n  from finalizer " : "\n  from initializer ";
         else if (i >= exports.size()) message += "\n  from global callback ";
         else message += "\n  from export ";
         for (auto it = chain.rbegin(); it != chain.rend(); ++it) {
             if (it != chain.rbegin()) message += " -> ";
-            const auto module = sources.initModules.find(funcs[*it]);
-            if (module != sources.initModules.end()) message += module->second.c_str();
+            const auto module = sources.lifecycleModules.find(funcs[*it]);
+            if (module != sources.lifecycleModules.end()) message += module->second.c_str();
             else message += qualifiedCallName(funcs[*it]->callable).c_str();
         }
         return std::runtime_error(message);
@@ -1773,17 +1779,21 @@ Bytes encode(const Sources& sources, const Runtime::ModuleCompileState& root) {
     const bool stack = std::any_of(funcs.begin(), funcs.end(), [](auto* f) { return f->stackSize != 0; });
     StaticData storage(stack);
     const bool needsStart = !sources.initializers.empty();
+    const bool shutdown = !sources.finalizers.empty();
+    if (shutdown && exports.count("phorm_shutdown"))
+        throw std::runtime_error("Wasm reserved export: phorm_shutdown");
     if (panic) heap = true;
     if (heap && exports.count("buffer_end")) throw std::runtime_error("Wasm reserved export: buffer_end");
     if (panic && exports.count("panic_message")) throw std::runtime_error("Wasm reserved export: panic_message");
     const size_t baseGlobals = heap ? 3 : 1;
-    const bool wrap = stack || panic;
+    const size_t closed = baseGlobals + (panic ? 2 : 0);
+    const bool wrap = stack || panic || shutdown;
     const size_t compareIndex = funcs.size() + (heap ? 1 : 0);
     const size_t savePanicIndex = compareIndex + (compare ? 1 : 0);
     size_t count = savePanicIndex + (panic ? 1 : 0);
     for (auto& entry : sums) entry.second = count++;
     for (auto& entry : callbacks.closures) entry.second = count++;
-    count += (wrap ? exports.size() : 0) + (needsStart ? 1 : 0);
+    count += (wrap ? exports.size() : 0) + (needsStart ? 1 : 0) + (shutdown ? 1 : 0);
     callbacks.firstType = count;
     functions.count(count);
     bodies.count(count);
@@ -1823,12 +1833,12 @@ Bytes encode(const Sources& sources, const Runtime::ModuleCompileState& root) {
     const auto hostBytes = stack ? page : page - lowGuard;
     const auto pages = (storage.bufferStart() + hostBytes + page - 1) / page;
     Bytes globals;
-    globals.count(baseGlobals + (panic ? 2 : 0));
+    globals.count(closed + (shutdown ? 1 : 0));
     globals.byte(I64); globals.byte(0); globals.byte(0x42);
     globals.literal(storage.bufferStart());
     globals.byte(0x0b);
     Bytes names;
-    names.count(exports.size() + (heap ? 3 : 2) + (panic ? 1 : 0));
+    names.count(exports.size() + (heap ? 3 : 2) + (panic ? 1 : 0) + (shutdown ? 1 : 0));
     names.name("memory"); names.byte(2); names.count(0);
     names.name("buffer_start"); names.byte(3); names.count(0);
     size_t wrapper = funcs.size();
@@ -1882,21 +1892,7 @@ Bytes encode(const Sources& sources, const Runtime::ModuleCompileState& root) {
         entry.byte(0x23); entry.count(baseGlobals); entry.byte(0x50); entry.byte(0x45);
         entry.byte(0x04); entry.byte(Void); entry.byte(0x00); entry.byte(0x0b);
     };
-    for (auto& e : exports) {
-        names.name(e.first);
-        names.byte(0);
-        const size_t id = ids.at(e.second);
-        if (!wrap) {
-            names.count(id);
-            continue;
-        }
-        // A public entry supplies the initial top. A trap unwinds the hidden
-        // parameter automatically, leaving no instance-global cursor to reset.
-        signature(e.second, false);
-        names.count(wrapper);
-        functions.count(wrapper++);
-        Bytes entry;
-        entry.count(0);
+    auto clearPanic = [&](Bytes& entry) {
         if (panic) {
             // Clear only at the host boundary so an unrelated trap cannot
             // be mistaken for the previous call's panic.
@@ -1909,10 +1905,50 @@ Bytes encode(const Sources& sources, const Runtime::ModuleCompileState& root) {
             entry.byte(0x0b);
             entry.byte(0x42); entry.literal(0); entry.byte(0x24); entry.count(baseGlobals + 1);
         }
-        for (size_t i = 0; i < e.second->params.size(); ++i) entry.local(0x20, i);
+    };
+    auto invoke = [&](Bytes& entry, size_t id) {
         if (stack) { entry.byte(0x42); entry.literal(stackTop); }
         entry.byte(0x10); entry.count(id);
         trapPending(entry);
+    };
+    for (auto& e : exports) {
+        names.name(e.first);
+        names.byte(0);
+        const size_t id = ids.at(e.second);
+        if (!wrap) {
+            names.count(id);
+            continue;
+        }
+        signature(e.second, false);
+        names.count(wrapper);
+        functions.count(wrapper++);
+        Bytes entry;
+        entry.count(0);
+        if (shutdown) {
+            entry.byte(0x23); entry.count(closed);
+            entry.byte(0x04); entry.byte(Void); entry.byte(0x00); entry.byte(0x0b);
+        }
+        clearPanic(entry);
+        for (size_t i = 0; i < e.second->params.size(); ++i) entry.local(0x20, i);
+        invoke(entry, id);
+        entry.byte(0x0b);
+        bodies.sized(entry);
+    }
+    if (shutdown) {
+        // Wasm has no instance destruction hook. Close before calling any
+        // destructor so a trap cannot leave a reusable partial instance.
+        globals.byte(I32); globals.byte(1); globals.constant(0); globals.byte(0x0b);
+        names.name("phorm_shutdown"); names.byte(0); names.count(wrapper);
+        types.byte(0x60); types.count(0); types.count(0);
+        functions.count(wrapper++);
+        Bytes entry;
+        entry.count(0);
+        entry.byte(0x23); entry.count(closed);
+        entry.byte(0x04); entry.byte(Void); entry.byte(0x0f); entry.byte(0x0b);
+        entry.constant(1); entry.byte(0x24); entry.count(closed);
+        clearPanic(entry);
+        for (auto it = sources.finalizers.rbegin(); it != sources.finalizers.rend(); ++it)
+            invoke(entry, ids.at(*it));
         entry.byte(0x0b);
         bodies.sized(entry);
     }
@@ -1925,12 +1961,7 @@ Bytes encode(const Sources& sources, const Runtime::ModuleCompileState& root) {
         start.count(wrapper);
         Bytes entry;
         entry.count(0);
-        for (auto* init : sources.initializers) {
-            if (stack) { entry.byte(0x42); entry.literal(stackTop); }
-            entry.byte(0x10);
-            entry.count(ids.at(init));
-            trapPending(entry);
-        }
+        for (auto* init : sources.initializers) invoke(entry, ids.at(init));
         entry.byte(0x0b);
         bodies.sized(entry);
     }
@@ -1985,10 +2016,13 @@ void finishSource(Runtime& rt, Sources& sources, bool root) {
             const bool buffer = gv->type && gv->type->isBuffer() &&
                 plainElement(state.ir->types, gv->type->unwrap()->base);
             const bool callback = gv->type && gv->type->isFunctionPtr();
-            if (!callback && (!gv->type || (!literal && !buffer && !plainElement(state.ir->types, gv->type)) ||
+            const bool owning = gv->type && state.ir->types.needsCleanup(gv->type) &&
+                (gv->type->isStruct() || gv->type->isEnum() || gv->type->isClosure());
+            if (owning && !state.ir->finiFunction) reject("missing finalizer body");
+            if (!callback && (!gv->type || (!literal && !buffer && !owning && !plainElement(state.ir->types, gv->type)) ||
                               !gv->externInitName.empty()))
-                reject("expected plain numeric storage without pointers or an internal function pointer");
-            if (gv->initFromData || (gv->needsRuntimeInit() && (!gv->initNode || !state.ir->initFunction)))
+                reject("expected numeric storage without pointers, an owning value or a function pointer");
+            if ((gv->initFromData || gv->needsRuntimeInit()) && (!gv->initNode || !state.ir->initFunction))
                 reject("missing a supported initializer body");
             checkSource(*decl, rt.sourcePath);
             continue;

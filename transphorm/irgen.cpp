@@ -6185,13 +6185,12 @@ void IRGen::genGlobalVarDecl(const Node& decl) {
         isStatic = tryStaticInit(gvd.init.get(), type, offset);
 
         if (!isStatic) {
-            // Check for function pointer from identifier (extern init)
-            if (gvd.init->kind == NodeKind::IDENTIFIER && types_.isCallable(type)) {
+            // Only a function declaration supplies a static dispatch slot.
+            // A callable variable needs a runtime read and, for closures,
+            // an independent copy of its environment.
+            if (gvd.init->kind == NodeKind::IDENTIFIER && types_.isCallable(type) &&
+                gvd.init->identifier.resolvedFunction) {
                 const CallableInfo* target = gvd.init->identifier.resolvedFunction;
-                if (!target)
-                    throw std::runtime_error("IRGen: global '" + std::string(name.c_str()) +
-                        "' is initialized from '" + gvd.init->identifier.name.c_str() +
-                        "', which the checker did not resolve to a function");
                 ir_->globals.variables[varIdx].externInitName = qualifiedCallName(target);
                 isStatic = true;  // Handled by interpreter's extern resolution
             } else {

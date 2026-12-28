@@ -1,0 +1,24 @@
+import testkit;
+
+using Unary = function_ptr(int) -> int;
+using Counter = closure(int) -> int;
+
+function increment(int n) -> int { return n + 1; }
+function make_counter(int initial) -> Counter {
+    int state = initial;
+    return closure(int step) -> int { state += step; return state; };
+}
+
+Unary action = increment;
+Unary other_action = action;
+Counter first = make_counter(7);
+Counter second = first;
+
+function main() -> int {
+    int fails = 0;
+    fails += eq_i("copy a global function pointer", other_action(41), 42);
+    fails += eq_i("original global capture", first(1), 8);
+    fails += eq_i("independent global capture", second(2), 9);
+    fails += eq_i("original retains state", first(1), 9);
+    return fails;
+}

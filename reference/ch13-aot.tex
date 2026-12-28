@@ -76,9 +76,32 @@ export function next() -> int {
 \end{lstlisting}
 
 Access globals through exported functions. A global character pointer
-may be initialized from a string literal. Other pointer globals,
-thread-local storage, module lifecycle hooks and globals that need
-destruction are unsupported.
+may be initialized from a string literal. Internal function pointers,
+strings, dynamic arrays, closures and structs with destructors can
+also live in module storage. Other data pointer globals, thread-local
+storage and user module lifecycle hooks are unsupported.
+
+If any module needs global cleanup, the compiler exports
+\texttt{phorm\_shutdown()}. Call it after the last operation on the
+instance. Discarding a JavaScript reference does not run Phorm
+destructors. The host can use the same pattern for modules with and
+without cleanup.
+
+\begin{lstlisting}
+const instance = new WebAssembly.Instance(module);
+try {
+    use(instance.exports);
+} finally {
+    instance.exports.phorm_shutdown?.();
+}
+\end{lstlisting}
+
+Shutdown destroys globals in reverse declaration order, visiting
+importers before their dependencies. Calling shutdown again has no
+effect. All other exported functions trap after shutdown. A destructor
+trap stops cleanup and leaves the instance closed. A trap during
+initialization prevents the host from receiving an instance. Each new
+instance starts with fresh globals.
 
 Import \texttt{array} to use dynamic arrays inside a Wasm module. For
 example, the array below grows as values are appended. Its storage is

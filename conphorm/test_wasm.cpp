@@ -462,6 +462,25 @@ TEST_CASE("Wasm global initial bytes are deterministic and unsupported initializ
     CHECK(readWasmTestFile(output) == bytes);
 }
 
+TEST_CASE("Wasm reserves shutdown only for modules with finalizers", "[wasm]") {
+    const auto source = testTempDir() / "wfinal.phorm";
+    const auto output = testTempDir() / "wfinal.wasm";
+    std::ofstream(source) << "export function phorm_shutdown() -> int { return 1; }";
+    REQUIRE(compileWasmFile(source, output, g_testOptLevel));
+    const auto previous = readWasmTestFile(output);
+    const std::string owned = "struct Watch { int id; }; destructor Watch { this.id = 0; } Watch item; ";
+    std::ofstream(source) << owned << "export function phorm_shutdown() -> int { return 1; }";
+    REQUIRE_THROWS_WITH(compileWasmFile(source, output, g_testOptLevel),
+                        Catch::Matchers::Contains("reserved export: phorm_shutdown"));
+    CHECK(readWasmTestFile(output) == previous);
+    std::ofstream(source) << owned << "export function read_id() -> int { return item.id; }";
+    REQUIRE(compileWasmFile(source, output, g_testOptLevel));
+    const auto bytes = readWasmTestFile(output);
+    CHECK(bytes.find("phorm_shutdown") != std::string::npos);
+    REQUIRE(compileWasmFile(source, output, g_testOptLevel));
+    CHECK(readWasmTestFile(output) == bytes);
+}
+
 TEST_CASE("Wasm diagnoses an imported function along its public call path", "[wasm]") {
     const auto dir = testTempDir() / "wasm_diagnostic";
     std::filesystem::create_directories(dir);

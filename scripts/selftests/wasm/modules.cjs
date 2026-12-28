@@ -88,6 +88,89 @@ export function ready() -> int { return prepared; }` : ''}`);
     assert.equal(a.next(), first + 2);
 }
 
+function checkShutdown(level) {
+    fs.writeFileSync(file('lifeleaf.phorm'), `int events = 1;
+export function record(int digit) -> void { events = events * 10 + digit; }
+export function location() -> u64 { return bit_cast<u64>(&events); }
+struct Leaf { int id; };
+destructor Leaf { record(this.id); }
+Leaf leaf = Leaf{4};`);
+    fs.writeFileSync(file('life.phorm'), `import lifeleaf;
+import string;
+import array;
+struct Root { int id; };
+destructor Root { record(this.id); }
+Root first = Root{3};
+Root last = Root{2};
+string label = "a long global string with dynamically allocated storage";
+int[] values = [3, 5, 7];
+using Counter = closure(int) -> int;
+function make_counter(int start) -> Counter {
+    int n = start;
+    return closure(int step) -> int { n += step; return n; };
+}
+Counter f = make_counter(7);
+Counter g = f;
+export function counters(int x) -> int { int a = f(x); return a * 10 + g(2); }
+export function grow(int x) -> int {
+    if (x < 0) { panic("negative input"); }
+    push(values, x);
+    label += "!";
+    return int(len(label)) + int(len(values)) + values[0];
+}
+export function where() -> u64 { return location(); }`);
+    fs.writeFileSync(file('life_main.phorm'), `import life;
+function main() -> int {
+    if (counters(1) != 89 || counters(1) != 101) { return 1; }
+    if (grow(5) != 63 || grow(6) != 65) { return 2; }
+    return 0;
+}`);
+    run([level, file('life_main.phorm')]);
+    run([level, '--target', 'wasm64', file('life.phorm'), '-o', file('life.wasm')]);
+    const mod = new WebAssembly.Module(fs.readFileSync(file('life.wasm')));
+    const a = new WebAssembly.Instance(mod).exports;
+    const b = new WebAssembly.Instance(mod).exports;
+    // Read the event log directly after shutdown. Calling an exported
+    // function at that point would itself be a lifecycle violation.
+    const offset = Number(a.where());
+    const events = w => new DataView(w.memory.buffer).getInt32(offset, true);
+    assert.equal(a.counters(1), 89);
+    assert.equal(a.counters(1), 101);
+    assert.equal(a.grow(5), 63);
+    assert.equal(a.grow(6), 65);
+    assert.equal(events(a), 1);
+    assert.throws(() => a.grow(-1), WebAssembly.RuntimeError);
+    assert.notEqual(a.panic_message.value, 0n);
+    a.phorm_shutdown();
+    assert.equal(a.panic_message.value, 0n);
+    assert.equal(events(a), 1234);
+    assert.throws(() => a.grow(0), WebAssembly.RuntimeError);
+    assert.throws(() => a.where(), WebAssembly.RuntimeError);
+    a.phorm_shutdown();
+    assert.equal(events(a), 1234);
+    assert.equal(events(b), 1);
+    assert.equal(b.counters(1), 89);
+    assert.equal(b.grow(5), 63);
+    b.phorm_shutdown();
+    assert.equal(events(b), 1234);
+
+    // A trap halfway through shutdown must not let a later call repeat
+    // any destructor or use a partially destroyed module.
+    fs.writeFileSync(file('broken_drop.phorm'), `import lifeleaf;
+struct Broken { int id; };
+destructor Broken { record(this.id); panic("broken drop"); }
+Broken item = Broken{8};
+export function where() -> u64 { return location(); }`);
+    run([level, '--target', 'wasm64', file('broken_drop.phorm'), '-o', file('broken_drop.wasm')]);
+    const broken = new WebAssembly.Instance(new WebAssembly.Module(fs.readFileSync(file('broken_drop.wasm')))).exports;
+    const log = Number(broken.where());
+    assert.throws(() => broken.phorm_shutdown(), WebAssembly.RuntimeError);
+    assert.notEqual(broken.panic_message.value, 0n);
+    broken.phorm_shutdown();
+    assert.throws(() => broken.where(), WebAssembly.RuntimeError);
+    assert.equal(new DataView(broken.memory.buffer).getInt32(log, true), 18);
+}
+
 function checkGlobals(level) {
     fs.writeFileSync(file('wstate.phorm'), `int count = 11;
 export #noinline function change(int n) -> int { count += n; return count; }
@@ -111,6 +194,7 @@ export function letter(int i) -> int { const char* text = "abc"; return text[i];
     const module = new WebAssembly.Module(fs.readFileSync(file('counters.wasm')));
     const a = new WebAssembly.Instance(module).exports;
     const host = new Uint8Array(a.memory.buffer, Number(a.buffer_start.value));
+    assert.equal(a.phorm_shutdown, undefined);
     host.fill(91);
     assert.equal(a.visits(), 0);
     assert.equal(a.other(), 11);
@@ -180,6 +264,7 @@ function compile(level, delta) {
 {
     const level = process.argv[3];
     checkGlobals(level);
+    checkShutdown(level);
     checkStartup(level, false);
     checkStartup(level, true);
     checkLiterals(level);
