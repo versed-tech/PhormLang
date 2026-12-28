@@ -2925,6 +2925,10 @@ bool Runtime::finishModuleBackend(ModuleCompileState& st) {
     IR& ir = *st.ir;
     OptLevel level = st.level;
 
+    // Its imports' final facts, as the parallel compiler gives them to a module it compiles: they
+    // were all compiled or loaded before its front end ran.
+    ModuleLoader::applyImportedFacts(ctx, st.moduleNameSym);
+
     // Pipeline everything at the requested opt level so the pmod is uniformly
     // post-pipeline. The output filename's opt-level prefix records which
     // level was used; the loader picks the matching pmod and skips its own

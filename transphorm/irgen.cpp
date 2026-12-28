@@ -1384,6 +1384,11 @@ std::unique_ptr<Function> IRGen::decodeImageFunction(const FunctionPayload& e, I
     return fn;
 }
 
+// A served function's entry, with the facts of its body, which is finished.
+static void registerServedEntry(CallableRegistry& callables, const ModuleInterface::FunctionSig& sig, ISymbol owner) {
+    if (CallableInfo* ci = registerImportedCallable(callables, sig, owner)) applyBackendFacts(*ci, sig.flags, sig.stack);
+}
+
 // A payload's interface lists exactly the one function (collectInternals over a one-function IR);
 // an image's lists the whole module, so the image path registers the same one entry, built as
 // collectInternals builds it.
@@ -1401,7 +1406,7 @@ void IRGen::registerServedSignature(ISymbol mangledName, const FunctionPayload& 
         const ISymbol name = imageReader.functionNameOf(fn->mangledName()).value_or(fn->mangledName());
         // A charging version actor code calls keeps no facts from its body (opaqueChargingCallee).
         if (!opaqueChargingCallee(callables_.get(fn->mangledName(), fn->module)))
-            registerImportedCallable(callables_,
+            registerServedEntry(callables_,
                 ModuleInterface::FunctionSig{name, fn->mangledName(),
                                              fn->returnType, fn->params, flags ? *flags : uint16_t(0),
                                              fn->module, imageReader.functionBorrowFactsOf(fn->mangledName()),
@@ -1434,7 +1439,7 @@ void IRGen::registerServedSignature(ISymbol mangledName, const FunctionPayload& 
             if (opaqueChargingCallee(callables_.get(ifunc.mangledName,
                                                     ifunc.sourceModule.empty() ? owner : ifunc.sourceModule)))
                 continue;
-            registerImportedCallable(callables_, ifunc, owner);
+            registerServedEntry(callables_, ifunc, owner);
         }
     }
     if (fn->mangledName() != mangledName)

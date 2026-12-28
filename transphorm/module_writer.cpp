@@ -611,6 +611,9 @@ std::vector<ModuleDepHash> ModuleWriter::dependencyHashes() const {
 void ModuleWriter::writeFunctionFacts(std::vector<uint8_t>& buffer) {
     std::vector<FunctionFactsEntry> facts;
     writtenFacts_.bits.clear();
+    // An interface-only publish has none: the backend jobs that work them out are running, and which
+    // have finished is timing. They go out with the image (ModuleLoader::storeWrittenImage).
+    if (!ir_) return;
     for (const auto& fn : exportedFunctions_) {
         uint16_t bits = fn.flags & FN_FACT_BITS;
         writtenFacts_.bits.push_back({fn.sourceModuleId ? stringAt(fn.sourceModuleId) : moduleName_,
@@ -629,6 +632,7 @@ void ModuleWriter::writeFunctionFacts(std::vector<uint8_t>& buffer) {
 void ModuleWriter::writeStackFacts(std::vector<uint8_t>& buffer) {
     std::vector<StackFactsEntry> entries;
     writtenFacts_.stack.clear();
+    if (!ir_) return;   // as writeFunctionFacts
     for (const auto& fn : exportedFunctions_) {
         if (!fn.stack.known) continue;
         StackFactsEntry e{};

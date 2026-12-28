@@ -30,16 +30,19 @@
 
 void applyCallableFacts(CallableInfo& ci, const ModuleInterface::FunctionSig& fn) {
     const uint16_t flags = fn.flags;
-    ci.purity = static_cast<CallableInfo::Purity>(purityFromFlags(flags));
-    ci.alwaysTerminates = terminatesFromFlags(flags);
     ci.noReturn = noReturnFromFlags(flags);
     ci.noDiscard = (flags & FN_NO_DISCARD) != 0;
-    ci.inertForActors = ci.inertInImage = (flags & FN_INERT_FOR_ACTORS) != 0;
     if (flags & FN_SYNTHESIZED) ci.synthesized = true;
     if (flags & FN_INSTANTIATION) ci.instantiation = true;
     if (flags & FN_MOVES_OWNING_ARGS) ci.movesOwningArgs = true;
     if (fn.borrow.known) ci.borrowFacts = fn.borrow;
-    if (fn.stack.known) ci.stackSummary = fn.stack;
+}
+
+void applyBackendFacts(CallableInfo& ci, uint16_t flags, const StackSummary& stack) {
+    ci.purity = static_cast<CallableInfo::Purity>(purityFromFlags(flags));
+    ci.alwaysTerminates = terminatesFromFlags(flags);
+    ci.inertForActors = ci.inertInImage = (flags & FN_INERT_FOR_ACTORS) != 0;
+    if (stack.known) ci.stackSummary = stack;
 }
 
 TypeInfo::Signature importedSignature(const TypeRegistry& types,
@@ -88,8 +91,9 @@ CallableInfo* registerImportedCallable(CallableRegistry& callables,
     } else {
         ci = callables.registerFunction(fn.name, std::move(sig), regModule, fn.mangledName);
     }
-    // Restore the facts the module inferred about itself. THIS is what the
-    // .pmod round-trip buys: a consumer has no body for most of these, so
+    // Restore the facts the module's front end inferred about it. Those of its backend come with a
+    // served body, or with ModuleLoader::applyImportedFacts when this compile's backend starts:
+    // THAT is what the .pmod round-trip buys: a consumer has no body for most of these, so
     // without the flags every imported function -- i.e. all of std -- reads
     // back NEITHER and the consumers do nothing exactly where the surviving
     // calls are.

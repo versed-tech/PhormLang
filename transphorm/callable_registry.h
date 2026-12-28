@@ -513,8 +513,8 @@ struct CallableInfo {
     // Its pipelined body is inert for actors (Function::ActorFact::InertForActors): actor code may
     // call it plain. A backend fact like purity, carried as FN_INERT_FOR_ACTORS.
     bool inertForActors = false;
-    // The same fact as a finished module's image states it, which no pipeline of this compile
-    // writes: what a caller may read for a callee whose body is not here.
+    // The same fact as a finished module's image states it (applyBackendFacts), which no pipeline of
+    // this compile writes: what a caller may read for a callee whose body is not here.
     bool inertInImage = false;
     // Has anything published a fact here yet? Distinguishes "inferred NEITHER"
     // from "never asked", which the values alone cannot -- both are the

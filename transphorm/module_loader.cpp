@@ -1531,10 +1531,17 @@ void ModuleLoader::applyImportedFacts(CompileContext& ctx, ISymbol self) {
     };
     FlatMap<ISymbol, ByName> byHome;
     for (ISymbol mod : sortedByName(modules)) {
-        const std::shared_ptr<const ModuleFacts> f = storeFacts(mod);
-        if (!f) continue;
-        for (const ModuleFacts::Bits& b : f->bits) byHome[b.home].bits.emplace(b.mangledName, b.bits);
-        for (const ModuleFacts::Stack& s : f->stack) byHome[s.home].stack.emplace(s.mangledName, s.summary);
+        if (const std::shared_ptr<const ModuleFacts> f = storeFacts(mod)) {
+            for (const ModuleFacts::Bits& b : f->bits) byHome[b.home].bits.emplace(b.mangledName, b.bits);
+            for (const ModuleFacts::Stack& s : f->stack) byHome[s.home].stack.emplace(s.mangledName, s.summary);
+        } else if (const ModuleInterface* iface = ctx.importedInterface(mod)) {
+            // Not compiled in this process: its interface was read from its image, facts and all.
+            for (const ModuleInterface::FunctionSig& fn : iface->functions) {
+                ByName& names = byHome[fn.sourceModule.empty() ? mod : fn.sourceModule];
+                names.bits.emplace(fn.mangledName, static_cast<uint16_t>(fn.flags & FN_FACT_BITS));
+                if (fn.stack.known) names.stack.emplace(fn.mangledName, fn.stack);
+            }
+        }
     }
 
     for (const auto& up : ctx.callables.allCallables()) {
@@ -1542,15 +1549,12 @@ void ModuleLoader::applyImportedFacts(CompileContext& ctx, ISymbol self) {
         if (!ci || ci->module.empty() || ci->module == self) continue;
         auto it = byHome.find(ci->module);
         if (it == byHome.end()) continue;
-        // Only a name an image lists, as a load ORs the facts in: a specialization built here
+        // Only a name an image lists: a specialization built here
         // under that module's name carries this compile's own inferred facts.
-        auto s = it->second.stack.find(ci->mangledName);
-        if (s != it->second.stack.end()) ci->stackSummary = s->second;
         auto b = it->second.bits.find(ci->mangledName);
         if (b == it->second.bits.end()) continue;
-        ci->purity = static_cast<CallableInfo::Purity>(purityFromFlags(b->second));
-        ci->alwaysTerminates = terminatesFromFlags(b->second);
-        ci->inertForActors = ci->inertInImage = (b->second & FN_INERT_FOR_ACTORS) != 0;
+        auto s = it->second.stack.find(ci->mangledName);
+        applyBackendFacts(*ci, b->second, s != it->second.stack.end() ? s->second : StackSummary{});
     }
 }
 

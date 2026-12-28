@@ -157,10 +157,18 @@ struct ModuleInterface {
     std::vector<DependencyInfo> dependencies;
 };
 
-// Restores the facts a module inferred about its own function (purity, termination,
-// noReturn from the entry's flags; its borrow facts) onto the consumer's callable: the
-// inverse of exportCallableFlags / exportBorrowFacts, and the one place that decodes them.
+// Restores the facts a module's FRONT END inferred about its own function (noReturn and the like
+// from the entry's flags; its borrow facts) onto the consumer's callable. With applyBackendFacts,
+// the inverse of exportCallableFlags / exportBorrowFacts / exportStackSummary, and the one place
+// that decodes them.
 void applyCallableFacts(CallableInfo& ci, const ModuleInterface::FunctionSig& fn);
+
+// The same for what its BACKEND worked out (FN_FACT_BITS of `flags`, the stack summary). Never at an
+// import's registration: a dependency's image has them and one compiling beside this module does
+// not yet, and the bodies a front end builds for compile-time code would differ by which it met.
+// They come with a served body, which is finished, or when the backend starts
+// (ModuleLoader::applyImportedFacts).
+void applyBackendFacts(CallableInfo& ci, uint16_t flags, const StackSummary& stack);
 
 class CallableRegistry;
 
@@ -171,7 +179,8 @@ TypeInfo::Signature importedSignature(const TypeRegistry& types,
 
 // Register one imported entry (exported or internal) under its source module, or
 // `defaultModule` when it has none, decoding the kind and fixity from its flags and
-// restoring its inferred facts. Returns the callable, or null if registration refused.
+// restoring its front end's facts (applyCallableFacts). Returns the callable, or null if
+// registration refused.
 CallableInfo* registerImportedCallable(CallableRegistry& callables,
                                        const ModuleInterface::FunctionSig& fn,
                                        ISymbol defaultModule);

@@ -400,10 +400,11 @@ public:
     // file's record once retired a sound entry mid-session (actor_preempt_variants.md, open
     // question 2).
     static std::shared_ptr<const std::vector<ModuleDepHash>> storeBuiltAgainst(ISymbol module);
-    // Give `ctx`'s imported callables the final facts of every module compiled in this process, as
-    // loading those modules' images would: a callable takes the facts that its home, or a module
-    // `ctx` imports, published for it (home and mangled name). Its own module's callables (`self`)
-    // are left alone.
+    // Give `ctx`'s imported callables their modules' final backend facts, the same whether a module
+    // was compiled in this process (storeFacts) or loaded from its image: a callable takes the facts
+    // that its home, or a module `ctx` imports, recorded for it (home and mangled name). Its own
+    // module's callables (`self`) are left alone. Called when a backend starts, every import's tail
+    // having run; before it an import has no backend facts (applyBackendFacts).
     static void applyImportedFacts(CompileContext& ctx, ISymbol self);
     // Whether `module`'s store entry was loaded from exactly the pmod now at `pmodPath`: what a
     // static library's reuse must check, since its pmod is rebuilt without its source changing.
