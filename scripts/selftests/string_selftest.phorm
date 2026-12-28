@@ -497,6 +497,26 @@ function main() -> int {
     fails += eq_s("a text run past the inline size", `0123456789{{0123456789}}0123456789{two}`,
                   "0123456789{0123456789}01234567892");
     fails += eq_z("a zero byte in a text run", len(`a\0b{two}`), 4);
+    fails += eq_z("a zero scalar in a text run", len(`\u{0}{two}\x00`), 3);
+    fails += eq_s("one-letter escapes", `\n\t\r\\\"{two}`, "\n\t\r\\\"2");
+    fails += eq_s("an unknown escape is kept as written", `\q{two}\``, "\\q2`");
+    fails += eq_s("braces by their codes are text", `\x7B{two}\u{7d}`, "{2}");
+    fails += eq_s("the highest byte and scalar", `\xff\u{10FFFF}`, "\xff\u{10FFFF}");
+
+    // A code point of each length, onto strings that fit inline, grow past that, and are on the heap.
+    int wrong = 0;
+    for 0..40 : n {
+        string ascii, two_bytes, three, four;
+        for 0..n : _ { ascii += 'a'; two_bytes += 'a'; three += 'a'; four += 'a'; }
+        const string before = ascii;
+        append_codepoint(&ascii, 0x41);
+        append_codepoint(&two_bytes, 0x430);
+        append_codepoint(&three, 0x20AC);
+        append_codepoint(&four, 0x1F600);
+        if (ascii != before + "A" || two_bytes != before + "\u{430}" || three != before + "\u{20AC}" ||
+            four != before + "\u{1F600}") { ++wrong; }
+    }
+    fails += eq_i("append_codepoint at every length around the inline size", wrong, 0);
 
     return fails;
 }

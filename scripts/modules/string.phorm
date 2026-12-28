@@ -166,9 +166,10 @@ export function charAt(const string s, size_t i) -> char {
 
 // Append scalar `cp` as UTF-8.
 export function append_codepoint(string* s, u32 cp) -> void {
+    if (cp < 0x80) { push_back(s, char(cp)); return; }
     u8<4> b;
     u32 n = utf8_encode(cp, &b[0]);
-    for 0..n : i { push_back(s, char(b[i])); }
+    append(s, char*(&b[0]), n);
 }
 
 // The scalar starting at byte `pos` (< len(s)) and its length in bytes; an ill-formed
@@ -2068,10 +2069,8 @@ export function escape_byte(const char* pairs, size_t n, char letter, char* out)
 // generic "no handler registered" it would get with the registration gated out.
 #if (!#defined(NO_STRING_INTERP))
 
-// Cook the backslash escapes in a TEXT run to bytes: the escapes a "..." string takes
-// (lexer.cpp readEscape), so a backtick string reads them the same -- `\x41` one byte, `\u{430}`
-// a scalar UTF-8 encoded, `\{` and `\}` braces beside `{{` and `}}`. The scan in the handler
-// below has checked each `\x` and `\u{...}`; an escape it does not know passes through verbatim.
+// The escapes of one letter: those a "..." string takes (lexer.cpp readEscape), so a backtick
+// string reads them the same, and `\{` and `\}`, braces beside `{{` and `}}`.
 const char<18> _FSTR_ESCAPES = ['n', '\n', 't', '\t', 'r', '\r', '0', 0, '\\', '\\', '"', '"', '`', '`',
                                 '{', '{', '}', '}'];
 
@@ -2083,94 +2082,82 @@ function _fstr_hex(char c) -> int {
     return -1;
 }
 
-function _fstr_cook(const string raw) -> string {
-    string out;
-    size_t n = len(raw);
-    reserve(out, n);
-    size_t i = 0;
-    while (i < n) {
-        char byte = charAt(raw, i);
-        size_t taken = 1;
-        if (byte == '\\' && i + 1 < n) {
-            const char e = charAt(raw, i + 1);
-            if (e == 'x' && i + 3 < n) {
-                byte = char(_fstr_hex(charAt(raw, i + 2)) * 16 + _fstr_hex(charAt(raw, i + 3)));
-                taken = 4;
-            } else if (e == 'u' && i + 2 < n && charAt(raw, i + 2) == '{') {
-                u32 cp = 0;
-                i += 3;
-                while (i < n && charAt(raw, i) != '}') { cp = cp * 16 + u32(_fstr_hex(charAt(raw, i))); ++i; }
-                append_codepoint(&out, cp);
-                ++i;   // the '}'
-                continue;
-            } else if (escape_byte(begin(_FSTR_ESCAPES), len(_FSTR_ESCAPES), e, &byte)) {
-                taken = 2;
-            }
-        }
-        push_back(out, byte);
-        i += taken;
-    }
-    return out;
+// The handler below compiles before anything that imports this module does, and a function compiles
+// after those it calls: its helpers are small and mostly call nothing here, so that they compile
+// side by side.
+
+// An escape read: its bytes in the body, and what it stands for, a scalar to encode (`\u`) or one
+// byte. `error` is the message for a malformed one (the lexer's for a "..." string), else null.
+struct _FstrEscape {
+    size_t length;
+    u32 value;
+    bool isScalar;
+    char* error;
 }
 
-// The length of the escape at body[i] (a backslash), kept whole in the text run so a brace in it
-// (`\u{430}`, `\{`) is not read as an interpolation; 0, with *err set, for a malformed `\x` or
-// `\u` (the lexer's messages for a "..." string).
-function _fstr_escape_len(const string body, size_t i, string* err) -> size_t {
+// The escape at body[i], a backslash. One it does not know is kept as written: the backslash alone.
+function _fstr_escape(const string body, size_t i) -> _FstrEscape {
     const size_t n = len(body);
-    if (i + 1 >= n) { return 1; }
+    _FstrEscape r;
+    r.length = 1;
+    r.value = '\\';
+    if (i + 1 >= n) { return r; }
     const char e = charAt(body, i + 1);
-    if (e == 'x') {
-        if (i + 3 >= n || _fstr_hex(charAt(body, i + 2)) < 0 || _fstr_hex(charAt(body, i + 3)) < 0) {
-            *err = "\\x takes exactly two hex digits (\\x00 to \\xFF)";
-            return 0;
+    r.isScalar = e == 'u';
+    if (!r.isScalar && e != 'x') {
+        char byte;
+        if (escape_byte(begin(_FSTR_ESCAPES), len(_FSTR_ESCAPES), e, &byte)) {
+            r.length = 2;
+            r.value = byte;
         }
-        return 4;
+        return r;
     }
-    if (e != 'u') { return 2; }
-    if (i + 2 >= n || charAt(body, i + 2) != '{') {
-        *err = "\\u takes its scalar in braces: \\u{41}, \\u{1F600}";
-        return 0;
+    if (r.isScalar && (i + 2 >= n || charAt(body, i + 2) != '{')) {
+        r.error =@ "\\u takes its scalar in braces: \\u{41}, \\u{1F600}";
+        return r;
     }
-    size_t j = i + 3;
-    u32 cp = 0;
-    int digits = 0;
-    while (j < n && charAt(body, j) != '}') {
-        const int d = _fstr_hex(charAt(body, j));
-        if (d < 0 || digits == 6) { *err = "\\u{...} takes 1 to 6 hex digits"; return 0; }
-        cp = cp * 16 + u32(d);
+    const size_t first = i + (r.isScalar ? 3 : 2), most = r.isScalar ? 6 : 2;
+    size_t digits = 0;
+    r.value = 0;
+    while (digits < most && first + digits < n) {
+        const int d = _fstr_hex(charAt(body, first + digits));
+        if (d < 0) { break; }
+        r.value = r.value * 16 + u32(d);
         ++digits;
-        ++j;
     }
-    if (j >= n || digits == 0) { *err = "\\u{...} takes 1 to 6 hex digits"; return 0; }
-    if (cp > u32(0x10FFFF) || (cp >= u32(0xD800) && cp <= u32(0xDFFF))) {
-        *err = "\\u{...} must be a Unicode scalar value (not a surrogate, at most 10FFFF)";
-        return 0;
+    r.length = first - i + digits;
+    if (!r.isScalar) {
+        if (digits != 2) { r.error =@ "\\x takes exactly two hex digits (\\x00 to \\xFF)"; }
+        return r;
     }
-    return j - i + 1;
+    if (digits == 0 || first + digits >= n || charAt(body, first + digits) != '}') {
+        r.error =@ "\\u{...} takes 1 to 6 hex digits";
+    } else if (r.value > u32(0x10FFFF) || (r.value >= u32(0xD800) && r.value <= u32(0xDFFF))) {
+        r.error =@ "\\u{...} must be a Unicode scalar value (not a surrogate, at most 10FFFF)";
+    }
+    ++r.length;   // the '}'
+    return r;
 }
 
-// The handler below compiles before anything that imports this module does, so its work is in
-// functions of their own, which compile side by side, and it copies runs of bytes: an append of
-// one char expands to all of `push_back` at each place it is written.
-
-// Appends the TEXT run at body[i] to `text` and answers where it ends: at the `{` of an
-// expression, or at the body's end. `{{` and `}}` are one brace, and a `}` alone is text. An
-// escape is taken whole, for _fstr_cook to turn into bytes; a malformed one sets *err.
-function _fstr_read_text(const string body, size_t i, string* text, string* err) -> size_t {
+// Appends the TEXT run at body[i] to `text`, its escapes as the bytes they stand for, and answers
+// where it ends: at the `{` of an expression, or at the body's end. `{{` and `}}` are one brace,
+// and a `}` alone is text. A malformed escape sets *err.
+function _fstr_read_text(const string body, size_t i, string* text, char** err) -> size_t {
     const size_t n = len(body);
     while (i < n) {
-        const char c = charAt(body, i);
-        size_t taken = 1, kept = 1;   // bytes of the body, and how many of them are text
-        if (c == '\\') {
-            taken = _fstr_escape_len(body, i, err);
-            if (taken == 0) { return n; }
-            kept = taken;
-        } else if (c == '{' || c == '}') {
-            if (i + 1 < n && charAt(body, i + 1) == c) { taken = 2; }
-            else if (c == '{') { return i; }
+        char byte = charAt(body, i);
+        size_t taken = 1;
+        if (byte == '\\') {
+            const _FstrEscape esc = _fstr_escape(body, i);
+            if (esc.error !=@ null) { *err =@ esc.error; return n; }
+            taken = esc.length;
+            if (esc.isScalar) { append_codepoint(text, esc.value); i += taken; continue; }
+            byte = char(esc.value);
+        } else if (byte == '{' || byte == '}') {
+            if (i + 1 < n && charAt(body, i + 1) == byte) { taken = 2; }
+            else if (byte == '{') { return i; }
         }
-        append(text, data(body) +@ i, kept);
+        append(text, &byte, 1);
         i += taken;
     }
     return n;
@@ -2196,21 +2183,20 @@ function _fstr_expr_end(const string body, size_t i) -> size_t {
     return n;
 }
 
-// Build `quote { __fs += <cooked_text>; }` for an accumulated TEXT run, one statement per
+// Build `quote { __fs += <text>; }` for an accumulated TEXT run, one statement per
 // piece. A piece is lifted via `$p` into a STRING_LITERAL, a char*, which ends at a NUL, so a
-// cooked `\0` splits the run and is appended as a char between its pieces. __syn_str_lit
+// zero byte splits the run and is appended as a char between its pieces. __syn_str_lit
 // interns the bytes, so each `piece` can drop after its quote evaluates synchronously.
 // Returns Syntax[] (COMPTIME_ONLY) — the return type is what puts the body in a comptime
 // context (escape rule).
 function _fstr_emit_text(string text) -> Syntax[] {
-    string cooked = _fstr_cook(text);
     Syntax[] out;
-    size_t n = len(cooked);
+    size_t n = len(text);
     size_t start = 0;
     for (size_t i = 0; i <= n; ++i) {
-        if (i < n && charAt(cooked, i) != '\0') continue;
+        if (i < n && charAt(text, i) != '\0') continue;
         if (i > start) {
-            string piece = substr(cooked, start, i - start);
+            string piece = substr(text, start, i - start);
             char* p = data(&piece);
             push(out, quote { __fs += $p; });
         }
@@ -2257,9 +2243,10 @@ function _fstr_emit_expr(string ex) -> Syntax {
     const size_t n = len(body);
     size_t i = 0;
     while (i < n) {
-        string text, err;
+        string text;
+        char* err = null;
         i = _fstr_read_text(body, i, &text, &err);
-        if (len(err) > 0) { return compile_error(data(&err)); }
+        if (err !=@ null) { return compile_error(err); }
         if (len(text) > 0) {
             for _fstr_emit_text(text) : s { push(stmts, s); }
         }

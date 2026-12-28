@@ -321,6 +321,13 @@ TEST_CASE("Escapes - malformed hex and Unicode escapes are errors", "[literals][
         {R"(function main() -> int { char c = '\u{430}'; return 0; })", "A character literal is one byte"},
         {R"(import string; function main() -> int { string s = `a\x4g`; return 0; })", "takes exactly two hex digits"},
         {R"(import string; function main() -> int { string s = `{1}\u41`; return 0; })", "takes its scalar in braces"},
+        {R"(import string; function main() -> int { string s = `\x4`; return 0; })", "takes exactly two hex digits"},
+        {R"(import string; function main() -> int { string s = `\u{}`; return 0; })", "takes 1 to 6 hex digits"},
+        {R"(import string; function main() -> int { string s = `\u{41`; return 0; })", "takes 1 to 6 hex digits"},
+        {R"(import string; function main() -> int { string s = `\u{4g}`; return 0; })", "takes 1 to 6 hex digits"},
+        {R"(import string; function main() -> int { string s = `\u{1234567}`; return 0; })", "takes 1 to 6 hex digits"},
+        {R"(import string; function main() -> int { string s = `\u{D800}`; return 0; })", "must be a Unicode scalar value"},
+        {R"(import string; function main() -> int { string s = `\u{110000}`; return 0; })", "must be a Unicode scalar value"},
     };
     for (const Case& c : cases) {
         INFO(c.src);
