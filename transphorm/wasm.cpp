@@ -961,11 +961,86 @@ struct WeightedSumCode : Bytes {
     }
 };
 
+// #from "wasm:host/v1/<module>" opts into the scalar and memory64
+// import ABI. Native library declarations must never create host imports.
+struct HostImports {
+    struct Entry {
+        std::string module;
+        std::string field;
+        std::vector<uint8_t> params;
+        uint8_t result;
+    };
+    std::vector<Entry> entries;
+    std::map<const CallableInfo*, size_t> sites;
+    size_t busy = 0;
+
+    bool discover(IR& ir, const Instruction& in) {
+        const auto* ci = callTargetOf(in, ir.callables);
+        if (!ci || ci->kind != CallableInfo::ImplKind::EXTERN) return false;
+        const auto& ext = *ci->externFunc;
+        const std::string path(ext.libraryPath.c_str());
+        const std::string prefix = "wasm:host/v1/";
+        if (path.compare(0, prefix.size(), prefix) != 0) return false;
+        const auto module = path.substr(prefix.size());
+        const std::string field(ext.symbolName.c_str());
+        const std::string label = "Wasm host import " + module + "." + field;
+        if (module.empty() || module.find_first_not_of(
+                "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_.-") != std::string::npos)
+            throw std::runtime_error(label + ": invalid module name");
+        if (ext.isVariadic) throw std::runtime_error(label + ": variadic calls are unsupported");
+        if (in.callArgs.size() != size_t(ci->arity()))
+            throw std::runtime_error(label + ": unsupported argument ABI");
+        if (sites.count(ci)) return true;
+        const auto* ret = ci->signature[0];
+        const auto result = ret == ir.types.builtins().t_void ? Void : scalar(ir.types, ret);
+        if (!result) throw std::runtime_error(label + ": unsupported result type");
+        std::vector<uint8_t> params;
+        for (size_t i = 0; i < in.callArgs.size(); ++i) {
+            auto type = publicParameter(ir.types, ci->signature[i + 1]);
+            if (!type) throw std::runtime_error(label + ": unsupported parameter " + std::to_string(i + 1));
+            params.push_back(type);
+        }
+        for (size_t i = 0; i < entries.size(); ++i) {
+            const auto& e = entries[i];
+            if (e.module != module || e.field != field) continue;
+            if (e.params != params || e.result != result)
+                throw std::runtime_error(label + ": conflicting signatures");
+            sites.emplace(ci, i);
+            return true;
+        }
+        sites.emplace(ci, entries.size());
+        entries.push_back({module, field, std::move(params), result});
+        return true;
+    }
+
+    void emit(Bytes& types, Bytes& imports) const {
+        imports.count(entries.size());
+        for (size_t i = 0; i < entries.size(); ++i) {
+            const auto& e = entries[i];
+            types.byte(0x60); types.count(e.params.size());
+            for (auto param : e.params) types.byte(param);
+            types.count(e.result == Void ? 0 : 1);
+            if (e.result != Void) types.byte(e.result);
+            imports.name(e.module); imports.name(e.field);
+            imports.byte(0); imports.count(i);
+        }
+    }
+
+    void guard(Bytes& entry) const {
+        if (entries.empty()) return;
+        // Reentry would start a second frame at stackTop. If the host
+        // throws through Wasm, leave this instance unavailable.
+        entry.byte(0x23); entry.count(busy);
+        entry.byte(0x04); entry.byte(Void); entry.byte(0x00); entry.byte(0x0b);
+    }
+};
+
 struct Body {
     IR& ir;
     const Function& fn;
     const Indices& indices;
     Callbacks& callbacks;
+    const HostImports& host;
     const Sources& sources;
     StaticData& storage;
     Bytes code;
@@ -983,8 +1058,8 @@ struct Body {
     const BasicBlock* next = nullptr;
 
     Body(const Sources& units, const Function& f, const Indices& ids, bool withStack, StaticData& data,
-         const std::map<SumKind, size_t>& sumIndices, Callbacks& dispatch)
-        : ir(*units.owner.at(&f)), fn(f), indices(ids), callbacks(dispatch), sources(units), storage(data),
+         const std::map<SumKind, size_t>& sumIndices, Callbacks& dispatch, const HostImports& imports)
+        : ir(*units.owner.at(&f)), fn(f), indices(ids), callbacks(dispatch), host(imports), sources(units), storage(data),
           pc(argumentCount(f) + (withStack ? 1 : 0)), stack(withStack), sums(sumIndices) {}
 
     [[noreturn]] void fail(const std::string& reason) const {
@@ -1234,6 +1309,18 @@ struct Body {
             return;
         }
         if (op == OpRegistry::CALL) {
+            if (auto it = host.sites.find(callTargetOf(in, ir.callables)); it != host.sites.end()) {
+                const auto& entry = host.entries[it->second];
+                for (size_t i = 0; i < entry.params.size(); ++i) readValue(in.callArgs[i], entry.params[i]);
+                code.constant(1); code.byte(0x24); code.count(host.busy);
+                code.byte(0x10); code.count(it->second);
+                code.constant(0); code.byte(0x24); code.count(host.busy);
+                if (entry.result != Void) {
+                    if (in.callResult == NO_REG) code.byte(0x1a);
+                    else writeValue(in.callResult, entry.result);
+                }
+                return;
+            }
             if (auto kind = weightedSum(ir, in); kind != SumKind::None) {
                 for (auto arg : in.callArgs) get(arg, true);
                 code.byte(0x10); code.count(sums.at(kind));
@@ -1260,7 +1347,7 @@ struct Body {
                 if (heap == HeapOp::Free) { code.byte(0x42); code.literal(0); }
                 else get(in.callArgs[resize ? 1 : 0], true);
                 code.constant(int32_t(heap));
-                code.byte(0x10); code.count(indices.size()); // first synthetic function
+                code.byte(0x10); code.count(host.entries.size() + indices.size()); // first synthetic function
                 if (heap == HeapOp::Free || in.callResult == NO_REG) code.byte(0x1a);
                 else put(in.callResult, true);
                 return;
@@ -1635,6 +1722,7 @@ Bytes encode(const Sources& sources, const Runtime::ModuleCompileState& root) {
         throw std::runtime_error("Wasm requires concrete exported functions");
     Indices ids;
     Callbacks callbacks;
+    HostImports host;
     std::vector<Function*> funcs;
     // Include destructors even if no exported function reads their globals.
     std::vector<size_t> callers;
@@ -1761,7 +1849,7 @@ Bytes encode(const Sources& sources, const Runtime::ModuleCompileState& root) {
                     else if (bulk == BulkOp::Compare) compare = true;
                     else if (bulk == BulkOp::None) {
                         try {
-                            add(sources.callee(ir, in), i);
+                            if (!host.discover(ir, in)) add(sources.callee(ir, in), i);
                         } catch (const std::runtime_error& e) {
                             throw diagnostic(i, e);
                         }
@@ -1775,7 +1863,14 @@ Bytes encode(const Sources& sources, const Runtime::ModuleCompileState& root) {
         }
     }
 
-    Bytes types, functions, bodies;
+    // Function imports occupy the first indices. Rebase definitions and
+    // table elements once, leaving callback handles and caller ordinals intact.
+    const size_t imported = host.entries.size();
+    for (auto& entry : ids) entry.second += imported;
+    for (auto& target : callbacks.targets) target += imported;
+    const size_t heapIndex = imported + funcs.size();
+    Bytes types, imports, functions, bodies;
+    host.emit(types, imports);
     const bool stack = std::any_of(funcs.begin(), funcs.end(), [](auto* f) { return f->stackSize != 0; });
     StaticData storage(stack);
     const bool needsStart = !sources.initializers.empty();
@@ -1787,18 +1882,19 @@ Bytes encode(const Sources& sources, const Runtime::ModuleCompileState& root) {
     if (panic && exports.count("panic_message")) throw std::runtime_error("Wasm reserved export: panic_message");
     const size_t baseGlobals = heap ? 3 : 1;
     const size_t closed = baseGlobals + (panic ? 2 : 0);
-    const bool wrap = stack || panic || shutdown;
-    const size_t compareIndex = funcs.size() + (heap ? 1 : 0);
+    host.busy = closed + (shutdown ? 1 : 0);
+    const bool wrap = stack || panic || shutdown || imported;
+    const size_t compareIndex = heapIndex + (heap ? 1 : 0);
     const size_t savePanicIndex = compareIndex + (compare ? 1 : 0);
     size_t count = savePanicIndex + (panic ? 1 : 0);
     for (auto& entry : sums) entry.second = count++;
     for (auto& entry : callbacks.closures) entry.second = count++;
     count += (wrap ? exports.size() : 0) + (needsStart ? 1 : 0) + (shutdown ? 1 : 0);
     callbacks.firstType = count;
-    functions.count(count);
-    bodies.count(count);
+    functions.count(count - imported);
+    bodies.count(count - imported);
     auto signature = [&](const Function* f, bool internal) {
-        Body body(sources, *f, ids, stack, storage, sums, callbacks);
+        Body body(sources, *f, ids, stack, storage, sums, callbacks, host);
         auto result = resultType(body.ir.types, *f);
         if (!result) body.fail("unsupported return type");
         types.byte(0x60);
@@ -1817,14 +1913,14 @@ Bytes encode(const Sources& sources, const Runtime::ModuleCompileState& root) {
         try {
             signature(f, stack);
             functions.count(ids.at(f));
-            Body body(sources, *f, ids, stack, storage, sums, callbacks);
+            Body body(sources, *f, ids, stack, storage, sums, callbacks, host);
             body.compareIndex = compareIndex;
             body.panicGlobal = panic ? baseGlobals : 0;
             body.savePanic = savePanicIndex;
             if (paths.frames.count(f)) body.frame = paths.frames.at(f);
             bodies.sized(body.lower());
         } catch (const std::runtime_error& e) {
-            throw diagnostic(ids.at(f), e);
+            throw diagnostic(ids.at(f) - imported, e);
         }
     }
 
@@ -1833,7 +1929,7 @@ Bytes encode(const Sources& sources, const Runtime::ModuleCompileState& root) {
     const auto hostBytes = stack ? page : page - lowGuard;
     const auto pages = (storage.bufferStart() + hostBytes + page - 1) / page;
     Bytes globals;
-    globals.count(closed + (shutdown ? 1 : 0));
+    globals.count(host.busy + (imported ? 1 : 0));
     globals.byte(I64); globals.byte(0); globals.byte(0x42);
     globals.literal(storage.bufferStart());
     globals.byte(0x0b);
@@ -1841,7 +1937,7 @@ Bytes encode(const Sources& sources, const Runtime::ModuleCompileState& root) {
     names.count(exports.size() + (heap ? 3 : 2) + (panic ? 1 : 0) + (shutdown ? 1 : 0));
     names.name("memory"); names.byte(2); names.count(0);
     names.name("buffer_start"); names.byte(3); names.count(0);
-    size_t wrapper = funcs.size();
+    size_t wrapper = heapIndex;
     if (heap) {
         types.byte(0x60); types.count(3); types.byte(I64); types.byte(I64); types.byte(I32);
         types.count(1); types.byte(I64);
@@ -1868,7 +1964,7 @@ Bytes encode(const Sources& sources, const Runtime::ModuleCompileState& root) {
     if (panic) {
         types.byte(0x60); types.count(1); types.byte(I64); types.count(0);
         functions.count(wrapper++);
-        bodies.sized(SavePanic(funcs.size(), baseGlobals, baseGlobals + 1));
+        bodies.sized(SavePanic(heapIndex, baseGlobals, baseGlobals + 1));
     }
     for (const auto& entry : sums) {
         types.byte(0x60); types.count(6);
@@ -1885,7 +1981,7 @@ Bytes encode(const Sources& sources, const Runtime::ModuleCompileState& root) {
         types.count(op == ClosureOp::Drop ? 0 : 1);
         if (op != ClosureOp::Drop) types.byte(I64);
         functions.count(wrapper++);
-        bodies.sized(ClosureCode(op, funcs.size(), stack, callbacks, panic ? baseGlobals : 0));
+        bodies.sized(ClosureCode(op, heapIndex, stack, callbacks, panic ? baseGlobals : 0));
     }
     auto trapPending = [&](Bytes& entry) {
         if (!panic) return;
@@ -1900,7 +1996,7 @@ Bytes encode(const Sources& sources, const Runtime::ModuleCompileState& root) {
             entry.byte(0x04); entry.byte(Void);
             entry.byte(0x23); entry.count(baseGlobals);
             entry.byte(0x42); entry.literal(0); entry.constant(int32_t(HeapOp::Free));
-            entry.byte(0x10); entry.count(funcs.size()); entry.byte(0x1a);
+            entry.byte(0x10); entry.count(heapIndex); entry.byte(0x1a);
             entry.byte(0x42); entry.literal(0); entry.byte(0x24); entry.count(baseGlobals);
             entry.byte(0x0b);
             entry.byte(0x42); entry.literal(0); entry.byte(0x24); entry.count(baseGlobals + 1);
@@ -1924,6 +2020,7 @@ Bytes encode(const Sources& sources, const Runtime::ModuleCompileState& root) {
         functions.count(wrapper++);
         Bytes entry;
         entry.count(0);
+        host.guard(entry);
         if (shutdown) {
             entry.byte(0x23); entry.count(closed);
             entry.byte(0x04); entry.byte(Void); entry.byte(0x00); entry.byte(0x0b);
@@ -1945,12 +2042,16 @@ Bytes encode(const Sources& sources, const Runtime::ModuleCompileState& root) {
         entry.count(0);
         entry.byte(0x23); entry.count(closed);
         entry.byte(0x04); entry.byte(Void); entry.byte(0x0f); entry.byte(0x0b);
+        host.guard(entry);
         entry.constant(1); entry.byte(0x24); entry.count(closed);
         clearPanic(entry);
         for (auto it = sources.finalizers.rbegin(); it != sources.finalizers.rend(); ++it)
             invoke(entry, ids.at(*it));
         entry.byte(0x0b);
         bodies.sized(entry);
+    }
+    if (imported) {
+        globals.byte(I32); globals.byte(1); globals.constant(0); globals.byte(0x0b);
     }
     Bytes start;
     if (needsStart) {
@@ -1970,6 +2071,7 @@ Bytes encode(const Sources& sources, const Runtime::ModuleCompileState& root) {
     allTypes.append(types);
     allTypes.append(callbacks.types);
     module.section(1, allTypes);
+    if (imported) module.section(2, imports);
     module.section(3, functions);
     callbacks.table(module);
     Bytes memory{{1, 4}};

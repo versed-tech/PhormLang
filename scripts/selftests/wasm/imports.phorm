@@ -1,0 +1,28 @@
+import array;
+
+#from "wasm:host/v1/config" {
+    extern function seed() -> int;
+    extern function seed() -> int as again;
+    extern function unused() -> int;
+}
+#from "wasm:host/v1/device" {
+    extern function measure(double x, float scale, i64 n) -> double as sample;
+    extern function fill(u8* bytes, size_t count) -> void;
+    extern function notify(int id) -> void;
+}
+
+struct DeviceHandle { int id; };
+destructor DeviceHandle { notify(this.id); }
+DeviceHandle device = DeviceHandle{9};
+int bias = seed();
+int[] offsets = [1, 2, 3];
+using Unary = function_ptr(int) -> int;
+function plus(int x) -> int { return x + bias; }
+Unary op = plus;
+
+export function work(int x) -> int { return op(x) + again() + offsets[1]; }
+export function reading(i64 n) -> double { return sample(2.5, 1.5f, n); }
+export function receive(u8* bytes) -> int {
+    fill(bytes, 2);
+    return int(bytes[0]) + int(bytes[1]);
+}

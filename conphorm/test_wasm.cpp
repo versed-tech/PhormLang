@@ -462,6 +462,55 @@ TEST_CASE("Wasm global initial bytes are deterministic and unsupported initializ
     CHECK(readWasmTestFile(output) == bytes);
 }
 
+TEST_CASE("Wasm imports only explicitly named host functions with fixed signatures", "[wasm]") {
+    const auto source = testTempDir() / "whost.phorm";
+    const auto output = testTempDir() / "whost.wasm";
+    std::ofstream(source) << R"(
+        #from "wasm:host/v1/sensors" {
+            extern function reading(int i) -> double as sample;
+            extern function not_requested() -> int;
+        }
+        export function read_one(int i) -> double { return sample(i); }
+    )";
+    REQUIRE(compileWasmFile(source, output, g_testOptLevel));
+    const auto bytes = readWasmTestFile(output);
+    CHECK(bytes.find("sensors") != std::string::npos);
+    CHECK(bytes.find("reading") != std::string::npos);
+    CHECK(bytes.find("not_requested") == std::string::npos);
+    REQUIRE(compileWasmFile(source, output, g_testOptLevel));
+    CHECK(readWasmTestFile(output) == bytes);
+    auto reject = [&](const char* program, const char* why) {
+        CAPTURE(why);
+        std::ofstream(source) << program;
+        REQUIRE_THROWS_WITH(compileWasmFile(source, output, g_testOptLevel),
+                            Catch::Matchers::Contains(why));
+        CHECK(readWasmTestFile(output) == bytes);
+    };
+    reject(R"(
+        #from "wasm:host/v1/sensors" {
+            extern function reading(int i) -> int as first;
+            extern function reading(double i) -> int as second;
+        }
+        export function f(int i) -> int { return first(i) + second(double(i)); }
+    )", "conflicting signatures");
+    reject(R"(
+        #from "wasm:host/v1/" { extern function reading() -> int; }
+        export function f() -> int { return reading(); }
+    )", "invalid module name");
+    reject(R"(
+        #from "wasm:host/v1/sensors" { extern function reading(int i, ...) -> int; }
+        export function f() -> int { return reading(1); }
+    )", "variadic");
+    reject(R"(
+        #from "wasm:host/v1/sensors" { extern function reading() -> int*; }
+        export function f() -> int { return *reading(); }
+    )", "unsupported result type");
+    reject(R"(
+        #from "wasm:host/v2/sensors" { extern function reading() -> int; }
+        export function f() -> int { return reading(); }
+    )", "cannot call external function");
+}
+
 TEST_CASE("Wasm reserves shutdown only for modules with finalizers", "[wasm]") {
     const auto source = testTempDir() / "wfinal.phorm";
     const auto output = testTempDir() / "wfinal.wasm";

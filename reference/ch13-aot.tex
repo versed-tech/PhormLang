@@ -191,6 +191,44 @@ Byte comparison, copying, concatenation and substring extraction work
 without host imports. A reachable call to an external function such as
 \texttt{snprintf}, or to a helper using x86 assembly, is a compile error.
 
+\paragraph{Calling a host function.}
+
+Use a versioned \texttt{\#from} declaration to request a synchronous
+function from the host. For example, this library requests the function
+\texttt{reading} from the module \texttt{sensors}.
+
+\begin{lstlisting}
+#from "wasm:host/v1/sensors" {
+    extern function reading(int i) -> double as sample;
+}
+export function read_one(int i) -> double { return sample(i); }
+\end{lstlisting}
+
+The alias is local to Phorm. In JavaScript, supply the original name
+when instantiating the compiled module.
+
+\begin{lstlisting}[language={}]
+const instance = new WebAssembly.Instance(module, {
+    sensors: { reading: i => i * 0.25 }
+});
+instance.exports.read_one(6); // 1.5
+\end{lstlisting}
+
+Only reachable calls require imports. Module names accept ASCII letters,
+digits, underscores, periods and hyphens. A module and function name
+must have one Wasm signature. Use fixed argument lists with 32-bit or
+64-bit integers, floats, doubles or the same buffer pointers accepted by
+exports. Return a numeric scalar or \texttt{void}. JavaScript uses
+\texttt{BigInt} for 64-bit integers and pointer offsets. Pass lengths
+explicitly and check bounds before accessing memory. For an indirect
+call, take the address of a Phorm wrapper around the import.
+
+An initializer can call an import before JavaScript receives the
+instance, so avoid relying on its exported memory during startup.
+Reentering the same instance from a host function traps. If a host
+exception escapes through Wasm, discard that instance. Phorm cleanup
+cannot run on this path and subsequent calls trap.
+
 \paragraph{Numerical libraries.}
 
 Use ordinary \texttt{import blas;} and export a small wrapper with
