@@ -541,6 +541,7 @@ struct LicmLoopRun {
     PhysRegSet loopWrittenAny{};   // every register the loop writes
     std::vector<size_t> emitOrder{};
     std::vector<std::vector<MemorySSAResult::HoistEdit::Item>> hoistSegments{};
+    VRegSet clonedDefs{};   // in-loop defs a hoisted instruction now reads through a clone
     bool modified = false;
 
     // The pressure gate's register budget and running count.
@@ -585,6 +586,7 @@ struct LicmLoopRun {
     void traceNotHoisted();
     void computeEmitOrder();
     void emitHoists();
+    bool locationsPredateClones(const MemorySSAResult& mssa) const;
     void settleAnalyses();
     bool promote();
 };
@@ -1911,8 +1913,10 @@ void LicmLoopRun::emitHoists() {
                     CFG_DEBUG_PRINT("LICM", "      REMAT-EMIT %s -> v%d\n",
                                     renderInstr(clone).c_str(), (int)newDef.num());
                 }
-                for (const auto& pr : chainRenames)
+                for (const auto& pr : chainRenames) {
                     replaceVRegUse(instr, pr.first, pr.second);
+                    clonedDefs.insert(pr.first);
+                }
                 renamed = !chainRenames.empty();
             }
 
@@ -1953,6 +1957,24 @@ void LicmLoopRun::emitHoists() {
     }
 }
 
+// Whether resolving `L` ended at one of `names`.
+static bool locationNamesAny(const MemoryLocation& L, const VRegSet& names) {
+    return names.count(L.root) || names.count(L.index) || names.count(L.loadedFromRoot);
+}
+
+// Whether some access's location ends at a def that was cloned. When a hoisted instruction
+// computes that access's address, it now computes it from the clone, and resolved again the
+// location would end there. Same value, but the old name is defined inside the loop, which
+// refuses the location to promotion. An access that reads the def directly keeps its name; it
+// is not told apart, and costs a rebuild.
+bool LicmLoopRun::locationsPredateClones(const MemorySSAResult& mssa) const {
+    return !clonedDefs.empty() &&
+           std::any_of(mssa.accesses.begin(), mssa.accesses.end(), [&](const auto& a) {
+               return locationNamesAny(a->loc, clonedDefs) ||
+                      (a->hasWriteLoc && locationNamesAny(a->writeLoc, clonedDefs));
+           });
+}
+
 // The hoist staled every index-keyed analysis. MemorySSA is renumbered in place
 // (LLVM's MemorySSAUpdater::moveToPlace) rather than rebuilt for the next loop:
 // rebuilding it -- with ReachingDefs and escape under it -- once per hoisting
@@ -1975,10 +1997,15 @@ void LicmLoopRun::settleAnalyses() {
         for (CFGBlock* b : loop->blocks)
             if (b) licm.gateLive_.dirty.insert(b->id);
         licm.gateLive_.dirty.insert(preheader->id);
-        if (updateMssa && cachedIsOurs && updatableMemorySSA(mssaPtr).applyHoist(edit)) {
+        const bool updated = updateMssa && cachedIsOurs && updatableMemorySSA(mssaPtr).applyHoist(edit);
+        if (updated && !locationsPredateClones(*mssaPtr)) {
             am.invalidateExcept<MemorySSAAnalysis>(ChangeKind::Instrs);
             if (verifyUpdate) verifyMemorySSAAgainstRebuild(cfg, am, *mssaPtr, edit);
         } else {
+            CFG_DEBUG_PRINT("LicmMssa", "%s: loop@%s: MemorySSA dropped after a hoist of %zu: %s\n",
+                            cfg.function ? cfg.function->name.c_str() : "?", blockId(loop->header).c_str(),
+                            edit.inserted.size(), updated ? "a location ends at a cloned def"
+                                                          : "not updated in place");
             am.invalidate(ChangeKind::Instrs);
         }
     }
