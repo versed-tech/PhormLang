@@ -1779,7 +1779,7 @@ void ScalarEvolution::buildGuardMaps() {
             const VReg d = InstrAccess::getDef(in);
             if (d == NO_REG) continue;
             guardDefCopies_.push_back(in);
-            guardDefIns_[d] = &guardDefCopies_.back();
+            guardDefIns_.set(d, &guardDefCopies_.back());
         }
     }
     guardDefBlk_ = buildDefBlockMap(cfg_);

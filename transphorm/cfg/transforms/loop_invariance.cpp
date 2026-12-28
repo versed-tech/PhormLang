@@ -24,11 +24,12 @@
 DefBlockMap buildDefBlockMap(CFG& cfg) {
     CFG_PASS_TIME("Build::DefBlockMap");
     DefBlockMap defBlk;
+    if (cfg.function) defBlk.reserve(cfg.function->vregWatermark());
     for (auto& blk : cfg.blocks) {
         if (!blk->reachable || !blk->irBlock) continue;
         for (auto& in : blk->irBlock->instructions) {
             VReg d = InstrAccess::getDef(in);
-            if (d != NO_REG) defBlk[d] = blk.get();
+            if (d != NO_REG) defBlk.set(d, blk.get());
         }
     }
     return defBlk;
@@ -37,11 +38,12 @@ DefBlockMap buildDefBlockMap(CFG& cfg) {
 DefInstrMap buildDefInstrMap(CFG& cfg) {
     CFG_PASS_TIME("Build::DefInstrMap");
     DefInstrMap defIns;
+    if (cfg.function) defIns.reserve(cfg.function->vregWatermark());
     for (auto& blk : cfg.blocks) {
         if (!blk->reachable || !blk->irBlock) continue;
         for (auto& in : blk->irBlock->instructions) {
             VReg d = InstrAccess::getDef(in);
-            if (d != NO_REG) defIns[d] = &in;
+            if (d != NO_REG) defIns.set(d, &in);
         }
     }
     return defIns;
@@ -59,7 +61,7 @@ void DefInstrIndex::refresh(CFGBlock* b) {
         auto& ds = it->second;
         std::erase_if(ds, [&](const auto& p) { return p.first == b->id; });
         if (ds.empty()) { defsOf.erase(it); map.erase(v); }
-        else map[v] = ds.back().second;
+        else map.set(v, ds.back().second);
     }
     mine.clear();
     if (!b->reachable || !b->irBlock) return;
@@ -75,7 +77,7 @@ void DefInstrIndex::refresh(CFGBlock* b) {
             ds.insert(at, {b->id, &in});
             mine.push_back(d);
         }
-        map[d] = ds.back().second;
+        map.set(d, ds.back().second);
     }
 }
 
@@ -93,7 +95,9 @@ void DefInstrIndex::check(CFG& cfg, const char* who) const {
         }
         return std::string("no block's instruction");
     };
-    for (const auto& [v, in] : fresh) {
+    for (const Instruction* in : fresh.entries) {
+        if (!in) continue;
+        const VReg v = InstrAccess::getDef(*in);
         auto it = map.find(v);
         if (it == map.end())
             throw std::logic_error(where + ": the def index has no def of v" + std::to_string(v.num()) +

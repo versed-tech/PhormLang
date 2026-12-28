@@ -15130,7 +15130,7 @@ static bool vectorizeRound(CFG& cfg, AnalysisManager& am, bool trace, bool late,
         for (CFGBlock* B : wu.grown) {
             mentions.noteBlock(B);
             for (const Instruction& in : B->irBlock->instructions)
-                if (const VReg d = InstrAccess::getDef(in); d != NO_REG) liveDefs[d] = &in;
+                if (const VReg d = InstrAccess::getDef(in); d != NO_REG) liveDefs.set(d, &in);
         }
         if (!chosen[i]->liveOut.empty()) {
             stale.insert(wu.grown.begin(), wu.grown.end());

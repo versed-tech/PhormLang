@@ -218,7 +218,7 @@ static const char* planCandLoop(CFG& cfg, WideScanPlan& p) {
 }
 
 const char* readScanLatch(const BasicBlock* again, const CFGBlock* Lt, VReg iv, VReg ivNext,
-                          const VRegMap<const Instruction*>& defIns,
+                          const DefInstrMap& defIns,
                           const VRegMap<VReg>& alongScan, int U, ScanLatch& out) {
     // The def a value has on the scan cycle: through copies, and through a latch phi to its
     // input on the scan's edge. `v` ends at the value the def defines.

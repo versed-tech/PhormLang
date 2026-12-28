@@ -21,6 +21,7 @@
 
 #include <inphorm/encoder_instruction.h>   // VReg, NO_REG
 #include <inphorm/vreg_map.h>
+#include <inphorm/vreg_table.h>
 
 #include <platphorm/flat_map.h>
 
@@ -660,8 +661,8 @@ private:
     // own inserts reallocated those vectors. Reserved to its final size before it is filled,
     // so the copies never move.
     std::vector<Instruction> guardDefCopies_;
-    VRegMap<const Instruction*> guardDefIns_;
-    VRegMap<CFGBlock*> guardDefBlk_;
+    VRegTable<const Instruction*> guardDefIns_;
+    VRegTable<CFGBlock*> guardDefBlk_;
     std::unique_ptr<SignedGuardIndex> guardIndex_;   // with the maps: the guards each value has
     bool guardMapsBuilt_ = false;
     bool translationCheck_ = false;

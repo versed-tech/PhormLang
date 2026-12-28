@@ -293,7 +293,7 @@ size_t sinkSelectArmOps(CFG& cfg) {
             const VReg d = InstrAccess::getDef(in);
             if (d != NO_REG) defBlock[d] = &blk;
         });
-        defIns = DefInstrMap(du.defOf.begin(), du.defOf.end());
+        defIns = DefInstrMap(du.defOf);
     };
     indexDefs();
     VRegMinter minter(cfg);

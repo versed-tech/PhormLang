@@ -51,7 +51,7 @@ uint32_t foldFpConstOperands(CFG& cfg, AnalysisManager& am) {
         if (d != NO_REG) defBlock[d] = &blk;
     });
     // The same defs, for constantBits (a broadcast's constant, whoever else reads it).
-    const DefInstrMap defIns(du.defOf.begin(), du.defOf.end());
+    const DefInstrMap defIns(du.defOf);
 
     // Is block `b` inside loop `L` (or a loop nested within L)? Walks the
     // loop-nesting parent chain. Requires LoopAnalysis to have run (the SSA
@@ -390,7 +390,7 @@ uint32_t fpZeroIdioms(CFG& cfg) {
     SsaDefUse du = buildSsaDefUse(cfg, nullptr);
     // The same defs, read by constantBits; a rewrite below overwrites an instruction in place,
     // so both see it.
-    const DefInstrMap defIns(du.defOf.begin(), du.defOf.end());
+    const DefInstrMap defIns(du.defOf);
     VRegMap<int> lost;   // uses each register gave up to a rewrite
     auto zero = [&](VReg v, bool wide) {
         int64_t bits = 0;
@@ -436,7 +436,7 @@ uint32_t fpZeroIdioms(CFG& cfg) {
 uint32_t fpPoolLoads(CFG& cfg) {
     if (!kFpPoolLoads.asBool() || !cfg.function) return 0;
     SsaDefUse du = buildSsaDefUse(cfg, nullptr);
-    const DefInstrMap defIns(du.defOf.begin(), du.defOf.end());
+    const DefInstrMap defIns(du.defOf);
     VRegSet broadcastRead;
     for (auto& blk : cfg.blocks) {
         if (!blk->reachable || !blk->irBlock) continue;

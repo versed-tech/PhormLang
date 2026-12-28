@@ -181,12 +181,13 @@ void markDefBlock(std::vector<BitVector>& defBlocks, VReg v, size_t blockId, siz
 SsaDefUse buildSsaDefUse(CFG& cfg, const std::function<void(Instruction&, CFGBlock&)>& visit) {
     SsaDefUse du;
     du.useCount.assign(static_cast<size_t>(computeMaxVReg(cfg)) + 1, 0u);
+    du.defOf.reserve(du.useCount.size());
     VRegList uses;
     for (auto& blk : cfg.blocks) {
         if (!blk->reachable || !blk->irBlock) continue;
         for (Instruction& I : blk->irBlock->instructions) {
             const VReg d = InstrAccess::getDef(I);
-            if (d != NO_REG) du.defOf[d] = &I;
+            if (d != NO_REG) du.defOf.set(d, &I);
             uses.clear();
             InstrAccess::getUses(I, uses);
             for (VReg x : uses) {

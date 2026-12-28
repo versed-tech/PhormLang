@@ -8069,7 +8069,7 @@ static std::vector<RematHoistCand> collectRematHoistCands(CFG& cfg, const std::v
     CFG_PASS_TIME("RematHoist::Collect");
     const Function* fn = cfg.function;
     const DefInstrMap defOf = buildDefInstrMap(cfg);
-    const DefLookup defAt = defLookupOf(defOf);
+    const DefLookup defAt = [&defOf](VReg v) { return defOf.find(v).second; };
     // value -> the blocks whose PHIs read it, for the loop-phi-use gate below; built at the
     // first value that reaches it.
     std::optional<VRegMap<std::vector<CFGBlock*>>> phiUseBlocks;
