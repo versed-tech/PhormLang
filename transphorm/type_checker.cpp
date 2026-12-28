@@ -896,19 +896,25 @@ bool TypeChecker::loadModule(ISymbol modulePath, ISymbol alias) {
     return true;
 }
 
+// The qualified interned name: module.name
+static ISymbol makeQualified(ISymbol module, ISymbol name) {
+    return ISymbol::intern(std::string(module.c_str()) + "." + name.c_str());
+}
+
+void TypeChecker::recordImportedGlobals(const ModuleInterface& iface, ISymbol prefix) {
+    for (const auto& global : iface.globals) {
+        const TypeInfo::ConstPointer type = globalUseType(global.type, global.isConst);
+        importedGlobals_[makeQualified(prefix, global.name)].push_back({prefix, type});
+        importedGlobals_[global.name].push_back({prefix, type});
+    }
+}
+
 void TypeChecker::registerImportedSymbols(const ModuleInterface& iface, ISymbol prefix) {
     PMOD_LOG("TypeChecker::registerImportedSymbols: prefix='" << prefix.c_str()
              << "' functions=" << iface.functions.size()
              << " globals=" << iface.globals.size()
              << " structs=" << iface.structs.size()
              << " deps=" << iface.dependencies.size());
-
-    // Helper to create qualified interned name: module.name
-    auto makeQualified = [&prefix](ISymbol name) -> ISymbol {
-        std::string temp = std::string(prefix.c_str()) + "." + name.c_str();
-        return ISymbol::intern(temp);
-    };
-
 
     // Register imported functions with UNQUALIFIED name + module key in impls.
     // This allows direct calls like len(s) instead of requiring String.len(s).
@@ -977,7 +983,7 @@ void TypeChecker::registerImportedSymbols(const ModuleInterface& iface, ISymbol 
     // just module-qualified renaming, so messageType=nullptr — the existing
     // entry's message type isn't disturbed.
     for (const auto& actor : iface.actors) {
-        ISymbol qualifiedName = makeQualified(actor.name);
+        ISymbol qualifiedName = makeQualified(prefix, actor.name);
         callables.types().registerActor(qualifiedName, iface.name, nullptr);   // visible where it is imported
     }
 
@@ -985,13 +991,12 @@ void TypeChecker::registerImportedSymbols(const ModuleInterface& iface, ISymbol 
     // Declare both qualified (e.g. string.strlen) and unqualified (strlen) names,
     // matching how functions are registered with unqualified names.
     for (const auto& global : iface.globals) {
-        ISymbol qualifiedName = makeQualified(global.name);
+        ISymbol qualifiedName = makeQualified(prefix, global.name);
         const TypeInfo::ConstPointer type = globalUseType(global.type, global.isConst);
         declare(qualifiedName, type);
         declare(global.name, type);
-        importedGlobals_[qualifiedName].push_back({prefix, type});
-        importedGlobals_[global.name].push_back({prefix, type});
     }
+    recordImportedGlobals(iface, prefix);
 
     // Register extern function declarations from the module
     // These are needed so module global initializers can resolve externInitName
@@ -17292,6 +17297,13 @@ const Node* TypeChecker::specializedAstFor(CallableInfo* served) {
     none.module = served->module;
     currentProgram_ = &none;
     currentTopLevelIndex_ = 0;
+    // Nor has it imported anything, and a body names the globals of the modules it imports, as do
+    // the inline bodies it expands: every import of this compile's, each body seeing its own
+    // module's (transportedGlobal).
+    std::vector<ISymbol> imports;
+    for (const auto& [module, iface] : ctx.importedInterfaces)
+        if (iface) imports.push_back(module);
+    for (ISymbol module : sortedByName(imports)) recordImportedGlobals(*ctx.importedInterface(module), module);
     const size_t errorsBefore = diag.numErrors();
     checkSpecializedBody(chosen.generic, served, built.funcType, chosen.bindings, built.ast.get());
     currentProgram_ = nullptr;

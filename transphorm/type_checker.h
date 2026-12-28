@@ -855,6 +855,8 @@ public:
     // Module system helpers
     bool loadModule(ISymbol modulePath, ISymbol alias);
     void registerImportedSymbols(const ModuleInterface& iface, ISymbol prefix);
+    // The interface's globals into importedGlobals_, under `prefix`.
+    void recordImportedGlobals(const ModuleInterface& iface, ISymbol prefix);
     void checkImportDecl(const Node& import);
     void checkExportDecl(Node& exportNode);
     // Adds the declaration's name to exports_; false for a kind that cannot be exported.

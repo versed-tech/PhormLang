@@ -22,25 +22,7 @@ import array;
 import fs;
 import testkit;
 import test_env;
-
-// The image of `module` in `dir`; its name may also carry the opt level and the build variant.
-function image_of(const string dir, const char* module) -> string {
-    string name = `{module}.pmod`;
-    string suffix = `.{name}`;
-    DirEntry[] entries = must(list_dir(dir));
-    for entries : e {
-        if (e.name == name || ends_with(e.name, suffix)) { return e.path; }
-    }
-    return "";
-}
-
-function same_bytes(const u8[] a, const u8[] b) -> bool {
-    if (len(a) != len(b)) { return false; }
-    for a : byte, i {
-        if (*byte != b[i]) { return false; }
-    }
-    return true;
-}
+import determinism_kit;
 
 // Compile `imports` at `level` over private copies of the module sources, so the images are this
 // test's own; then each of `modules` again over the others' images.

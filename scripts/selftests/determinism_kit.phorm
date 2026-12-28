@@ -9,6 +9,25 @@ import fs;
 import testkit;
 import test_env;
 
+// The image of `module` in `dir`; its name may also carry the opt level and the build variant.
+export function image_of(const string dir, const char* module) -> string {
+    string name = `{module}.pmod`;
+    string suffix = `.{name}`;
+    DirEntry[] entries = must(list_dir(dir));
+    for entries : e {
+        if (e.name == name || ends_with(e.name, suffix)) { return e.path; }
+    }
+    return "";
+}
+
+export function same_bytes(const u8[] a, const u8[] b) -> bool {
+    if (len(a) != len(b)) { return false; }
+    for a : byte, i {
+        if (*byte != b[i]) { return false; }
+    }
+    return true;
+}
+
 // A dump line without its comment and with every `table[N` / `id[N` number dropped.
 export function normalized(string line) -> string {
     size_t semi = find(line, string(";"), size_t(0));

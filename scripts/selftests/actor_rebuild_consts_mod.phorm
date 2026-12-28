@@ -1,0 +1,2 @@
+// Helper module for actor_rebuild_selftest: the constant an inline body of another module names.
+export const int STEP = 5;

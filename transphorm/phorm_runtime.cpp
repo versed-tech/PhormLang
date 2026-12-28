@@ -1547,11 +1547,14 @@ bool synthesizedMember(const Function& f) {
 
 // `ir`'s functions in the order an interface lists them: the module's own in source order, then
 // the specializations it holds, by name and home. Those land in `ir.functions` in the order they
-// were served, which follows the compile's threads and what the module cache held.
+// were served, which follows the compile's threads and what the module cache held. Without the
+// bodies read for their facts: the front end publishes the interface while the IR has them, and
+// the module is written after it has let them go.
 static std::vector<const Function*> functionsInExportOrder(const IR& ir) {
     std::vector<const Function*> order;
     order.reserve(ir.functions.size());
-    for (const auto& func : ir.functions) order.push_back(func.get());
+    for (const auto& func : ir.functions)
+        if (!func->readForFacts) order.push_back(func.get());
     const auto served = std::stable_partition(order.begin(), order.end(),
                                               [](const Function* f) { return f->homeSource; });
     std::sort(served, order.end(), [](const Function* a, const Function* b) {
@@ -3742,6 +3745,7 @@ void Runtime::synthesizeBackendTail(IR& ir, const PipelineConfig& config) {
     // reference. Destructors don't suspend, so running this after may-suspend is safe;
     // materialized bodies are post-pipeline (pipelined=true) so the loops below skip them.
     if (programGen_ && programIR_ == &ir) programGen_->lazyImportFinalProgram(ir);
+    else ir.releaseBodiesReadForFacts();   // a program runs them
 
     // After every body has been pipelined, drop-elab has populated
     // Function::suspendPoints on each coroutine / actor body.

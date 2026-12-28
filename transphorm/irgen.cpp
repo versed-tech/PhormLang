@@ -895,6 +895,7 @@ void IRGen::settleDeferredSpecs(IR& forIR) {
     // (appended to deferredSpecs_, settled by this same loop) and queues its glue, as Pass 3 would.
     const bool savedDefer = deferGlueBuild_;
     deferGlueBuild_ = true;
+    std::vector<const Function*> builtHere;
     for (size_t i = 0; i < deferredSpecs_.size(); ++i) {
         const auto [mangled, home] = deferredSpecs_[i];
         const Node* specAst = pendingSpecAst(mangled, home);
@@ -919,10 +920,20 @@ void IRGen::settleDeferredSpecs(IR& forIR) {
             if (needsBody(ci))
                 throw std::runtime_error(std::string("settleDeferredSpecs: generating '") + mangled.c_str() +
                                          "' linked no body");
+            builtHere.push_back(linkedFunction(ci));
         }
         compileTrace("[t%lu] [spec] settle outcome=%s '%s' home='%s' consumer='%s'", getCurrentThreadId(),
                      outcome, mangled.c_str(), home.c_str(), moduleName_.c_str());
     }
+    // A body built here is served to every other compile, so what it takes from a callee (the
+    // registers a call destroys) must not depend on whether this compile's own code happens to call
+    // that callee too. One this compile never instantiated is an import's, whose store entry is
+    // filled. It is read for its facts only: a compile served the caller's body does not get it, and
+    // the two must write the same module.
+    for (const Function* fn : builtHere)
+        for (const CallableInfo* ci : calledSpecsWithoutBody(*fn))
+            if (needsBody(ci) && materializeFromSpecEntry(ci->mangledName, ci->module))
+                if (Function* body = linkedFunction(ci)) body->readForFacts = true;
     deferredSpecs_.clear();
     deferredSpecCis_.clear();
     deferGlueBuild_ = savedDefer;
@@ -936,7 +947,12 @@ CallableInfo* IRGen::chargingVersion(IR& forIR, const CallableInfo* plain) {
         return ci;
     }
     const ISymbol name = ci->mangledName;
-    if (plain->instantiation && materializeFromSpecEntry(name, plain->module) && linkedFunction(ci)) {
+    // A program takes one another compile built. A module generates it even then: generating it
+    // makes its callees' charging versions here too, where a served body, finished, asks for none,
+    // so the functions the module writes would depend on whether another compile had built it yet.
+    // (A program drops what it does not reach.)
+    if (moduleName_.empty() && plain->instantiation && materializeFromSpecEntry(name, plain->module) &&
+        linkedFunction(ci)) {
         actorChargeTrace("[ACTOR-VERSION] %s: served from the spec store", qualifiedCallName(ci).c_str());
         return ci;
     }
@@ -1176,6 +1192,21 @@ void IRGen::traceFrontEndBuild(const char* site, const IR& ir, const std::vector
                  ir.buildUnit.empty() ? "?" : ir.buildUnit.c_str(), set.size(), outside);
 }
 
+std::vector<const CallableInfo*> IRGen::calledSpecsWithoutBody(const Function& fn) const {
+    std::vector<const CallableInfo*> out;
+    for (const auto& blk : fn.blocks) {
+        if (!blk) continue;
+        for (const auto& in : blk->instructions) {
+            const CallableInfo* ci = in.callTarget;
+            if ((in.op == OpRegistry::CALL || in.op == OpRegistry::TAIL_JMP) && ci &&
+                ci->kind == CallableInfo::ImplKind::FUNCTION && ci->instantiation && needsBody(ci) &&
+                !specsBuilding_.count(ci))
+                out.push_back(ci);
+        }
+    }
+    return out;
+}
+
 void IRGen::pipelineAndPublishFrom(size_t first, SpecSite site) {
     auto config = optLevelToConfig(static_cast<OptLevel>(optLevel_));
     config.useSsaRegalloc = ssaRegallocAtOptLevel(optLevel_);
@@ -1215,18 +1246,7 @@ void IRGen::pipelineAndPublishFrom(size_t first, SpecSite site) {
             for (size_t i = first; i < end; ++i) {
                 Function* fn = ir_->functions[i].get();
                 if (!fn || fn->isPipelined()) continue;
-                std::vector<const CallableInfo*> wanted;
-                for (const auto& blk : fn->blocks) {
-                    if (!blk) continue;
-                    for (const auto& in : blk->instructions) {
-                        const CallableInfo* ci = in.callTarget;
-                        if ((in.op == OpRegistry::CALL || in.op == OpRegistry::TAIL_JMP) && ci &&
-                            ci->kind == CallableInfo::ImplKind::FUNCTION && ci->instantiation && needsBody(ci) &&
-                            !specsBuilding_.count(ci))
-                            wanted.push_back(ci);
-                    }
-                }
-                for (const CallableInfo* ci : wanted)
+                for (const CallableInfo* ci : calledSpecsWithoutBody(*fn))
                     if (needsBody(ci) && materializeFromSpecEntry(ci->mangledName, ci->module) && !needsBody(ci))
                         grew = true;   // progress only once it HAS a body: no loop on a serve that linked none
             }

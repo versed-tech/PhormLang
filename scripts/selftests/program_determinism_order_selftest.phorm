@@ -1,0 +1,133 @@
+// program_determinism_order_selftest.phorm -- a module's image is the same bytes whichever of two
+// modules that share a specialization is compiled first (program_determinism_rebuild_selftest
+// compiles one with and without its dependencies).
+//
+// The first to need a specialization builds it and the other takes the finished body. Each pair
+// below is imported in both orders, on one thread so that the import order decides the build order:
+//
+//   sizes_a, sizes_b   `is_bare<int>` calls `count<int>`, whose body only sizes_a holds: it runs it
+//                      at compile time. The registers `is_bare` destroys are read off `count`'s
+//                      body, so a builder without that body said it destroys them all.
+//   actor_a, actor_b   actor code reaches `outer<int>`, which calls `middle<int>` and `inner<int>`.
+//                      Building outer's actor version makes one of each of those as well; taking a
+//                      finished one made none.
+//
+// The body a builder reads those registers off is not part of its module: `sizes_b` exports a
+// `count` of its own, and the interface it publishes must not list shared's beside it. `uses_b`
+// records that interface, so a second compile finds it as recorded and recompiles nothing.
+//
+// ONE CONFIG: every check compares images child compiles wrote.
+// selftest-configs: jit-O2
+import string;
+import array;
+import fs;
+import testkit;
+import test_env;
+import determinism_kit;
+
+const char* SHARED = "export struct<T> Bag { T* items; size_t used; };
+export #noinline function<T> count(const Bag<T> b) -> size_t { return b.used; }
+export #noinline function<T> is_bare(const Bag<T> b) -> bool { return count(b) == 0; }
+export function holds_many(const Bag<int> b) -> bool { return count(b) > 3; }
+export #noinline function<T> inner(T v) -> T { return v + 1; }
+export #noinline function<T> middle(T v) -> T { return inner(v) + 2; }
+export #noinline function<T> outer(T v) -> T { return middle(v) + 3; }
+";
+const char* SIZES_A = "import shared;
+const int NONE = #run { Bag<int> b; return int(count(b)); };
+export function a_sizes(const Bag<int> b) -> int { return is_bare(b) ? NONE : int(count(b)); }
+";
+const char* SIZES_B = "import shared;
+export function count(int n) -> int { return n; }
+export function b_sizes(const Bag<int> b) -> int { return is_bare(b) ? 2 : 3; }
+";
+const char* USES_B = "import sizes_b;
+export function twice(int n) -> int { return count(n) * 2; }
+";
+const char* ACTOR_A = "import shared;
+int g_a = 0;
+export actor a_worker() receives int { g_a = outer(receive()); }
+export function a_plain(int n) -> int { return outer(n); }
+";
+const char* ACTOR_B = "import shared;
+int g_b = 0;
+export actor b_worker() receives int { g_b = outer(receive()); }
+export function b_plain(int n) -> int { return outer(n); }
+";
+
+// A directory with the modules above and `program.phorm`, which imports `one` and then `two`.
+function write_program(const char* level, const char* one, const char* two) -> string {
+    string dir = scratch_dir(`determinism_order{level}`);
+    must(write_text(join(dir, "shared.phorm"), SHARED));
+    must(write_text(join(dir, "sizes_a.phorm"), SIZES_A));
+    must(write_text(join(dir, "sizes_b.phorm"), SIZES_B));
+    must(write_text(join(dir, "uses_b.phorm"), USES_B));
+    must(write_text(join(dir, "actor_a.phorm"), ACTOR_A));
+    must(write_text(join(dir, "actor_b.phorm"), ACTOR_B));
+    must(write_text(join(dir, "program.phorm"),
+                    `import {one};\nimport {two};\nfunction main() -> int {{ return 0; }}\n`));
+    return dir;
+}
+
+function compile_program(const char* level, const string dir) -> PhormRun {
+    return run_phorm([string(level), string("--norun"), string("--flag"), string("parallel-threads=1"),
+                      string("--flag"), string("rank-jobs=0"), string("--flag"), string("recompile-reason=1"),
+                      join(dir, "program.phorm")]);
+}
+
+// The images of `modules`, in that order, after a program importing `one` and then `two` is
+// compiled at `level` in a directory of its own. Empty when the compile failed.
+function images_of(const char* level, const char* one, const char* two, const Array<const char*> modules) -> Array<u8[]> {
+    Array<u8[]> images;
+    string dir = write_program(level, one, two);
+    PhormRun run = compile_program(level, dir);
+    if (!run.ran || run.exitCode != 0) {
+        print(run.err);
+    } else {
+        for modules : module {
+            string image = image_of(dir, *module);
+            if (len(image) > 0) { images.push(must(read_bytes(image))); }
+        }
+    }
+    must(remove_all(dir));
+    return images;
+}
+
+function check_orders(const char* level, const char* a, const char* b) -> int {
+    const Array<const char*> modules = [a, b];
+    Array<u8[]> a_first = images_of(level, a, b, modules);
+    Array<u8[]> b_first = images_of(level, b, a, modules);
+    bool compiled = len(a_first) == len(modules) && len(b_first) == len(modules);
+    int fails = ok(`{level} {a}, {b}: compiled in both orders`, compiled);
+    for modules : module, i {
+        fails += ok(`{level} {*module}: the same image in both orders`,
+                    compiled && same_bytes(a_first[i], b_first[i]));
+    }
+    return fails;
+}
+
+function check_second_compile(const char* level) -> int {
+    string dir = write_program(level, "sizes_a", "uses_b");
+    PhormRun first = compile_program(level, dir);
+    PhormRun second = compile_program(level, dir);
+    must(remove_all(dir));
+    int fails = ok(`{level} uses_b: both compiles succeed`,
+                   first.ran && first.exitCode == 0 && second.ran && second.exitCode == 0);
+    fails += ok(`{level} uses_b: the first compile says what it compiles`,
+                contains(first.err, string("[recompile] uses_b:")));
+    fails += ok(`{level} uses_b: the second compiles nothing again`,
+                !contains(second.err, string("[recompile]")));
+    return fails;
+}
+
+function main() -> int {
+    expect_checks(18);
+    int fails = 0;
+    fails += check_second_compile("-O0");
+    fails += check_second_compile("-O2");
+    fails += check_orders("-O0", "sizes_a", "sizes_b");
+    fails += check_orders("-O0", "actor_a", "actor_b");
+    fails += check_orders("-O2", "sizes_a", "sizes_b");
+    fails += check_orders("-O2", "actor_a", "actor_b");
+    return fails;
+}

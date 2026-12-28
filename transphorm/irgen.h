@@ -126,8 +126,8 @@ public:
     void lazyImportRoots(IR& forIR, const std::vector<const CallableInfo*>& roots);
     // The charging version of `plain`, generated in this compile: a specialization actor
     // code reaches whose body this compile was served already pipelined, or this compile's
-    // own function that both actor and other code call. A
-    // specialization's comes from the spec store when another compile built it; otherwise it is
+    // own function that both actor and other code call. A program takes a
+    // specialization's from the spec store when another compile built it; otherwise it is
     // generated here from `plain`'s declaration under the charging name, actor-reachable and NOT
     // pipelined, so this compile's pipeline charges it. Throws when the declaration is gone.
     // Generates into `forIR`, as lazyImportRoots does: generate() has let go of the IR by now.
@@ -1020,6 +1020,9 @@ public:
     // Pipeline every un-pipelined function in ir_ from index `first` on, and publish each to the spec
     // store: the tail of every serve-site build. Only the freshly-added range -- see buildTypeLifecycleBody.
     void pipelineAndPublishFrom(size_t first, SpecSite site);
+    // The specializations `fn` calls that have no body in this compile and are not being built
+    // further up this stack. One called twice is listed twice.
+    std::vector<const CallableInfo*> calledSpecsWithoutBody(const Function& fn) const;
     // frontend-build-debug: a front-end build of `set` (at `site`) is about to pipeline. Prints each
     // unpipelined callee outside the set and outside the set's call cycles -- the backend pipelines
     // those first -- and whether a keyed backend job exists for it (to steal) or none does.

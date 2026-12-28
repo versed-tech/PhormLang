@@ -1,0 +1,8 @@
+// Helper module for actor_rebuild_selftest: an actor calling the specialization it was served.
+import actor_rebuild_outer_mod;
+
+export int g_ar_sum = 0;
+
+export actor climber(int from, int top) {
+    g_ar_sum = climb_all(from, top);
+}

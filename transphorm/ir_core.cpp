@@ -1098,6 +1098,17 @@ Function* IR::getFunctionById(uint32_t funcId) {
     return nullptr;
 }
 
+void IR::releaseBodiesReadForFacts() {
+    const auto released = std::stable_partition(
+        functions.begin(), functions.end(),
+        [](const std::unique_ptr<Function>& f) { return !f || !f->readForFacts; });
+    for (auto it = released; it != functions.end(); ++it) {
+        if (linkedFunction((*it)->callable) == it->get()) (*it)->callable->function = nullptr;
+        bodiesReadForFacts.push_back(std::move(*it));
+    }
+    functions.erase(released, functions.end());
+}
+
 void IR::stampSpawnStackBudgets() {
     for (auto& fn : functions) {
         if (!fn || !fn->isActor()) continue;

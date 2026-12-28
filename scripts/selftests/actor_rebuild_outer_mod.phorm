@@ -1,0 +1,11 @@
+// Helper module for actor_rebuild_selftest: builds climb_all<int>, so a module importing this one
+// is served it finished.
+import actor_rebuild_inner_mod;
+
+export #noinline function<T> climb_all(T from, T top) -> T {
+    T sum = 0;
+    for from..top : i { sum += climb(T(i), top); }
+    return sum;
+}
+
+export function climb_ints(int from, int top) -> int { return climb_all(from, top); }
