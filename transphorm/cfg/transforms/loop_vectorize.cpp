@@ -5563,10 +5563,7 @@ void PlanRun::planInvariantPoints() {
         for (size_t j = i + 1; j < pts.size(); ++j) {
             if (!pts[i].writes && !pts[j].writes) continue;
             if (separated(*pts[i].in, *pts[j].in)) continue;
-            const Scev* a = pts[i].addr;
-            const Scev* b = pts[j].addr;
-            if (a->id > b->id) std::swap(a, b);
-            p.checks.push_back({a, b, {{0, std::max(pts[i].bytes, pts[j].bytes), 0}}, 0});
+            p.checks.push_back({pts[i].addr, pts[j].addr, {{0, std::max(pts[i].bytes, pts[j].bytes), 0}}, 0});
         }
 
 }
@@ -6796,7 +6793,7 @@ void PlanRun::checkDependences() {
             // The access on baseA after the swap below: a, or b when the bases swap.
             const VecAccess* onA = &a;
             const VecAccess* onB = &b;
-            if (ba->id > bb->id) {
+            if (scevBefore(bb, ba)) {
                 std::swap(ba, bb);
                 std::swap(oa, ob);
                 std::swap(onA, onB);

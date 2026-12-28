@@ -108,7 +108,8 @@ enum class ScevSign : uint8_t {
     NonNegativeInt,   // in [0, INT32_MAX], at whatever width it is held
 };
 
-// An interned, immutable SCEV node. Never constructed directly by consumers —
+// An interned SCEV node. Its value never changes; the facts proven of an AddRec (noWrap, sign)
+// only grow. Never constructed directly by consumers --
 // obtained from ScalarEvolution's getSCEV / getConstant / ... factories.
 struct Scev {
     ScevKind kind;
@@ -621,7 +622,7 @@ private:
     std::vector<NarrowParam> narrowParams_;             // for buildGuardMaps; see the constructor
     std::deque<Scev> pool_;                             // stable node storage
     uint32_t nextScevId_ = 0;                           // Scev::id source (see there)
-    std::unordered_map<std::string, const Scev*> interned_;
+    std::unordered_map<std::string, Scev*> interned_;
     VRegMap<const Scev*> memo_;        // vreg -> Scev
     VRegTable<DefSite> defSite_;       // vreg -> single SSA def
     VRegSet visiting_;                 // cycle guard
@@ -636,6 +637,8 @@ private:
     // analyzeAffineIV misses (strfind's inner `j`). Used by the non-negative
     // symbolic-int-bound no-wrap path.
     FlatMap<LoopInfo*, std::vector<LoopIV>> collectCache_;
+    FlatSet<LoopInfo*> countersBuilt_;           // the loops buildProvenCounters has done
+    void buildProvenCounters(LoopInfo* L);       // see the definition
 
     // getRange's AddRec bound refinement -- see the definition. Re-entrancy is
     // guarded because it reaches back into getRange through the loop's backedge
@@ -713,6 +716,8 @@ private:
     // Body executions the counted (latch) exit allows, or Unknown. Blind to any
     // other exit; the two public trip queries decide what that makes it.
     ScevTripCount countedExitTrip(LoopInfo* L);
+    // collectAffineIVs' list for L, computed once; it stays valid while others are added.
+    const std::vector<LoopIV>& loopIVs(LoopInfo* L);
     const LoopIV* loopIVFor(LoopInfo* L, VReg phiResult);
     // Sound (conservative) proof that an int-width IV of `step` with the given
     // constant CONTINUE-test bound never wraps its type within the loop.

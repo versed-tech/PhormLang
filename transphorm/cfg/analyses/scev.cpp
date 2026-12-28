@@ -202,7 +202,14 @@ static void stampOrder(Scev& n, const LoopInfo* defLoop) {
 const Scev* ScalarEvolution::intern(Scev&& n) {
     std::string k = key(n);
     auto it = interned_.find(k);
-    if (it != interned_.end()) return it->second;
+    if (it != interned_.end()) {
+        // The same value: what each maker proved of it holds, so the node carries all of it.
+        Scev& known = *it->second;
+        known.noWrap = known.noWrap || n.noWrap;
+        known.sign = std::max(known.sign, n.sign);   // ScevSign is ordered weakest to strongest
+        known.nonNeg = known.sign == ScevSign::NonNegativeInt;
+        return &known;
+    }
     // Expression size, stamped before the node is published so every consumer
     // (and every later intern that takes this node as an operand) sees it. Summed
     // over operands + step, SATURATING: the counter is a guard input, and a node
@@ -219,7 +226,7 @@ const Scev* ScalarEvolution::intern(Scev&& n) {
     stampOrder(n, defBlock ? defBlock->loop : nullptr);
     n.id = nextScevId_++;
     pool_.push_back(std::move(n));
-    const Scev* p = &pool_.back();
+    Scev* p = &pool_.back();
     interned_[std::move(k)] = p;
     return p;
 }
@@ -521,11 +528,12 @@ const Scev* ScalarEvolution::getAddRec(const Scev* start, const Scev* step, Loop
     // omitting it would let a narrow wrapping recurrence alias a wide one.
     //
     // noWrap + the sign stay out deliberately: they are FACTS ABOUT a value, not the value, so
-    // first-interned-wins is the conservative merge -- a later caller that did
+    // the one node carries every proof made of it (see intern) -- a caller that did
     // not bother to prove no-wrap gets a node that carries the proof someone
     // else did, which is sound, while the reverse (keying on them) would mint
     // two nodes for one value and break the pointer-equality every consumer
-    // uses to recognise them as the same.
+    // uses to recognise them as the same. buildProvenCounters makes those proofs
+    // before anything else in the loop reads the node.
     //
     // A ZERO STEP is no recurrence: `{x,+,0}` is x on every iteration, and LLVM's
     // getAddRecExpr folds it the same way. Left standing, a merge that cancels the steps
@@ -859,6 +867,18 @@ const Scev* ScalarEvolution::getSCEVIter(VReg root) {
 
     auto it = memo_.find(root);
     return it != memo_.end() ? it->second : getUnknown(root);
+}
+
+// Builds the counters of L whose exit test proves something of them, before the recurrence of any
+// other counter of L is made. Two counters of one start and step are one node, and only the
+// tested one has a proof: built first, its facts are there whichever value of the loop a pass
+// asks for first. Such a test's bound does not change in L, so building it reads no value of L
+// still being built.
+void ScalarEvolution::buildProvenCounters(LoopInfo* L) {
+    if (!countersBuilt_.insert(L).second) return;
+    if (const AffineIV* civ = countedIVFor(L)) getSCEV(civ->ivPhiResult);
+    for (const LoopIV& iv : loopIVs(L))
+        if (iv.hasBound && iv.boundSignedInt) getSCEV(iv.phiResult);
 }
 
 const Scev* ScalarEvolution::getSCEV(VReg v) {
@@ -1427,6 +1447,7 @@ const Scev* ScalarEvolution::tryAddRecForPhi(CFGBlock* header, int idx) {
     const char* fnName = cfg_.function ? cfg_.function->name.c_str() : "?";
     if (!classifyAffinePhi(L, header, preheader, latch, idx, /*threadExt=*/true, fnName, as))
         return tryPolyAddRecForPhi(header, idx, preheader, latch);
+    buildProvenCounters(L);
     // No-wrap: read the loop's exit bound (via the shared affine-IV
     // collector) and prove — conservatively — that the narrow IV cannot wrap its
     // type within the loop. Defined-wrap: the proof is a RANGE proof, never
@@ -1672,14 +1693,18 @@ const AffineIV* ScalarEvolution::countedIVFor(LoopInfo* L) {
     return it->second.ok ? &it->second.iv : nullptr;
 }
 
-const LoopIV* ScalarEvolution::loopIVFor(LoopInfo* L, VReg phiResult) {
+const std::vector<LoopIV>& ScalarEvolution::loopIVs(LoopInfo* L) {
     auto it = collectCache_.find(L);
     if (it == collectCache_.end()) {
         std::vector<LoopIV> ivs;
         collectAffineIVs(cfg_, L, ivs);
         it = collectCache_.emplace(L, std::move(ivs)).first;
     }
-    for (const LoopIV& iv : it->second)
+    return it->second;
+}
+
+const LoopIV* ScalarEvolution::loopIVFor(LoopInfo* L, VReg phiResult) {
+    for (const LoopIV& iv : loopIVs(L))
         if (iv.phiResult == phiResult) return &iv;
     return nullptr;
 }
@@ -1803,6 +1828,7 @@ void ScalarEvolution::forgetAll() {
     memo_.clear();
     defSite_.clear();
     buildDefSites();
+    countersBuilt_.clear();
     countedIVCache_.clear();
     constDefs_.reset();
     collectCache_.clear();
