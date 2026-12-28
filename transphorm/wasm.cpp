@@ -695,25 +695,38 @@ BulkOp bulkCall(IR& ir, const Instruction& in) {
     return BulkOp::None;
 }
 
+enum class SumKind { None, F32x1, F32x2, F32x3, F32x4, F64x1, F64x2 };
+
+bool doubleSum(SumKind kind) {
+    return kind == SumKind::F64x1 || kind == SumKind::F64x2;
+}
+
 // Only these exact declarations in the reserved Wasm namespace are intrinsics.
 // Leave every other external call on the normal rejection path.
-uint8_t weightedSum(IR& ir, const Instruction& in) {
+SumKind weightedSum(IR& ir, const Instruction& in) {
     const auto* ci = callTargetOf(in, ir.callables);
-    if (!ci || ci->kind != CallableInfo::ImplKind::EXTERN) return 0;
+    if (!ci || ci->kind != CallableInfo::ImplKind::EXTERN) return SumKind::None;
     const auto& ext = *ci->externFunc;
-    if (ext.isVariadic || std::string(ext.libraryPath.c_str()) != "wasm:simd128") return 0;
-    const auto type = ext.symbolName == ISYM("f32x4_weighted_sum") ? F32 :
-                      ext.symbolName == ISYM("f64x2_weighted_sum") ? F64 : 0;
+    if (ext.isVariadic || std::string(ext.libraryPath.c_str()) != "wasm:simd128") return SumKind::None;
+    SumKind kind;
+    if (ext.symbolName == ISYM("f32x4_weighted_sum")) kind = SumKind::F32x4;
+    else if (ext.symbolName == ISYM("f32x3_weighted_sum")) kind = SumKind::F32x3;
+    else if (ext.symbolName == ISYM("f32x2_weighted_sum")) kind = SumKind::F32x2;
+    else if (ext.symbolName == ISYM("f32x1_weighted_sum")) kind = SumKind::F32x1;
+    else if (ext.symbolName == ISYM("f64x2_weighted_sum")) kind = SumKind::F64x2;
+    else if (ext.symbolName == ISYM("f64x1_weighted_sum")) kind = SumKind::F64x1;
+    else return SumKind::None;
+    const auto type = doubleSum(kind) ? F64 : F32;
     const auto& s = ci->signature;
     const auto& b = ir.types.builtins();
-    if (!type || s.size() != 7 || s[0] != b.t_void || s[3] != b.t_i64 ||
-        s[5] != b.t_i64 || s[6] != b.t_i64 || in.callArgs.size() != 6) return 0;
+    if (s.size() != 7 || s[0] != b.t_void || s[3] != b.t_i64 ||
+        s[5] != b.t_i64 || s[6] != b.t_i64 || in.callArgs.size() != 6) return SumKind::None;
     for (int i : {1, 2, 4}) {
         const auto* t = s[i]->unwrap();
         if (!t->isPointer() || t->base->isConst() != (i != 1) ||
-            scalar(ir.types, t->base) != type) return 0;
+            scalar(ir.types, t->base) != type) return SumKind::None;
     }
-    return uint8_t(type);
+    return kind;
 }
 
 // dst = sum_i weights[i * sw] * rows[i * sr .. i * sr + lanes).
@@ -729,8 +742,20 @@ struct WeightedSumCode : Bytes {
     void advance(Local p, Local stride) {
         get(p); get(stride); byte(0x7c); local(0x21, p);
     }
-    explicit WeightedSumCode(uint8_t type) {
-        const bool wide = type == F64;
+    // A short row may end at the last byte of linear memory. Load and
+    // store just its live lanes, even when the discarded lanes are zero.
+    void row(SumKind kind) {
+        if (kind == SumKind::F32x3) get(Rows);
+        get(Rows);
+        if (kind == SumKind::F32x4 || kind == SumKind::F64x2) memory(0);
+        else if (kind == SumKind::F32x1) memory(0x5c); // load32_zero
+        else memory(0x5d); // load64_zero
+        if (kind == SumKind::F32x3) {
+            simd(0x56); byte(0); byte(8); byte(2); // load32_lane at +8 into lane 2
+        }
+    }
+    explicit WeightedSumCode(SumKind kind) {
+        const bool wide = doubleSum(kind);
         byte(1); byte(1); byte(0x7b); // zero-initialized v128
         nonnull(Dst);
         get(N); byte(0x42); literal(0); byte(0x55); // i64.gt_s
@@ -743,7 +768,7 @@ struct WeightedSumCode : Bytes {
                 nonnull(Weights); nonnull(Rows);
                 get(Sum);
                 get(Weights); memory(wide ? 10 : 9); // load64_splat or load32_splat
-                get(Rows); memory(0);
+                row(kind);
                 simd(wide ? 0xf2 : 0xe6); // mul
                 simd(wide ? 0xf0 : 0xe4); // add
                 local(0x21, Sum);
@@ -752,7 +777,15 @@ struct WeightedSumCode : Bytes {
                 byte(0x50); byte(0x45); byte(0x0d); byte(0);
             byte(0x0b);
         byte(0x0b);
-        get(Dst); get(Sum); memory(11);
+        get(Dst); get(Sum);
+        if (kind == SumKind::F32x4 || kind == SumKind::F64x2) memory(11);
+        else {
+            memory(kind == SumKind::F32x1 ? 0x5a : 0x5b); byte(0); // store lane 0
+            if (kind == SumKind::F32x3) {
+                get(Dst); get(Sum);
+                simd(0x5a); byte(0); byte(8); byte(2); // store32_lane at +8
+            }
+        }
         byte(0x0b);
     }
 };
@@ -771,14 +804,14 @@ struct Body {
     size_t compareIndex = 0;
     size_t panicGlobal = 0;
     size_t savePanic = 0;
-    const std::map<uint8_t, size_t>& sums;
+    const std::map<SumKind, size_t>& sums;
     PanicPaths::Frame frame;
     bool structured = false;
     std::vector<const BasicBlock*> labels;
     const BasicBlock* next = nullptr;
 
     Body(const Sources& units, const Function& f, const Indices& ids, bool withStack, StaticData& data,
-         const std::map<uint8_t, size_t>& sumIndices)
+         const std::map<SumKind, size_t>& sumIndices)
         : ir(*units.owner.at(&f)), fn(f), indices(ids), sources(units), storage(data),
           pc(argumentCount(f) + (withStack ? 1 : 0)), stack(withStack), sums(sumIndices) {}
 
@@ -989,9 +1022,9 @@ struct Body {
             (op == Op::LEA_R && d == x64::RBP && s == x64::RSP) ||
             (op == Op::MOV_RR && d == x64::RSP && s == x64::RBP)) return;
         if (op == OpRegistry::CALL) {
-            if (auto type = weightedSum(ir, in)) {
+            if (auto kind = weightedSum(ir, in); kind != SumKind::None) {
                 for (auto arg : in.callArgs) get(arg, true);
-                code.byte(0x10); code.count(sums.at(type));
+                code.byte(0x10); code.count(sums.at(kind));
                 return;
             }
             const auto heap = heapCall(ir, in);
@@ -1390,7 +1423,7 @@ Bytes encode(const Sources& sources, const Runtime::ModuleCompileState& root) {
     };
     bool heap = false;
     bool compare = false;
-    std::map<uint8_t, size_t> sums;
+    std::map<SumKind, size_t> sums;
     bool panic = false;
     PanicPaths paths(sources);
     for (size_t i = 0; i < funcs.size(); ++i) {
@@ -1445,7 +1478,7 @@ Bytes encode(const Sources& sources, const Runtime::ModuleCompileState& root) {
                         break;
                     }
                     const auto bulk = bulkCall(ir, in);
-                    if (auto type = weightedSum(ir, in)) sums.emplace(type, 0);
+                    if (auto kind = weightedSum(ir, in); kind != SumKind::None) sums.emplace(kind, 0);
                     else if (heapCall(ir, in) != HeapOp::None) heap = true;
                     else if (bulk == BulkOp::Compare) compare = true;
                     else if (bulk == BulkOp::None) {

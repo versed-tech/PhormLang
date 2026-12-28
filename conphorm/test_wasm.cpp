@@ -211,6 +211,24 @@ TEST_CASE("Wasm SIMD weighted sums require the reserved library and exact signat
                         Catch::Matchers::Contains("cannot call external function"));
 }
 
+TEST_CASE("Wasm three-float reductions use a bounded load and store", "[wasm]") {
+    auto source = testTempDir() / "wsimd3.phorm";
+    auto output = testTempDir() / "wsimd3.wasm";
+    std::ofstream(source) << R"(
+        #from "wasm:simd128" {
+            extern function f32x3_weighted_sum(float* d, const float* w, i64 sw,
+                                               const float* r, i64 sr, i64 n) -> void;
+        }
+        export function test(float* d, const float* w, const float* r, i64 n) -> void {
+            f32x3_weighted_sum(d, w, 1, r, 3, n);
+        }
+    )";
+    REQUIRE(compileWasmFile(source, output, g_testOptLevel));
+    const auto bytes = readWasmTestFile(output);
+    CHECK(bytes.find(std::string("\xfd\x5d\0\0\xfd\x56\0\x08\x02", 9)) != std::string::npos);
+    CHECK(bytes.find(std::string("\xfd\x5a\0\x08\x02", 5)) != std::string::npos);
+}
+
 TEST_CASE("Wasm publishes the panic offset only for reachable intrinsic calls", "[wasm]") {
     const auto source = testTempDir() / "wpanic.phorm";
     const auto output = testTempDir() / "wpanic.wasm";

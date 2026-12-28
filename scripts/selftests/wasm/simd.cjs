@@ -12,6 +12,20 @@ for (const [sum, width] of [[w.sum32, 4], [w.sum64, 8]]) {
         view[width === 4 ? 'getFloat32' : 'getFloat64'](Number(p) + j * width, true));
     const weights = start + 1n, rows = start + 35n, dst = end - 16n;
     const stride = BigInt(width);
+    const tail = width === 4 ? w.tail32 : w.tail64;
+    for (let n = 1; n < lanes; ++n) {
+        const size = BigInt(n) * stride;
+        const src = end - 2n * size;
+        put(weights, 2);
+        put(weights + stride, 3);
+        for (let j = 0; j < 2 * n; ++j) put(src + BigInt(j) * stride, j + 1);
+        // Read the last two rows, then overwrite the last one in place.
+        tail(end - size, weights, src, BigInt(n));
+        const last = read(dst).slice(-n);
+        assert.deepEqual(last, Array.from({length:n}, (_, j) => 5 * (j + 1) + 3 * n));
+        assert.throws(() => tail(rows, weights, src + 1n, BigInt(n)), WebAssembly.RuntimeError);
+        assert.throws(() => tail(end - size + 1n, weights, rows, BigInt(n)), WebAssembly.RuntimeError);
+    }
     put(weights, 2);
     put(weights + 2n * stride, -3);
     for (let i = 0; i < 2 * lanes; ++i) put(rows + BigInt(i) * stride, i + 1);

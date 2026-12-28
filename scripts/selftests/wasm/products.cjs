@@ -31,7 +31,7 @@ const v = fill(Float32Array,b,67,i => i+1);
 w.ax(67n, 2, a, b);
 assert.deepEqual(Array.from(new Float32Array(w.memory.buffer,Number(b),67)), u.map((t,i) => 2*t+v[i]));
 for (const [T,mm] of [[Float64Array,w.mm64],[Float32Array,w.mm32]]) {
-    for (const [m,n,k] of [[3,5,2],[7,9,35],[35,5,37]]) {
+    for (const [m,n,k] of [[3,5,2],[7,9,35],[35,5,37],[5,6,32],[5,7,32],[5,6,40],[5,7,40]]) {
         for (let mode = 0; mode < 4; ++mode) {
             const x = fill(T,a,m*k,i => i%11-5);
             const y = fill(T,b,k*n,i => i%7-3);

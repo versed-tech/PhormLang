@@ -18,6 +18,14 @@
 // Both packed and unpacked panels use the same strided product.
 #if (!#defined(WASM_BLAS_SCALAR))
 #from "wasm:simd128" {
+    extern function f32x1_weighted_sum(float* dst, const float* weights, i64 sw,
+                                       const float* rows, i64 sr, i64 count) -> void;
+    extern function f32x2_weighted_sum(float* dst, const float* weights, i64 sw,
+                                       const float* rows, i64 sr, i64 count) -> void;
+    extern function f32x3_weighted_sum(float* dst, const float* weights, i64 sw,
+                                       const float* rows, i64 sr, i64 count) -> void;
+    extern function f64x1_weighted_sum(double* dst, const double* weights, i64 sw,
+                                       const double* rows, i64 sr, i64 count) -> void;
     extern function f32x4_weighted_sum(float* dst, const float* weights, i64 sw,
                                        const float* rows, i64 sr, i64 count) -> void;
     extern function f64x2_weighted_sum(double* dst, const double* weights, i64 sw,
@@ -88,6 +96,34 @@ function<T> product(i64 m, i64 n, i64 count, i64 k, const T* a, i64 rsa, i64 csa
                 c[d + 3] = s3;
                 continue;
             }
+            #if (!#defined(WASM_BLAS_SCALAR))
+            // The last panel of B need not have padding. Reduce only the
+            // columns present, including when B ends at the memory limit.
+            if (csb == 1 && n > 0 && n < 4) {
+                T<4> tail;
+                const T* weights = a +@ (q * sa + i * rsa);
+                const T* rows = b +@ (q * sb);
+                #if (T == double)
+                    if (n == 1) {
+                        f64x1_weighted_sum(&tail[0], weights, csa, rows, rsb, k);
+                    } else {
+                        f64x2_weighted_sum(&tail[0], weights, csa, rows, rsb, k);
+                        if (n == 3) { f64x1_weighted_sum(&tail[2], weights, csa, rows +@ 2, rsb, k); }
+                    }
+                #else
+                    if (n == 3) { f32x3_weighted_sum(&tail[0], weights, csa, rows, rsb, k); }
+                    else if (n == 2) { f32x2_weighted_sum(&tail[0], weights, csa, rows, rsb, k); }
+                    else { f32x1_weighted_sum(&tail[0], weights, csa, rows, rsb, k); }
+                #endif
+                for 0..n : j {
+                    i64 dest = q * sc + i * rsc + j;
+                    T value = coef[0] * tail[j];
+                    if (coef[1] != T(0)) { value += coef[1] * c[dest]; }
+                    c[dest] = value;
+                }
+                continue;
+            }
+            #endif
             for 0..n : j {
                 T sum = T(0);
                 for 0..k : p {

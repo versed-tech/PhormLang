@@ -189,7 +189,8 @@ shows wrappers for \texttt{sgemm} and \texttt{dgemm}.
 Keep \texttt{import blas;} on both targets. When \texttt{PLATFORM} is
 \texttt{"Wasm"}, \texttt{blas\_kernels} uses SIMD for four contiguous
 output columns at a time. It accumulates one vector of four floats or
-two vectors of two doubles. Narrow panels and noncontiguous rows use
+two vectors of two doubles. A final panel of one to three columns uses
+short SIMD loads that stay inside each row. Noncontiguous columns use
 scalar arithmetic. Products and sums round separately, so results can
 differ from native fused operations. Only a subset of BLAS has been tested.
 
@@ -198,15 +199,18 @@ even if a particular call uses only the scalar path. To compile the BLAS
 kernels for an engine without SIMD, use \texttt{--define=WASM\_BLAS\_SCALAR}.
 This setting leaves other explicit SIMD calls in the program unchanged.
 
-The \texttt{simd.phorm} fixture in the same directory shows the two
+The \texttt{simd.phorm} fixture in the same directory shows the
 experimental declarations under \texttt{\#from "wasm:simd128"}.
 The compiler emits private functions for reachable calls. No host library
 is required. Each function computes a weighted sum of rows, using one
 scalar weight per row. Strides count elements and can be negative or
 zero. The caller supplies the starting pointers. The function reads
-all rows before writing the 16-byte result, so the destination may
+all rows before writing the result, so the destination may
 overlap a source. A nonpositive count writes zeros without reading
-either source.
+either source. The lane count in the name specifies both the number
+of elements read per row and the number written. For example,
+\texttt{f32x3\_weighted\_sum} reads and writes just three floats per
+vector, with no padding required.
 
 This target supports a subset of Phorm for scalar and buffer kernels.
 It compiles imported functions from source. Native assembly, actors and

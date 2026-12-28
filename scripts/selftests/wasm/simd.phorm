@@ -1,8 +1,26 @@
 #from "wasm:simd128" {
+    extern function f32x1_weighted_sum(float* dst, const float* weights, i64 sw,
+                                       const float* rows, i64 sr, i64 count) -> void;
+    extern function f32x2_weighted_sum(float* dst, const float* weights, i64 sw,
+                                       const float* rows, i64 sr, i64 count) -> void;
+    extern function f32x3_weighted_sum(float* dst, const float* weights, i64 sw,
+                                       const float* rows, i64 sr, i64 count) -> void;
+    extern function f64x1_weighted_sum(double* dst, const double* weights, i64 sw,
+                                       const double* rows, i64 sr, i64 count) -> void;
     extern function f32x4_weighted_sum(float* dst, const float* weights, i64 sw,
                                        const float* rows, i64 sr, i64 count) -> void;
     extern function f64x2_weighted_sum(double* dst, const double* weights, i64 sw,
                                        const double* rows, i64 sr, i64 count) -> void;
+}
+
+export function tail32(float* dst, const float* w, const float* r, i64 n) -> void {
+    if (n == 1) { f32x1_weighted_sum(dst, w, 1, r, n, 2); }
+    else if (n == 2) { f32x2_weighted_sum(dst, w, 1, r, n, 2); }
+    else { f32x3_weighted_sum(dst, w, 1, r, n, 2); }
+}
+
+export function tail64(double* dst, const double* w, const double* r, i64 n) -> void {
+    f64x1_weighted_sum(dst, w, 1, r, n, 2);
 }
 
 export function sum32(float* dst, const float* weights, i64 sw,
