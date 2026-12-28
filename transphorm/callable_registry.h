@@ -84,7 +84,7 @@ struct ExternFuncInfo {
     Strng libraryPath;    // File path to the DLL/so
     // Every module that registered it: the one whose `#from` declared it, and any whose pmod
     // carries it. Their directories are searched for the library first, in this order.
-    std::vector<ISymbol> declaredIn;
+    std::vector<ISymbol> heldBy;
     void* funcPtr = nullptr;  // Set when library is loaded and symbol resolved
     uint32_t funcId = UINT32_MAX;  // Cached dispatch table index
     bool isVariadic = false;       // Uses variadic calling convention (... in decl)
@@ -453,9 +453,9 @@ struct CallableInfo {
     // to that module's code alone.
     bool privateToModule = false;
 
-    // EXTERN only: the modules whose source declared it. An extern's `module` is its
-    // library path, and one entry is shared by every module that declares the same
-    // symbol from the same library, so this -- not `module` -- is where it is visible.
+    // EXTERN only: the modules whose source declared it. An extern's `module` names its
+    // library and symbol, and one entry is shared by every module that declares it the
+    // same way, so this -- not `module` -- is where it is visible.
     std::vector<ISymbol> declaredIn;
     // EXTERN only: the modules that export it (`export #from`). Visible wherever one of
     // them is; otherwise an extern is private to `declaredIn`.
@@ -611,8 +611,8 @@ inline bool iterAccessorTakesPointer(const CallableInfo* ci) {
     return sig.size() >= 2 && sig[1] && sig[1]->isPointer();
 }
 
-// Whether `mod.name` can mean `ci`: its module is `module`. An extern's module is its
-// library path, so for one it is a module that declares or exports it.
+// Whether `mod.name` can mean `ci`: its module is `module`. An extern's module names its
+// library and symbol, so for one it is a module that declares or exports it.
 inline bool belongsToModule(const CallableInfo* ci, ISymbol module) {
     if (ci->kind != CallableInfo::ImplKind::EXTERN) return ci->module == module;
     return std::find(ci->declaredIn.begin(), ci->declaredIn.end(), module) != ci->declaredIn.end() ||
@@ -893,11 +893,13 @@ public:
     // Register extern function - creates and owns ExternFuncInfo
     // name: local name for lookup (alias if provided)
     // symbolName: actual symbol in DLL (original name)
-    // module: library path
-    // `module` is the library path; `declaredIn` the module whose source declares it.
+    // `library` is the path its `#from` names; `heldBy` the module whose source declares it or
+    // whose pmod carries it. Two registrations are one callable when all but `heldBy` agree: its
+    // `module` is made of the library, the symbol and the return type. Where it is visible is the
+    // caller's to add (CallableInfo::declaredIn, exportedBy).
     CallableInfo* registerExtern(ISymbol name, ISymbol symbolName, TypeInfo::Signature signature,
-                                  TypeInfo::ConstPointer funcType, ISymbol module, bool isVariadic,
-                                  ISymbol declaredIn);
+                                  TypeInfo::ConstPointer funcType, ISymbol library, bool isVariadic,
+                                  ISymbol heldBy);
 
     // Extern function resolution
     // Resolve the function pointer by loading the library (lazy, called on first use)
@@ -915,12 +917,8 @@ public:
     // Library handle cache (path -> handle, nullptr for a library that failed to load)
     std::unordered_map<Strng, void*> libraryCache_;
 
-    // Look up extern function by name (returns first extern found, or nullptr)
-    ExternFuncInfo* getExternFunc(ISymbol name) const;
-
     // Get all registered extern functions
     std::vector<const ExternFuncInfo*> getAllExternFuncs() const;
-    std::vector<ExternFuncInfo*> getAllExternFuncs();
 
     // Iterate all registered callables (functions, operators, intrinsics,
     // externs, generics). Used by the LSP UFCS-index pass to enumerate
@@ -1229,10 +1227,10 @@ public:
     void populateDtorCaches(TypeInfo::ConstPointer type,
                               CallableInfo* callable);
 
-    // Info needed to populate the JIT dispatch table for intrinsics/externs.
+    // Info needed to populate the JIT dispatch table for intrinsics.
     struct CallableDispatchInfo {
-        ISymbol shortName;      // e.g., "alloc", "_c_strlen"
-        ISymbol mangledName;    // e.g., "alloc@size_t", "_c_strlen@char*"
+        ISymbol shortName;      // e.g., "alloc"
+        ISymbol mangledName;    // e.g., "alloc@size_t"
         ISymbol module;         // owning module — used to register the qualified
                                 //   "<module>.<mangledName>" form in the dispatch
                                 //   table so JIT name lookups match Instr::call's
@@ -1257,12 +1255,9 @@ public:
     // AOT image traps until bound.
     std::vector<CallableInfo*> allForeignBindSites() const;
 
-    // Return dispatch info for all extern callables that have funcIds.
-    std::vector<CallableDispatchInfo> getExternDispatchInfo() const;
-
     // Each extern with a funcId, paired with its library binding: the funcIds come from the
-    // canonical CallableInfo (getExternDispatchInfo), not ExternFuncInfo::funcId. What a run's
-    // dispatch table and an AOT image's extern list are both built from.
+    // canonical CallableInfo, not ExternFuncInfo::funcId. What a run's dispatch table and an AOT
+    // image's extern list are both built from.
     std::vector<std::pair<uint32_t, ExternFuncInfo*>> externsByFuncId();
 
     // Generate a callable's mangled name.

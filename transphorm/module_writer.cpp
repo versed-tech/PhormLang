@@ -573,7 +573,7 @@ void ModuleWriter::addExportedGlobal(ISymbol name, TypeInfo::ConstPointer type,
 void ModuleWriter::addExternFunction(ISymbol alias, ISymbol symbol,
                                      ISymbol dllPath, TypeInfo::ConstPointer returnType,
                                      const std::vector<TypeInfo::ConstPointer>& paramTypes,
-                                     bool isVariadic, bool exported) {
+                                     bool isVariadic, uint8_t flags) {
     uint32_t dllPathId = addString(dllPath);
 
     ExternFunction fn;
@@ -585,7 +585,7 @@ void ModuleWriter::addExternFunction(ISymbol alias, ISymbol symbol,
     }
 
     fn.isVariadic = isVariadic;
-    fn.exported = exported;
+    fn.flags = flags;
     externsByDll_[dllPathId].push_back(std::move(fn));
 }
 
@@ -1659,7 +1659,7 @@ void ModuleWriter::writeInterface(std::vector<uint8_t>& buffer) {
             fnEntry.returnTypeId = fn.returnTypeId;
             fnEntry.paramCount = static_cast<uint16_t>(fn.paramTypeIds.size());
             fnEntry.isVariadic = fn.isVariadic ? 1 : 0;
-            fnEntry.flags = fn.exported ? EXTERN_FLAG_EXPORTED : 0;
+            fnEntry.flags = fn.flags;
             append(buffer, fnEntry);
 
             for (uint32_t paramTypeId : fn.paramTypeIds) {

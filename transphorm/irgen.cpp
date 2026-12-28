@@ -20,7 +20,6 @@
 #include <transphorm/compile_timing.h>  // per-function irgen timing
 #include <transphorm/compile_trace.h>        // compileTrace: the spec-store serve's trace lines
 #include <transphorm/const_fold.h>      // foldConstInt, foldConstFp, evalIntLiteral, evalFpLiteral
-#include <transphorm/const_row_builder.h>    // ConstRowBuilder: a constructor that throws destroys IRGen's members
 #include <transphorm/environment_builder.h>
 #include <transphorm/execution_context.h>
 #include <transphorm/field_tag.h>

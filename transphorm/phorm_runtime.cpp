@@ -18,6 +18,7 @@
 #include <transphorm/cfg_pass_timer.h>
 #include <transphorm/compile_timing.h>
 #include <transphorm/comptime_arena.h>   // TemplateStore (per-compile quote-template reset)
+#include <transphorm/const_row_builder.h> // ConstRowBuilder: releaseCompileState frees them
 #include <transphorm/crash_diagnostics.h> // crash_diag::install (process-wide SEH/minidump/watchdog)
 #include <transphorm/emit_pass_timer.h>
 #include <transphorm/executable_path.h>
@@ -2109,11 +2110,18 @@ void Runtime::exportExternsToWriter(ModuleWriter& writer, IR& ir, TypeChecker& c
                 paramTypes.push_back(externInfo->type->fields.types[i]);
             }
         }
+        // Every extern the compile saw is carried, the imports' among them, and one of those may
+        // share its name with one of this module's.
+        const auto& homes = externInfo->heldBy;
+        uint8_t flags = 0;
+        if (std::find(homes.begin(), homes.end(), ctx.compileUnit) != homes.end()) {
+            flags = EXTERN_FLAG_DECLARED;
+            if (exports.externs.count(externInfo->name)) flags |= EXTERN_FLAG_EXPORTED;
+        }
         writer.addExternFunction(externInfo->name, externInfo->symbolName,
                                  ISymbol::intern(externInfo->libraryPath.c_str()),
                                  externInfo->type ? externInfo->type->fields.types[0] : nullptr,
-                                 paramTypes, externInfo->isVariadic,
-                                 exports.externs.count(externInfo->name) > 0);
+                                 paramTypes, externInfo->isVariadic, flags);
     }
 
     // Macro-kernel quote templates (SECTION_TEMPLATES) -- serialize their bodies
@@ -4459,6 +4467,7 @@ void Runtime::releaseCompileState(std::unique_ptr<Program>& ast, IR& ir) {
     // with the Runtime. The IRGen first: it may point into the AST.
     programGen_.reset();
     programIR_ = nullptr;
+    ir.constRowBuilders.clear();
     ctx.releaseCompileOnlyState();
     ast.reset();
     compileStateReleased_ = true;
@@ -4613,14 +4622,7 @@ std::optional<int64_t> Runtime::run(const Strng& source, OptLevel level) {
     std::unique_ptr<IR> ir = compileProgramIR(source, level, ast, result);
     if (!ir) return result;
 
-    if (compileBackendAndDump(*ir, level, dumpPlaced)) {
-        // The IRGen before the IR it generated, as releaseCompileState does for a run: a
-        // ConstRowBuilder's interpreter clears pointers in the IR's functions as it dies.
-        session.reset();
-        programGen_.reset();
-        programIR_ = nullptr;
-        return 0;
-    }
+    if (compileBackendAndDump(*ir, level, dumpPlaced)) return 0;
 
     session.reset();
     memPhase("session-closed", nullptr);

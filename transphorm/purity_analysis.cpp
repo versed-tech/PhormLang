@@ -104,6 +104,8 @@ struct PurityBodySummary {
     Purity ownEffect = Purity::CONSTANT;
     // No cycle in the CFG, no drop, no call with an unknown target.
     bool   ownTerminates = true;
+    // No direct call still waits for its target (a charging stub, until the link binds it).
+    bool   complete = true;
     // The direct call targets, each once, in the order first called.
     std::vector<const CallableInfo*> callees;
     // The instruction that put ownEffect where it is, rendered; and the back edge.
@@ -611,7 +613,7 @@ static void foldBody(const Function& fn, const BodyCaller& caller, PurityBodySum
             // leaves behind. Treating it as control flow reports every
             // tail-calling function's callee effects as nothing.
             if (in.op == OpRegistry::CALL || in.op == OpRegistry::TAIL_JMP) {
-                if (!in.callTarget) noteUnknownCallee(n);
+                if (!in.callTarget) { noteUnknownCallee(n); n.complete = false; }
                 else if (called.insert(in.callTarget).second) n.callees.push_back(in.callTarget);
                 continue;
             }
@@ -690,7 +692,8 @@ struct PuritySummaryUse {
 
 // `fn`'s summary: the one its Function keeps where the body is pipelined, made (and kept) on the
 // first request. A body still in the pipeline changes under every pass, so its summary is made
-// per request and kept nowhere. Under PHORM_VERIFY a kept summary is checked against the body it
+// per request and kept nowhere, and so is that of a body with a call not yet bound, which the
+// link still changes. Under PHORM_VERIFY a kept summary is checked against the body it
 // was made from, which is how a pass that rewrites a pipelined body shows up here.
 static std::shared_ptr<const PurityBodySummary> bodySummary(Function& fn, PuritySummaryUse& use) {
     static const bool keep   = kPuritySummaryKeep.asBool();
@@ -703,7 +706,7 @@ static std::shared_ptr<const PurityBodySummary> bodySummary(Function& fn, Purity
     if (!kept) {
         ++use.made;
         kept = std::make_shared<const PurityBodySummary>(summarizeBody(fn));
-        fn.puritySummary.store(kept);
+        if (kept->complete) fn.puritySummary.store(kept);
         return kept;
     }
     ++use.kept;

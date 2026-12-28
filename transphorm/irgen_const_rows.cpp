@@ -89,7 +89,7 @@ bool IRGen::constRowValue(const Node& value, TypeInfo::ConstPointer type, uint8_
     }
     // The arguments first: a row that is not constant compiles nothing.
     ConstRowBuilder* known = nullptr;
-    if (auto it = constRowBuilders_.find(ctor); it != constRowBuilders_.end()) known = it->second.get();
+    if (auto it = ir_->constRowBuilders.find(ctor); it != ir_->constRowBuilders.end()) known = it->second.get();
     if (known && !known->refused.empty()) { *why = known->refused; return false; }
     size_t bytes = 0;
     std::vector<size_t> offsets;
@@ -192,7 +192,7 @@ bool IRGen::constRowScalar(const Node& value, TypeInfo::ConstPointer type, uint8
 }
 
 ConstRowBuilder& IRGen::constRowBuilder(CallableInfo* ctor, TypeInfo::ConstPointer type) {
-    std::unique_ptr<ConstRowBuilder>& slot = constRowBuilders_[ctor];
+    std::unique_ptr<ConstRowBuilder>& slot = ir_->constRowBuilders[ctor];
     if (slot) return *slot;
     PROFILE("IRGen::constRowBuilder");
     slot = std::make_unique<ConstRowBuilder>();

@@ -871,8 +871,8 @@ CallableInfo* CallableRegistry::callableForDecl(const Node& decl, ISymbol module
 // Whether `ci` can be named from code whose visible modules are `visible`: its module is
 // among them -- and, if that module did not export it, is the unit itself or one whose
 // privates the set opens (VisibleSet::openPrivates). An extern's
-// module is its library path, so it goes by its modules instead: the unit declared it, or
-// a visible module exports it (`export #from`).
+// module names its library and symbol, so it goes by its modules instead: the unit declared
+// it, or a visible module exports it (`export #from`).
 bool CallableRegistry::visibleFrom(const CallableInfo* ci, const VisibleSet& visible) {
     if (ci->kind != CallableInfo::ImplKind::EXTERN)
         return visible.count(ci->module)
@@ -1469,19 +1469,44 @@ CallableRegistry::RegisterOpStatus CallableRegistry::registerDynamicOperator(
     return status;  // result == Registered (default)
 }
 
+// The module an extern is registered under: its library, the symbol it names there, its return
+// type and whether it is variadic. Its mangled name says none of these, and two modules may each
+// give one alias to different functions of one library, or to one function by different types.
+// Kept in one word a module name may be: the characters that end a call name's module part
+// (moduleQualifierDot) are written as %XX, '%' itself too.
+static ISymbol externHome(ISymbol library, ISymbol symbolName, TypeInfo::ConstPointer returnType,
+                          bool isVariadic) {
+    std::string home = library.c_str();
+    auto append = [&home](const char* part) {
+        home += ':';
+        for (const char* p = part; *p; ++p) {
+            if (std::strchr("@$<(%", *p)) {
+                char escaped[4];
+                std::snprintf(escaped, sizeof(escaped), "%%%02X", static_cast<unsigned char>(*p));
+                home += escaped;
+            } else {
+                home += *p;
+            }
+        }
+    };
+    append(symbolName.c_str());
+    append(returnType ? returnType->name.c_str() : "");
+    if (isVariadic) append("...");
+    return ISymbol::intern(home.c_str());
+}
+
 CallableInfo* CallableRegistry::registerExtern(ISymbol name, ISymbol symbolName,
                                                 TypeInfo::Signature signature,
-                                                TypeInfo::ConstPointer funcType, ISymbol module,
-                                                bool isVariadic, ISymbol declaredIn) {
+                                                TypeInfo::ConstPointer funcType, ISymbol library,
+                                                bool isVariadic, ISymbol heldBy) {
+    const ISymbol module = externHome(library, symbolName, signature[0], isVariadic);
     // Existing registration first. This runs for every imported extern each time its
     // module's symbols are registered, and nearly always finds it: building the
     // ExternFuncInfo before this check would leave one orphan per call in
     // ownedExternFuncs_ for the registry's lifetime.
     ISymbol mangledName = mangleName(name, signature);
     if (auto* existing = get(mangledName, module)) {
-        addModuleOnce(existing->declaredIn, declaredIn);
-        if (existing->kind == CallableInfo::ImplKind::EXTERN && existing->externFunc)
-            addModuleOnce(existing->externFunc->declaredIn, declaredIn);
+        addModuleOnce(existing->externFunc->heldBy, heldBy);
         return existing;
     }
 
@@ -1490,8 +1515,8 @@ CallableInfo* CallableRegistry::registerExtern(ISymbol name, ISymbol symbolName,
     externFunc->name = name;
     externFunc->symbolName = symbolName;
     externFunc->type = funcType;
-    externFunc->libraryPath = Strng(module.c_str());
-    addModuleOnce(externFunc->declaredIn, declaredIn);
+    externFunc->libraryPath = Strng(library.c_str());
+    externFunc->heldBy.push_back(heldBy);
     externFunc->funcPtr = nullptr;
     externFunc->isVariadic = isVariadic;
 
@@ -1501,7 +1526,6 @@ CallableInfo* CallableRegistry::registerExtern(ISymbol name, ISymbol symbolName,
     // Register callable with the extern impl
     auto info = newCallableInfo(name, std::move(signature), module, mangledName, CallableInfo::ImplKind::EXTERN);
     info->externFunc = externPtr;
-    info->declaredIn.push_back(declaredIn);
     info->operatorFlag = false;
     CallableInfo* result = finalizeCallable(std::move(info), true);
     externPtr->funcId = result->funcId;
@@ -1547,27 +1571,8 @@ CallableInfo* CallableRegistry::registerIntrinsicIn(ISymbol module, ISymbol name
     return finalizeCallable(std::move(info), false);
 }
 
-ExternFuncInfo* CallableRegistry::getExternFunc(ISymbol name) const {
-    const auto& overloads = getOverloads(name);
-    for (CallableInfo* info : overloads) {
-        if (info->kind == CallableInfo::ImplKind::EXTERN && info->externFunc) {
-            return info->externFunc;
-        }
-    }
-    return nullptr;
-}
-
 std::vector<const ExternFuncInfo*> CallableRegistry::getAllExternFuncs() const {
     std::vector<const ExternFuncInfo*> result;
-    result.reserve(ownedExternFuncs_.size());
-    for (const auto& ef : ownedExternFuncs_) {
-        result.push_back(ef.get());
-    }
-    return result;
-}
-
-std::vector<ExternFuncInfo*> CallableRegistry::getAllExternFuncs() {
-    std::vector<ExternFuncInfo*> result;
     result.reserve(ownedExternFuncs_.size());
     for (const auto& ef : ownedExternFuncs_) {
         result.push_back(ef.get());
@@ -1607,24 +1612,11 @@ std::vector<CallableInfo*> CallableRegistry::getForeignBindSites(ISymbol module)
     return result;
 }
 
-std::vector<CallableRegistry::CallableDispatchInfo> CallableRegistry::getExternDispatchInfo() const {
-    std::vector<CallableDispatchInfo> result;
-    for (const auto& callable : allCallables_) {
-        if (callable->kind != CallableInfo::ImplKind::EXTERN) continue;
-        if (callable->funcId == UINT32_MAX) continue;
-        result.push_back({callable->name, callable->mangledName, callable->module, callable->funcId, nullptr});
-    }
-    return result;
-}
-
 std::vector<std::pair<uint32_t, ExternFuncInfo*>> CallableRegistry::externsByFuncId() {
-    FlatMap<uint32_t, ExternFuncInfo*> byName;   // ISymbol index -> binding
-    for (auto* ext : getAllExternFuncs()) byName[ext->name.index()] = ext;
     std::vector<std::pair<uint32_t, ExternFuncInfo*>> result;
-    for (const auto& info : getExternDispatchInfo()) {
-        auto it = byName.find(info.shortName.index());
-        if (it != byName.end()) result.push_back({info.funcId, it->second});
-    }
+    for (const auto& callable : allCallables_)
+        if (callable->kind == CallableInfo::ImplKind::EXTERN && callable->funcId != UINT32_MAX)
+            result.push_back({callable->funcId, callable->externFunc});
     return result;
 }
 
@@ -3855,7 +3847,7 @@ void* CallableRegistry::getSymbol(void* handle, const char* name) {
 Strng CallableRegistry::externLibraryPath(const ExternFuncInfo& info) {
     const std::filesystem::path lib(info.libraryPath.c_str());
     if (lib.empty() || lib.is_absolute()) return info.libraryPath;
-    for (ISymbol m : info.declaredIn) {
+    for (ISymbol m : info.heldBy) {
         if (m.empty() || m == sym::NO_MODULE) continue;
         std::filesystem::path home = ModuleLoader::findSource(m, {});
         if (home.empty()) home = ModuleLoader::findModule(m, {});
@@ -3878,7 +3870,7 @@ bool CallableRegistry::resolveExtern(ExternFuncInfo* info) {
     static const bool ffiDebug = kFfiDebug.asBool();
     if (ffiDebug) {
         std::string from;
-        for (ISymbol m : info->declaredIn) from += std::string(" ") + m.c_str();
+        for (ISymbol m : info->heldBy) from += std::string(" ") + m.c_str();
         std::fprintf(stderr, "[FFI] %s: library '%s' -> '%s' (registered by:%s)\n",
                      info->name.c_str(), info->libraryPath.c_str(), libPath.c_str(), from.c_str());
     }

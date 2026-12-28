@@ -248,8 +248,7 @@ Interpreter::Interpreter(IR& prog, ProgramImage& image)
 void Interpreter::stampFunctionPointersFrom(size_t from) {
     stampFunctionPointerGlobals(program, globalMemory, from, [&](const CallableInfo& target) {
         if (target.kind != CallableInfo::ImplKind::EXTERN) return;
-        auto* externInfo = program.callables.getExternFunc(target.name);
-        if (externInfo && !externInfo->funcPtr) program.callables.resolveExtern(externInfo);
+        if (!target.externFunc->funcPtr) program.callables.resolveExtern(target.externFunc);
     });
 }
 
