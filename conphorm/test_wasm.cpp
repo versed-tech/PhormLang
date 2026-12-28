@@ -414,12 +414,16 @@ TEST_CASE("Wasm preserves scalar widths in exported signatures", "[wasm]") {
             data[i] = data[i] * factor;
         }
         export function add(float x, float y) -> float { return x + y; }
+        export function narrow(double x) -> float { return float(x); }
+        export function widen(float x) -> double { return x; }
         export function diff(i64 x, i64 y) -> i64 { return x - y; }
     )";
     REQUIRE(compileWasmFile(source, output, g_testOptLevel));
     const auto bytes = readWasmTestFile(output);
     CHECK(bytes.find(std::string("\x60\x03\x7e\x7f\x7c\x00", 6)) != std::string::npos);
     CHECK(bytes.find("\x60\x02\x7d\x7d\x01\x7d") != std::string::npos);
+    CHECK(bytes.find("\x60\x01\x7c\x01\x7d") != std::string::npos);
+    CHECK(bytes.find("\x60\x01\x7d\x01\x7c") != std::string::npos);
     CHECK(bytes.find("\x60\x02\x7e\x7e\x01\x7e") != std::string::npos);
 }
 

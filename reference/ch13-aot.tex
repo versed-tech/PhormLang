@@ -186,7 +186,8 @@ Pass the element count and both byte offsets as JavaScript
 above. For matrix products, handle the \texttt{BlasResult} inside Phorm.
 The \texttt{products.phorm} fixture in \texttt{scripts/selftests/wasm}
 shows wrappers for \texttt{sgemm} and \texttt{dgemm}.
-Wasm selects scalar kernels in \texttt{blas\_wasm}. Products and sums
+The \texttt{blas\_kernels} module selects scalar kernels when
+\texttt{PLATFORM} is \texttt{"Wasm"}. Products and sums
 round separately, so results can differ from native fused operations.
 Only a subset of BLAS has been tested.
 

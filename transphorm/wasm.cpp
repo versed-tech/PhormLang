@@ -812,6 +812,12 @@ struct Body {
         if (!store) put(in.rd, true);
     }
 
+    void convert(const Instruction& in, uint8_t from, uint8_t to, uint8_t opcode) {
+        readValue(in.rs1, from);
+        code.byte(opcode);
+        writeValue(in.rd, to);
+    }
+
     void floating(const Instruction& in, uint8_t type, uint8_t opcode) {
         readValue(in.rs1, type);
         readValue(in.rs2, type);
@@ -1017,6 +1023,12 @@ struct Body {
             put(in.rd, wide);
             return;
         }
+        case Op::CVTSI2SS_R32_RR: return convert(in, I32, F32, 0xb2);
+        case Op::CVTSI2SS_RR: return convert(in, I64, F32, 0xb4);
+        case Op::CVTSD2SS_RR: return convert(in, F64, F32, 0xb6);
+        case Op::CVTSI2SD_R32_RR: return convert(in, I32, F64, 0xb7);
+        case Op::CVTSI2SD_RR: return convert(in, I64, F64, 0xb9);
+        case Op::CVTSS2SD_RR: return convert(in, F32, F64, 0xbb);
         case Op::ADDSS_RR: return floating(in, F32, 0x92);
         case Op::SUBSS_RR: return floating(in, F32, 0x93);
         case Op::MULSS_RR: return floating(in, F32, 0x94);

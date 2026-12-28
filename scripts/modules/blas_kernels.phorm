@@ -14,7 +14,84 @@
 // ever reads full panels. op() is resolved here (the copy reads A or A^T), so the kernels
 // have no transpose cases.
 
-#if (PLATFORM != "Wasm")
+#if (PLATFORM == "Wasm")
+// Both packed and unpacked panels use the same scalar strided product.
+export const i64 DGEMM_MR = 4;
+export const i64 DGEMM_NR = 4;
+export const i64 SGEMM_MR = 4;
+export const i64 SGEMM_NR = 4;
+export const i64 SUP_ROWS = 4;
+
+export function sup_rv_width_d(i64 left) -> i64 { return left < 4 ? left : 4; }
+export function sup_rv_width_s(i64 left) -> i64 { return left < 4 ? left : 4; }
+export function sup_rd_width(i64 left) -> i64 { return left < 4 ? left : 4; }
+
+function<T> product(i64 m, i64 n, i64 count, i64 k, const T* a, i64 rsa, i64 csa, i64 sa,
+                    const T* b, i64 rsb, i64 csb, i64 sb, T* c, i64 rsc, i64 sc, const T* coef) -> void {
+    for 0..count : q {
+        for 0..m : i {
+            // Full panels reuse each A element for four independent sums.
+            // Keep the reduction order and never load C when beta is zero.
+            if (n == 4 && csb == 1) {
+                T s0 = T(0);
+                T s1 = T(0);
+                T s2 = T(0);
+                T s3 = T(0);
+                for 0..k : p {
+                    T x = a[q * sa + i * rsa + p * csa];
+                    i64 r = q * sb + p * rsb;
+                    s0 += x * b[r];
+                    s1 += x * b[r + 1];
+                    s2 += x * b[r + 2];
+                    s3 += x * b[r + 3];
+                }
+                i64 d = q * sc + i * rsc;
+                T alpha = coef[0];
+                T beta = coef[1];
+                s0 *= alpha;
+                s1 *= alpha;
+                s2 *= alpha;
+                s3 *= alpha;
+                if (beta != T(0)) {
+                    s0 += beta * c[d];
+                    s1 += beta * c[d + 1];
+                    s2 += beta * c[d + 2];
+                    s3 += beta * c[d + 3];
+                }
+                c[d] = s0;
+                c[d + 1] = s1;
+                c[d + 2] = s2;
+                c[d + 3] = s3;
+                continue;
+            }
+            for 0..n : j {
+                T sum = T(0);
+                for 0..k : p {
+                    sum += a[q * sa + i * rsa + p * csa] * b[q * sb + p * rsb + j * csb];
+                }
+                i64 dest = q * sc + i * rsc + j;
+                T value = coef[0] * sum;
+                if (coef[1] != T(0)) { value += coef[1] * c[dest]; }
+                c[dest] = value;
+            }
+        }
+    }
+}
+
+export function<T> sup_rv(i64 m, i64 n, i64 count, i64 k, const T* a, i64 rsa, i64 csa, i64 sa,
+                          const T* b, i64 rsb, i64 sb, T* c, i64 rsc, i64 sc, const T* coef) -> void {
+    product<T>(m, n, count, k, a, rsa, csa, sa, b, rsb, 1, sb, c, rsc, sc, coef);
+}
+
+export function<T> sup_rd(i64 m, i64 n, i64 count, i64 k, const T* a, i64 rsa, i64 sa,
+                          const T* b, i64 csb, i64 sb, T* c, i64 rsc, i64 sc, const T* coef) -> void {
+    product<T>(m, n, count, k, a, rsa, 1, sa, b, 1, csb, sb, c, rsc, sc, coef);
+}
+
+export function<T> gemm_ukr(i64 k, const T* ap, const T* bp, T* c, i64 ldc, const T* coef) -> void {
+    product<T>(4, 4, 1, k, ap, 1, 4, 0, bp, 4, 1, 0, c, ldc, 0, coef);
+}
+#else
 import blas_sup_gen;
 
 // The small, unpacked kernel family (BLIS's gemmsup): sup_rv / sup_rd and every edge kernel

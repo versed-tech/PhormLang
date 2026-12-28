@@ -44,6 +44,53 @@ export function mm32(i64 m, i64 n, i64 k, int mode, float alpha,
                       b, (mode & 2) != 0 ? k : n, beta, c, n, work, 0));
 }
 
+export function round32(double x) -> double { return float(x); }
+export function from64(i64 x) -> float { return x; }
+export function from32(int x) -> double { return x; }
+
+// Reference products have integer numerators and a common denominator of 77.
+// Bound absolute error by the sum of magnitudes, including cancellation.
+function<T> fractional_product(i64 m, i64 n, i64 k, double u) -> int {
+    T<1600> a;
+    T<1600> b;
+    T<1600> c;
+    for 0..m*k : i { a[i] = T(int(i % 17) - 8) / T(7); }
+    for 0..k*n : i { b[i] = T(int(i % 13) - 6) / T(11); }
+    for 0..m*n : i { c[i] = T(0.5); }
+    #if (T == double)
+        int status = mm64(m, n, k, 0, 1.5, &a[0], &b[0], -0.25, &c[0]);
+    #else
+        int status = mm32(m, n, k, 0, 1.5f, &a[0], &b[0], -0.25f, &c[0]);
+    #endif
+    if (status != 0) { return 1; }
+    // Allow for input divisions, products, sums, scaling and reference rounding.
+    double nu = double(2 * k + 8) * u;
+    int fails = 0;
+    for 0..m : i {
+        for 0..n : j {
+            int sum = 0;
+            int mag = 0;
+            for 0..k : p {
+                int t = (int((i*k+p) % 17) - 8) * (int((p*n+j) % 13) - 6);
+                sum += t;
+                mag += t < 0 ? -t : t;
+            }
+            double expected = 1.5 * double(sum) / 77.0 - 0.125;
+            double bound = nu / (1.0 - nu) * (1.5 * double(mag) / 77.0 + 0.125);
+            double actual = double(c[i*n+j]);
+            if (!(actual >= expected - bound && actual <= expected + bound)) { ++fails; }
+        }
+    }
+    return fails;
+}
+
+export function fractional() -> int {
+    double u32_ = 1.0 / 16777216.0;
+    double u64_ = 1.0 / 9007199254740992.0;
+    return fractional_product<float>(7, 9, 35, u32_) + fractional_product<double>(7, 9, 35, u64_)
+         + fractional_product<float>(40, 40, 40, u32_) + fractional_product<double>(40, 40, 40, u64_);
+}
+
 export function batch(const float* a, const float* b, float* c) -> int {
     return must(sgemm_batch_strided(Layout::RowMajor, Transpose::NoTrans, Transpose::NoTrans,
                                    2, 2, 2, 1.0f, a, 2, 4, b, 2, 0, 0.0f, c, 2, 4, 2));
