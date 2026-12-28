@@ -168,6 +168,24 @@ TEST_CASE("Wasm strings use portable dependencies and reject reachable native co
     CHECK(readWasmTestFile(output) == bytes);
 }
 
+TEST_CASE("Wasm publishes the panic offset only for reachable intrinsic calls", "[wasm]") {
+    const auto source = testTempDir() / "wpanic.phorm";
+    const auto output = testTempDir() / "wpanic.wasm";
+    std::ofstream(source) << R"(
+        function unused() -> void { panic("unused"); }
+        export function value() -> int { return 7; }
+    )";
+    REQUIRE(compileWasmFile(source, output, g_testOptLevel));
+    CHECK(readWasmTestFile(output).find("panic_message") == std::string::npos);
+    REQUIRE(compileWasmFile(repoRoot() + "scripts/selftests/wasm/checked.phorm", output, g_testOptLevel));
+    const auto bytes = readWasmTestFile(output);
+    CHECK(bytes.find("panic_message") != std::string::npos);
+    std::ofstream(source) << R"(export function panic_message() -> void { panic("bad"); })";
+    REQUIRE_THROWS_WITH(compileWasmFile(source, output, g_testOptLevel),
+                        Catch::Matchers::Contains("reserved export: panic_message"));
+    CHECK(readWasmTestFile(output) == bytes);
+}
+
 TEST_CASE("Wasm lowers nested control directly and bounds large graphs", "[wasm]") {
     auto output = testTempDir() / "control.wasm";
     REQUIRE(compileWasmFile(repoRoot() + "scripts/selftests/wasm/control.phorm", output, g_testOptLevel));

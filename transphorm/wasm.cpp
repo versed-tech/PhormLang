@@ -23,6 +23,7 @@
 #include <transphorm/module_loader.h>
 #include <transphorm/op_registry.h>
 #include <transphorm/parallel_compiler.h>
+#include <transphorm/phorm_flags.h>
 #include <transphorm/phorm_runtime.h>
 #include <transphorm/pmod_file.h>
 #include <transphorm/type_checker.h>
@@ -495,6 +496,18 @@ struct CompareCode : Bytes {
     }
 };
 
+bool panicCall(IR& ir, const Instruction& in) {
+    if (in.op != OpRegistry::CALL) return false;
+    const auto* callee = callTargetOf(in, ir.callables);
+    return callee && callee->kind == CallableInfo::ImplKind::INTRINSIC && callee->name == ISYM("panic");
+}
+
+bool noReturnCall(IR& ir, const Instruction& in) {
+    if (in.op != OpRegistry::CALL) return false;
+    const auto* target = callTargetOf(in, ir.callables);
+    return target && target->noReturn;
+}
+
 enum class BulkOp { None, Copy, Fill, Compare };
 
 BulkOp bulkCall(IR& ir, const Instruction& in) {
@@ -520,6 +533,7 @@ struct Body {
     size_t pc;
     bool stack;
     size_t compareIndex = 0;
+    size_t panicGlobal = 0;
     bool structured = false;
     std::vector<const BasicBlock*> labels;
     const BasicBlock* next = nullptr;
@@ -817,6 +831,15 @@ struct Body {
             put(in.rd, wide);
             return;
         }
+        case Op::UDIV_RR: case Op::UMOD_RR: {
+            if (in.size != 4 && in.size != 8) fail("unsupported unsigned division width");
+            const bool wide = in.size == 8;
+            get(in.rs1, wide);
+            get(in.rs2, wide);
+            code.byte(op == Op::UDIV_RR ? (wide ? 0x80 : 0x6e) : (wide ? 0x82 : 0x70));
+            put(in.rd, wide);
+            return;
+        }
         case Op::AND_RR: case Op::AND_RI: case Op::OR_RR: case Op::OR_RI:
         case Op::XOR_RR: case Op::XOR_RI:
         case Op::ADD_RR: case Op::SUB_RR: case Op::IMUL_RR:
@@ -887,6 +910,14 @@ struct Body {
             } else if ((in.op == Op::COPY || in.op == Op::MOV_RR) &&
                        (in.rd == physGpr(x64::RAX) || in.rd == physVec(x64::XMM_RET_REG))) {
                 result = in.rs1;
+            } else if (panicCall(ir, in)) {
+                // The message may be in a local frame. A trap leaves its
+                // bytes intact until the host re-enters the instance.
+                if (in.callArgs.size() != 1 || !panicGlobal) fail("invalid panic call");
+                get(in.callArgs[0], true);
+                code.byte(0x24); code.count(panicGlobal);
+                code.byte(0x00); // unreachable
+                done = true;
             } else if (in.op == Op::X86_RET) {
                 const auto type = resultType(ir.types, fn);
                 if (fn.hiddenRetPtrVReg != NO_REG) get(fn.hiddenRetPtrVReg, true);
@@ -896,6 +927,13 @@ struct Body {
             } else {
                 try {
                     emit(in);
+                    // A diverging helper can be followed by a synthetic
+                    // frame exit with no return value. Wasm call signatures
+                    // cannot express divergence, so terminate explicitly.
+                    if (noReturnCall(ir, in)) {
+                        code.byte(0x00);
+                        done = true;
+                    }
                 } catch (const std::runtime_error& e) {
                     throw std::runtime_error(std::string(e.what()) + " in " + b.label.c_str() +
                                              " at " + renderInstr(in));
@@ -1042,7 +1080,9 @@ Bytes encode(const Sources& sources, const Runtime::ModuleCompileState& root) {
     };
     bool heap = false;
     bool compare = false;
+    bool panic = false;
     for (size_t i = 0; i < funcs.size(); ++i) {
+        IR& ir = *sources.owner.at(funcs[i]);
         // Discover calls only after the shared lifetime passes have added
         // destructors. Keep the early IR calling convention for Wasm.
         try {
@@ -1052,6 +1092,14 @@ Bytes encode(const Sources& sources, const Runtime::ModuleCompileState& root) {
             cfg->rebuildEdges();
             analyses.runTransform<DropElaboration>(*cfg);
             expandDropsToCalls(*cfg, analyses);
+            if (kDumpIr.asBool()) {
+                std::fprintf(stderr, "Wasm IR after cleanup: %s\n", funcs[i]->name.c_str());
+                for (const auto& block : funcs[i]->blocks) {
+                    std::fprintf(stderr, "  %s:\n", block->label.c_str());
+                    for (const auto& ins : block->instructions)
+                        std::fprintf(stderr, "    %s\n", renderInstr(ins).c_str());
+                }
+            }
         } catch (const std::runtime_error& e) {
             throw diagnostic(i, e);
         }
@@ -1063,18 +1111,24 @@ Bytes encode(const Sources& sources, const Runtime::ModuleCompileState& root) {
                 const auto& in = ins[j];
                 if (in.op == Op::ASM_BLOCK)
                     throw diagnostic(i, std::runtime_error("Wasm cannot emit inline assembly"));
-                if (in.op == OpRegistry::CALL && heapCall(*sources.owner.at(funcs[i]), in) != HeapOp::None) {
-                    heap = true;
-                } else if (in.op == OpRegistry::CALL && bulkCall(*sources.owner.at(funcs[i]), in) == BulkOp::Compare) {
-                    compare = true;
-                } else if (in.op == OpRegistry::CALL && bulkCall(*sources.owner.at(funcs[i]), in) == BulkOp::None) {
-                    try {
-                        add(sources.callee(*sources.owner.at(funcs[i]), in), i);
-                    } catch (const std::runtime_error& e) {
-                        throw diagnostic(i, e);
+                if (in.op == OpRegistry::CALL) {
+                    if (panicCall(ir, in)) {
+                        panic = true;
+                        ins.erase(ins.begin() + (j + 1), ins.end());
+                        break;
+                    }
+                    const auto bulk = bulkCall(ir, in);
+                    if (heapCall(ir, in) != HeapOp::None) heap = true;
+                    else if (bulk == BulkOp::Compare) compare = true;
+                    else if (bulk == BulkOp::None) {
+                        try {
+                            add(sources.callee(ir, in), i);
+                        } catch (const std::runtime_error& e) {
+                            throw diagnostic(i, e);
+                        }
                     }
                 }
-                if (endsBlockUnconditionally(in.op)) {
+                if (endsBlockUnconditionally(in.op) || noReturnCall(ir, in)) {
                     ins.erase(ins.begin() + (j + 1), ins.end());
                     break;
                 }
@@ -1087,7 +1141,10 @@ Bytes encode(const Sources& sources, const Runtime::ModuleCompileState& root) {
     StaticData storage(stack);
     const bool needsStart = !sources.initializers.empty();
     if (heap && exports.count("buffer_end")) throw std::runtime_error("Wasm reserved export: buffer_end");
-    size_t count = funcs.size() + (stack ? exports.size() : 0) + (needsStart ? 1 : 0) + (heap ? 1 : 0);
+    if (panic && exports.count("panic_message")) throw std::runtime_error("Wasm reserved export: panic_message");
+    const size_t baseGlobals = heap ? 3 : 1;
+    const bool wrap = stack || panic;
+    size_t count = funcs.size() + (wrap ? exports.size() : 0) + (needsStart ? 1 : 0) + (heap ? 1 : 0);
     if (compare) ++count;
     types.count(count);
     functions.count(count);
@@ -1114,6 +1171,7 @@ Bytes encode(const Sources& sources, const Runtime::ModuleCompileState& root) {
             functions.count(ids.at(f));
             Body body(sources, *f, ids, stack, storage);
             body.compareIndex = funcs.size() + (heap ? 1 : 0);
+            body.panicGlobal = panic ? baseGlobals : 0;
             bodies.sized(body.lower());
         } catch (const std::runtime_error& e) {
             throw diagnostic(ids.at(f), e);
@@ -1125,12 +1183,12 @@ Bytes encode(const Sources& sources, const Runtime::ModuleCompileState& root) {
     const auto hostBytes = stack ? page : page - lowGuard;
     const auto pages = (storage.bufferStart() + hostBytes + page - 1) / page;
     Bytes globals;
-    globals.count(heap ? 3 : 1);
+    globals.count(baseGlobals + (panic ? 1 : 0));
     globals.byte(I64); globals.byte(0); globals.byte(0x42);
     globals.literal(storage.bufferStart());
     globals.byte(0x0b);
     Bytes names;
-    names.count(exports.size() + (heap ? 3 : 2));
+    names.count(exports.size() + (heap ? 3 : 2) + (panic ? 1 : 0));
     names.name("memory"); names.byte(2); names.count(0);
     names.name("buffer_start"); names.byte(3); names.count(0);
     size_t wrapper = funcs.size();
@@ -1145,6 +1203,10 @@ Bytes encode(const Sources& sources, const Runtime::ModuleCompileState& root) {
         }
         names.name("buffer_end"); names.byte(3); names.count(1);
     }
+    if (panic) {
+        globals.byte(I64); globals.byte(1); globals.byte(0x42); globals.literal(0); globals.byte(0x0b);
+        names.name("panic_message"); names.byte(3); names.count(baseGlobals);
+    }
     if (compare) {
         types.byte(0x60); types.count(3); types.byte(I64); types.byte(I64); types.byte(I64);
         types.count(1); types.byte(I32);
@@ -1155,7 +1217,7 @@ Bytes encode(const Sources& sources, const Runtime::ModuleCompileState& root) {
         names.name(e.first);
         names.byte(0);
         const size_t id = ids.at(e.second);
-        if (!stack) {
+        if (!wrap) {
             names.count(id);
             continue;
         }
@@ -1166,8 +1228,14 @@ Bytes encode(const Sources& sources, const Runtime::ModuleCompileState& root) {
         functions.count(wrapper++);
         Bytes entry;
         entry.count(0);
+        if (panic) {
+            // Clear only at the host boundary so an unrelated trap cannot
+            // be mistaken for the previous call's panic.
+            entry.byte(0x42); entry.literal(0);
+            entry.byte(0x24); entry.count(baseGlobals);
+        }
         for (size_t i = 0; i < e.second->params.size(); ++i) entry.local(0x20, i);
-        entry.byte(0x42); entry.literal(stackTop);
+        if (stack) { entry.byte(0x42); entry.literal(stackTop); }
         entry.byte(0x10); entry.count(id);
         entry.byte(0x0b);
         bodies.sized(entry);

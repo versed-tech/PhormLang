@@ -1,0 +1,43 @@
+import array;
+import string;
+
+export function get_at(size_t i) -> int {
+    int[] a = [11, 22, 33];
+    return *at(a, i);
+}
+export function get_index(size_t i) -> int {
+    int[] a = [11, 22, 33];
+    return a[i];
+}
+
+#noinline function read_const(const int[] a, size_t i) -> int {
+    return a[i];
+}
+
+export function const_index(size_t i) -> int {
+    int[] a = [7, 8];
+    return read_const(a, i);
+}
+
+export function empty_pop() -> int {
+    int[] a;
+    return pop(a);
+}
+
+export function remove_at(size_t i) -> int {
+    int[] a = [11, 22, 33];
+    return erase(a, i);
+}
+
+export function fail_text(const char* src) -> void {
+    string message = src;
+    panic(message);
+}
+
+export function divide(u32 x, u32 y) -> u32 {
+    return x / y;
+}
+
+export function remainder(u32 x, u32 y) -> u32 {
+    return x % y;
+}
