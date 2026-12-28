@@ -99,7 +99,7 @@ bool byteValue(const TypeRegistry& types, const TypeInfo* t) {
 
 uint8_t parameter(const TypeRegistry& types, const TypeInfo* t) {
     if (byteValue(types, t)) return I32;
-    if (t->unwrap()->isPointer() || t->isFunctionPtr() || t->isClosure() || types.passByPointer(t)) return I64;
+    if (t->unwrap()->isPointer() || t->isCallable() || types.passByPointer(t)) return I64;
     // Empty dispatch tags still occupy an argument slot before inlining.
     // Preserve the raw register bits of small plain aggregates internally.
     if (t->unwrap()->isStruct() && plainElement(types, t)) return I64;
@@ -113,7 +113,7 @@ size_t argumentCount(const Function& f) {
 
 uint8_t callResultType(const TypeRegistry& types, const TypeInfo* t, bool hidden) {
     if (byteValue(types, t)) return I32;
-    if (hidden || t->unwrap()->isPointer() || t->isFunctionPtr() || t->isClosure()) return I64;
+    if (hidden || t->unwrap()->isPointer() || t->isCallable()) return I64;
     if (t == types.builtins().t_void) return Void;
     return scalar(types, t);
 }
@@ -1330,7 +1330,11 @@ struct Body {
             return;
         }
         if (op == OpRegistry::CALL_INDIRECT) {
-            if (!in.callReturnType || in.callArgTypes.size() != in.callArgs.size())
+            // Nullary signatures end in void. Hidden result and environment
+            // arguments precede that marker and still occupy real slots.
+            size_t nargs = in.callArgTypes.size();
+            if (nargs && in.callArgTypes.back() == ir.types.builtins().t_void) --nargs;
+            if (!in.callReturnType || nargs != in.callArgs.size())
                 fail("missing indirect call signature");
             Bytes signature;
             signature.byte(0x60);
@@ -1824,8 +1828,8 @@ Bytes encode(const Sources& sources, const Runtime::ModuleCompileState& root,
         if (!f->callable || f->callable->module != root.moduleNameSym ||
             !checker.getExports().callables.count(f->declaredName)) continue;
         if (!sources.owner.count(f.get())) throw std::runtime_error("Wasm export requires early IR");
-        if (f->returnType->unwrap()->isPointer() || f->returnType->isFunctionPtr() ||
-            f->returnType->isClosure() || f->hiddenRetPtrVReg != NO_REG ||
+        if (f->returnType->unwrap()->isPointer() || f->returnType->isCallable() ||
+            f->hiddenRetPtrVReg != NO_REG ||
             byteValue(root.ir->types, f->returnType))
             throw std::runtime_error("Wasm unsupported return type");
         for (const auto& p : f->params)

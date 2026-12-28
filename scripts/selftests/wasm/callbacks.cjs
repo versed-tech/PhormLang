@@ -6,6 +6,8 @@ assert.equal(w.scaled(3.25, -1.5), -4.875);
 assert.throws(() => w.missing(1), WebAssembly.RuntimeError);
 assert.equal(w.updated(-9), 8);
 assert.equal(w.paired(5000000000n), 10000000001n);
+assert.equal(w.generic_lambda(4), 40);
+assert.equal(w.nullary(7), 58n);
 assert.equal(w.startup(), 42);
 assert.equal(w.invoke(8), 10);
 w.change();

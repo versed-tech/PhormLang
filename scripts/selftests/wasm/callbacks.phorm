@@ -24,6 +24,19 @@ export function updated(int x) -> int {
 using Unary = function_ptr(int) -> int;
 struct Pair { i64 left; i64 right; };
 function make_pair(i64 x) -> Pair { return Pair{x, x + 1}; }
+#noinline
+function<T> apply_twice(T op, int x) -> int { return op(op(x)); }
+export function generic_lambda(int x) -> int {
+    return apply_twice(lambda(int n) -> int { return n * 3 + 1; }, x);
+}
+function fixed_pair() -> Pair { return Pair{19, 23}; }
+export function nullary(int x) -> i64 {
+    function_ptr() -> Pair make = fixed_pair;
+    Pair p = make();
+    auto offset = closure() -> int { return x + 1; };
+    auto factor = lambda() -> int { return 2; };
+    return p.left + p.right + offset() * factor();
+}
 export function paired(i64 n) -> i64 {
     function_ptr(i64) -> Pair make = make_pair;
     Pair p = make(n);
