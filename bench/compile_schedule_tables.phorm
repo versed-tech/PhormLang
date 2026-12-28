@@ -1,0 +1,208 @@
+// compile_schedule_tables -- records cold parallel compiles of a program and writes the tables
+// bench/compile_schedule_model.phorm reads, one folder a run.
+//
+//     phorm -O2 bench/compile_schedule_tables.phorm --compiler PHORM --modules DIR --program FILE
+//                                                   --out DIR [--runs N] [--threads N]
+//
+// DIR of --modules is a copy of the module sources: its .pmod files are deleted before each run.
+// OUT/<run>/run.json is the run's task records, for scripts/gantt.phorm too.
+//
+// The runs are recorded without compile-trace, which slows them; one more, traced, says which
+// module compiled each function (the records name a specialization's home).
+import string;
+import array;
+import umap;
+import fs;
+import args;
+import json;
+import process;
+
+const int RUN_LIMIT_MS = 60000;
+const i64 FRONT_END = 1, BACKEND = 2;   // the records' "k"
+
+struct Setup {
+    string compiler, modules, program;
+    int threads;
+};
+
+struct Tables {
+    string calls, facts, imports;
+    umap<string, string> compiledBy;   // function -> the module that compiled it
+};
+
+function clear_pmods(const string dir) -> void {
+    for must(list_dir(dir)) : e { if (ends_with(e.name, ".pmod")) { must(remove(e.path)); } }
+}
+
+function run_compiler(const Setup s, const string cwd, const string[] options, const string log) -> void {
+    string[] argv = [s.compiler, "-O2"];
+    for options : o { push(argv, *o); }
+    RunOpts opts = RunOpts();
+    opts.cwd = cwd;
+    opts.env_keys = ["PHORM_MODULES_PATH"];
+    opts.env_vals = [s.modules];
+    opts.timeout_ms = RUN_LIMIT_MS;
+    const int code = must(run_to_log(argv, opts, log));
+    if (code != 0) { panic(`the compiler failed ({code}), see {log}`); }
+}
+
+function compile_cold(const Setup s, const string cwd, const string[] flags) -> void {
+    clear_pmods(s.modules);
+    string[] options = flags;
+    push(options, "--norun");
+    if (s.threads > 0) {
+        push(options, "--flag");
+        push(options, `parallel-threads={s.threads}`);
+    }
+    push(options, s.program);
+    run_compiler(s, cwd, options, join(cwd, "run.log"));
+}
+
+// "... BE-job   MODULE::FUNCTION" in each thread's trace file.
+function read_trace(const string dir, umap<string, string>* compiledBy) -> void {
+    const string MARK = "BE-job";
+    for must(list_dir(dir)) : e {
+        if (!starts_with(e.name, "compile_trace.")) { continue; }
+        const string text = must(read_text(e.path));
+        for split(text, '\n') : line {
+            const size_t at = find(*line, "BE-job");
+            if (at >= len(*line)) { continue; }
+            const string_view job = trim(substr(*line, at + len(MARK)));
+            const size_t colons = find(job, "::");
+            if (colons >= len(job)) { continue; }
+            const string f = substr(job, colons + 2);
+            if (!contains(*compiledBy, f)) { set(*compiledBy, f, string(substr(job, 0, colons))); }
+        }
+    }
+}
+
+// A pmod's text (--flag dump-pmod) as call and fact rows.
+function read_dump(const string text, Tables* t) -> void {
+    const string CALL = "] call ", FLAGS = "flags=";
+    for split(text, '\n') : line {
+        const string_view[] field = split(*line, '\t');
+        if (len(field) < 3) { continue; }
+        if (field[0] == "body") {
+            const size_t at = find(field[2], "] call ");
+            if (at >= len(field[2])) { continue; }
+            t.calls << field[1] << "\t" << trim(substr(field[2], at + len(CALL))) << "\n";
+        } else if (field[0] == "function") {
+            const size_t at = find(field[2], "flags=");
+            if (at >= len(field[2])) { continue; }
+            const string_view rest = substr(field[2], at + len(FLAGS));
+            const string_view flags = split(rest, ' ')[0];
+            t.facts << field[1] << "\t" << (flags == "-" ? string("0x0000") : string(flags)) << "\n";
+        }
+    }
+}
+
+function int_of(const JsonObject o, const string key) -> i64 {
+    const JsonValue* v = lookup(o, key);
+    return v !=@ null && v.tag == JsonValue::Int ? v.Int : 0;
+}
+
+function str_of(const JsonObject o, const string key) -> string {
+    const JsonValue* v = lookup(o, key);
+    return v !=@ null && v.tag == JsonValue::Str ? v.Str : string("");
+}
+
+function imports_of(const string mod, const string text) -> string {
+    string rows;
+    for split(text, '\n') : line {
+        if (!starts_with(*line, "import ")) { continue; }
+        const string_view rest = substr(*line, 7);
+        const size_t end = find(rest, ';');
+        if (end < len(rest)) { rows << mod << "\t" << trim(substr(rest, 0, end)) << "\n"; }
+    }
+    return rows;
+}
+
+function write_tables(const Setup s, const string dir, const Tables t) -> void {
+    const JsonValue root = must(json_parse(must(read_text(join(dir, "run.json")))));
+    if (root.tag != JsonValue::Arr) { panic(`{dir}/run.json is not a list`); }
+    i64 first = 0, last = 0;
+    for root.Arr : r, i {
+        const i64 start = int_of(r.Obj, "s"), end = int_of(r.Obj, "e");
+        if (i == 0 || start < first) { first = start; }
+        if (end > last) { last = end; }
+    }
+    string jobs;
+    string imports = imports_of("", must(read_text(s.program)));   // the program's records name no module
+    umap<string, size_t> bytes;
+    int functions = 0, unplaced = 0;
+    for root.Arr : r {
+        const i64 kind = int_of(r.Obj, "k");
+        const string f = str_of(r.Obj, "f");
+        string mod = str_of(r.Obj, "m");
+        i64 size = 0;
+        if (kind == BACKEND) {
+            ++functions;
+            if (!try_get(t.compiledBy, f, &mod)) { ++unplaced; }
+            size = int_of(r.Obj, "i");
+        } else if (kind == FRONT_END) {
+            if (!contains(bytes, mod)) {
+                const string text = must(read_text(join(s.modules, mod + ".phorm")));
+                set(bytes, mod, len(text));
+                imports << imports_of(mod, text);
+            }
+            size = i64(*get(bytes, mod));
+        }
+        jobs << kind << "\t" << mod << "\t" << f << "\t" << int_of(r.Obj, "x") << "\t"
+             << int_of(r.Obj, "s") - first << "\t" << int_of(r.Obj, "e") - first << "\t" << size << "\n";
+    }
+    must(write_text(join(dir, "jobs.tsv"), jobs));
+    must(write_text(join(dir, "calls.tsv"), t.calls));
+    must(write_text(join(dir, "facts.tsv"), t.facts));
+    must(write_text(join(dir, "imports.tsv"), imports));
+    print(`{dir}: last job ends at {(last - first) / 1000000} ms, {len(bytes)} modules, {functions} functions, {unplaced} not in the trace`);
+}
+
+function main(int argc, char** argv) -> int {
+    ArgSpec[] specs = [
+        str_opt("compiler", 0, "phorm.exe to record"),
+        str_opt("modules", 0, "a copy of the module sources"),
+        str_opt("program", 0, "the program to compile"),
+        str_opt("out", 0, "the folder to write"),
+        with_default(int_opt("runs", 0, "runs to record"), "3"),
+        with_default(int_opt("threads", 0, "threads of the compile, 0 for the compiler's default"), "0")
+    ];
+    ArgsResult<ArgResult> pa = parse_args(args_view(argc, argv), specs);
+    if (pa.tag != ArgsResult<ArgResult>::ok) { print(pa.error); return 2; }
+    ArgResult opts = pa.ok;
+    Setup s;
+    s.compiler = to_string(get_str_or(&opts, "compiler", ""));
+    s.modules = to_string(get_str_or(&opts, "modules", ""));
+    s.program = to_string(get_str_or(&opts, "program", ""));
+    s.threads = get_int_or(&opts, "threads", 0);
+    const string out = to_string(get_str_or(&opts, "out", ""));
+    if (empty(s.compiler) || empty(s.modules) || empty(s.program) || empty(out)) {
+        print(format_usage("compile_schedule_tables", specs));
+        return 2;
+    }
+    const int runs = get_int_or(&opts, "runs", 3);
+
+    must(mkdir(out));
+    for 0..runs : r {
+        const string dir = join(out, to_string(r + 1));
+        must(mkdir(dir));
+        const string[] timed = ["--flag", "compile-timings=1", "--flag", `timings-dump={dir}/run.json`];
+        compile_cold(s, dir, timed);
+    }
+    const string traced = join(out, "trace");
+    must(remove_all(traced));
+    must(mkdir(traced));
+    const string[] tracing = ["--flag", "compile-trace=1"];
+    compile_cold(s, traced, tracing);
+
+    Tables t;
+    read_trace(traced, &t.compiledBy);
+    const string log = join(traced, "dump.txt");
+    for must(list_dir(s.modules)) : e {
+        if (!ends_with(e.name, ".pmod")) { continue; }
+        const string[] dump = ["--flag", `dump-pmod={e.path}`];
+        run_compiler(s, traced, dump, log);
+        read_dump(must(read_text(log)), &t);
+    }
+    for 0..runs : r { write_tables(s, join(out, to_string(r + 1)), t); }
+    return 0;
+}
