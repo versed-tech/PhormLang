@@ -484,6 +484,19 @@ function main() -> int {
     fails += eq_s("backtick \\u{...}", `\u{430}\u{1F600}`, "\u{430}\u{1F600}");
     fails += eq_s("backtick \\{ \\} and {{ }}", `\{x\} {{y}}`, "{x} {y}");
     fails += eq_s("and interpolation beside them", `\x41{two}\u{42}`, "A2B");
+    // Where the text runs and the expressions of a backtick string start and end.
+    fails += eq_s("an empty backtick string", ``, "");
+    fails += eq_s("an expression alone", `{two}`, "2");
+    fails += eq_s("expressions side by side", `{two}{two + 1}`, "23");
+    fails += eq_s("a brace pair before and after an expression", `{{{two}}}`, "{2}");
+    fails += eq_s("a closing brace alone is text", `a}b{two}c}`, "a}b2c}");
+    fails += eq_s("a string with braces in an expression", `<{len("}{}")}>`, "<3>");
+    fails += eq_s("an escaped quote in an expression's string", `<{len("\"}")}>`, "<2>");
+    fails += eq_s("a backslash before the closing quote", `<{len("}\\")}>`, "<2>");
+    fails += eq_s("braces nested in an expression", `<{two + { int one = 1; one }}>`, "<3>");
+    fails += eq_s("a text run past the inline size", `0123456789{{0123456789}}0123456789{two}`,
+                  "0123456789{0123456789}01234567892");
+    fails += eq_z("a zero byte in a text run", len(`a\0b{two}`), 4);
 
     return fails;
 }

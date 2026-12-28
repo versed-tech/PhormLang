@@ -2062,7 +2062,7 @@ export function escape_byte(const char* pairs, size_t n, char letter, char* out)
 // defined ABOVE the gate, so it survives.
 //
 // THE REGISTRATION LINE STAYS OUTSIDE THE GATE, so the handler is ALWAYS registered and the
-// gate removes only its BODY plus the three helpers below -- which is where the compile cost
+// gate removes only its BODY plus the helpers below -- which is where the compile cost
 // is anyway. A program that defines NO_STRING_INTERP and then writes a backtick gets the
 // handler's own compile_error, naming the define, which is a better diagnostic than the
 // generic "no handler registered" it would get with the registration gated out.
@@ -2089,29 +2089,26 @@ function _fstr_cook(const string raw) -> string {
     reserve(out, n);
     size_t i = 0;
     while (i < n) {
-        char c = charAt(raw, i);
-        char cooked;
-        if (c == '\\' && i + 3 < n && charAt(raw, i + 1) == 'x') {
-            push_back(out, char(_fstr_hex(charAt(raw, i + 2)) * 16 + _fstr_hex(charAt(raw, i + 3))));
-            i += 4;
-            continue;
+        char byte = charAt(raw, i);
+        size_t taken = 1;
+        if (byte == '\\' && i + 1 < n) {
+            const char e = charAt(raw, i + 1);
+            if (e == 'x' && i + 3 < n) {
+                byte = char(_fstr_hex(charAt(raw, i + 2)) * 16 + _fstr_hex(charAt(raw, i + 3)));
+                taken = 4;
+            } else if (e == 'u' && i + 2 < n && charAt(raw, i + 2) == '{') {
+                u32 cp = 0;
+                i += 3;
+                while (i < n && charAt(raw, i) != '}') { cp = cp * 16 + u32(_fstr_hex(charAt(raw, i))); ++i; }
+                append_codepoint(&out, cp);
+                ++i;   // the '}'
+                continue;
+            } else if (escape_byte(begin(_FSTR_ESCAPES), len(_FSTR_ESCAPES), e, &byte)) {
+                taken = 2;
+            }
         }
-        if (c == '\\' && i + 2 < n && charAt(raw, i + 1) == 'u' && charAt(raw, i + 2) == '{') {
-            u32 cp = 0;
-            i += 3;
-            while (i < n && charAt(raw, i) != '}') { cp = cp * 16 + u32(_fstr_hex(charAt(raw, i))); ++i; }
-            append_codepoint(&out, cp);
-            ++i;   // the '}'
-            continue;
-        }
-        if (c == '\\' && i + 1 < n &&
-            escape_byte(begin(_FSTR_ESCAPES), len(_FSTR_ESCAPES), charAt(raw, i + 1), &cooked)) {
-            push_back(out, cooked);
-            i += 2;
-            continue;
-        }
-        push_back(out, c);
-        ++i;
+        push_back(out, byte);
+        i += taken;
     }
     return out;
 }
@@ -2151,6 +2148,52 @@ function _fstr_escape_len(const string body, size_t i, string* err) -> size_t {
         return 0;
     }
     return j - i + 1;
+}
+
+// The handler below compiles before anything that imports this module does, so its work is in
+// functions of their own, which compile side by side, and it copies runs of bytes: an append of
+// one char expands to all of `push_back` at each place it is written.
+
+// Appends the TEXT run at body[i] to `text` and answers where it ends: at the `{` of an
+// expression, or at the body's end. `{{` and `}}` are one brace, and a `}` alone is text. An
+// escape is taken whole, for _fstr_cook to turn into bytes; a malformed one sets *err.
+function _fstr_read_text(const string body, size_t i, string* text, string* err) -> size_t {
+    const size_t n = len(body);
+    while (i < n) {
+        const char c = charAt(body, i);
+        size_t taken = 1, kept = 1;   // bytes of the body, and how many of them are text
+        if (c == '\\') {
+            taken = _fstr_escape_len(body, i, err);
+            if (taken == 0) { return n; }
+            kept = taken;
+        } else if (c == '{' || c == '}') {
+            if (i + 1 < n && charAt(body, i + 1) == c) { taken = 2; }
+            else if (c == '{') { return i; }
+        }
+        append(text, data(body) +@ i, kept);
+        i += taken;
+    }
+    return n;
+}
+
+// Where the expression starting at body[i] ends: at the `}` that closes it, or at the body's end
+// without one. Braces nest, and those in a "..." string are not counted.
+function _fstr_expr_end(const string body, size_t i) -> size_t {
+    const size_t n = len(body);
+    int depth = 1;
+    bool quoted = false;
+    while (i < n) {
+        const char c = charAt(body, i);
+        if (c == '"') { quoted = !quoted; }
+        else if (quoted) { if (c == '\\') { ++i; } }   // and the byte it escapes
+        else if (c == '{') { ++depth; }
+        else if (c == '}') {
+            --depth;
+            if (depth == 0) { return i; }
+        }
+        ++i;
+    }
+    return n;
 }
 
 // Build `quote { __fs += <cooked_text>; }` for an accumulated TEXT run, one statement per
@@ -2194,9 +2237,9 @@ function _fstr_emit_expr(string ex) -> Syntax {
 // (`char*` is a builtin; no `string`-type dependency). On failure the
 // handler returns `compile_error("…")` which both reports a comptime
 // diagnostic and produces a sentinel Syntax the substrate recognizes.
-// This handler can't fail (a malformed body cooks into literal text) unless NO_STRING_INTERP
-// gated its body away, in which case failing IS the contract -- see the gate comment above for
-// why the registration itself cannot be gated.
+// This handler fails on a malformed `\x` or `\u` alone, unless NO_STRING_INTERP gated its body
+// away, in which case failing IS the contract -- see the gate comment above for why the
+// registration itself cannot be gated.
 #endif   // !NO_STRING_INTERP  (helpers only; the registration below is unconditional)
 
 #literal `` lambda (char* body_c, char* suffix_c) -> Syntax {
@@ -2204,101 +2247,27 @@ function _fstr_emit_expr(string ex) -> Syntax {
     // The sigil is still REGISTERED -- it has to be, or its own delimiters would fail to lex in
     // the skipped region -- but it expands to a diagnostic naming the define that disabled it,
     // which is more useful than the generic "no handler registered". Everything expensive (the
-    // cook/emit helpers and this body's ~90 lines of comptime string building) is gone, which is
+    // helpers and this body's comptime string building) is gone, which is
     // the point: `import string;` then costs the compile axis only the string TYPE, not a
     // comptime macro the C++ side of bench/cpp_std has no equivalent for.
     return compile_error("backtick interpolation is disabled by NO_STRING_INTERP");
 #else
     string body = body_c;
     Syntax[] stmts;
-    string text = "";
-    size_t n = len(body);
+    const size_t n = len(body);
     size_t i = 0;
-
     while (i < n) {
-        char c = charAt(body, i);
-
-        // An escape stays whole in the text run: its brace (`\u{430}`, `\{`) is not an
-        // interpolation. _fstr_cook turns it into bytes.
-        if (c == '\\') {
-            string err;
-            const size_t k = _fstr_escape_len(body, i, &err);
-            if (k == 0) { return compile_error(data(&err)); }
-            for 0..k : j { push_back(text, charAt(body, i + j)); }
-            i += k;
-            continue;
+        string text, err;
+        i = _fstr_read_text(body, i, &text, &err);
+        if (len(err) > 0) { return compile_error(data(&err)); }
+        if (len(text) > 0) {
+            for _fstr_emit_text(text) : s { push(stmts, s); }
         }
-
-        if (c == '{') {
-            // `{{` -> literal `{`
-            if (i + 1 < n && charAt(body, i + 1) == '{') {
-                push_back(text, '{');
-                i += 2;
-                continue;
-            }
-            // Flush accumulated text as a `__fs += "<cooked>";` stmt.
-            if (len(text) > 0) {
-                for _fstr_emit_text(text) : s { push(stmts, s); }
-                text = "";
-            }
-
-            // Balanced `{ ... }` expression; skip "..." so a `}` inside
-            // a string literal doesn't end the interpolation early.
-            ++i;  // consume `{`
-            string ex = "";
-            int depth = 1;
-            while (i < n && depth > 0) {
-                char ec = charAt(body, i);
-                if (ec == '{') {
-                    ++depth;
-                    push_back(ex, ec);
-                    ++i;
-                } else if (ec == '}') {
-                    --depth;
-                    if (depth > 0) push_back(ex, ec);
-                    ++i;
-                } else if (ec == '"') {
-                    push_back(ex, ec);
-                    ++i;
-                    while (i < n && charAt(body, i) != '"') {
-                        if (charAt(body, i) == '\\' && i + 1 < n) {
-                            push_back(ex, charAt(body, i));
-                            ++i;
-                            push_back(ex, charAt(body, i));
-                            ++i;
-                        } else {
-                            push_back(ex, charAt(body, i));
-                            ++i;
-                        }
-                    }
-                    if (i < n) { push_back(ex, '"'); ++i; }
-                } else {
-                    push_back(ex, ec);
-                    ++i;
-                }
-            }
-            push(stmts, _fstr_emit_expr(ex));
-            continue;
+        if (i < n) {   // at the `{` of an expression
+            const size_t close = _fstr_expr_end(body, i + 1);
+            push(stmts, _fstr_emit_expr(substr(body, i + 1, close - i - 1)));
+            i = close + 1;
         }
-
-        if (c == '}') {
-            // `}}` -> literal `}`; a lone `}` is also literal.
-            if (i + 1 < n && charAt(body, i + 1) == '}') {
-                push_back(text, '}');
-                i += 2;
-                continue;
-            }
-            push_back(text, '}');
-            ++i;
-            continue;
-        }
-
-        push_back(text, c);
-        ++i;
-    }
-
-    if (len(text) > 0) {
-        for _fstr_emit_text(text) : s { push(stmts, s); }
     }
 
     // Compose the final block-expr via $@ at
