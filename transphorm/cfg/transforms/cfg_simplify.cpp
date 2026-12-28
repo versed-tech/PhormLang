@@ -3,6 +3,7 @@
 #include <inphorm/instr_table.h>   // rflag
 #include <inphorm/vreg_lists.h>
 #include <inphorm/vreg_map.h>
+#include <inphorm/vreg_table.h>
 #include <inphorm/x64_regs.h>  // x64::isVirtualReg
 
 #include <platphorm/flat_map.h>
@@ -943,12 +944,12 @@ static bool foldBranchOnKnownPhiInput(CFG& cfg) {
     // instruction, and the producer loop would otherwise repeat it per merge block.
     VRegSet usedOutsideDefBlock;
     {
-        VRegMap<CFGBlock*> defIn;
+        VRegTable<CFGBlock*> defIn;
         for (auto& cb : cfg.blocks) {
             if (!cb->irBlock || !cb->reachable) continue;
             for (const Instruction& in : cb->irBlock->instructions) {
                 VReg d = InstrAccess::getDef(in);
-                if (x64::isVirtualReg(d)) defIn.emplace(d, cb.get());
+                if (x64::isVirtualReg(d) && !defIn.count(d)) defIn.set(d, cb.get());
             }
         }
         VRegList uses;
@@ -1247,24 +1248,17 @@ static bool foldUnsignedCompareAgainstZero(CFG& cfg) {
     if (!fn) return false;
     const bool DBG = cfgDebugActive();
 
-    // vreg -> its defining instruction, to recognize a register holding a literal
-    // zero. ConstProp leaves `mov v, 0` standing as a CMP_RR operand rather than
-    // folding it into a CMP_RI, so matching only the immediate form would miss the
-    // case this exists for. The short local build is the idiom every pass in this
-    // directory uses; there is no exported builder to reuse.
-    VRegMap<const Instruction*> defOf;
-    for (auto& blk : cfg.blocks) {
-        if (!blk->irBlock || !blk->reachable) continue;
-        for (const Instruction& in : blk->irBlock->instructions) {
-            VReg d = InstrAccess::getDef(in);
-            if (d != NO_REG) defOf.emplace(d, &in);
-        }
-    }
+    // To recognize a register holding a literal zero. ConstProp leaves `mov v, 0`
+    // standing as a CMP_RR operand rather than folding it into a CMP_RI, so matching
+    // only the immediate form would miss the case this exists for. Built at the first
+    // such compare: most functions have none.
+    std::optional<DefInstrMap> defOf;
     auto rhsIsZero = [&](const Instruction& cmp) -> bool {
         if (cmp.op == Op::CMP_RI) return cmp.imm == 0;
         if (cmp.op != Op::CMP_RR || cmp.rs2 == NO_REG) return false;
-        auto it = defOf.find(cmp.rs2);
-        return it != defOf.end() && it->second->op == Op::MOV_RI && it->second->imm == 0;
+        if (!defOf) defOf.emplace(buildDefInstrMap(cfg));
+        const Instruction* d = defInstrOf(*defOf, cmp.rs2);
+        return d && d->op == Op::MOV_RI && d->imm == 0;
     };
 
     // Decide every block before editing any: the edits erase an instruction and

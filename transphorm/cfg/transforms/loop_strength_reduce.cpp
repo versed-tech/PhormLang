@@ -1,6 +1,7 @@
 #include <transphorm/cfg/transforms/loop_strength_reduce.h>
 
 #include <inphorm/vreg_map.h>
+#include <inphorm/vreg_table.h>
 
 #include <platphorm/flat_map.h>
 
@@ -1792,8 +1793,8 @@ static void scanOsrCandidates(CFG& cfg, ScalarEvolution& sev, LoopInfo* L) {
 struct OsrMaps {
     bool valid = false;
     VRegMap<std::vector<std::pair<Instruction*, CFGBlock*>>> usesOf;
-    VRegMap<Instruction*> defOf;
-    VRegMap<CFGBlock*> defBlockOf;
+    VRegTable<Instruction*> defOf;
+    VRegTable<CFGBlock*> defBlockOf;
     FlatMap<CFGBlock*, std::vector<VReg>> named;   // what each block was indexed under
     void index(CFGBlock* b) {
         std::vector<VReg>& nm = named[b];
@@ -1805,7 +1806,7 @@ struct OsrMaps {
             InstrAccess::getAllUses(I, u);
             for (VReg x : u) { usesOf[x].push_back({ &I, b }); nm.push_back(x); }
             VReg d = InstrAccess::getDef(I);
-            if (d != NO_REG) { defOf[d] = &I; defBlockOf[d] = b; nm.push_back(d); }
+            if (d != NO_REG) { defOf.set(d, &I); defBlockOf.set(d, b); nm.push_back(d); }
         }
     }
     void build(CFG& cfg) {
@@ -1825,7 +1826,7 @@ struct OsrMaps {
                 if (u != usesOf.end())
                     std::erase_if(u->second, [&](const auto& pr) { return pr.second == b; });
                 auto db = defBlockOf.find(v);
-                if (db != defBlockOf.end() && db->second == b) { defBlockOf.erase(db); defOf.erase(v); }
+                if (db != defBlockOf.end() && db->second == b) { defBlockOf.erase(v); defOf.erase(v); }
             }
             index(b);
         }

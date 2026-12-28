@@ -47,10 +47,9 @@ static std::vector<PeelGuard> findPeelGuards(CFG& cfg, LoopInfo* L, const Affine
     std::vector<PeelGuard> out;
     const char* fname = cfg.function ? cfg.function->name.c_str() : "?";
     auto constOf = [&](VReg v, int64_t& imm) {
-        auto it = constDefs.byVreg.find(v);
-        if (it == constDefs.byVreg.end() || it->second.defs != 1 || !it->second.isConst)
-            return false;
-        imm = it->second.imm;
+        const ConstDefIndex::Entry* e = constDefs.onlyDef(v);
+        if (!e || !e->isConst) return false;
+        imm = e->imm;
         return true;
     };
     for (CFGBlock* B : L->blocks) {

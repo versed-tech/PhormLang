@@ -106,13 +106,22 @@ struct ConstDefIndex {
         bool isPhi = false;
         std::vector<VReg> phiArgs;
     };
-    VRegMap<Entry> byVreg;
-    VReg maxAtBuild{};      // highest vreg named anywhere when built (number 0 until then)
     explicit ConstDefIndex(CFG& cfg);
+    // The facts of `v`'s one def; null when the build saw none or several.
+    const Entry* onlyDef(VReg v) const;
+    // Whether the build saw no def of `v`, a name the function had by then.
+    bool undefinedAtBuild(VReg v) const;
+
+    // By register number: one of the marks below, or kFirstFact + the position in `facts`.
+    // Only a constant, a copy or a phi has facts, and most defs are none of them.
+    static constexpr uint32_t kNoDef = 0, kSeveralDefs = 1, kPlainDef = 2, kFirstFact = 3;
+    std::vector<uint32_t> defKind;
+    std::vector<Entry> facts;
+    size_t namesAtBuild = 0;   // one past the highest register number the function had then
     // Answering from a sweep's own mention index instead, kept current by the sweep's
     // edits: no build, and each question costs the blocks naming its vreg. For a sweep
     // asking about a few values per loop, which a whole-function build per loop would
-    // make loops x function. `byVreg` stays empty.
+    // make loops x function. `defKind` stays empty.
     explicit ConstDefIndex(const MentionIndex& mentions) : mentions(&mentions) {}
     const MentionIndex* mentions = nullptr;
 };

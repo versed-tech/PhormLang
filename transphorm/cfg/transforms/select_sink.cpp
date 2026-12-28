@@ -3,6 +3,7 @@
 #include <inphorm/ir_ops.h>   // opToString
 #include <inphorm/mem_access.h>   // memBaseReg / memIndexReg
 #include <inphorm/vreg_map.h>
+#include <inphorm/vreg_table.h>
 #include <inphorm/x64_regs.h>
 
 #include <transphorm/ir_access.h>
@@ -33,7 +34,7 @@
 // be read by exactly one instruction -- the next link or the phi -- so deleting the chain
 // leaves no reader without its value. Null when the value is not such an op of `arm`.
 static Instruction* armOp(const Function& fn, const SsaDefUse& du,
-                          const VRegMap<const CFGBlock*>& defBlock,
+                          const VRegTable<const CFGBlock*>& defBlock,
                           const CFGBlock* arm, VReg v, std::vector<Instruction*>& chain) {
     for (int guard = 0; guard < 64; ++guard) {
         auto d = du.defOf.find(v);
@@ -194,7 +195,7 @@ static size_t mergeArmCode(CFG& cfg) {
 // different constants). `phi` is left for the caller to drop, its name now the tree's root's.
 // Nodes are matched through copies and may be read several times within the tree.
 bool sinkArmTree(const Function& fn, const SsaDefUse& du, const DefInstrMap& defIns,
-                 const VRegMap<const CFGBlock*>& defBlock, VRegMinter& minter, CFGBlock* A0,
+                 const VRegTable<const CFGBlock*>& defBlock, VRegMinter& minter, CFGBlock* A0,
                  CFGBlock* A1, Instruction& phi, std::vector<Instruction>& treePhis,
                  std::vector<Instruction>& sunkOps) {
     static const bool on = kSelectSinkTrees.asBool();
@@ -213,8 +214,9 @@ bool sinkArmTree(const Function& fn, const SsaDefUse& du, const DefInstrMap& def
     // subexpression, `h` in `(ah - h) - mt` and `h + ...`).
     hooks.node = [&](int side, VReg v) -> const Instruction* {
         const Instruction* d = findDef(origin(v));
-        auto b = d ? defBlock.find(InstrAccess::getDef(*d)) : defBlock.end();
-        if (!d || b == defBlock.end() || b->second != (side == 0 ? A0 : A1)) return nullptr;
+        if (!d) return nullptr;
+        auto b = defBlock.find(InstrAccess::getDef(*d));
+        if (b == defBlock.end() || b->second != (side == 0 ? A0 : A1)) return nullptr;
         const bool op = InstrAccess::isSseAluRegReg(d->op) || d->op == Op::FMA_SD_RRR || d->op == Op::FMA_SS_RRR;
         return op ? d : nullptr;
     };
@@ -284,14 +286,14 @@ size_t sinkSelectArmOps(CFG& cfg) {
     // The def index (each def's instruction and block, the use counts). Rebuilt whenever a merge
     // block's instructions are replaced below: its entries point into that block's vector, and
     // a later diamond's tree match reads them (constantBits through defIns).
-    VRegMap<const CFGBlock*> defBlock;
+    VRegTable<const CFGBlock*> defBlock;
     SsaDefUse du;
     DefInstrMap defIns;   // constantBits' view of the defs
     auto indexDefs = [&] {
         defBlock.clear();
         du = buildSsaDefUse(cfg, [&](Instruction& in, CFGBlock& blk) {
             const VReg d = InstrAccess::getDef(in);
-            if (d != NO_REG) defBlock[d] = &blk;
+            if (d != NO_REG) defBlock.set(d, &blk);
         });
         defIns = DefInstrMap(du.defOf);
     };

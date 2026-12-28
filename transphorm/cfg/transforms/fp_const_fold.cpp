@@ -2,6 +2,7 @@
 
 #include <inphorm/ir_ops.h>
 #include <inphorm/vreg_map.h>
+#include <inphorm/vreg_table.h>
 
 #include <platphorm/flat_map.h>
 
@@ -45,10 +46,10 @@ uint32_t foldFpConstOperands(CFG& cfg, AnalysisManager& am) {
     // Single def per vreg (SSA) + use counts + def block, over the whole
     // function. Pointers into the instruction vectors stay valid: this pass
     // only overwrites elements in place (never inserts/erases).
-    VRegMap<CFGBlock*> defBlock;
+    VRegTable<CFGBlock*> defBlock;
     const SsaDefUse du = buildSsaDefUse(cfg, [&](Instruction& in, CFGBlock& blk) {
         const VReg d = InstrAccess::getDef(in);
-        if (d != NO_REG) defBlock[d] = &blk;
+        if (d != NO_REG) defBlock.set(d, &blk);
     });
     // The same defs, for constantBits (a broadcast's constant, whoever else reads it).
     const DefInstrMap defIns(du.defOf);

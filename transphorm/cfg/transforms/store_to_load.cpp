@@ -2,6 +2,7 @@
 
 #include <inphorm/vreg_lists.h>
 #include <inphorm/vreg_map.h>
+#include <inphorm/vreg_table.h>
 #include <inphorm/x64_regs.h>   // x64::kFirstVirtualReg
 
 #include <platphorm/flag_registry.h>   // Flag
@@ -53,7 +54,7 @@ struct StlRun {
     // extension. Built here rather than shared: the pass already walks the
     // function once and the map is only consulted for loads it can forward.
     VRegLists<const Instruction*> usesOf{};
-    VRegMap<const CFGBlock*> defBlockOf{};   // for forwardRegion
+    VRegTable<const CFGBlock*> defBlockOf{};   // for forwardRegion
     // Memory-phi forwards, applied after the walk: inserting the phi shifts the block's
     // instruction indices, which MemorySSA's (block, index) keys still name.
     struct PhiForward { CFGBlock* blk; int idx; Instruction phi; Instruction rep; };
@@ -84,7 +85,7 @@ void StlRun::collectUses() {
         for (VReg u : uses)
             if (u != NO_REG) usesOf.push(u, &in);
         const VReg d = InstrAccess::getDef(in);
-        if (d != NO_REG) defBlockOf[d] = b;
+        if (d != NO_REG) defBlockOf.set(d, b);
     });
 }
 

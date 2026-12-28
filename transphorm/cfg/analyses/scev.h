@@ -611,7 +611,11 @@ public:
     const Scev* getLoad(const Scev* addr, uint32_t slot, int64_t offset, int width);
 
 private:
-    struct DefSite { CFGBlock* blk = nullptr; int idx = -1; };
+    struct DefSite {
+        CFGBlock* blk = nullptr;
+        int idx = -1;
+        explicit operator bool() const { return blk != nullptr; }
+    };
 
     CFG& cfg_;
     std::vector<NarrowParam> narrowParams_;             // for buildGuardMaps; see the constructor
@@ -619,7 +623,7 @@ private:
     uint32_t nextScevId_ = 0;                           // Scev::id source (see there)
     std::unordered_map<std::string, const Scev*> interned_;
     VRegMap<const Scev*> memo_;        // vreg -> Scev
-    VRegMap<DefSite> defSite_;         // vreg -> single SSA def
+    VRegTable<DefSite> defSite_;       // vreg -> single SSA def
     VRegSet visiting_;                 // cycle guard
     // Per-loop counted-IV recognition (latch-centric analyzeAffineIV: gives the
     // CONTINUE-polarity exit bound the no-wrap proof needs, const-resolved).

@@ -21,6 +21,7 @@
 #include <cstdio>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 
@@ -251,21 +252,35 @@ static void recordDefFacts(const CFG& cfg, const Instruction& in, ConstDefIndex:
 }
 
 ConstDefIndex::ConstDefIndex(CFG& cfg) {
-    VRegList uses;
+    if (cfg.function) namesAtBuild = cfg.function->vregWatermark();
+    defKind.resize(namesAtBuild, kNoDef);
     for (auto& blk : cfg.blocks) {
         if (!blk->reachable || !blk->irBlock) continue;
         for (auto& in : blk->irBlock->instructions) {
             const VReg d = InstrAccess::getDef(in);
-            if (d != NO_REG) {
-                if (d.num() > maxAtBuild.num()) maxAtBuild = d;
-                Entry& e = byVreg[d];
-                if (e.defs++ == 0) recordDefFacts(cfg, in, e);
-            }
-            uses.clear();
-            InstrAccess::getAllUses(in, uses);
-            for (VReg u : uses) if (u != NO_REG && u.num() > maxAtBuild.num()) maxAtBuild = u;
+            if (d == NO_REG) continue;
+            if (d.num() >= defKind.size()) defKind.resize(static_cast<size_t>(d.num()) + 1, kNoDef);
+            uint32_t& kind = defKind[d.num()];
+            if (kind != kNoDef) { kind = kSeveralDefs; continue; }
+            Entry e;
+            recordDefFacts(cfg, in, e);
+            if (!e.isConst && !e.isPhi && e.copySrc == NO_REG) { kind = kPlainDef; continue; }
+            e.defs = 1;
+            kind = kFirstFact + static_cast<uint32_t>(facts.size());
+            facts.push_back(std::move(e));
         }
     }
+}
+
+const ConstDefIndex::Entry* ConstDefIndex::onlyDef(VReg v) const {
+    static const Entry plain = [] { Entry e; e.defs = 1; return e; }();
+    const uint32_t kind = v.num() < defKind.size() ? defKind[v.num()] : kNoDef;
+    if (kind == kNoDef || kind == kSeveralDefs) return nullptr;
+    return kind == kPlainDef ? &plain : &facts[kind - kFirstFact];
+}
+
+bool ConstDefIndex::undefinedAtBuild(VReg v) const {
+    return v.num() < namesAtBuild && defKind[v.num()] == kNoDef;
 }
 
 namespace {
@@ -286,19 +301,17 @@ static ConstDefIndex::Entry defFactsByScan(CFG& cfg, VReg v) {
     return e;
 }
 
-// defFactsByScan's answer, from the index where it is exact: a vreg with one def, or one no
-// instruction named when the index was built.
+// defFactsByScan's answer, from the index where it is exact: a vreg with one def, or one the
+// function had, undefined, when the index was built.
 static ConstDefIndex::Entry defFactsOf(CFG& cfg, const ConstDefIndex& idx, VReg v) {
-    auto it = idx.byVreg.find(v);
     ConstDefIndex::Entry known;
     if (idx.mentions) {
         // The scan's answer exactly: defs() is the walk's order, over a superset of the
         // blocks that name `v`.
         const std::vector<MentionIndex::Def> ds = idx.mentions->defs(v);
         if (!ds.empty()) { known.defs = 1; recordDefFacts(cfg, *ds.front().in, known); }
-    } else if (it != idx.byVreg.end() && it->second.defs == 1) known = it->second;
-    else if (it == idx.byVreg.end() && v != NO_REG && v.num() <= idx.maxAtBuild.num()) known = ConstDefIndex::Entry();
-    else return defFactsByScan(cfg, v);
+    } else if (const ConstDefIndex::Entry* e = idx.onlyDef(v)) known = *e;
+    else if (!idx.undefinedAtBuild(v)) return defFactsByScan(cfg, v);
     static const bool verify = kVerify.asBool();
     if (verify) {
         CFG_PASS_TIME("Verify::DefFactsScan");

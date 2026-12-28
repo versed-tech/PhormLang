@@ -81,7 +81,8 @@ void ScalarEvolution::buildDefSites() {
             if (d == NO_REG) continue;
             // Strict SSA: one def per vreg. If a value is (re)defined we keep the
             // first; SCEV stays defensive rather than trusting a broken invariant.
-            defSite_.emplace(d, DefSite{ blk.get(), static_cast<int>(i) });
+            DefSite& site = defSite_.slot(d);
+            if (!site) site = { blk.get(), static_cast<int>(i) };
         }
     }
 }
