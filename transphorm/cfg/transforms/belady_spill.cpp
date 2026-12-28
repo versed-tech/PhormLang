@@ -6187,6 +6187,14 @@ void BeladyRun::hoistFreeConstants() {
                 std::sort(transit.begin(), transit.end());
             }
             int freeSeats = static_cast<int>(k_gpr_) - static_cast<int>(peak);
+            // A guard that also branches past L (loopEntryPred of a rotated loop) holds at its tail
+            // what its other successor needs too, which L's peak does not count; and a value
+            // displaced there is stored on the edge, after the constants, so both would be live.
+            // Into a guard: only the seats free at its tail, and no displacement.
+            const bool guard = ph->successors.size() != 1;
+            if (guard)
+                freeSeats = std::min(freeSeats, static_cast<int>(k_gpr_) -
+                                                    static_cast<int>(Wexit[ph->id].gpr.size()));
             std::vector<Move> moves;
             std::vector<VReg> displaced;
             // Executions of the constant's block per ENTRY of L, from the PROVEN trip count
@@ -6201,7 +6209,7 @@ void BeladyRun::hoistFreeConstants() {
             };
             for (const Move& c : cands) {
                 if (freeSeats > 0) { moves.push_back(c); --freeSeats; continue; }
-                if (transit.empty()) break;
+                if (transit.empty() || guard) break;
                 // A displacement costs about one restore per entry; demand a clear multiple.
                 const double runs = perEntry(c);
                 if (runs < 4.0) {
