@@ -1,0 +1,80 @@
+// Self-test: a function that returns the closure or coroutine another function made, inlined at
+// the call. The inlined return keeps the handle in a slot of its own, and a variable declared
+// from the call did not take it over: the handle was destroyed as soon as it was declared, and
+// the first use crashed (a closure) or panicked with "Invalid coroutine handle". Each captures
+// or owns a heap string, counted: none may be lost, and none destroyed twice.
+import string;
+import testkit;
+
+int g_made = 0, g_dropped = 0;
+
+struct Counted { string text; }
+function Counted(int n) -> Counted {
+    Counted c;
+    c.text = "a text long enough to live on the heap, not inside the string: ";
+    c.text << n;
+    ++g_made;
+    return c;
+}
+function Counted(const Counted* o) -> Counted {
+    Counted c;
+    c.text = o.text;
+    ++g_made;
+    return c;
+}
+destructor Counted { if (len(this.text) != 0) { ++g_dropped; } }
+
+function adder(int n) -> closure(int) -> int {
+    const Counted held = Counted(n);
+    return closure(int x) -> int { return len(held.text) != 0 ? x + n : -1; };
+}
+function make_adder(int n) -> closure(int) -> int { return adder(n); }
+function make_twice(int n) -> closure(int) -> int { return make_adder(n); }
+
+coroutine upto(int n) -> int {
+    const Counted held = Counted(n);
+    for 0..n : i { yield len(held.text) != 0 ? i : -1; }
+}
+function make_upto(int n) -> coroutine<int> { return upto(n); }
+function make_named(int n) -> coroutine<int> { auto c = upto(n); return c; }
+
+function drain(coroutine<int>* c) -> int {
+    int sum = 0, y = 0;
+    while (try_get(resume(c).Value, &y)) { sum += y; }
+    return sum;
+}
+
+#noinline function closures() -> int {
+    int fails = 0;
+    auto f = make_adder(4);
+    fails += eq_i("a closure, declared", f(1), 5);
+    f = make_adder(6);
+    fails += eq_i("assigned", f(1), 7);
+    auto g = make_twice(8);
+    fails += eq_i("through two inlined calls", g(1), 9);
+    int sum = 0;
+    for 0..3 : i { auto h = make_adder(int(i)); sum += h(10); }
+    fails += eq_i("declared in a loop", sum, 33);
+    return fails;
+}
+
+#noinline function coroutines() -> int {
+    int fails = 0;
+    auto c = make_upto(4);
+    fails += eq_i("a coroutine, declared", drain(&c), 6);
+    auto d = make_named(5);
+    fails += eq_i("returned from a variable", drain(&d), 10);
+    int sum = 0, y = 0;
+    for 0..3 : _ { auto e = make_upto(9); if (try_get(resume(e).Value, &y)) { sum += y + 1; } }
+    fails += eq_i("left suspended in a loop", sum, 3);
+    return fails;
+}
+
+function main() -> int {
+    expect_checks(9);
+    int fails = closures();
+    fails += eq_i("every closure's string dropped once", g_dropped, g_made);
+    fails += coroutines();
+    fails += eq_i("every coroutine's string dropped once", g_dropped, g_made);
+    return fails;
+}

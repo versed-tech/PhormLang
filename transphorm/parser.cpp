@@ -643,7 +643,7 @@ TypeInfo::ConstPointer Parser::resolveKeywordType() {
             return nullptr;
         }
 
-        return lexer.callables().types().registerCoroutine(yieldType, messageType, sym::NO_MODULE);
+        return lexer.callables().types().registerCoroutine(yieldType, messageType);
     }
 
     // Special case: "ExecutableResult" identifier - requires ExecutableResult<YieldType> syntax
@@ -1892,7 +1892,7 @@ std::unique_ptr<Node> Parser::parseCoroutineLiteral() {
     auto body = parseBlock();  // never null (may be ERROR_NODE)
 
     // Create coroutine<YieldType> or coroutine<YieldType, MessageType> type for the result
-    auto coroType = lexer.callables().types().registerCoroutine(yieldType, messageType, sym::NO_MODULE);
+    auto coroType = lexer.callables().types().registerCoroutine(yieldType, messageType);
 
     // Note: captures will be filled in by the type checker after capture analysis
     auto coroNode =
@@ -2562,7 +2562,7 @@ bool Parser::parseParametricTypeExpr(const Token& tok, ISymbol identName,
                     specializedType = lexer.callables().types().registerExecutableResult(typeArgs[0]);
                 } else if (identName == sym::KW_COROUTINE && (typeArgs.size() == 1 || typeArgs.size() == 2)) {
                     specializedType = lexer.callables().types().registerCoroutine(
-                        typeArgs[0], typeArgs.size() == 2 ? typeArgs[1] : nullptr, sym::NO_MODULE);
+                        typeArgs[0], typeArgs.size() == 2 ? typeArgs[1] : nullptr);
                 }
 
                 // `Box<int>!::ok(v)`: suffixes after the arguments apply as in a type, but only
@@ -4157,7 +4157,7 @@ std::unique_ptr<Node> Parser::parseCoroutineFunctionDecl() {
     }
 
     // Create coroutine function type (return type is coroutine<yieldType> or coroutine<yieldType, messageType>)
-    auto coroReturnType = lexer.callables().types().registerCoroutine(yieldType, messageType, sym::NO_MODULE);
+    auto coroReturnType = lexer.callables().types().registerCoroutine(yieldType, messageType);
     preamble.params[0] = coroReturnType;  // Replace with coroutine<T> or coroutine<T, M>
 
     auto function_type = registerFunctionType(preamble.params, "coroutine");

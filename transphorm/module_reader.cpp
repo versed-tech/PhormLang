@@ -1112,8 +1112,7 @@ bool ModuleReader::resolveTypeEntryRound(const std::vector<bool>* scope, std::ve
             case TEK_COROUTINE: {
                 if (!canResolveTypeId(entry.baseTypeId)) break; // defer
                 auto yieldType = resolveEntryTypeId(entry.baseTypeId);
-                ISymbol coroSourceMod = getString(entry.sourceModuleStringId);
-                type = types_.registerCoroutine(yieldType, nullptr, coroSourceMod);
+                type = types_.registerCoroutine(yieldType, nullptr);
                 break;
             }
 

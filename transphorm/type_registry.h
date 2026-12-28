@@ -535,7 +535,7 @@ public:
         const std::vector<TypeInfo::ConstPointer>& payloadTypes);
 
     // Get or create a coroutine<YieldType> or coroutine<YieldType, MessageType> type
-    TypeInfo::ConstPointer registerCoroutine(TypeInfo::ConstPointer yieldType, TypeInfo::ConstPointer messageType, ISymbol module);
+    TypeInfo::ConstPointer registerCoroutine(TypeInfo::ConstPointer yieldType, TypeInfo::ConstPointer messageType);
 
     // Get or create an ExecutableResult<T> type
     TypeInfo::ConstPointer registerExecutableResult(TypeInfo::ConstPointer yieldType);

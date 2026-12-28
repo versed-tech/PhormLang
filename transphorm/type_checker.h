@@ -103,6 +103,9 @@ public:
         // the caller's value (reference ch06), which outlives the return. Recorded from the
         // DECLARED type, since a `T&&` parameter's symbol is its referent type T.
         FlatSet<ISymbol> borrowedParams;
+        // Names that are the defining module's GLOBALS, handed to a transported body beside its
+        // parameters (enterTransportedScope): bound here, but no local (isGlobalBinding).
+        FlatSet<ISymbol> moduleGlobals;
         // The local declarations (`T x ...;`) checked in this scope, by name: which node, and
         // its hygienic scope set. A second declaration of a name in one scope is refused
         // (checkVarDecl) -- unless its scope set differs (a macro's expansion is its own) or it
@@ -341,7 +344,7 @@ public:
     ~TypeChecker();
 
     void enterScope();
-    void enterTransportedScope();
+    void enterTransportedScope(const std::vector<std::pair<ISymbol, TypeInfo::ConstPointer>>& moduleGlobals);
     void leaveScope();
 
     void declare(const StringType& name, TypeInfo::ConstPointer type);
@@ -390,8 +393,10 @@ public:
     bool callsLocalValue(const StringType& name) const;
     // The struct a callee of `type` is, or points at, with its constness; null when it is neither.
     static TypeInfo::ConstPointer structCallee(TypeInfo::ConstPointer type);
+    // Whether `name`, bound in `scope`, is a global there.
+    bool isGlobalBinding(const Scope& scope, ISymbol name) const;
     // The names a closure or coroutine literal here may CAPTURE: what `lookup`
-    // would find in a non-global scope, innermost binding winning. A global is
+    // would find that is not a global, innermost binding winning. A global is
     // never captured; the body reaches it directly, as a function's does.
     FlatMap<ISymbol, TypeInfo::ConstPointer> capturableBindings() const;
 

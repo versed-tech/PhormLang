@@ -1,0 +1,30 @@
+// The module of coroutine_in_module_selftest: coroutines made and resumed in a module's own code.
+coroutine upto(int n) -> int { for 0..n : i { yield i; } }
+
+function drain(coroutine<int>* c) -> int {
+    int sum = 0, y = 0;
+    while (try_get(resume(c).Value, &y)) { sum += y; }
+    return sum;
+}
+
+export function plain(int n) -> int {
+    auto c = upto(n);
+    return drain(&c);
+}
+
+export #inline function in_inline(int n) -> int {
+    auto c = upto(n);
+    int sum = 0, y = 0;
+    while (try_get(resume(c).Value, &y)) { sum += y; }
+    return sum;
+}
+
+export function<T> in_generic(T zero, int n) -> int {
+    auto c = coroutine () -> int { for 0..n : i { yield i; } };
+    int sum = 0, y = 0;
+    while (try_get(resume(c).Value, &y)) { sum += y; }
+    return sum + (dead(c) ? 100 : 0) + (suspended(c) ? 1000 : 0);
+}
+
+// Handed to the program, which resumes it.
+export function make(int n) -> coroutine<int> { return upto(n); }
