@@ -1,5 +1,6 @@
 // Compile bench/wasm_apps.phorm (0) and scripts/selftests/wasm/provider.phorm (1)
-// at -O2 --target wasm64 for base, cursor and hint. Pass the common prefix,
+// at -O2 --target wasm64 with --flag wasm-heap-cursor=X --flag wasm-heap-hint=Y.
+// Use 0/0 for base, 1/0 for cursor and 1/1 (default) for hint. Pass the prefix,
 // e.g. node bench/wasm_apps.cjs trace/wa2 loads trace/wa20base.wasm etc.
 const assert = require('node:assert/strict');
 const fs = require('node:fs');

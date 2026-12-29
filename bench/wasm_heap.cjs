@@ -1,3 +1,6 @@
+// Compile bench/wasm_heap.phorm twice at -O2 --target wasm64 with
+// --flag wasm-heap-cursor=X --flag wasm-heap-hint=Y. Use 0/0 for full scan,
+// 1/0 for cursor only or 1/1 for the default size-aware search.
 // node bench/wasm_heap.cjs trace/frag0.wasm trace/frag1.wasm [--sample]
 const assert = require('node:assert/strict');
 const fs = require('node:fs');

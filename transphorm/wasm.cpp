@@ -66,9 +66,9 @@ Flag kWasmLicm{"wasm-licm", FlagTier::Internal, CacheImpact::ModuleOutput, false
                "try pre-SSA loop-invariant code motion on Wasm bodies at O2"};
 Flag kWasmConstProp{"wasm-const-prop", FlagTier::Internal, CacheImpact::ModuleOutput, false,
                     "try pre-SSA constant propagation and branch folding on Wasm bodies at O2"};
-Flag kWasmHeapCursor{"wasm-heap-cursor", FlagTier::Internal, CacheImpact::ModuleOutput, false,
-                     "skip the known allocated prefix of the Wasm heap during first-fit search"};
-Flag kWasmHeapHint{"wasm-heap-hint", FlagTier::Internal, CacheImpact::ModuleOutput, false,
+Flag kWasmHeapCursor{"wasm-heap-cursor", FlagTier::Internal, CacheImpact::ModuleOutput, true,
+                     "skip the allocated prefix of the Wasm heap (disable both heap flags for a full scan)"};
+Flag kWasmHeapHint{"wasm-heap-hint", FlagTier::Internal, CacheImpact::ModuleOutput, true,
                    "remember a first-fit search boundary by request size (includes heap cursor)"};
 
 // Wasm consumes the virtual registers directly, without an SSA exit.
