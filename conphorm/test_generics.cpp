@@ -781,6 +781,25 @@ TEST_CASE("len of an imported const buffer is a constant", "[generics][comptime]
     CHECK(result.value() == 0);
 }
 
+// A const auto table of another module's constants, qualified and not, sizes a struct field.
+TEST_CASE("len of a const auto table of imported constants is a constant", "[generics][comptime][module]") {
+    const std::string modPath = (testTempDir() / "named_terms_mod.pmod").string();
+    REQUIRE(compileModuleFromSource(R"(
+        export const i64 K_ONE = 22;
+        export const i64 K_TWO = 25;
+    )", "named_terms_mod", modPath, g_testOptLevel));
+    Runtime rt;
+    rt.addModuleSearchPath(testTempDir());
+    auto result = rt.run(R"(
+        import named_terms_mod;
+        const auto TERMS = [K_ONE, K_TWO, named_terms_mod.K_ONE];
+        struct R { double<len(TERMS)> of; }
+        function main() -> int { return int(sizeof<R>()) - 24 + int(TERMS[1]) - 25 + int(TERMS[2]) - 22; }
+    )", g_testOptLevel);
+    REQUIRE(result.has_value());
+    CHECK(result.value() == 0);
+}
+
 // A struct field whose buffer length does not fold is reported, as a variable's is, never left
 // a struct of no size (sizeof read 0 and every write to it ran out of bounds).
 TEST_CASE("a struct field's buffer length that does not fold is an error", "[generics][comptime]") {

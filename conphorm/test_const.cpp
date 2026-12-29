@@ -1443,6 +1443,38 @@ TEST_CASE("Const - a struct field sized by len() of a const auto table of casts"
     REQUIRE(*result == 0);
 }
 
+// And of named constants declared above it, on their own, in a cast and beside literals.
+TEST_CASE("Const - a struct field sized by len() of a const auto table of named constants", "[const][exec]") {
+    auto result = Runtime().run(R"(
+        const i64 FIRST = 22;
+        const i64 SECOND = FIRST + 3;
+        const auto TERMS = [FIRST, SECOND, i64(7)];
+        const auto CASTS = [int(FIRST), int(SECOND)];
+        struct Pay { double<len(TERMS)> of; int<len(CASTS)> n; }
+        enum Held { none, some(double<len(TERMS)>) }
+        function main() -> int {
+            Pay p;
+            return int(len(p.of)) - 3 + int(len(p.n)) - 2 + int(TERMS[1]) - 25 + CASTS[0] - 22 + int(sizeof<Pay>()) - 32;
+        }
+    )", g_testOptLevel);
+    REQUIRE(result.has_value());
+    REQUIRE(*result == 0);
+}
+
+// A constant declared below the table: the table's own value is right, whatever its length may size.
+TEST_CASE("Const - a const auto table of a constant declared below it", "[const][exec]") {
+    auto result = Runtime().run(R"(
+        const auto TERMS = [LATER, i64(7)];
+        const i64 LATER = 22;
+        function main() -> int {
+            double<len(TERMS)> of;
+            return int(len(of)) - 2 + int(TERMS[0]) - 22;
+        }
+    )", g_testOptLevel);
+    REQUIRE(result.has_value());
+    REQUIRE(*result == 0);
+}
+
 // And of variants with literal payloads.
 TEST_CASE("Const - a struct field sized by len() of a const auto table of payload variants", "[const][exec]") {
     auto result = Runtime().run(R"(

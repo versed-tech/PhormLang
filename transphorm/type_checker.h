@@ -550,6 +550,7 @@ public:
     void registerDeclarations(Node& stmt);
 
     // registerDeclarations' per-kind pieces.
+    bool typeKnownByNow(const Node& e) const;
     void registerFunctionDecl(Node& stmt);
     void registerPlainFunctionDecl(Node& stmt, TypeInfo::Signature& sig);
     void registerExternDecl(Node& stmt);
