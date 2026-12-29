@@ -531,7 +531,9 @@ is per CPU: the root helper `tools/phorm_cpu_cap.sh` (installed once as
 its header) fixes the pinned CPUs and their SMT siblings at 3.0 GHz
 (`scaling_min_freq` = `scaling_max_freq`, well under nominal so neither boost nor the
 power limit moves it) and leaves the rest of the machine as it was. The pin is read
-back from sysfs; without the helper the run warns "TURBO NOT CAPPED" and goes on. Rounds are interleaved
+back from sysfs; without the helper the run warns "TURBO NOT CAPPED" and goes on. If the run is
+killed, a watcher started beside it (`tools/cpu_pin_watch.ps1`, `.sh` on Linux) puts the clock
+back within seconds. Rounds are interleaved
 across arms so drift (monotonic means thermal, and hits every arm) is distinguishable
 from scatter (per-process placement, which hits one arm).
 

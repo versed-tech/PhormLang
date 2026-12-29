@@ -2,7 +2,7 @@
 // gate_bench.phorm -- the gate's benchmark stage: a performance regression fails the gate.
 //
 // Five benchmarks of the actor and thread I/O paths, all on loopback, and the compiler's own
-// speed, under a minute in all:
+// speed, under two minutes in all:
 //   echo_actors / echo_poll / echo_threads   bench/http/loopback_ceiling.phorm, modes 0 / 2 / 1
 //   http_actors / http_threads               bench/http/phorm_min_server.phorm, modes 0 / 1,
 //                                            loaded by bench/http/actor_io_stats_load.phorm
@@ -28,19 +28,16 @@
 // deliberate trade-off). Until a machine has kMinBaselineRuns baseline runs nothing is judged:
 // the run records and passes, the baseline forming.
 //
-// Unpinned (Marc, 2026-12-11): the clock runs as the machine runs it, so a stopped stage leaves
-// nothing behind; the baseline is this machine's own unpinned runs. Interleaving the rounds and
-// comparing medians is what holds the noise down.
+// The clock is pinned (pipeline's powercfg_pin: turbo off on Windows, the stage's CPUs at 3.0 GHz
+// on Linux), so what the machine did before the stage, and its temperature, stay out of the
+// numbers (Marc, 2026-12-29). A machine that cannot pin runs unpinned and says so; its runs are
+// another configuration, with a baseline of their own.
 //
 //   phorm -O2 bench/gate_bench.phorm [--rounds N] [--workers N] [--threshold F]
 //         [--server-mask HEX] [--client-mask HEX] [--accept] [--gate-run ID]
 //
 // --watch S answers another question, how the machine moves: the request benchmarks round after
 // round for S seconds, a line each with the time of day, nothing judged or recorded.
-//
-// --settle S leaves the machine idle for S seconds before the first round, after the images are
-// built, and then wakes it with a few compiles: for a run straight after a long build, whose heat
-// lowers the clock.
 // =============================================================================
 import string;
 import array;
@@ -67,11 +64,7 @@ const int kBaselineRuns = 5;
 const int kMinBaselineRuns = 3;
 const int kEchoRequests = 64000;
 const int kHttpRequests = 20000;
-const int kCompileRounds = 3;   // a cold -O2 compile on one thread takes 6 s
-// Cold -O2 compiles on 8 threads between --settle's idling and the first round. Straight after
-// idling, the HP answers requests up to 20% slower, http_threads most, for 4 to 13 rounds or more
-// (three runs of three); after these compiles in none of three (2026-12-28).
-const int kWakeCompiles = 4;
+const int kCompileRounds = 3;   // a cold -O2 compile on one thread takes 12 s on the laptop, pinned
 
 string ROOT;
 
@@ -159,12 +152,14 @@ struct Compile {
 }
 
 // One compile of `probe`: the wall time its timing report gives, in microseconds, or 0 when it
-// failed. Unmasked: all the CPUs the stage may use.
-function compile_round(const Compile* c, const string phorm, const string probe) -> double {
+// failed. On `cpus`, the requests' CPUs, which are one kind of core: left to all of a hybrid
+// machine's, a compile on one thread ran up to 25% slower or faster by the core it landed on.
+function compile_round(const Compile* c, const string phorm, const string probe, u64 cpus) -> double {
     string[] argv = [phorm, c.level, "--norun", probe];
     RunOpts o = RunOpts();
     o.env_keys = ["PHORM_MODULES_PATH", "PHORM_COMPILE_TIMINGS", "PHORM_PARALLEL_THREADS"];
     o.env_vals = [ROOT + "/scripts/modules", "1", to_string(c.threads)];
+    o.affinity_mask = cpus;
     if (c.cold) {
         o.env_keys.push("PHORM_FORCE_RECOMPILE");
         o.env_vals.push("1");
@@ -246,7 +241,6 @@ function main(int argc, char** argv) -> int {
     push(specs, flag("accept", '\0', "record this run as the new baseline instead of comparing"));
     push(specs, with_default(str_opt("gate-run", '\0', "the gate's run id, kept with the record"), "-"));
     push(specs, with_default(int_opt("watch", '\0', "run request rounds for this many seconds, printing each"), "0"));
-    push(specs, with_default(int_opt("settle", '\0', "idle seconds before the first round"), "0"));
     push(specs, str_opt("phorm", '\0', "the compiler that builds the images (default: this tree's)"));
     ArgsResult<ArgResult> parsed = parse_args_strict(args_view(argc, argv), specs);
     if (parsed.tag == ArgsResult<ArgResult>::error) {
@@ -263,6 +257,13 @@ function main(int argc, char** argv) -> int {
     const bool accept = get_flag(r, "accept");
     const string gate_run = get_str_or(r, "gate-run", "-");
 
+    // From here on every way out goes through powercfg_restore.
+    const u64 cpus = server_mask | client_mask;
+    const string pin = powercfg_pin(cpus);
+    const bool pinned = !turbo_uncapped();
+    if (!pinned) { print("[gate_bench] THE CLOCK COULD NOT BE PINNED: compared with unpinned runs only"); }
+    if (clock_unsteady()) { print("[gate_bench] the pinned clock moved by more than 3% while it was checked"); }
+
     // The images, built once.
     const string dir = ROOT + "/trace/gate_bench";
     if (!is_dir(dir)) { must(mkdir(dir)); }
@@ -271,6 +272,7 @@ function main(int argc, char** argv) -> int {
     if (!aot_build(phorm, ROOT + "/bench/http/loopback_ceiling.phorm", exe_path(dir + "/loopback_ceiling"), mods) ||
         !aot_build(phorm, ROOT + "/bench/http/phorm_min_server.phorm", exe_path(dir + "/phorm_min_server"), mods) ||
         !aot_build(phorm, ROOT + "/bench/http/actor_io_stats_load.phorm", exe_path(dir + "/actor_io_stats_load"), mods)) {
+        powercfg_restore(pin);
         print("GATE-RESULT: bench verdict=FAIL reason=build");
         return 1;
     }
@@ -290,13 +292,7 @@ function main(int argc, char** argv) -> int {
 
     umap<string, double[]> data;   // "<bench>#gate" -> its rounds (us)
     int failed_rounds = 0;
-    const int settle = get_int_or(r, "settle", 0), watch = get_int_or(r, "watch", 0);
-    if (settle > 0) {
-        print(`[gate_bench] idle for {settle} s before the first round`);
-        sleep_ms(settle * 1000);
-        const Compile wake = Compile{"wake", "-O2", 8, true};
-        for 0..kWakeCompiles : _ { if (compile_round(&wake, phorm, probe) <= 0.0) { ++failed_rounds; } }
-    }
+    const int watch = get_int_or(r, "watch", 0);
     if (watch > 0) {
         const Instant begun = now();
         for (int round = 0; total_seconds(now() - begun) < watch; ++round) {
@@ -307,6 +303,7 @@ function main(int argc, char** argv) -> int {
             }
             print(row);
         }
+        powercfg_restore(pin);
         return 0;
     }
 
@@ -321,11 +318,12 @@ function main(int argc, char** argv) -> int {
     // four times as wide.
     for 0..kCompileRounds : _ {
         for compiles : c {
-            const double us = compile_round(c, phorm, probe);
+            const double us = compile_round(c, phorm, probe, cpus);
             if (us <= 0.0) { ++failed_rounds; continue; }
             data[c.name + "#gate"].push(us);
         }
     }
+    powercfg_restore(pin);
     if (failed_rounds > 0) {
         print(`[gate_bench] {failed_rounds} benchmark round(s) failed to run`);
         print("GATE-RESULT: bench verdict=FAIL reason=run");
@@ -339,16 +337,16 @@ function main(int argc, char** argv) -> int {
     m.rounds = rounds;
     m.opt_level = 2;
     m.jit = false;
-    m.clock_pinned = false;
+    m.clock_pinned = pinned;
     // The CPUs the stage may use are part of what its numbers mean: a gate confined to 8 of a
     // machine's 32 (gate_remote --cpus) ran every benchmark 14-48% slower than its 16-CPU
     // baseline, the thread paths included, on unchanged code.
-    const string config = `w{workers}-r{rounds}-c{allowed_cpus()}`;
+    const string config = `w{workers}-r{rounds}-c{allowed_cpus()}{pinned ? string("-pinned") : string("")}`;
     Db db = must(open(ROOT + "/bench/results.db"));
     must(ensure_schema(&db));
     umap<string, Base> base = must(baseline_of(&db, m.machine, config));
     int regressions = 0;
-    print(`[gate_bench] {m.machine}, {config}, unpinned, baseline of up to {kBaselineRuns} runs`);
+    print(`[gate_bench] {m.machine}, {config}, baseline of up to {kBaselineRuns} runs`);
     print("  benchmark       now us      baseline    change    allowed   (rounds' spread, runs' spread, runs)");
     for names : name {
         double[] vals = data[name + "#gate"];

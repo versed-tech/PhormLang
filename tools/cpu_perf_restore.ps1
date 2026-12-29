@@ -7,7 +7,8 @@
 # It restores the previous scheme on the way out -- but only if it REACHES the
 # way out. A bench killed with Ctrl+C, a crash, or a closed terminal leaves the
 # machine on the pin scheme with turbo OFF, and everything measured afterwards is
-# quietly slow. That is the crash-safety gap; this is the manual undo.
+# quietly slow. tools\cpu_pin_watch.ps1, started beside every pinned run, puts the
+# clock back then; this is the manual undo for when it could not.
 #
 # Symptom that you need this: the active scheme is "PHORM-bench-pin" rather than
 # your own, or wall-clock numbers are uniformly worse than the results DB for the
