@@ -68,6 +68,8 @@ Flag kWasmConstProp{"wasm-const-prop", FlagTier::Internal, CacheImpact::ModuleOu
                     "try pre-SSA constant propagation and branch folding on Wasm bodies at O2"};
 Flag kWasmHeapCursor{"wasm-heap-cursor", FlagTier::Internal, CacheImpact::ModuleOutput, false,
                      "skip the known allocated prefix of the Wasm heap during first-fit search"};
+Flag kWasmHeapHint{"wasm-heap-hint", FlagTier::Internal, CacheImpact::ModuleOutput, false,
+                   "remember a first-fit search boundary by request size (includes heap cursor)"};
 
 // Wasm consumes the virtual registers directly, without an SSA exit.
 struct WasmLicm final : LoopInvariantCodeMotion {
@@ -655,6 +657,7 @@ struct HeapCode : Bytes {
     enum Local { Old, Size, Action, Pos, Need, Span, End, Previous, Next, FirstHole };
     // Global zero is buffer_start. A zero index here disables the cursor.
     const size_t cursor;
+    const size_t hint;
     void get(Local n) { local(0x20, n); }
     void set(Local n) { local(0x21, n); }
     void number(int64_t n) { byte(0x42); literal(n); }
@@ -680,6 +683,12 @@ struct HeapCode : Bytes {
 
     void releaseOld() {
         get(Old); number(0); store(8);
+        if (hint) {
+            // Freeing even a small predecessor can create a larger merged fit.
+            get(Old); byte(0x23); count(hint); byte(0x54); when();
+                number(0); byte(0x24); count(hint);
+            end();
+        }
         if (cursor) {
             get(Old); byte(0x23); count(cursor); byte(0x54); when();
                 get(Old); byte(0x24); count(cursor);
@@ -714,6 +723,15 @@ struct HeapCode : Bytes {
 
     void findSpace() {
         byte(0x23); count(cursor ? cursor : 1); set(Pos);
+        if (hint) {
+            // Keep the ordinary cursor for smaller requests. It can advance
+            // past the hint when a smaller allocation consumes the last hole.
+            get(Pos); byte(0x23); count(hint); byte(0x54);
+            get(Need); byte(0x23); count(hint + 1); byte(0x5a); byte(0x71); when();
+                get(Pos); set(FirstHole);
+                byte(0x23); count(hint); set(Pos);
+            end();
+        }
         byte(0x02); byte(Void); // exit with Pos and Span chosen
         byte(0x03); byte(Void);
             get(Pos); frontier(); byte(0x51); when();
@@ -733,7 +751,21 @@ struct HeapCode : Bytes {
             read(Pos, 0); set(Span);
             read(Pos, 8); byte(0x50); when();
                 // Merge consecutive free spans while searching for a fit.
-                get(Span); get(Need); byte(0x5a); byte(0x0d); byte(2);
+                get(Span); get(Need); byte(0x5a);
+                if (hint) {
+                    when();
+                        // Only cache a reused span. Its predecessor must be
+                        // live because the scan merges adjacent free spans.
+                        // Appends can instead follow an undersized free tail.
+                        get(FirstHole); byte(0x50); byte(0x45); when();
+                            get(Pos); byte(0x24); count(hint);
+                            get(Need); byte(0x24); count(hint + 1);
+                        end();
+                        byte(0x0c); byte(3);
+                    end();
+                } else {
+                    byte(0x0d); byte(2);
+                }
                 get(Pos); get(Span); byte(0x7c); set(Next);
                 get(Next); frontier(); byte(0x54); when();
                     read(Next, 8); byte(0x50); when();
@@ -755,7 +787,7 @@ struct HeapCode : Bytes {
         end(); end();
     }
 
-    HeapCode(bool track, size_t cursorIndex) : cursor(cursorIndex) {
+    HeapCode(bool track, size_t cursorIndex, size_t hintIndex) : cursor(cursorIndex), hint(hintIndex) {
         byte(1); byte(cursor ? 7 : 6); byte(I64);
         const int mb = kAllocLimitMb.asInt();
         get(Size); number(mb > 0 ? int64_t(mb) << 20 : int64_t(1) << 32); byte(0x56); trapIf();
@@ -2224,8 +2256,9 @@ Bytes encode(const Sources& sources, const Runtime::ModuleCompileState& root, Op
     const auto pages = (storage.bufferStart() + hostBytes + page - 1) / page;
     Bytes globals;
     const size_t globalCount = host.busy + (imported ? 1 : 0);
-    const size_t heapCursor = heap && kWasmHeapCursor ? globalCount : 0;
-    globals.count(globalCount + (heapCursor ? 1 : 0));
+    const size_t heapCursor = heap && (kWasmHeapCursor || kWasmHeapHint) ? globalCount : 0;
+    const size_t heapHint = heap && kWasmHeapHint ? globalCount + 1 : 0;
+    globals.count(globalCount + (heapCursor ? 1 : 0) + (heapHint ? 2 : 0));
     globals.byte(I64); globals.byte(0); globals.byte(0x42);
     globals.literal(storage.bufferStart());
     globals.byte(0x0b);
@@ -2238,7 +2271,7 @@ Bytes encode(const Sources& sources, const Runtime::ModuleCompileState& root, Op
         types.byte(0x60); types.count(3); types.byte(I64); types.byte(I64); types.byte(I32);
         types.count(1); types.byte(I64);
         functions.count(wrapper++);
-        bodies.sized(HeapCode(trackHeap, heapCursor));
+        bodies.sized(HeapCode(trackHeap, heapCursor, heapHint));
         for (uint8_t mut = 0; mut < 2; ++mut) {
             globals.byte(I64); globals.byte(mut); globals.byte(0x42);
             globals.literal(pages * page); globals.byte(0x0b);
@@ -2358,6 +2391,12 @@ Bytes encode(const Sources& sources, const Runtime::ModuleCompileState& root, Op
     if (heapCursor) {
         globals.byte(I64); globals.byte(1); globals.byte(0x42);
         globals.literal(pages * page); globals.byte(0x0b);
+    }
+    if (heapHint) {
+        for (int i = 0; i < 2; ++i) {
+            globals.byte(I64); globals.byte(1); globals.byte(0x42);
+            globals.literal(0); globals.byte(0x0b);
+        }
     }
     Bytes start;
     if (needsStart) {

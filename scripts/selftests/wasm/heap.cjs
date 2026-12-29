@@ -77,4 +77,33 @@ h.release_bytes(guard);
 h.release_bytes(hole);
 assert.equal(h.take(48n), hole);
 assert.equal(h.live(), 5n);
+
+// An append can follow a short free tail. Freeing the new allocation
+// makes the earlier tail usable even for another large request.
+const t = new WebAssembly.Instance(mod).exports;
+const tail = t.take(16n);
+t.release_bytes(tail);
+const appended = t.take(64n);
+assert.ok(appended > tail);
+t.release_bytes(appended);
+assert.equal(t.take(64n), tail);
+
+// A smaller request can pass the cached search boundary in either
+// direction. Moving the separator makes the earlier merged span fit.
+const m = new WebAssembly.Instance(mod).exports;
+const small = m.take(16n);
+const separator = m.take(16n);
+const big = m.take(112n);
+m.release_bytes(small);
+m.release_bytes(big);
+assert.equal(m.take(48n), big);
+m.release_bytes(big);
+assert.equal(m.take(64n), big);
+assert.equal(m.take(16n), small);
+m.release_bytes(small);
+m.release_bytes(big);
+assert.equal(m.take(48n), big);
+assert.ok(m.resize_bytes(separator, 512n) > big);
+assert.equal(m.take(48n), small);
+assert.equal(m.live(), 3n);
 console.log('heap checks passed');

@@ -20,15 +20,16 @@ function main() -> int {
             errors += ok("heap checks completed " + level, contains(output, string("heap checks passed")));
         }
         if (level == "-O2" && errors == 0) {
-            string[] args_ = [level, "--target", "wasm64", "--flag", "wasm-heap-cursor=1",
-                              wasm_fixture("heap.phorm"), "-o", join(dir, "program.wasm")];
-            PhormRun built = run_phorm(args_);
-            errors += ok("compile with heap cursor", built.ran && built.exitCode == 0);
-            if (errors != 0) { print(built.out + built.err); }
-            if (errors == 0) {
-                string cursor_output;
-                errors += wasm_host("heap", dir, level, &cursor_output);
-                errors += ok("heap cursor checks completed", contains(cursor_output, string("heap checks passed")));
+            string[] flags = ["wasm-heap-cursor=1", "wasm-heap-hint=1"];
+            for flags : flag {
+                string[] args_ = [level, "--target", "wasm64", "--flag", *flag,
+                                  wasm_fixture("heap.phorm"), "-o", join(dir, "program.wasm")];
+                PhormRun built = run_phorm(args_);
+                errors += ok("compile with " + *flag, built.ran && built.exitCode == 0);
+                if (errors != 0) { print(built.out + built.err); break; }
+                string host_output;
+                errors += wasm_host("heap", dir, level, &host_output);
+                errors += ok("heap checks with " + *flag, contains(host_output, string("heap checks passed")));
             }
         }
         fails += errors;
