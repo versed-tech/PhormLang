@@ -269,13 +269,78 @@ export function letter(int i) -> int { const char* text = "abc"; return text[i];
     assert.ok(host.every(x => x === 91));
 }
 
+function checkThaw(level) {
+    fs.writeFileSync(file('frozen.phorm'), `import array;
+import string;
+struct Item { int[] values; string name; }
+function make() -> Item[] {
+    Item[] rows;
+    Item r;
+    r.values = [3, 17];
+    r.name = "a long string in a frozen table";
+    push(rows, move(r));
+    return rows;
+}
+Item[] items = #run { return make(); };
+struct Config { char* label; string note; }
+function config() -> Config {
+    Config c;
+    c.label =@ "literal";
+    c.note = "an independently owned string";
+    return c;
+}
+Config settings = #run { return config(); };
+export function check_config() -> int {
+    return int(settings.label[2]) + int(settings.note[0]);
+}
+int first;
+#on_entry function observe() -> void { first = items[0].values[1]; }
+export function change() -> int {
+    items[0].values[1] += 1;
+    return first + items[0].values[1] + int(items[0].name[0]);
+}
+function main() -> int { return change() - 132; }`);
+    // The #run wrapper must not redirect a nested specialization's
+    // int[] return into its own Item[] result on either backend.
+    run([level, file('frozen.phorm')]);
+    run([level, '--target', 'wasm64', file('frozen.phorm'), '-o', file('frozen.wasm')]);
+    const bytes = fs.readFileSync(file('frozen.wasm'));
+    run([level, '--target', 'wasm64', file('frozen.phorm'), '-o', file('frozen.wasm')]);
+    assert.deepEqual(fs.readFileSync(file('frozen.wasm')), bytes);
+    const mod = new WebAssembly.Module(bytes);
+    const a = new WebAssembly.Instance(mod).exports;
+    const b = new WebAssembly.Instance(mod).exports;
+    assert.equal(a.check_config(), 116 + 97);
+    assert.equal(a.change(), 132);
+    assert.equal(a.change(), 133);
+    a.phorm_shutdown();
+    assert.equal(b.change(), 132);
+    assert.equal(b.check_config(), 116 + 97);
+    b.phorm_shutdown();
+}
+
 function checkLiterals(level) {
     const longText = 'A'.repeat(65535) + 'BC';
-    fs.writeFileSync(file('wtext.phorm'), `export #noinline function fromDep(int i) -> int {
+    fs.writeFileSync(file('wtext.phorm'), `struct Row { int key; const char* name; }
+    const Row<2> rows = [Row{1, "one"}, Row{3, "three"}];
+    int<3> counts = [2, 4, 6];
+    struct View { int* current; }
+    function view() -> View { return View{&counts[1]}; }
+    const View selected = view();
+    union Number { i(int), d(double) };
+    Number initial = Number::i(60);
+    export function bump() -> int {
+        *selected.current += 1;
+        return counts[1] + initial.i;
+    }
+    export function readRow(int i) -> int { return rows[i].name[rows[i].key]; }
+    export #noinline function fromDep(int i) -> int {
         const char* s = "world";
         return s[i];
     }`);
     fs.writeFileSync(file('wliterals.phorm'), `import wtext;
+    export function row(int i) -> int { return readRow(i); }
+    export function update() -> int { return bump(); }
     #noinline function pick(const char* s, int i) -> int { return s[i]; }
     #noinline function addOne(int* p) -> void { *p += 1; }
     export function sample(int i) -> int {
@@ -289,6 +354,12 @@ function checkLiterals(level) {
     run([level, '--target', 'wasm64', file('wliterals.phorm'), '-o', file('wliterals.wasm')]);
     const module = new WebAssembly.Module(fs.readFileSync(file('wliterals.wasm')));
     const w = new WebAssembly.Instance(module).exports;
+    const other = new WebAssembly.Instance(module).exports;
+    assert.equal(w.row(0), 'n'.charCodeAt(0));
+    assert.equal(w.row(1), 'e'.charCodeAt(0));
+    assert.equal(w.update(), 65);
+    assert.equal(w.update(), 66);
+    assert.equal(other.update(), 65);
     const base = w.buffer_start.value;
     assert.equal(base % 16n, 0n);
     const host = new Uint8Array(w.memory.buffer, Number(base));
@@ -361,6 +432,7 @@ function compile(level, delta) {
     checkStartup(level, false);
     checkStartup(level, true);
     checkLiterals(level);
+    checkThaw(level);
     run([level, '--target', 'wasm64', '--config', file('target.flags'),
          file('configured.phorm'), '-o', file('configured.wasm')]);
     const configured = new WebAssembly.Module(fs.readFileSync(file('configured.wasm')));

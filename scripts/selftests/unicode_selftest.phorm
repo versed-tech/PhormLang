@@ -9,7 +9,9 @@
 import array;
 import string;
 import result;
+#if (PLATFORM != "Wasm")
 import os;
+#endif
 import testkit;
 import unicode_utf8;
 import unicode;
@@ -813,10 +815,17 @@ function _test_string_helpers() -> int {
 
 function main() -> int {
     expect_checks(125);
+    #if (PLATFORM == "Wasm")
+    // The compiled Wasm test always runs the full sweep. PHORM_JIT
+    // selects between native Phorm runners only.
+    g_full_sweep = true;
+    print("unicode: exhaustive sweeps in full (Wasm)");
+    #else
     char* jit = getenv("PHORM_JIT");
     g_full_sweep = jit ==@ null || string(jit) != "0";   // the JIT is the default
     print(g_full_sweep ? "unicode: exhaustive sweeps in full (JIT)"
                        : "unicode: exhaustive sweeps sampled at every edge (interpreted)");
+    #endif
     int fails = 0;
     fails += _test_utf8();
     fails += _test_sets();

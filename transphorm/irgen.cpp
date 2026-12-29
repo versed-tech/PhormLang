@@ -130,6 +130,7 @@ void IRGen::generateInitFunction(IR& ir, CallableRegistry& callables,
     // Create a temporary IRGen instance to use its emit/alloc infrastructure
     IRGen gen(nullptr, ir.ctx);   // builds the body only; the backend pipelines it
     gen.role_ = "the global initializer";
+    gen.nativeCallAbi_ = nativeCallAbi_;
     gen.ir_ = &ir;
     gen.writesConstGlobals_ = true;   // the const initializers' stores
     // Stamp this module's identity so the init's GLOBAL_ADDRs carry
@@ -307,6 +308,9 @@ void IRGen::generateInitFunction(IR& ir, CallableRegistry& callables,
 
     // Add to IR
     gen.finishFunctionBody(initFunc.get());
+    // A global #run evaluates through this temporary generator, but
+    // its constructor bodies must outlive it for target emission.
+    if (!nativeCallAbi_) earlyBodies_.merge(gen.earlyBodies_);
     ir.initFunction = initFunc.get();
     ir.functions.push_back(std::move(initFunc));
 }
@@ -442,6 +446,7 @@ void IRGen::generateThawFunction(IR& ir, CallableRegistry& /*callables*/, ISymbo
 
     IRGen gen(nullptr, ir.ctx);   // builds the body only; the backend pipelines it
     gen.role_ = "the #run thaw";
+    gen.nativeCallAbi_ = nativeCallAbi_;
     gen.ir_ = &ir;
     gen.writesConstGlobals_ = true;   // the #run globals' copies
     gen.moduleName_ = moduleName;   // own-global GLOBAL_ADDRs carry this module's identity (see init)
@@ -558,6 +563,7 @@ void IRGen::generateThawFunction(IR& ir, CallableRegistry& /*callables*/, ISymbo
     gen.genFrameExit(NO_REG, false);
 
     gen.finishFunctionBody(thawFunc.get());
+    if (!nativeCallAbi_) earlyBodies_.merge(gen.earlyBodies_);
     ir.thawFunction = thawFunc.get();
     ir.functions.push_back(std::move(thawFunc));
 }
@@ -1181,6 +1187,18 @@ void IRGen::traceFrontEndBuild(const char* site, const IR& ir, const std::vector
                  ir.buildUnit.empty() ? "?" : ir.buildUnit.c_str(), set.size(), outside);
 }
 
+// A target module's #run can execute a body also needed by the
+// instance (notably the copy constructor used by __phorm_thaw).
+// Keep its original virtual registers even for on-demand compilation.
+void IRGen::preserveEarlyBody(Function* f) {
+    if (nativeCallAbi_ || earlyBodies_.count(f)) return;
+    auto copy = f->clone();
+    copy->callable = f->callable;
+    copy->declaredName = f->declaredName;
+    copy->funcId = f->funcId;
+    earlyBodies_.emplace(f, std::move(copy));
+}
+
 void IRGen::pipelineAndPublishFrom(size_t first, SpecSite site) {
     auto config = optLevelToConfig(static_cast<OptLevel>(optLevel_));
     config.useSsaRegalloc = ssaRegallocAtOptLevel(optLevel_);
@@ -1258,6 +1276,7 @@ void IRGen::pipelineAndPublishFrom(size_t first, SpecSite site) {
         for (Function* fn : batch) visit(fn);
         for (Function* fn : order) {
             if (fn->isPipelined()) continue;
+            if (!nativeCallAbi_ && fn->callable) preserveEarlyBody(fn);
             auto cfg = CFG::build(*fn);
             if (cfg) runPipeline(callables_, *cfg, config);
             fn->markPipelined();
@@ -3247,6 +3266,8 @@ void IRGen::evaluateAssertDirectives(const Program& program) {
 IRGen::IRGen2Context IRGen::saveContext() {
     IRGen2Context ctx;
     ctx.currentFunc = currentFunc_;
+    ctx.runResultGlobalOffset = runResultGlobalOffset_;
+    ctx.runResultType = runResultType_;
     ctx.currentBlock = currentBlock_;
     ctx.currentFnModule = currentFnModule_;
     ctx.homeSource = homeSource_;
@@ -3289,6 +3310,8 @@ IRGen::IRGen2Context IRGen::saveContext() {
 
 void IRGen::restoreContext(IRGen2Context&& ctx) {
     currentFunc_ = ctx.currentFunc;
+    runResultGlobalOffset_ = ctx.runResultGlobalOffset;
+    runResultType_ = ctx.runResultType;
     currentBlock_ = ctx.currentBlock;
     currentFnModule_ = ctx.currentFnModule;
     homeSource_ = ctx.homeSource;
@@ -3329,6 +3352,10 @@ void IRGen::restoreContext(IRGen2Context&& ctx) {
 // lambda, closure, coroutine, and generator body generation.
 void IRGen::resetFunctionState(Function* func) {
     currentFunc_ = func;
+    // Only the #run wrapper may return into its result global. A
+    // specialization built during the wrapper has its own return ABI.
+    runResultGlobalOffset_ = -1;
+    runResultType_ = nullptr;
     currentBlock_ = nullptr;
     gprInUse_.fill(false);
     xmmInUse_.fill(false);
@@ -5161,7 +5188,11 @@ void IRGen::emitFieldCopy(VReg destReg, VReg srcReg, int32_t offset, TypeInfo::C
     // mis-frees SSO inline bytes -> "phorm_free ... never allocated".
     serveCopyCtor(type);
     // If type itself has a copy constructor, call it directly — it handles everything
-    if (type->copyCtor) {
+    // Generated struct copies bulk-copy pointer fields, hiding their targets
+    // from the freeze barrier. Walk those fields here even at the image root.
+    const bool captureFields = emitFieldCopyFreezeMode_ && type->kind == TypeInfo::Kind::STRUCT &&
+                               type->copyCtor && type->copyCtor->synthesized;
+    if (type->copyCtor && !captureFields) {
         CALLABLES_LOG("emitFieldCopy: calling copyCtor '" << type->copyCtor->mangledName.c_str() << "' on type '" << type->name.c_str() << "' at offset " << offset);
         auto* ptrType = types_.registerPointer(type);
         VReg destAddr = emitAddrAt(destReg, offset);

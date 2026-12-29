@@ -85,12 +85,46 @@ export #nodiscard function parse_int(const string s, int* out) -> bool {
 export function parse_uint(const string s, int base, u64* out) -> bool {
     const char* p = data(&s);
     if (p ==@ null || *p == char(0)) { return false; }
+    #if (PLATFORM == "Wasm")
+    if (base != 0 && (base < 2 || base > 36)) { return false; }
+    while (*p == ' ' || (*p >= char(9) && *p <= char(13))) { ++@p; }
+    if (*p == '+') { ++@p; }
+    if ((base == 0 || base == 16) && *p == '0' && (p[1] == 'x' || p[1] == 'X')) {
+        base = 16;
+        p =@ p +@ 2;
+    } else if (base == 0) {
+        base = *p == '0' ? 8 : 10;
+    }
+    const char* first = p;
+    const u64 limit = 0xffffffffffffffff;
+    const u64 radix = base;
+    const u64 cutoff = limit / radix;
+    const u64 last = limit % radix;
+    u64 value = 0;
+    while (true) {
+        const char c = *p;
+        u64 d = 0;
+        if (c >= '0' && c <= '9') { d = u64(c - '0'); }
+        else if (c >= 'A' && c <= 'Z') { d = u64(c - 'A' + 10); }
+        else if (c >= 'a' && c <= 'z') { d = u64(c - 'a' + 10); }
+        else { break; }
+        if (d >= radix) { return false; }
+        // Match strtoull saturation while still checking the remaining text.
+        if (value > cutoff || (value == cutoff && d > last)) { value = limit; }
+        else { value = value * radix + d; }
+        ++@p;
+    }
+    if (p ==@ first) { return false; }
+    while (*p == ' ' || *p == char(9)) { ++@p; }
+    if (*p != char(0)) { return false; }
+    #else
     if (*p == char(45)) { return false; }        // '-'
     const char* end = null;
     const u64 value = _c_strtoull(p, &end, base);
     if (end ==@ p) { return false; }
     while (*end == char(32) || *end == char(9)) { ++@end; }
     if (*end != char(0)) { return false; }
+    #endif
     *out = value;
     return true;
 }

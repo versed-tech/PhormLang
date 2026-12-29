@@ -368,6 +368,7 @@ void IRGen::pipelineAllFunctions(IR& target, int optLevel, const FlatSet<Functio
 
     // Pipeline initFunction if needed
     if (target.initFunction && !target.initFunction->isPipelined()) {
+        preserveEarlyBody(target.initFunction);
         PROFILE("pipelineAll::initFunction");
         auto cfg = CFG::build(*target.initFunction);
         if (cfg) {
@@ -446,6 +447,7 @@ void IRGen::pipelineAllFunctions(IR& target, int optLevel, const FlatSet<Functio
             compile_timing::recordComptimePipelinedFn(e && e->pipelined.load(std::memory_order_acquire));
         }
         auto build = [&] {
+            if (!nativeCallAbi_ && func->callable) preserveEarlyBody(func);
             auto cfg = CFG::build(*func);
             if (cfg) runPipeline(callables_, *cfg, config);
             func->markPipelined();
@@ -487,6 +489,7 @@ void IRGen::pipelineAllFunctions(IR& target, int optLevel, const FlatSet<Functio
     for (size_t i = 0; i < target.functions.size(); ++i) {
         Function* func = target.functions[i].get();
         if (!func || func->isPipelined() || deferred.count(func)) continue;
+        if (!nativeCallAbi_ && func->callable) preserveEarlyBody(func);
         auto cfg = CFG::build(*func);
         if (cfg) {
             runPipeline(callables_, *cfg, config);
@@ -1924,8 +1927,6 @@ Function* IRGen::buildRunWrapper(const Node& body, TypeInfo::ConstPointer return
     beginFunctionBody(func.get());
 
     // For complex types, set the genReturn redirect
-    int32_t savedRunResultGlobalOffset = runResultGlobalOffset_;
-    TypeInfo::ConstPointer savedRunResultType = runResultType_;
     if (!isSimple) {
         runResultGlobalOffset_ = static_cast<int32_t>(resultOffset);
         runResultType_ = returnType;
@@ -1953,10 +1954,6 @@ Function* IRGen::buildRunWrapper(const Node& body, TypeInfo::ConstPointer return
     }
 
     popScope();
-
-    // Reset the redirect
-    runResultGlobalOffset_ = savedRunResultGlobalOffset;
-    runResultType_ = savedRunResultType;
 
     return finalizeFunction(std::move(func), moduleName_);
 }
@@ -2007,23 +2004,10 @@ void IRGen::buildFreezeWrappers(TypeInfo::ConstPointer returnType, bool isSimple
     // src = &__run_result_N (the live value v in child global memory)
     VReg srcReg = allocGprWord();   // global address
     emit(Instr::global_addr(srcReg, static_cast<int32_t>(resultOffset), globalOwner(ISymbol())));  // #run result: own
-    if (returnType->copyCtor) {
-        // User copy ctor does the whole deep copy into dst.
-        auto* ptrType = types_.registerPointer(returnType);
-        emitCtorToAddr(dstReg, returnType->copyCtor, {srcReg}, {ptrType}, returnType);
-    } else {
-        // No user copy ctor: full field-wise deep copy from v into
-        // the arena root, every leaf an individual typed store (NO
-        // bulk memcpy from v — that is invisible to the provenance
-        // barrier). emitFieldCopy recurses structs/buffers/enums to
-        // leaves; the freeze-mode flag makes its POD-leaf case emit
-        // a per-field store (pointer leaf → 8-byte MOV the barrier
-        // classifies; other leaf → byte copy). src = &v (real
-        // source), not in-place.
-        emitFieldCopyFreezeMode_ = true;
-        emitFieldCopy(dstReg, srcReg, 0, returnType);
-        emitFieldCopyFreezeMode_ = false;
-    }
+    // The same capture rules apply to the root and nested fields.
+    emitFieldCopyFreezeMode_ = true;
+    emitFieldCopy(dstReg, srcReg, 0, returnType);
+    emitFieldCopyFreezeMode_ = false;
     freeGpr(srcReg);
     freeGpr(dstReg);
 

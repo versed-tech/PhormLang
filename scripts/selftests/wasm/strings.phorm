@@ -1,6 +1,7 @@
 import array;
 import string;
 import parsing;
+import os;
 
 // The assertion must leave both this function and the initializer
 // available to the target. Exercise the scanner past one native chunk.
@@ -12,6 +13,10 @@ export function first_quote() -> size_t {
 
 export function read_number(const char* src, double* dst) -> int {
     return parse_double(string(src), dst) ? 1 : 0;
+}
+
+export function read_unsigned(const char* src, int base, u64* dst) -> int {
+    return parse_uint(string(src), base, dst) ? 1 : 0;
 }
 
 export function hex_widths() -> int {

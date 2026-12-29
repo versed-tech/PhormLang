@@ -228,6 +228,7 @@ struct Sources {
     std::map<ISymbol, const GlobalDataSegment*> globals;
     std::vector<ISymbol> globalCallbacks;
     std::vector<Function*> initializers;
+    std::vector<Function*> thaws;
     std::vector<Function*> entries;
     std::vector<Function*> exits;
     std::vector<Function*> finalizers;
@@ -242,6 +243,7 @@ struct Sources {
         // synthetic bodies in their defining IR even without a callable.
         auto retain = [&](Function* fn, std::vector<Function*>& list, const char* role) {
             if (!fn) return;
+            fn = unit.gen->earlyBody(fn);
             if (!fn->entryBlock || fn->isPipelined() || !fn->params.empty() ||
                 resultType(unit.ir->types, *fn) != Void)
                 throw std::runtime_error(path.string() + ": unsupported Wasm " + role);
@@ -250,17 +252,19 @@ struct Sources {
             lifecycleModules.emplace(fn, unit.moduleNameSym);
         };
         retain(unit.ir->initFunction, initializers, "initializer");
+        retain(unit.ir->thawFunction, thaws, "thaw");
         retain(unit.ir->entryFunction, entries, "entry hook");
         retain(unit.ir->exitFunction, exits, "exit hook");
         retain(unit.ir->finiFunction, finalizers, "finalizer");
-        for (const auto& f : unit.ir->functions) {
-            if (lifecycleModules.count(f.get())) continue;
+        for (const auto& body : unit.ir->functions) {
+            auto* f = unit.gen->earlyBody(body.get());
+            if (lifecycleModules.count(f)) continue;
             if (!f->callable || f->isPipelined()) continue;
-            owner.emplace(f.get(), unit.ir.get());
+            owner.emplace(f, unit.ir.get());
             // A dependency can instantiate a foreign generic before the
             // caller. Preserve the template's qualified identity while
             // lowering its body against the instantiating unit's registry.
-            definitions.emplace(qualifiedCallName(f->callable), f.get());
+            definitions.emplace(qualifiedCallName(f->callable), f);
             const auto* ci = f->callable;
             if (!ci->synthesized || ci->signature.size() != 2) continue;
             const auto* t = ci->signature[0];
@@ -1882,10 +1886,11 @@ Bytes encode(const Sources& sources, const Runtime::ModuleCompileState& root,
              const std::function<const CallableInfo*(bool)>& fmaHelper) {
     const auto& checker = *root.checker;
     std::map<std::string, Function*> exports;
-    for (auto& f : root.ir->functions) {
+    for (auto& body : root.ir->functions) {
+        auto* f = root.gen->earlyBody(body.get());
         if (!f->callable || f->callable->module != root.moduleNameSym ||
             !checker.getExports().callables.count(f->declaredName)) continue;
-        if (!sources.owner.count(f.get())) throw std::runtime_error("Wasm export requires early IR");
+        if (!sources.owner.count(f)) throw std::runtime_error("Wasm export requires early IR");
         if (f->returnType->unwrap()->isPointer() || f->returnType->isCallable() || f->returnType->isStruct() ||
             f->hiddenRetPtrVReg != NO_REG ||
             narrowValue(root.ir->types, f->returnType))
@@ -1893,7 +1898,7 @@ Bytes encode(const Sources& sources, const Runtime::ModuleCompileState& root,
         for (const auto& p : f->params)
             if (!publicParameter(root.ir->types, p.second)) throw std::runtime_error("Wasm unsupported parameter type");
         std::string name = f->declaredName.c_str();
-        if (name == "memory" || name == "buffer_start" || !exports.emplace(name, f.get()).second)
+        if (name == "memory" || name == "buffer_start" || !exports.emplace(name, f).second)
             throw std::runtime_error("Wasm reserved or overloaded export: " + name);
     }
     if (exports.empty() || exports.size() != checker.getExports().callables.size())
@@ -1912,6 +1917,7 @@ Bytes encode(const Sources& sources, const Runtime::ModuleCompileState& root,
     };
     for (auto& e : exports) add(e.second, funcs.size());
     for (auto* init : sources.initializers) add(init, funcs.size());
+    for (auto* thaw : sources.thaws) add(thaw, funcs.size());
     for (auto* entry : sources.entries) add(entry, funcs.size());
     for (auto* exit : sources.exits) add(exit, funcs.size());
     for (auto* fini : sources.finalizers) add(fini, funcs.size());
@@ -1942,6 +1948,7 @@ Bytes encode(const Sources& sources, const Runtime::ModuleCompileState& root,
         if (sources.lifecycleModules.count(funcs[i])) {
             const auto* ir = sources.owner.at(funcs[i]);
             if (ir->entryFunction == funcs[i]) message += "\n  from entry hook ";
+            else if (ir->thawFunction == funcs[i]) message += "\n  from thaw ";
             else if (ir->exitFunction == funcs[i]) message += "\n  from exit hook ";
             else if (ir->finiFunction == funcs[i]) message += "\n  from finalizer ";
             else message += "\n  from initializer ";
@@ -2074,7 +2081,7 @@ Bytes encode(const Sources& sources, const Runtime::ModuleCompileState& root,
     host.emit(types, imports);
     const bool stack = std::any_of(funcs.begin(), funcs.end(), [](auto* f) { return f->stackSize != 0; });
     StaticData storage(stack);
-    const bool needsStart = !sources.initializers.empty() || !sources.entries.empty();
+    const bool needsStart = !sources.initializers.empty() || !sources.thaws.empty() || !sources.entries.empty();
     const bool shutdown = !sources.finalizers.empty() || !sources.exits.empty();
     if (shutdown && exports.count("phorm_shutdown"))
         throw std::runtime_error("Wasm reserved export: phorm_shutdown");
@@ -2270,6 +2277,9 @@ Bytes encode(const Sources& sources, const Runtime::ModuleCompileState& root,
         Bytes entry;
         entry.count(0);
         for (auto* init : sources.initializers) invoke(entry, ids.at(init));
+        // Rebase frozen #run data into this instance and copy owned roots
+        // after global initialization, before user entry hooks observe them.
+        for (auto* thaw : sources.thaws) invoke(entry, ids.at(thaw));
         for (auto* hook : sources.entries) invoke(entry, ids.at(hook));
         entry.byte(0x0b);
         bodies.sized(entry);
@@ -2303,8 +2313,8 @@ void checkSource(const Node& node, const std::filesystem::path& path) {
 
 void finishSource(Runtime& rt, Sources& sources, bool root) {
     auto& state = *rt.compileState();
-    if (state.ir->thawFunction || !state.ir->freezeImages.empty())
-        throw std::runtime_error(rt.sourcePath.string() + ": Wasm cannot relocate frozen host images");
+    if (!state.ir->freezeImages.empty() && !state.ir->thawFunction)
+        throw std::runtime_error(rt.sourcePath.string() + ": Wasm frozen image has no thaw body");
     for (const auto& stmt : state.program->statements) {
         const auto& decl = stmt->kind == NodeKind::EXPORT_DECL ? stmt->exportDecl.declaration : stmt;
         // IRGen has already evaluated top-level assertions on the host.
@@ -2325,21 +2335,26 @@ void finishSource(Runtime& rt, Sources& sources, bool root) {
             if (!gv || !gv->module.empty()) reject("missing module storage");
             const bool literal = gv->type && gv->type->isPointer() && var.init &&
                 var.init->kind == NodeKind::STRING_LITERAL && gv->needsRuntimeInit();
-            // The initializer materializes each literal from the instance's
-            // own data segment. Never copy a table of native addresses.
-            const auto* element = gv->type && gv->type->isBuffer() ? gv->type->unwrap()->base : nullptr;
-            const bool strings = element && element->isPointer() && var.init &&
-                var.init->kind == NodeKind::BUFFER_LITERAL && gv->needsRuntimeInit() &&
-                std::all_of(var.init->bufferLiteral.elements.begin(), var.init->bufferLiteral.elements.end(),
-                    [](const auto& e) { return e && e->kind == NodeKind::STRING_LITERAL; });
-            const bool buffer = element && (strings || plainElement(state.ir->types, element));
+            // Aggregate fields may point into literals or other globals.
+            // Only accept those addresses from the instance initializer,
+            // never from a precomputed table of host pointers.
+            const auto& data = state.ir->globals.initialData;
+            const bool aggregate = gv->type &&
+                (gv->type->isBuffer() || gv->type->isStruct() || gv->type->isEnum()) &&
+                gv->needsRuntimeInit() && gv->offset <= data.size() && gv->size <= data.size() - gv->offset &&
+                std::all_of(data.begin() + gv->offset, data.begin() + gv->offset + gv->size,
+                            [](char byte) { return byte == 0; });
+            const bool buffer = gv->type && gv->type->isBuffer() &&
+                plainElement(state.ir->types, gv->type->unwrap()->base);
             const bool callback = gv->type && gv->type->isFunctionPtr();
             const bool owning = gv->type && state.ir->types.needsCleanup(gv->type) &&
                 (gv->type->isStruct() || gv->type->isEnum() || gv->type->isClosure());
             if (owning && !state.ir->finiFunction) reject("missing finalizer body");
-            if (!callback && (!gv->type || (!literal && !buffer && !owning && !plainElement(state.ir->types, gv->type)) ||
+            const bool numeric = gv->type && (narrowValue(state.ir->types, gv->type) ||
+                                              plainElement(state.ir->types, gv->type));
+            if (!callback && (!gv->type || (!literal && !aggregate && !buffer && !owning && !numeric) ||
                               !gv->externInitName.empty()))
-                reject("expected numeric storage without pointers, an owning value or a function pointer");
+                reject("expected numeric storage without pointers, a runtime aggregate, an owning value or a function pointer");
             if ((gv->initFromData || gv->needsRuntimeInit()) && (!gv->initNode || !state.ir->initFunction))
                 reject("missing a supported initializer body");
             checkSource(*decl, rt.sourcePath);

@@ -33,6 +33,18 @@ function write(ptr, s) {
     memory()[ptr + BigInt(s.length)] = 0;
 }
 assert.equal(w.hex_widths(), 1);
+for (const [text, base, expected] of [
+    ['0', 0, 0n], [' +0XfF\t', 0, 255n], ['077', 0, 63n], ['0x10', 16, 16n],
+    ['101', 2, 5n], ['z', 36, 35n], ['ffffffffffffffff', 16, (1n << 64n) - 1n],
+    ['18446744073709551616', 10, (1n << 64n) - 1n],
+    ['-1', 10], [' -1', 10], ['0x', 0], ['08', 0], ['12g', 16], ['+', 10],
+    ['', 10], ['1', 1], ['1', 37], ['18446744073709551616!', 10]
+]) {
+    write(a, Buffer.from(text));
+    memory().writeBigUInt64LE(42n, Number(dst));
+    assert.equal(w.read_unsigned(a, base, dst), expected === undefined ? 0 : 1, text);
+    assert.equal(memory().readBigUInt64LE(Number(dst)), expected ?? 42n, text);
+}
 function parse(text, expected, ok = 1) {
     write(a, Buffer.from(text));
     memory().writeDoubleLE(42, Number(dst));

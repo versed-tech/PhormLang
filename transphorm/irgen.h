@@ -162,6 +162,11 @@ public:
     // A non-native consumer takes one register per Phorm argument and
     // uses caller storage for large results. Host evaluators stay native.
     void keepPhormCallShape() { nativeCallAbi_ = false; }
+    // A #run in this unit may have needed the same body on the host.
+    Function* earlyBody(Function* fn) const {
+        auto it = earlyBodies_.find(fn);
+        return it == earlyBodies_.end() ? fn : it->second.get();
+    }
     ISymbol moduleName() const { return moduleName_; }
 
     // Set optimization level used for compile-time pipelining (#run/#assert).
@@ -323,7 +328,7 @@ public:
     // -O2 build.
     // firstVariable: the first of ir.globals.variables it initializes, 0 for all of them
     // (extendComptimePrefix initializes only what it added).
-    static void generateInitFunction(IR& ir, CallableRegistry& callables,
+    void generateInitFunction(IR& ir, CallableRegistry& callables,
         const GlobalsMap& existingGlobals, ISymbol moduleName, int optLevel, size_t firstVariable);
 
     // Generate __phorm_fini function: drops needsCleanup globals in reverse
@@ -345,7 +350,7 @@ public:
     // generateInitFunction; chained by the interpreter into the
     // real-main path (after runInit), structurally unreachable from the
     // comptime child. No-op when ir.freezeThaws is empty.
-    static void generateThawFunction(IR& ir, CallableRegistry& callables, ISymbol moduleName);
+    void generateThawFunction(IR& ir, CallableRegistry& callables, ISymbol moduleName);
 
     // Synthesize __frame_dtor_<bodyName> for every coroutine / actor
     // body that had drop-elaboration record one or more suspend points.
@@ -461,6 +466,8 @@ public:
     int optLevel_ = 0;    // OptLevel for compile-time pipelining (#run/#assert)
     const IR* comptimeBaseIR_ = nullptr;  // see setComptimeBaseIR
     bool nativeCallAbi_ = true;
+    std::map<Function*, std::unique_ptr<Function>> earlyBodies_;
+    void preserveEarlyBody(Function* f);
     bool comptimeEval_ = false;           // throwaway prefix-eval; see setComptimeEval
     // The comptime sandbox's unit (setComptimeUnit) and its prefix's plain function declarations,
     // by callable (indexed in generate). The sandbox skips the prefix's bodies, but a prefix
@@ -1861,6 +1868,8 @@ public:
 
     struct IRGen2Context {
         Function* currentFunc;
+        int32_t runResultGlobalOffset;
+        TypeInfo::ConstPointer runResultType;
         BasicBlock* currentBlock;
         ISymbol currentFnModule;
         bool homeSource;
