@@ -5,6 +5,7 @@ const src = fs.readFileSync('tools/webgl.mjs', 'utf8');
 const wasm = fs.readFileSync('trace/webgl.wasm');
 const font = fs.readFileSync('scripts/fonts/Iosevka-Regular.ttf');
 const mod = new WebAssembly.Module(wasm);
+const inst = process.argv.includes('--instancing') ? fs.readFileSync('trace/inst.wasm') : null;
 console.log(WebAssembly.Module.imports(mod));
 fs.writeFileSync('trace/webgl.html', `<!doctype html>
 <canvas></canvas><pre>pending</pre><script type="module">
@@ -26,6 +27,12 @@ try {
     check('reopen', w.paint());
     check('widget font', w.widgets());
     w.phorm_shutdown?.();
+    ${inst ? `
+    const extra = (await instantiateWebGL(bytes('${inst.toString('base64')}'), canvas)).exports;
+    check('instancing and post-processing', extra.instancing());
+    extra.phorm_shutdown?.();
+    document.body.dataset.instancing = 'passed';
+    ` : ''}
     report.textContent = 'PASS';
 } catch (e) {
     report.textContent = e.stack || String(e);

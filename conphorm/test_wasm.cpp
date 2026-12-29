@@ -679,6 +679,41 @@ TEST_CASE("Wasm reserves shutdown only for modules with finalizers", "[wasm]") {
     CHECK(readWasmTestFile(output) == bytes);
 }
 
+TEST_CASE("Wasm stack pages reserve space for large frames", "[wasm][regression]") {
+    const auto source = testTempDir() / "wstacksize.phorm";
+    const auto output = testTempDir() / "wstacksize.wasm";
+    std::ofstream(source) << R"(
+        export function read_slot(int i) -> int {
+            int<18000> slots;
+            slots[0] = 42;
+            return slots[i];
+        }
+    )";
+    REQUIRE_THROWS_WITH(compileWasmFile(source, output, g_testOptLevel),
+                        Catch::Matchers::Contains("frame exceeds Wasm stack"));
+    const FlagOverride pages("wasm-stack-pages", "2");
+    REQUIRE(compileWasmFile(source, output, g_testOptLevel));
+}
+
+TEST_CASE("Wasm retains cleanup of zero-initialized global buffers", "[wasm][regression]") {
+    const auto source = testTempDir() / "wmesh.phorm";
+    const auto output = testTempDir() / "wmesh.wasm";
+    std::ofstream(source) << R"(
+        #from "wasm:host/v1/display" { extern function release(int id) -> void; }
+        struct Mesh { int id; };
+        destructor Mesh { release(this.id); }
+        Mesh<8> meshes;
+        struct Partition { float<3> vertices; };
+        Partition<4> shapes;
+        bool<8> ready;
+        export function bind_mesh(int id) -> void { meshes[7].id = id; ready[7] = true; }
+    )";
+    REQUIRE(compileWasmFile(source, output, g_testOptLevel));
+    const auto bytes = readWasmTestFile(output);
+    CHECK(bytes.find("phorm_shutdown") != std::string::npos);
+    CHECK(bytes.find("release") != std::string::npos);
+}
+
 TEST_CASE("Wasm diagnoses an imported function along its public call path", "[wasm]") {
     const auto dir = testTempDir() / "wasm_diagnostic";
     std::filesystem::create_directories(dir);

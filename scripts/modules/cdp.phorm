@@ -61,6 +61,7 @@ export struct CdpOptions {
     int height;
     int timeout_ms;      // the limit on any one wait: a command's answer, a load, an element
     string[] args;       // more command-line flags for the browser
+    bool enable_gpu;     // allow hardware rendering for WebGL tests
 };
 
 export function CdpOptions() -> CdpOptions {
@@ -183,7 +184,7 @@ export function launch(Browser* b, const CdpOptions o) -> CdpResult<bool> {
     // RenderDocument, not in that set, is off because a reload under it can give the new document
     // an old copy of localStorage, empty, that never catches up: on a loaded machine 9 of 210
     // reloads, against none of 312 without it (2026-12-23, Chromium 158).
-    string[] argv = [exe, "--headless=new", "--disable-gpu", "--no-first-run", "--no-default-browser-check",
+    string[] argv = [exe, "--headless=new", "--no-first-run", "--no-default-browser-check",
                      "--mute-audio", "--hide-scrollbars", "--remote-debugging-port=0",
                      "--disable-field-trial-config", "--disable-background-networking",
                      "--disable-background-timer-throttling", "--disable-backgrounding-occluded-windows",
@@ -196,6 +197,7 @@ export function launch(Browser* b, const CdpOptions o) -> CdpResult<bool> {
                      "--use-mock-keychain", "--no-service-autorun",
                      "--disable-features=PaintHolding,AvoidUnnecessaryBeforeUnloadCheckSync,DestroyProfileOnBrowserClose,MediaRouter,OptimizationHints,RenderDocument",
                      "--enable-features=CDPScreenshotNewSurface"];
+    if (!o.enable_gpu) { argv.push("--disable-gpu"); }
     argv.push("--user-data-dir=" + b.profile);
     argv.push(`--window-size={o.width},{o.height}`);
     for o.args : a { argv.push(*a); }

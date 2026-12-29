@@ -39,6 +39,12 @@ export function check_token(u64 value) -> int { return verify(Token{value}); }
 struct DeviceHandle { int id; };
 destructor DeviceHandle { notify(this.id); }
 DeviceHandle device = DeviceHandle{9};
+DeviceHandle<3> handles;
+export function set_handles() -> void {
+    handles[0].id = 11;
+    handles[1].id = 12;
+    handles[2].id = 13;
+}
 int bias = seed();
 int[] offsets = [1, 2, 3];
 using Unary = function_ptr(int) -> int;

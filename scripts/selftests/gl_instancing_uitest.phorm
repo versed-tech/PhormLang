@@ -6,10 +6,17 @@
 // the integer one bound through glVertexAttribIPointer. Asserted on read-back
 // pixels: a wrong signature for any of the three draws the wrong squares or
 // none, where a check that the pointers resolved would still pass.
-import std;
+import gl_bindings;
 import gl_kit;
-import testkit;
+import result;
+import string;
+import array;
 import image;
+#if (PLATFORM != "Wasm")
+import testkit;
+#else
+function ok(string label, bool passed) -> int { return passed ? 0 : 1; }
+#endif
 
 const char* INSTANCED_VS =
     "#version 330 core\n"
@@ -52,19 +59,30 @@ function array_buffer(u8* data, int bytes) -> u32 {
     return vbo;
 }
 
-function main() -> int {
+#if (PLATFORM == "Wasm")
+export function instancing() -> int { return run_instances(); }
+#else
+function main() -> int { return run_instances(); }
+#endif
+function run_instances() -> int {
     int fails = 0;
 
     GlResult<Window> wr = open("gl instancing uitest", 300, 100);
     if (wr.tag == GlResult<Window>::error) {
+        #if (PLATFORM == "Wasm")
+        return -1;
+        #else
         print(`gl_instancing: skipped, no window: {wr.error}`);
         return 0;
+        #endif
     }
     Window w = move(wr.ok);
 
     GlResult<Shader> shr = shader(INSTANCED_VS, INSTANCED_FS);
     if (shr.tag == GlResult<Shader>::error) {
+        #if (PLATFORM != "Wasm")
         print(`gl_instancing: shader failed: {shr.error}`);
+        #endif
         return fails + 1;
     }
     Shader sh = move(shr.ok);
@@ -101,6 +119,38 @@ function main() -> int {
     fails += same("instance 2 at its offset, colour 2", w.pixel(260, 50), rgba(0x0000FFFF));
     fails += same("nothing drawn between instances", w.pixel(95, 50), bg);
     fails += same("nothing drawn above the row", w.pixel(150, 10), bg);
+
+    // Render the same instances into a texture, then sample it through
+    // a channel permutation. Reading the original framebuffer cannot pass.
+    GlResult<Target> rt = target(300, 100);
+    if (rt.tag == GlResult<Target>::error) { return -2; }
+    GlResult<Shader> fx = shader("", "#version 330 core\n"
+        "in vec2 vUV; uniform sampler2D uTex; out vec4 color;\n"
+        "void main(){ color = texture(uTex, vUV).gbra; }\n");
+    if (fx.tag == GlResult<Shader>::error) { return -3; }
+    sh.use();
+    glBindVertexArray(vao);
+    w.render_to(&rt.ok, closure() -> void {
+        clear(0.0, 0.0, 0.0, 1.0);
+        glDrawArraysInstanced(GL_TRIANGLE_STRIP, 0, 4, 3);
+    });
+    w.draw_with(&fx.ok, &rt.ok.tex, Rect{0.0, 0.0, 300.0, 100.0});
+    fails += same("post red to blue", w.pixel(40, 50), rgba(0x0000FFFF));
+    fails += same("post green to red", w.pixel(150, 50), rgba(0xFF0000FF));
+    fails += same("post blue to green", w.pixel(260, 50), rgba(0x00FF00FF));
+    fails += ok("no GL error from post pass", glGetError() == 0);
+
+    // Two tightly packed rows of three red pixels. A sub-upload must
+    // change only the middle column, even with an odd input stride.
+    u8<6> pixels = [255, 0, 64, 255, 0, 64];
+    Texture mask = texture(begin(pixels), 3, 2, 1);
+    u8<2> middle = [128, 128];
+    mask.update(1, 0, 1, 2, begin(middle), 1);
+    w.draw_with(&fx.ok, &mask, Rect{0.0, 0.0, 300.0, 100.0});
+    fails += same("R8 row one", w.pixel(50, 25), rgba(0x0000FFFF));
+    fails += same("R8 subimage", w.pixel(150, 75), rgba(0x000080FF));
+    fails += same("R8 row two", w.pixel(250, 75), rgba(0x000040FF));
+    fails += ok("no GL error from subimage", glGetError() == 0);
 
     glBindVertexArray(0);
     glDeleteBuffers(1, &cornerVbo);

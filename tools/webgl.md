@@ -22,6 +22,28 @@ and a PNG screenshot round trip. The last frame clears the canvas. The
 result text is the test verdict. The generated page contains a test font
 and is for local use.
 
+## Check hardware rendering
+
+After compiling the rendering module above, run
+
+```
+phorm -O2 --target wasm64 scripts/selftests/gl_instancing_uitest.phorm -o trace/inst.wasm
+node tools/webgl_smoke.cjs --instancing
+phorm -O2 tools/webgl_gpu.phorm
+```
+
+The CDP driver opts into GPU rendering, prints Chrome's unmasked renderer
+and rejects missing or known software renderers. The extra fixture checks
+per-instance geometry and integer attributes, reads back the rendered
+texture after a channel-swapping shader, and checks an odd-width R8
+texture after a partial update. The default CDP launch still disables GPU
+rendering unless `CdpOptions.enable_gpu` is set.
+
+Applications with large nested stack frames can reserve additional
+linear memory with `--flag wasm-stack-pages=4`. Each page is 64 KiB.
+The default is one page when the module uses stack storage. Use the
+exported buffer boundaries instead of assuming fixed host offsets.
+
 ## Try the interactive demo
 
 Run these commands at the root of the public checkout with the same setup

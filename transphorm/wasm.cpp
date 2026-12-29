@@ -97,7 +97,8 @@ constexpr uint8_t I64 = 0x7e;
 constexpr uint8_t F32 = 0x7d;
 constexpr uint8_t F64 = 0x7c;
 constexpr uint8_t Void = 0x40;
-constexpr int64_t stackTop = 65536;
+Flag kWasmStackPages{"wasm-stack-pages", FlagTier::Tuning, CacheImpact::ModuleOutput, 1,
+                     "reserve this many 64 KiB pages for the Wasm linear-memory stack"};
 constexpr int64_t lowGuard = 1024;
 
 uint8_t scalar(const TypeRegistry& types, const TypeInfo* t) {
@@ -462,7 +463,7 @@ struct Control {
 // numbers its own literals from zero. Preserve identity within a segment
 // and rebase interior references relative to their containing entry.
 struct StaticData {
-    explicit StaticData(bool stack) : base(stack ? stackTop : lowGuard) {}
+    explicit StaticData(int64_t firstByte) : base(firstByte) {}
 
     // Keep the producer's layout intact, including padding and interior
     // addresses. An inlined caller may refer to another module's storage.
@@ -1966,7 +1967,8 @@ struct Body {
             put(frame.entered, true);
         }
         if (fn.stackSize) {
-            if (fn.stackSize > size_t(stackTop - lowGuard)) fail("frame exceeds Wasm stack");
+            if (fn.stackSize > size_t(storage.base - lowGuard))
+                fail("frame exceeds Wasm stack, increase --flag wasm-stack-pages");
             frameAddress(0);
             code.byte(0x42); code.literal(int64_t(fn.stackSize) + lowGuard);
             code.byte(0x54); // i64.lt_u
@@ -2200,7 +2202,11 @@ Bytes encode(const Sources& sources, const Runtime::ModuleCompileState& root, Op
     Bytes types, imports, functions, bodies;
     host.emit(types, imports);
     const bool stack = std::any_of(funcs.begin(), funcs.end(), [](auto* f) { return f->stackSize != 0; });
-    StaticData storage(stack);
+    constexpr int64_t page = 65536;
+    const int stackPages = kWasmStackPages.asInt();
+    if (stackPages < 1) throw std::runtime_error("wasm-stack-pages must be positive");
+    const int64_t stackTop = page * stackPages;
+    StaticData storage(stack ? stackTop : lowGuard);
     const bool needsStart = !sources.initializers.empty() || !sources.thaws.empty() || !sources.entries.empty();
     const bool shutdown = !sources.finalizers.empty() || !sources.exits.empty();
     if (shutdown && exports.count("phorm_shutdown"))
@@ -2253,7 +2259,6 @@ Bytes encode(const Sources& sources, const Runtime::ModuleCompileState& root, Op
     }
 
     Bytes module{{0, 'a', 's', 'm', 1, 0, 0, 0}};
-    constexpr int64_t page = 65536;
     const auto hostBytes = stack ? page : page - lowGuard;
     const auto pages = (storage.bufferStart() + hostBytes + page - 1) / page;
     Bytes globals;
@@ -2472,16 +2477,19 @@ void finishSource(Runtime& rt, Sources& sources, bool root) {
             // Only accept those addresses from the instance initializer,
             // never from a precomputed table of host pointers.
             const auto& data = state.ir->globals.initialData;
-            const bool aggregate = gv->type &&
-                (gv->type->isBuffer() || gv->type->isStruct() || gv->type->isEnum()) &&
-                gv->needsRuntimeInit() && gv->offset <= data.size() && gv->size <= data.size() - gv->offset &&
+            const bool zeroStorage = gv->offset <= data.size() && gv->size <= data.size() - gv->offset &&
                 std::all_of(data.begin() + gv->offset, data.begin() + gv->offset + gv->size,
                             [](char byte) { return byte == 0; });
+            const bool aggregate = gv->type &&
+                (gv->type->isBuffer() || gv->type->isStruct() || gv->type->isEnum()) &&
+                (gv->needsRuntimeInit() || !var.init) && zeroStorage;
             const bool buffer = gv->type && gv->type->isBuffer() &&
-                plainElement(state.ir->types, gv->type->unwrap()->base);
+                (plainElement(state.ir->types, gv->type->unwrap()->base) ||
+                 narrowValue(state.ir->types, gv->type->unwrap()->base));
             const bool callback = gv->type && gv->type->isFunctionPtr();
             const bool owning = gv->type && state.ir->types.needsCleanup(gv->type) &&
-                (gv->type->isStruct() || gv->type->isEnum() || gv->type->isClosure());
+                (gv->type->isStruct() || gv->type->isEnum() || gv->type->isClosure() ||
+                 (gv->type->isBuffer() && zeroStorage));
             if (owning && !state.ir->finiFunction) reject("missing finalizer body");
             const bool numeric = gv->type && (narrowValue(state.ir->types, gv->type) ||
                                               plainElement(state.ir->types, gv->type));

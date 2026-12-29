@@ -1,0 +1,41 @@
+// Require a hardware-backed WebGL context for the extended smoke page.
+import array;
+import cdp;
+import fs;
+import json;
+import result;
+import string;
+
+function verify(Browser* b) -> CdpResult<bool> {
+    CdpOptions opts = CdpOptions();
+    opts.enable_gpu = true;
+    launch(b, opts)!;
+    string path = replace_all(cwd(), "\\", "/") + "/trace/webgl.html";
+    string prefix = starts_with(path, "/") ? "file://" : "file:///";
+    navigate(b, prefix + replace_all(path, " ", "%20"))!;
+    wait_for(b, "document.querySelector('pre')?.textContent !== 'pending'", 8000)!;
+    JsonValue label = evaluate(b, "document.querySelector('pre').textContent")!;
+    if (label.Str != "PASS") { return CdpResult<bool>::error(label.Str); }
+    JsonValue renderer = evaluate(b, "(()=>{const g=document.querySelector('canvas').getContext('webgl2');"
+        "const ext=g.getExtension('WEBGL_debug_renderer_info');return ext?g.getParameter(ext.UNMASKED_RENDERER_WEBGL):''})()")!;
+    print(renderer.Str);
+    if (len(renderer.Str) == 0 || contains(renderer.Str, "SwiftShader") ||
+        contains(renderer.Str, "llvmpipe") || contains(renderer.Str, "Microsoft Basic Render") ||
+        contains(renderer.Str, "Software")) {
+        return CdpResult<bool>::error("Hardware renderer unavailable or unidentified");
+    }
+    wait_for(b, "document.body.dataset.instancing === 'passed'", 1000)!;
+    return CdpResult<bool>::ok(true);
+}
+
+function main() -> int {
+    Browser browser;
+    CdpResult<bool> r = verify(&browser);
+    if (r.tag == CdpResult<bool>::error) {
+        print(r.error);
+        for browser.console : line { print(*line); }
+        return 1;
+    }
+    print("Hardware WebGL passed");
+    return 0;
+}
