@@ -1,0 +1,43 @@
+// The host supplies fixed UTF-8 inputs in the exported buffer.
+import array;
+import json;
+import string;
+import textdiff;
+import umap;
+
+export function round_trip(const char* src, size_t n) -> int {
+    string input = string(src, n);
+    JsonResult<JsonValue> doc = json_parse(input);
+    if (doc.tag != JsonResult<JsonValue>::ok) { return -1; }
+    string encoded = stringify(doc.ok);
+    return encoded == input ? int(len(encoded)) : -2;
+}
+
+export function frequencies(const char* src, size_t n) -> int {
+    string input = string(src, n);
+    string_view[] lines = split_lines(input);
+    umap<string, int> counts;
+    for lines : line {
+        string key = *line;
+        int count = 0;
+        if (!try_get(counts, key, &count)) { count = 0; }
+        set(counts, key, count + 1);
+    }
+    int checksum = 0;
+    for counts : key, count {
+        checksum += int(len(key)) * count * count;
+    }
+    return checksum;
+}
+
+export function changes(const char* src, size_t n, const char* dst, size_t m) -> int {
+    string before = string(src, n);
+    string after = string(dst, m);
+    string_view[] a = split_lines(before);
+    string_view[] b = split_lines(after);
+    DiffOp[] edits = diff_lines(a, b);
+    int removed = 0;
+    int added = 0;
+    diff_counts(edits, &removed, &added);
+    return removed * 65536 + added;
+}
