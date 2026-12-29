@@ -1066,7 +1066,7 @@ public:
 
     // Statements
     void checkVarDecl(Node& decl);
-    bool rejectRedeclaration(const Node& decl, ISymbol name, const ScopeSet& scopes);
+    bool rejectRedeclaration(const Node& decl, ISymbol name, const ScopeSet& declScopes);
 
     void checkGlobalVarDecl(Node& decl);
 

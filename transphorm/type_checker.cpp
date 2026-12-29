@@ -7732,19 +7732,19 @@ void TypeChecker::checkByValueArgsCopyable(const CallableInfo* ci,
 // Whether `decl` declares a name this scope already declared, reporting it if so. Two
 // declarations of one name conflict when their hygienic scope sets are equal: a macro's
 // expansion carries its own, so two expansions of one macro in a block do not. The same node
-// checked again is not a second declaration. `name` and `scopes` are the declaration's own; a
-// global carries no scope set, so its is empty.
-bool TypeChecker::rejectRedeclaration(const Node& decl, ISymbol name, const ScopeSet& scopes) {
+// checked again is not a second declaration. `name` and `declScopes` are the declaration's own;
+// a global carries no scope set, so its is empty.
+bool TypeChecker::rejectRedeclaration(const Node& decl, ISymbol name, const ScopeSet& declScopes) {
     std::vector<std::pair<const Node*, ScopeSet>>& seen = currentScope().varDecls[name];
     for (const auto& [node, scopeSet] : seen) {
         if (node == &decl) return false;
-        if (scopeSet != scopes) continue;
+        if (scopeSet != declScopes) continue;
         diag.error(Strng("'") + name.c_str() + "' is already declared in this scope (line " +
                        std::to_string(node->getLocation().startLine).c_str() + ")",
                    decl.getLocation(), "");
         return true;
     }
-    seen.push_back({&decl, scopes});
+    seen.push_back({&decl, declScopes});
     return false;
 }
 
