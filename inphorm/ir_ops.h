@@ -1576,6 +1576,12 @@ enum class Op : uint16_t {
     VPACKUSWB_RM_MEM,  // vpackuswb yd, ys1, [mem]
     VPACKUSDW_RR,      // vpackusdw yd, ys1, ys2  ; dwords to unsigned words
     VPACKUSDW_RM_MEM,  // vpackusdw yd, ys1, [mem]
+    VANDNPS_RR,        // vandnps yd, ys1, ys2   ; ~ys1 & ys2, 8 x f32
+    VANDNPS_RM_MEM,    // vandnps yd, ys1, [mem]
+    // f32 to half floats, VCVTPH2PS's reverse: size is the SOURCE's width, the halves fill half of
+    // it. imm8 rounds: 0 to nearest even, 1 down, 2 up, 3 toward zero, bit 2 as MXCSR says. F16C.
+    VCVTPS2PH_RRI,     // vcvtps2ph xmm, ymm, imm8
+    VCVTPS2PH_MRI,     // vcvtps2ph [rd+disp], ymm, imm8 ; 8 x f32 -> m128
 
     // =========================================================================
     // Sentinel

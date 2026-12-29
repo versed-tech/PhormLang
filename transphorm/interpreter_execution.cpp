@@ -233,6 +233,29 @@ static float halfToFloat(uint16_t h) {
     return f;
 }
 
+// An f32 as a half float, rounded as VCVTPS2PH's imm8 says: 0 to nearest even, 1 down, 2 up, 3
+// toward zero, bit 2 the current mode. Past the largest half it is infinity, or that largest half
+// where the rounding is toward it. A NaN keeps the top of its payload and comes out quiet.
+static uint16_t floatToHalf(float x, uint8_t imm) {
+    const uint16_t sign = std::signbit(x) ? 0x8000 : 0;
+    if (std::isnan(x)) {
+        uint32_t bits;
+        std::memcpy(&bits, &x, sizeof bits);
+        return static_cast<uint16_t>(sign | 0x7E00 | ((bits >> 13) & 0x3FF));
+    }
+    const double magnitude = std::fabs(static_cast<double>(x));
+    if (magnitude == 0) return sign;
+    if (std::isinf(magnitude)) return static_cast<uint16_t>(sign | 0x7C00);
+    const bool nearest = (imm & 4) || (imm & 3) == 0;
+    const bool awayFromZero = !nearest && (imm & 3) == (sign ? 1 : 2);
+    const int exponent = std::max(std::ilogb(magnitude), -14);   // below 2^-14 the step stays 2^-24
+    if (exponent > 15) return static_cast<uint16_t>(sign | (nearest || awayFromZero ? 0x7C00 : 0x7BFF));
+    const double steps = std::ldexp(magnitude, 10 - exponent);   // in units of the half's last place
+    const double rounded = nearest ? std::nearbyint(steps) : awayFromZero ? std::ceil(steps) : std::floor(steps);
+    // A carry out of the fraction goes on into the exponent, and out of the largest half to infinity.
+    return static_cast<uint16_t>(sign | (((exponent + 14) << 10) + static_cast<int>(rounded)));
+}
+
 // The AVX compare predicate (VCMPSD / VCMPSS imm8, Intel SDM table 3-1). Bit 4 only
 // selects signaling vs quiet on a NaN, which changes an exception flag, never the
 // result, so the low four bits decide. `ord` is "neither operand is a NaN"; C++'s
@@ -874,12 +897,16 @@ void widenLanes(ExecutionContext& ctx, const Instruction& instr) {
 // width is its SOURCE's: each S lane of rs1 converted by f into a D, lane i of the destination
 // (packed into its low bytes when D is narrower), the rest zero.
 template <typename D, typename S, typename F>
-void convertLanes(ExecutionContext& ctx, const Instruction& instr, F f) {
+VectorReg convertedLanes(ExecutionContext& ctx, const Instruction& instr, F f) {
     const VectorReg a = ctx.cpu.vec[hwIndex(instr.rs1)];
     const int n = static_cast<int>(encodedVecBytes(instr) / sizeof(S));
     VectorReg r{};
     for (int i = 0; i < n; ++i) r.setLane<D>(i, f(a.lane<S>(i)));
-    ctx.cpu.vec[hwIndex(instr.rd)] = r;
+    return r;
+}
+template <typename D, typename S, typename F>
+void convertLanes(ExecutionContext& ctx, const Instruction& instr, F f) {
+    ctx.cpu.vec[hwIndex(instr.rd)] = convertedLanes<D, S>(ctx, instr, f);
 }
 
 // VBLENDVPS / VBLENDVPD: lane i of rs2 where the T-wide lane i of the mask (rs3) has its sign bit
@@ -2960,6 +2987,13 @@ void Interpreter::executeInstr(ExecutionContext& ctx, Instruction& instr) {
     case Op::VORPD_RR:  vecLanes2<uint64_t>(ctx.cpu, instr, [](uint64_t x, uint64_t y) { return x | y; }); break;
     case Op::VXORPD_RR: vecLanes2<uint64_t>(ctx.cpu, instr, [](uint64_t x, uint64_t y) { return x ^ y; }); break;
     case Op::VANDPS_RR: vecLanes2<uint32_t>(ctx.cpu, instr, [](uint32_t x, uint32_t y) { return x & y; }); break;
+    case Op::VANDNPS_RR: vecLanes2<uint32_t>(ctx.cpu, instr, [](uint32_t x, uint32_t y) { return ~x & y; }); break;
+    case Op::VANDNPS_RM_MEM: {
+        VectorReg m{};
+        loadPacked(&m, effectiveAddr(ctx.cpu, instr), encodedVecBytes(instr));
+        vecLanes2With<uint32_t>(ctx.cpu, instr, m, [](uint32_t x, uint32_t y) { return ~x & y; });
+        break;
+    }
     case Op::VORPS_RR:  vecLanes2<uint32_t>(ctx.cpu, instr, [](uint32_t x, uint32_t y) { return x | y; }); break;
     case Op::VXORPS_RR: vecLanes2<uint32_t>(ctx.cpu, instr, [](uint32_t x, uint32_t y) { return x ^ y; }); break;
     case Op::VXORPS_ZERO_RR: {   // the whole register: the write zeroes every byte above it as well
@@ -3179,6 +3213,15 @@ void Interpreter::executeInstr(ExecutionContext& ctx, Instruction& instr) {
     // VCVTPD2PS: its size is the SOURCE's width (the encoder's VEX.L), as on the hardware: 16
     // reads an xmm, two doubles; the floats fill the low half of that width, the rest zero.
     case Op::VCVTPD2PS_RR: convertLanes<float, double>(ctx, instr, [](double x) { return static_cast<float>(x); }); break;
+    // VCVTPS2PH: the same, to a register or to memory, where only the halves are written.
+    case Op::VCVTPS2PH_RRI: case Op::VCVTPS2PH_MRI: {
+        const uint8_t rounding = static_cast<uint8_t>(instr.imm);
+        const VectorReg r =
+            convertedLanes<uint16_t, float>(ctx, instr, [rounding](float x) { return floatToHalf(x, rounding); });
+        if (instr.op == Op::VCVTPS2PH_RRI) ctx.cpu.vec[hwIndex(instr.rd)] = r;
+        else std::memcpy(reinterpret_cast<void*>(effectiveAddr(ctx.cpu, instr)), &r, encodedVecBytes(instr) / 2);
+        break;
+    }
 
     // ---- FMA3 fused multiply-add --------------------------
     // 213 : rd = rd * rs1 + rs2  (dst is multiplicand ; 3rd op is addend)

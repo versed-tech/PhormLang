@@ -3625,6 +3625,8 @@ EvexForm evexFormOf(InstrDesc::FasmKind k) {
     case FK::AVX_BROADCAST_RR:          return reg({"Zd, X1"});
     case FK::AVX_WIDEN_RR:              return reg({"Zd, Y1"});
     case FK::AVX_2OP_ASYM_XMM_YMM:      return reg({"Yd, Z1"});
+    case FK::AVX_NARROW_RRI:            return reg({"Yd, Z1, #"});
+    case FK::AVX_NARROW_STORE_I:        return mem(EvexMemShape::StoreImm);
     case FK::AVX_MEM_LOAD:              return mem(EvexMemShape::Load);
     case FK::AVX_MEM_STORE:             return mem(EvexMemShape::Store);
     case FK::AVX_PACKED_3OP_RM_MEM:
@@ -3654,6 +3656,8 @@ const char* vecLengthTemplateOf(InstrDesc::FasmKind k) {
     case FK::AVX_BROADCAST_RR:          return "Zd, X1";
     case FK::AVX_WIDEN_RR:              return "Zd, Y1";
     case FK::AVX_2OP_ASYM_XMM_YMM:      return "Yd, Z1";
+    case FK::AVX_NARROW_RRI:            return "Yd, Z1, #";
+    case FK::AVX_NARROW_STORE_I:        return "M, Z1, #";
     case FK::AVX_BLENDV_RR:             return "Zd, Z1, Z2, Z3";
     case FK::AVX_INSERT_RRI:            return "Zd, Z1, X2, #";
     case FK::AVX_EXTRACT_RRI:           return "Xd, Z1, #";
@@ -3826,6 +3830,8 @@ void infer_evex_reg(const char* mnemonic, bool required, const std::vector<const
 // ----- EVEX memory forms (disp8*N) --------------------------------------------
 
 bool isEvexGatherShape(EvexMemShape s) { return s == EvexMemShape::Gather || s == EvexMemShape::GatherHalf; }
+bool isEvexStoreShape(EvexMemShape s) { return s == EvexMemShape::Store || s == EvexMemShape::StoreImm; }
+int64_t evexMemImm(EvexMemShape s) { return s == EvexMemShape::CmpK || s == EvexMemShape::StoreImm ? 5 : 0; }
 
 std::string evex_mem_operands(EvexMemShape shape, char width, int reg, int src, const std::string& addr) {
     const std::string r = std::string(1, width) + "mm" + std::to_string(reg);
@@ -3840,6 +3846,7 @@ std::string evex_mem_operands(EvexMemShape shape, char width, int reg, int src, 
     switch (shape) {
     case EvexMemShape::Load:    return r + ", [" + addr + "]";
     case EvexMemShape::Store:   return "[" + addr + "], " + r;
+    case EvexMemShape::StoreImm: return "[" + addr + "], " + r + ", 5";
     case EvexMemShape::ThreeOp: return r + ", " + std::string(1, width) + "mm" + std::to_string(src) + ", [" + addr + "]";
     case EvexMemShape::CmpK:    // the k register within the eight, the predicate 5 (as the reg forms' probes)
         return "k" + std::to_string(evex_k_reg(reg)) + ", " + std::string(1, width) + "mm" + std::to_string(src) +
@@ -3976,11 +3983,11 @@ void infer_evex_mem(const char* mnemonic, bool required, EvexMemShape shape, boo
                 row.opcode_len = 1;
                 row.has_modrm  = true;
                 row.modrm_rule = static_cast<uint8_t>(static_cast<uint8_t>(f.mod) |
-                                                      (shape == EvexMemShape::Store ? ModRm::kRegFromRs1 : 0));
+                                                      (isEvexStoreShape(shape) ? ModRm::kRegFromRs1 : 0));
                 row.disp_size  = f.dispBytes;
                 const bool viaVvvv = shape == EvexMemShape::ThreeOp || shape == EvexMemShape::CmpK;
                 row.vex_info   = viaVvvv ? Vex::kVvvvFromRs1 : 0;   // the routing
-                row.imm_size   = shape == EvexMemShape::CmpK ? 1 : 0;
+                row.imm_size   = evexMemImm(shape) != 0 ? 1 : 0;
                 row.evex_info  = static_cast<uint16_t>(ep.evex_info | tuple);
             } else if ((ep.evex_info | tuple) != sub.variants.back().evex_info ||
                        ep.opcode_byte != sub.variants.back().opcode[0]) {
@@ -3991,7 +3998,7 @@ void infer_evex_mem(const char* mnemonic, bool required, EvexMemShape shape, boo
             switch (shape) {
             case EvexMemShape::Load:
                 pr.rd_idx = g.data; pr.rs1_idx = g.base; pr.base_pos = MemBasePos::Rs1; break;
-            case EvexMemShape::Store:
+            case EvexMemShape::Store: case EvexMemShape::StoreImm:
                 pr.rd_idx = g.base; pr.rs1_idx = g.data; pr.base_pos = MemBasePos::Rd; break;
             case EvexMemShape::ThreeOp:
                 pr.rd_idx = g.data; pr.rs1_idx = g.src; pr.rs2_idx = g.base; pr.base_pos = MemBasePos::Rs2; break;
@@ -4002,7 +4009,7 @@ void infer_evex_mem(const char* mnemonic, bool required, EvexMemShape shape, boo
                 pr.rd_idx = g.data; pr.rs1_idx = -1; pr.rs2_idx = g.base; pr.rs3_idx = g.src; pr.scale = 8;
                 pr.mask_idx = 1; pr.base_pos = MemBasePos::Rs2; break;
             }
-            pr.imm = shape == EvexMemShape::CmpK ? 5 : 0;
+            pr.imm = evexMemImm(shape);
             pr.disp = f.disp;
             pr.variant_idx = vi;
             pr.fasm_bytes = bytes;
@@ -4093,13 +4100,14 @@ InferResult infer_avx_shift_imm_rri(const char* mnemonic) {
 
 // A VEX memory load / store, probed with register `reg` (index 1): `ymm1` for the packed
 // moves, `xmm1` for the scalar VMOVSD / VMOVSS, which have no ymm form. A masked store
-// (`mask`, index 3) names it between the address and the value; it rides in VEX.vvvv.
+// (`mask`, index 3) names it between the address and the value; it rides in VEX.vvvv. `imm8`: a
+// trailing imm8 follows (VCVTPS2PH), probed as 0 and checked after the displacement.
 static InferResult infer_avx_mem_with(const char* mnemonic, bool is_store, const char* reg,
-                                      const char* mask) {
+                                      const char* mask, bool imm8) {
     auto operands = [&](const DispForm& form) {
         const std::string addr = std::string("[rcx") + form.suffix + "]";
-        return is_store ? addr + ", " + (mask ? std::string(mask) + ", " : "") + reg
-                        : std::string(reg) + ", " + addr;
+        return (is_store ? addr + ", " + (mask ? std::string(mask) + ", " : "") + reg
+                         : std::string(reg) + ", " + addr) + (imm8 ? ", 0" : "");
     };
     auto each = [&](SubInfer& sub, uint8_t vi, const DispForm& form,
                     const std::vector<uint8_t>& bytes, const VexParsed& vp) -> InferResult {
@@ -4120,10 +4128,14 @@ static InferResult infer_avx_mem_with(const char* mnemonic, bool is_store, const
         const std::string bad = check_vex_mem_disp(bytes, vp.modrm_off, vp.payload_off, form,
                                                    mnemonic);
         if (!bad.empty()) return fail(bad);
+        const size_t imm_off = vp.payload_off + form.dispBytes;
+        if (imm8 && (bytes.size() != imm_off + 1 || bytes[imm_off] != 0x00))
+            return failf("`%s` AVX mem: no trailing imm8 0x00 after the displacement", mnemonic);
 
         uint8_t modrm_rule = static_cast<uint8_t>(form.mod);
         if (is_store) modrm_rule |= ModRm::kRegFromRs1;
         EncRow& row = vex_mem_row(sub, vp, form, modrm_rule);
+        row.imm_size   = imm8 ? 1 : 0;
         row.vex_info   = vp.vex_info | (mask ? Vex::kVvvvFromRs3 : 0);
 
         // Both slots hold index 1 either way -- FASM probes `xmm1` and `rcx`, whose
@@ -4142,21 +4154,25 @@ static InferResult infer_avx_mem_with(const char* mnemonic, bool is_store, const
 }
 
 InferResult infer_avx_mem(const char* mnemonic, bool is_store) {
-    return infer_avx_mem_with(mnemonic, is_store, "ymm1", nullptr);
+    return infer_avx_mem_with(mnemonic, is_store, "ymm1", nullptr, false);
+}
+
+InferResult infer_avx_store_imm(const char* mnemonic) {
+    return infer_avx_mem_with(mnemonic, /*is_store=*/true, "ymm1", nullptr, /*imm8=*/true);
 }
 
 InferResult infer_avx_scalar_mem(const char* mnemonic, bool is_store) {
-    return infer_avx_mem_with(mnemonic, is_store, "xmm1", nullptr);
+    return infer_avx_mem_with(mnemonic, is_store, "xmm1", nullptr, false);
 }
 
 InferResult infer_kmov_mem(const char* mnemonic, bool is_store) {
-    return infer_avx_mem_with(mnemonic, is_store, "k1", nullptr);
+    return infer_avx_mem_with(mnemonic, is_store, "k1", nullptr, false);
 }
 
 // VCVTTSD2SI r64, m64: a load whose register is the GPR destination (rcx, index 1 as
 // xmm1 is), so the memory probe applies as it is; VEX.W1 is the r64.
 InferResult infer_avx_cvt_from_fp_mem(const char* mnemonic) {
-    InferResult r = infer_avx_mem_with(mnemonic, /*is_store=*/false, "rcx", nullptr);
+    InferResult r = infer_avx_mem_with(mnemonic, /*is_store=*/false, "rcx", nullptr, false);
     if (!r.ok) return r;
     for (const EncRow& row : r.subs[0].variants) {
         if ((row.vex_info & Vex::kW) == 0) {
@@ -4168,7 +4184,7 @@ InferResult infer_avx_cvt_from_fp_mem(const char* mnemonic) {
 }
 
 InferResult infer_avx_mask_store(const char* mnemonic) {
-    return infer_avx_mem_with(mnemonic, /*is_store=*/true, "ymm1", "ymm3");
+    return infer_avx_mem_with(mnemonic, /*is_store=*/true, "ymm1", "ymm3", false);
 }
 
 

@@ -3478,6 +3478,130 @@ TEST_CASE("#asm: VCVTPH2PS widens every half float", "[asm][vec][halves]") {
     REQUIRE(Runtime().run(src, g_testOptLevel) == 0);
 }
 
+// VCVTPS2PH at `v`'s width, to a register and to memory, in the four roundings: the f32 of every
+// half below infinity gives that half, and a value between two neighbours the one the rounding
+// says. `between` holds the two neighbours' own f32 bits, so nothing here converts to half but the
+// instruction. The bytes after the halves a store writes keep what they held.
+static Strng halvesProgram(const std::string& v, const std::string& half, int lanes) {
+    std::string body;
+    for (int mode = 0; mode < 4; ++mode) {
+        const std::string m = std::to_string(mode), at = std::to_string(mode * 64);
+        body += "VCVTPS2PH " + half + "1, " + v + "0, " + m + "; VMOVDQU [rdx + " + at + "], " + half + "1;\n" +
+                "LEA rax, [r8 - 40]; VCVTPS2PH [rax + " + std::to_string(mode * 64 + 40) + "], " + v + "0, " + m + ";\n";
+    }
+    const std::string src = R"(
+        const int LANES = )" + std::to_string(lanes) + R"(;
+        // The f32 bits of a half that is not negative: exact, subnormals through a float's arithmetic.
+        function widened(u32 h) -> u32 {
+            if (h < 0x400) { return bit_cast<u32>(f32(int(h)) * bit_cast<f32>(u32(0x33800000))); }
+            return ((h >> 10) + 112) << 23 | (h & 0x3FF) << 13;
+        }
+        function main() -> int {
+            f32<16> x;
+            u32<16> low; u32<16> place; u32<16> negative;
+            u16<128> from_reg, from_mem;
+            for 0..128 : i { from_reg[i] = 0; from_mem[i] = 0x5A5A; }
+            int bad = 0;
+            for (int first = 0; first < 31744 * 8; first += LANES) {
+                for 0..LANES : i {
+                    // The half `low`, or a quarter, a half or three quarters of the way to the next,
+                    // of either sign. The one after the largest is infinity.
+                    const int k = (first + i) % (31744 * 8);
+                    low[i] = u32(k / 8); place[i] = u32(k / 2 % 4); negative[i] = u32(k % 2);
+                    const u32 a = widened(low[i]), b = widened(low[i] + 1);
+                    const f32 fa = bit_cast<f32>(a), fb = bit_cast<f32>(b);
+                    const f32 value = fa + (fb - fa) * (f32(int(place[i])) * 0.25);
+                    x[i] = negative[i] != 0 ? -value : value;
+                }
+                #asm in(rcx, &x[0]), in(rdx, &from_reg[0]), in(r8, &from_mem[0]), clobber(rax, )" + v + "0, " + v + R"(1) {
+                    VMOVUPS )" + v + R"(0, [rcx];
+                    )" + body + R"(
+                    VZEROUPPER;
+                }
+                for 0..4 : mode {
+                    for 0..LANES : i {
+                        const bool up = mode == 0 ? place[i] == 3 || (place[i] == 2 && (low[i] & 1) == 1)
+                                      : mode == 1 ? negative[i] == 1 && place[i] != 0
+                                      : mode == 2 ? negative[i] == 0 && place[i] != 0 : false;
+                        const u32 want = low[i] + (up ? 1 : 0) + (negative[i] << 15);
+                        const int at = int(mode) * 32 + int(i);
+                        if (u32(from_reg[at]) != want || u32(from_mem[at]) != want) { bad += 1; }
+                    }
+                    if (from_mem[int(mode) * 32 + LANES] != 0x5A5A) { bad += 1; }
+                }
+            }
+            // Infinities, NaNs (quiet, the top of the payload kept) and values past every half.
+            const auto BITS = [0x7F800000, 0x7F801000, 0x7FC02000, 0x7F7FFFFF, 0x47800000, 0x00000001, 0x33000000, 0];
+            const auto WANT = [0x7C00, 0x7E00, 0x7E01, 0x7C00, 0x7C00, 0, 0, 0,
+                               0x7C00, 0x7E00, 0x7E01, 0x7BFF, 0x7BFF, 0, 0, 0,
+                               0x7C00, 0x7E00, 0x7E01, 0x7C00, 0x7C00, 1, 1, 0,
+                               0x7C00, 0x7E00, 0x7E01, 0x7BFF, 0x7BFF, 0, 0, 0];
+            for (int first = 0; first < 8; first += LANES) {
+                for 0..LANES : i { x[i] = bit_cast<f32>(u32(BITS[(first + int(i)) % 8])); }
+                #asm in(rcx, &x[0]), in(rdx, &from_reg[0]), in(r8, &from_mem[0]), clobber(rax, )" + v + "0, " + v + R"(1) {
+                    VMOVUPS )" + v + R"(0, [rcx];
+                    )" + body + R"(
+                    VZEROUPPER;
+                }
+                for 0..4 : mode {
+                    for 0..LANES : i {
+                        const int want = WANT[int(mode) * 8 + (first + int(i)) % 8], at = int(mode) * 32 + int(i);
+                        if (int(from_reg[at]) != want || int(from_mem[at]) != want) { bad += 1; }
+                    }
+                }
+            }
+            return bad;
+        }
+    )";
+    return Strng(src.c_str(), src.size());
+}
+
+TEST_CASE("#asm: VCVTPS2PH rounds every half's neighbourhood as its imm8 says", "[asm][vec][halves]") {
+    REQUIRE(Runtime().run(halvesProgram("xmm", "xmm", 4), g_testOptLevel) == 0);
+    REQUIRE(Runtime().run(halvesProgram("ymm", "xmm", 8), g_testOptLevel) == 0);
+}
+
+TEST_CASE("#asm: VCVTPS2PH at 512 bits", "[asm][vec][halves][evex]") {
+    if (!runsAtLevel(4)) return;
+    REQUIRE(Runtime().run(halvesProgram("zmm", "ymm", 16), g_testOptLevel) == 0);
+}
+
+// VANDNPS clears in its second source the bits its FIRST has set: with the sign mask first, a
+// magnitude. Its two sources are different values, so the wrong one inverted shows.
+static Strng andNotProgram(const std::string& v, int lanes) {
+    const std::string src = R"(
+        const int LANES = )" + std::to_string(lanes) + R"(;
+        function main() -> int {
+            u32<16> a, b, from_reg, from_mem;
+            for 0..LANES : i { a[i] = u32(i) * 0x9E3779B9 + 0x80000000; b[i] = u32(i) * 0x85EBCA6B + 0xBF800001; }
+            #asm in(rcx, &a[0]), in(rdx, &b[0]), in(r8, &from_reg[0]), in(r9, &from_mem[0]),
+                 clobber(rax, )" + v + "0, " + v + "1, " + v + R"(2) {
+                VMOVUPS )" + v + "0, [rcx]; VMOVUPS " + v + "1, [rdx];\nVANDNPS " + v + "2, " + v + "0, " + v +
+                "1; VMOVUPS [r8], " + v + "2;\nLEA rax, [rdx - 40]; VANDNPS " + v + "2, " + v +
+                "0, [rax + 40]; VMOVUPS [r9], " + v + R"(2;
+                VZEROUPPER;
+            }
+            int bad = 0;
+            for 0..LANES : i {
+                const u32 want = ~a[i] & b[i];
+                if (from_reg[i] != want || from_mem[i] != want) { bad += 1; }
+            }
+            return bad;
+        }
+    )";
+    return Strng(src.c_str(), src.size());
+}
+
+TEST_CASE("#asm: VANDNPS inverts its first source", "[asm][vec][andnot]") {
+    REQUIRE(Runtime().run(andNotProgram("xmm", 4), g_testOptLevel) == 0);
+    REQUIRE(Runtime().run(andNotProgram("ymm", 8), g_testOptLevel) == 0);
+}
+
+TEST_CASE("#asm: VANDNPS at 512 bits", "[asm][vec][andnot][evex]") {
+    if (!runsAtLevel(4)) return;
+    REQUIRE(Runtime().run(andNotProgram("zmm", 16), g_testOptLevel) == 0);
+}
+
 // A prefetch changes no register and no memory, and an address nothing is mapped at does not fault.
 TEST_CASE("#asm: prefetches take an address alone and never fault", "[asm][prefetch]") {
     Strng src = R"(

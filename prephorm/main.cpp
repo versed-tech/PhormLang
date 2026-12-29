@@ -144,6 +144,8 @@ const char* fasm_kind_name(InstrDesc::FasmKind k) {
         case InstrDesc::FasmKind::AVX_INSERT_RRI:    return "AVX_INSERT_RRI";
         case InstrDesc::FasmKind::AVX_GPR_FROM_XMM_RI: return "AVX_GPR_FROM_XMM_RI";
         case InstrDesc::FasmKind::AVX_INSERT_RM_MEM_I: return "AVX_INSERT_RM_MEM_I";
+        case InstrDesc::FasmKind::AVX_NARROW_RRI:    return "AVX_NARROW_RRI";
+        case InstrDesc::FasmKind::AVX_NARROW_STORE_I: return "AVX_NARROW_STORE_I";
         case InstrDesc::FasmKind::MEM_LOAD_EXTEND:   return "MEM_LOAD_EXTEND";
     }
     return "?";
@@ -488,6 +490,9 @@ InferResult run_vex_inference(const InstrDesc& d) {
         case InstrDesc::FasmKind::AVX_MASK_MEM_STORE:
             if (!d.fasm_mnemonic) { r.error = "no mnemonic"; return r; }
             return infer_avx_mask_store(d.fasm_mnemonic);
+        case InstrDesc::FasmKind::AVX_NARROW_STORE_I:
+            if (!d.fasm_mnemonic) { r.error = "no mnemonic"; return r; }
+            return infer_avx_store_imm(d.fasm_mnemonic);
         case InstrDesc::FasmKind::AVX_BROADCAST_RR:
             if (!d.fasm_mnemonic) { r.error = "no mnemonic"; return r; }
             return infer_avx_broadcast_rr(d.fasm_mnemonic);
@@ -573,6 +578,7 @@ InferResult run_vex_inference(const InstrDesc& d) {
             if (!d.fasm_mnemonic) { r.error = "no mnemonic"; return r; }
             return infer_avx_3op_rri(d.fasm_mnemonic, "ymm", "xmm");
         case InstrDesc::FasmKind::AVX_EXTRACT_RRI:
+        case InstrDesc::FasmKind::AVX_NARROW_RRI:
             if (!d.fasm_mnemonic) { r.error = "no mnemonic"; return r; }
             return infer_avx_extract_rri(d.fasm_mnemonic, "xmm0, ymm1, 0");
         PHORM_CASES_EVEX_ONLY_FASM_KINDS:   // EVEX only: no VEX cell (evexFormOf)

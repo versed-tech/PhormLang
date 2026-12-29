@@ -131,9 +131,12 @@ void infer_evex_reg(const char* mnemonic, bool required, const std::vector<const
 // The operand order of an EVEX memory form: `reg, [mem]`, `[mem], reg`, or `reg, src, [mem]`.
 // CmpK: `kd, src, [mem], imm8`, a compare into a k register with a memory source. Gather:
 // `data{k1}, [base + idx*8 + disp]`, the index a vector of the data's width; GatherHalf the same
-// with an index of half the width (VGATHERDPD's eight dwords for eight doubles).
-enum class EvexMemShape : uint8_t { Load, Store, ThreeOp, CmpK, Gather, GatherHalf };
+// with an index of half the width (VGATHERDPD's eight dwords for eight doubles). StoreImm:
+// `[mem], reg, imm8` (VCVTPS2PH).
+enum class EvexMemShape : uint8_t { Load, Store, ThreeOp, CmpK, Gather, GatherHalf, StoreImm };
 bool isEvexGatherShape(EvexMemShape s);
+bool isEvexStoreShape(EvexMemShape s);
+int64_t evexMemImm(EvexMemShape s);   // the imm8 evex_mem_operands writes for the shape, 0 for none
 
 // How an op of a FasmKind is probed for its EVEX form: not at all (no EVEX inference for the
 // kind yet, or never), as a register form under `templates` (infer_evex_reg), or as a memory
@@ -478,6 +481,7 @@ InferResult infer_avx_mem(const char* mnemonic, bool is_store);
 InferResult infer_avx_scalar_mem(const char* mnemonic, bool is_store);   // xmm, no ymm form
 InferResult infer_kmov_mem(const char* mnemonic, bool is_store);         // KMOVQ k <-> m64
 InferResult infer_avx_mask_store(const char* mnemonic);   // `[mem], ymm_mask, ymm`
+InferResult infer_avx_store_imm(const char* mnemonic);    // `[mem], ymm, imm8` (VCVTPS2PH)
 // AVX/AVX2 register broadcast : VBROADCASTSS_RR / VBROADCASTSD_RR.
 // Probes `<mn> ymm1, xmm0` -- YMM dest + XMM source, distinct from
 // AVX_2OP_RR which probes ymm+ymm.
@@ -528,7 +532,7 @@ InferResult infer_avx_cvt_from_fp_mem(const char* mnemonic);   // `<mn> r64, [me
 // VCMPSD / VCMPSS (AVX_SCALAR_3OP_RRI), which FASM accepts only on xmm, "ymm"/"xmm" for
 // VINSERTF128 (AVX_INSERT_RRI).
 InferResult infer_avx_3op_rri(const char* mnemonic, const char* width, const char* rmWidth);
-// AVX extract: probes `<mn> <operands>` -- `xmm0, ymm1, 0` for VEXTRACTF128,
+// AVX extract: probes `<mn> <operands>` -- `xmm0, ymm1, 0` for VEXTRACTF128 and VCVTPS2PH,
 // `rax, xmm1, 0` for VPEXTRQ -- source in ModR/M.reg, destination in rm.
 InferResult infer_avx_extract_rri(const char* mnemonic, const char* operands);
 // AVX 2-op RR at XMM (L=0) width : VCVTDQ2PS_XMM_RR

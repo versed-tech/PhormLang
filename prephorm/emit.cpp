@@ -201,6 +201,8 @@ EncDesc::EncKind enc_kind_for_fasm(InstrDesc::FasmKind fasm_kind) {
     case InstrDesc::FasmKind::AVX_INSERT_RRI:
     case InstrDesc::FasmKind::AVX_GPR_FROM_XMM_RI:
     case InstrDesc::FasmKind::AVX_INSERT_RM_MEM_I:
+    case InstrDesc::FasmKind::AVX_NARROW_RRI:
+    case InstrDesc::FasmKind::AVX_NARROW_STORE_I:
     case InstrDesc::FasmKind::AVX_SHIFT_IMM_RRI:
     PHORM_CASES_EVEX_ONLY_FASM_KINDS:
     case InstrDesc::FasmKind::KMASK_FROM_GPR:

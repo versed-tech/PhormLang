@@ -436,6 +436,12 @@ std::optional<std::string> FormatInstrRun::vecAlu() {
         case FK::AVX_INSERT_RM_MEM_I:
             return m + " " + xname(in.rd, 32) + ", " + xname(in.rs1, 32) + ", " +
                    fmtMem(in, mbase, midx) + ", " + immStr(in.imm);
+        // VCVTPS2PH: the dest, or the memory written, is half the source, whose width the
+        // encoder's length is; imm8.
+        case FK::AVX_NARROW_RRI:
+            return m + " " + xname(in.rd, vecBytes / 2) + ", " + xname(in.rs1, vecBytes) + ", " + immStr(in.imm);
+        case FK::AVX_NARROW_STORE_I:
+            return m + " " + fmtMem(in, mbase, midx) + ", " + xname(in.rs1, vecBytes) + ", " + immStr(in.imm);
         default:
             break;
     }

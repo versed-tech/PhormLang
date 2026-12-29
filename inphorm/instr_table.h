@@ -699,6 +699,14 @@ struct InstrDesc {
         AVX_PACKED_3OP_RM_MEM_YMM,
                         // AVX_PACKED_3OP_RM_MEM for an op with no xmm form (VPERMD):
                         // the same probe and map, its goldens at ymm alone.
+        AVX_NARROW_RRI,
+                        // `<mn> xmm, ymm, imm8` -- a narrowing op with an imm8
+                        // (VCVTPS2PH, VEX.66.0F3A.W0 1D): AVX_EXTRACT_RRI's map, the
+                        // dest HALF the source at every length (as AVX_2OP_ASYM_XMM_YMM),
+                        // so it has an xmm-source and an EVEX zmm-source form too.
+        AVX_NARROW_STORE_I,
+                        // `<mn> [mem], ymm, imm8` -- AVX_NARROW_RRI to memory:
+                        // AVX_MEM_STORE's map plus the imm8; half a vector is written.
         EVEX_EXTRACT_256_RRI,
                         // `<mn> ymm, zmm, imm8` -- VEXTRACTI64X4 / F64X4
                         // (EVEX.512.66.0F3A.W1 3B / 1B): AVX_EXTRACT_RRI's map one size

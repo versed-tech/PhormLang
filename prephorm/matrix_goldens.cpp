@@ -891,11 +891,12 @@ bool collect_avx_mem_load(const InstrDesc& d, std::vector<GoldenRow>& out,
 }
 
 // A masked store also names its mask (rs3, in VEX.vvvv): a low and a high register, so the
-// vvvv inversion of both halves is checked.
+// vvvv inversion of both halves is checked. A narrowing store takes an imm8, 1.
 bool collect_avx_mem_store(const InstrDesc& d, std::vector<GoldenRow>& out,
                            std::string& error) {
     constexpr int32_t kDisp = 0x10000;
     const bool masked = d.fasm_kind == InstrDesc::FasmKind::AVX_MASK_MEM_STORE;
+    const bool imm8 = d.fasm_kind == InstrDesc::FasmKind::AVX_NARROW_STORE_I;
     for (uint8_t size : avxMemSizes(d)) {
         for (int y : kYmmSample) {
             const std::string reg = (size == 32) ? ymm_name(y) : xmm_name(y);
@@ -903,10 +904,10 @@ bool collect_avx_mem_store(const InstrDesc& d, std::vector<GoldenRow>& out,
             const std::string maskArg =
                 masked ? ((size == 32) ? ymm_name(m) : xmm_name(m)) + ", " : std::string();
             char snippet[128];
-            std::snprintf(snippet, sizeof(snippet), "%s [rcx+%d], %s%s",
-                          d.fasm_mnemonic, kDisp, maskArg.c_str(), reg.c_str());
+            std::snprintf(snippet, sizeof(snippet), "%s [rcx+%d], %s%s%s",
+                          d.fasm_mnemonic, kDisp, maskArg.c_str(), reg.c_str(), imm8 ? ", 1" : "");
             if (!append_case(out, case_id("avxs", d, size, x64::RCX, y), d,
-                             size, x64::RCX, y, -1, m, 0, 0, kDisp, 0,
+                             size, x64::RCX, y, -1, m, 0, imm8 ? 1 : 0, kDisp, 0,
                              snippet, error)) {
                 return false;
             }
@@ -1312,6 +1313,8 @@ const char* kind_name(InstrDesc::FasmKind k) {
         case FK::AVX_INSERT_RRI: return "AVX_INSERT_RRI";
         case FK::AVX_GPR_FROM_XMM_RI: return "AVX_GPR_FROM_XMM_RI";
         case FK::AVX_INSERT_RM_MEM_I: return "AVX_INSERT_RM_MEM_I";
+        case FK::AVX_NARROW_RRI: return "AVX_NARROW_RRI";
+        case FK::AVX_NARROW_STORE_I: return "AVX_NARROW_STORE_I";
         case FK::MEM_LOAD_EXTEND: return "MEM_LOAD_EXTEND";
     }
     return "?";
@@ -1517,6 +1520,7 @@ bool collect_by_fasm_kind(const InstrDesc& d,
         case FK::AVX_MEM_STORE:
         case FK::AVX_SCALAR_MEM_STORE:
         case FK::AVX_MASK_MEM_STORE:
+        case FK::AVX_NARROW_STORE_I:
             ok = collect_avx_mem_store(d, rows, error);
             break;
         case FK::AVX_BROADCAST_RR:
@@ -1598,6 +1602,10 @@ bool collect_by_fasm_kind(const InstrDesc& d,
             break;
         case FK::AVX_EXTRACT_RRI:
             ok = collect_avx_extract_rri(d, rows, error, "xmm0", "ymm1", "xmm10", "ymm9", 0, 10, 32);
+            break;
+        case FK::AVX_NARROW_RRI:   // the extract's cases, and an xmm source's
+            ok = collect_avx_extract_rri(d, rows, error, "xmm0", "ymm1", "xmm10", "ymm9", 0, 10, 32)
+              && collect_avx_extract_rri(d, rows, error, "xmm0", "xmm1", "xmm10", "xmm9", 0, 10, 16);
             break;
         PHORM_CASES_EVEX_ONLY_FASM_KINDS:   // EVEX only: its cases are collect_evex's
             ok = true;
@@ -1686,14 +1694,14 @@ bool collect_evex(const InstrDesc& d, std::vector<GoldenRow>& out, std::string& 
                             std::string(mn) + " " + evex_mem_operands(f.memShape, width, regs[0], regs[1], addr);
                         if (!fasm_assemble(snippet, bytes, refused)) continue;
                         int rd = regs[0], rs1 = b.idx, rs2 = -1;
-                        if (f.memShape == EvexMemShape::Store) { rd = b.idx; rs1 = regs[0]; }
+                        if (isEvexStoreShape(f.memShape)) { rd = b.idx; rs1 = regs[0]; }
                         if (f.memShape == EvexMemShape::ThreeOp) { rs1 = regs[1]; rs2 = b.idx; }
                         if (f.memShape == EvexMemShape::CmpK) { rd = evex_k_reg(regs[0]); rs1 = regs[1]; rs2 = b.idx; }
                         const bool gather = isEvexGatherShape(f.memShape);   // index in rs3 at scale 8, under k1
                         if (gather) { rs1 = -1; rs2 = b.idx; }
                         const std::string id = case_id("evexm", d, static_cast<uint8_t>(len), regs[0], b.idx) +
                                                "_d" + std::to_string(disp);
-                        const int64_t imm = f.memShape == EvexMemShape::CmpK ? 5 : 0;   // evex_mem_operands' predicate
+                        const int64_t imm = evexMemImm(f.memShape);
                         if (!append_case(out, id, d, static_cast<uint8_t>(len), rd, rs1, rs2, gather ? regs[1] : -1,
                                          gather ? 8 : 0, imm, disp, 0, snippet, error))
                             return false;

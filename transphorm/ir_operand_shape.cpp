@@ -498,7 +498,7 @@ static OperandShape computeOperandShape(Op op) {
         case Op::VPCMPGTQ_RM_MEM:
         case Op::VPMADDUBSW_RM_MEM: case Op::VPMADDWD_RM_MEM:
         case Op::VPACKSSWB_RM_MEM: case Op::VPACKSSDW_RM_MEM:
-        case Op::VPACKUSWB_RM_MEM: case Op::VPACKUSDW_RM_MEM:
+        case Op::VPACKUSWB_RM_MEM: case Op::VPACKUSDW_RM_MEM: case Op::VANDNPS_RM_MEM:
         case Op::VMOVHPD_RM_MEM: case Op::VPERMD_RM_MEM:
         case Op::VMASKMOVPD_RM: case Op::VMASKMOVPS_RM:
         case Op::VPMASKMOVD_RM: case Op::VPMASKMOVQ_RM: {
@@ -587,6 +587,12 @@ static OperandShape computeOperandShape(Op op) {
             OperandShape s;
             s.rd = def(G); s.rs1 = use(X); s.rs2 = use(G); s.rs3 = use(G);
             s.disp = true; s.scale = true; s.size = true; s.flags = true; return s;
+        }
+        // VCVTPS2PH to memory: a store's shape, the imm8 rounding.
+        case Op::VCVTPS2PH_MRI: {
+            OperandShape s;
+            s.rd = def(G); s.rs1 = use(X); s.rs2 = use(G); s.rs3 = use(G);
+            s.disp = true; s.scale = true; s.size = true; s.imm = true; s.flags = true; return s;
         }
         // ENC_ARITH_RM : memory loads/stores + indexed RMW (full SIB wire form)
         case Op::MOV_RM: case Op::MOVX_RM: case Op::MOV_MR:
@@ -792,7 +798,9 @@ static OperandShape computeOperandShape(Op op) {
             auto s = rdRs1Rs2(X, X, X, true); s.imm = true; return s;
         }
         // VEXTRACTF128: xmm <- one 128-bit half of a ymm, imm8 picks it; the 64X4s a ymm <- a zmm's;
-        // VEXTRACTF32X4 an xmm <- one of a zmm's four 128-bit lanes.
+        // VEXTRACTF32X4 an xmm <- one of a zmm's four 128-bit lanes. VCVTPS2PH: half its source's
+        // width, the imm8 rounding.
+        case Op::VCVTPS2PH_RRI:
         case Op::VEXTRACTF128_RRI: case Op::VEXTRACTI128_RRI:
         case Op::VEXTRACTI64X4_RRI: case Op::VEXTRACTF64X4_RRI: case Op::VEXTRACTF32X4_RRI: {
             OperandShape s; s.rd = def(X); s.rs1 = use(X); s.imm = true; s.size = true; return s;
@@ -1012,7 +1020,7 @@ static OperandShape computeOperandShape(Op op) {
         case Op::VADDPS_RR: case Op::VSUBPS_RR: case Op::VMULPS_RR: case Op::VDIVPS_RR:
         // YMM packed FP bitwise + MAX/MIN ; AVX_3OP_RR encoding.
         case Op::VANDPD_RR: case Op::VORPD_RR: case Op::VXORPD_RR:
-        case Op::VANDPS_RR: case Op::VORPS_RR: case Op::VXORPS_RR:
+        case Op::VANDPS_RR: case Op::VORPS_RR: case Op::VXORPS_RR: case Op::VANDNPS_RR:
         case Op::VMAXPD_RR: case Op::VMINPD_RR:
         case Op::VMAXPS_RR: case Op::VMINPS_RR:
         case Op::VPSADBW_RR:  // YMM 3-op non-RMW

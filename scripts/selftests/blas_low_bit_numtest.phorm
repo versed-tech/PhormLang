@@ -183,6 +183,81 @@ function input_checks() -> int {
     return fails + eq_i64("inputs: blocks of zeros beside another", byte_diffs(inputs_of(LowBit::q4_k, &x[0], 1, 768), want), 0);
 }
 
+// Blocks of 32 for Q8_0 weights, by the rule of low_bit_encode_q8_0: its scale as a float, -128 times its codes' sum,
+// its codes.
+function q8_input_by_rule(const float[] x) -> u8[] {
+    const i64 blocks = i64(len(x)) / 32;
+    u8[] file, out;
+    resize(file, blocks * 34);
+    resize(out, blocks * 40);
+    must(low_bit_encode_q8_0(&x[0], blocks * 32, &file[0]));
+    for 0..blocks : b {
+        float* d = &out[b * 40];
+        i32* sum = &out[b * 40 + 4];
+        *d = low_bit_load_half(&file[b * 34]);
+        for 0..i64(32) : e {
+            out[b * 40 + 8 + e] = file[b * 34 + 2 + e];
+            *sum -= 128 * i32(i8(file[b * 34 + 2 + e]));
+        }
+    }
+    return out;
+}
+
+function q8_unlike(const float[] x) -> i64 {
+    return byte_diffs(inputs_of(LowBit::q8_0, &x[0], 1, i64(len(x))), q8_input_by_rule(x));
+}
+
+// The same for Q8_0's inputs, whose ties go away from 0.
+function q8_input_checks() -> int {
+    Rng g;
+    seed(&g, 20261229);
+    int fails = 0;
+    i64 wrong = 0;
+    for 0..i64(1000) : i {              // scales from less than a half can hold to more than it can
+        float[] x = random_floats(&g, 32 * (1 + i % 5));
+        const float scale = float(pow(10.0, double(i % 17) - 8.0));
+        for x : v { *v *= scale; }
+        wrong += q8_unlike(x);
+    }
+    fails += eq_i64("q8_0 inputs: 1000 random rows, bytes unlike the rule's", wrong, 0);
+
+    wrong = 0;
+    for 0..i64(32) : at {
+        for [1.0f, -1.0f] : sign {
+            float[] x = random_floats(&g, 32);
+            x[at] = *sign * 9.0f;
+            wrong += q8_unlike(x);
+        }
+    }
+    fails += eq_i64("q8_0 inputs: the largest at each place", wrong, 0);
+
+    // with 127 the largest, a number is its own multiple: every tie, and the floats next to it on both sides
+    wrong = 0;
+    for 0..i64(127) : whole {
+        for [1.0f, -1.0f] : sign {
+            const u32 tie = bit_cast<u32>(float(whole) + 0.5f);
+            float[] x;
+            resize(x, 32);
+            for x : v, i { *v = *sign * bit_cast<float>(tie + u32(i % 3) - 1); }
+            x[31] = 127.0f;
+            wrong += q8_unlike(x);
+        }
+    }
+    fails += eq_i64("q8_0 inputs: ties and their neighbours", wrong, 0);
+
+    float[] x;
+    resize(x, 96);          // zeros, a block of numbers, zeros of both signs
+    for 0..32 : i {
+        x[32 + i] = float(i) - 10.0f;
+        x[64 + i] = i % 2 == 0 ? -0.0f : 0.0f;
+    }
+    fails += eq_i64("q8_0 inputs: blocks of zeros beside another", q8_unlike(x), 0);
+    for x : v { *v *= 1e-39f; }
+    const u8[] small = inputs_of(LowBit::q8_0, &x[0], 1, 96);
+    const float* scale = &small[40];
+    return fails + eq_i64("q8_0 inputs: numbers too small for a scale", f32_bits(*scale), 0);
+}
+
 // y + the reference's product, and y + the fast one's on the same inputs.
 function ref_of(LowBit kind, const u8[] xq, i64 m, const u8* w, i64 n, i64 k, const float[] y) -> float[] {
     float[] out = y;
@@ -475,7 +550,7 @@ function weight16_checks(Weight16 kind) -> int {
 }
 
 function main() -> int {
-    int fails = half_checks() + format_length_checks() + product_length_checks() + input_checks();
+    int fails = half_checks() + format_length_checks() + product_length_checks() + input_checks() + q8_input_checks();
     fails += weight16_checks(Weight16::fp16) + weight16_checks(Weight16::bf16);
     for [LowBit::q8_0, LowBit::q4_k, LowBit::q6_k] : kind {
         fails += shape_checks(*kind);

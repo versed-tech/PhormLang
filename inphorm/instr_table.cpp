@@ -1612,6 +1612,11 @@ constexpr InstrDesc kInstrTable[] = {
     ROW_X3_FASM_RM_MEM(VPACKUSWB_RM_MEM, false, false, "vpackuswb", AVX_PACKED_3OP_RM_MEM),
     ROW_X3_FASM(VPACKUSDW_RR, false, true, "vpackusdw", AVX_3OP_RR),
     ROW_X3_FASM_RM_MEM(VPACKUSDW_RM_MEM, false, false, "vpackusdw", AVX_PACKED_3OP_RM_MEM),
+    ROW_X3_FASM(VANDNPS_RR, false, true, "vandnps", AVX_3OP_RR),
+    ROW_X3_FASM_RM_MEM(VANDNPS_RM_MEM, false, false, "vandnps", AVX_PACKED_3OP_RM_MEM),
+    // Half floats from f32: VEXTRACTF128_RRI's row, and VMOVUPS_MR's with an imm8.
+    ROW_X1_FASM(VCVTPS2PH_RRI, false, true, "vcvtps2ph", AVX_NARROW_RRI),
+    ROW_X1_FASM_ST(VCVTPS2PH_MRI, true, false, "vcvtps2ph", AVX_NARROW_STORE_I),
 
     // Super-instructions (ENTER_FRAME / LEAVE_FRAME / CMP_RI_J* / TEST_RR_J*)
     // are runtime-registered via OpRegistry ; their InstrDesc

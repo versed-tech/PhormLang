@@ -277,20 +277,6 @@ export function low_bit_input_row_bytes(LowBit kind, i64 k) -> i64! {
 
 // ---- the inputs ---------------------------------------------------------------------------------
 
-// One block of 32 numbers, encoded as Q8_0.
-function encode_q8_input(const float* x, u8* out) -> bool! {
-    u8<Q8_BYTES> block = noinit;
-    low_bit_encode_q8_0(x, Q8_LEN, &block[0])!;
-    i32 sum = 0;
-    for 0..Q8_LEN : e {
-        out[Q8_INPUT_CODES + e] = block[2 + e];
-        sum += i8(block[2 + e]);
-    }
-    store_u32(out, bit_cast<u32>(low_bit_load_half(&block[0])));
-    store_u32(out +@ 4, u32(-128 * sum));
-    return Result<string, bool>::ok(true);
-}
-
 // The first of a block's 256 numbers with the largest magnitude.
 function first_largest(const float* x) -> float {
     float v = 0.0f, top = 0.0f;
@@ -407,8 +393,117 @@ function k_codes(const float* x, float f, u8* codes, u8* sums) -> void {
         VZEROUPPER;
     }
 }
+
+// The sign's bit, the largest float below 1/2 (added to a number away from 0, it leaves the nearest whole one, a tie to
+// the one away from 0, once the fraction is dropped), 127, 1, and 128 in every byte.
+const auto Q8_NUMBERS = [bit_cast<float>(u32(0x80000000)), bit_cast<float>(u32(0x3EFFFFFF)), 127.0f, 1.0f,
+                         bit_cast<float>(u32(0x80808080))];
+
+// A row of blocks of 32 finite numbers, each encoded as low_bit_encode_q8_0 does. Only in a block of numbers so small that
+// the scale's inverse is infinite can the codes be others; the scale is 0 there.
+function encode_q8_row(const float* x, i64 blocks, u8* out) -> void {
+    if (blocks <= 0) { return; }
+    #asm in(rcx, x), in(rdx, out), in(r8, blocks), in(r9, &Q8_NUMBERS[0]), in(r10, &K_ORDER[0]),
+         clobber(rax, r11, r12, r13, xmm0, xmm1, xmm2, xmm3, xmm4, xmm6, xmm7, xmm8, xmm9, xmm10, xmm11, xmm12, xmm13, xmm14,
+                 xmm15, memory)
+    {
+        MOV rax, rcx;
+        MOV r12, rdx;
+        MOV r13, r8;
+        VMOVDQU ymm6, [r10];
+        VBROADCASTSS ymm7, [r9 + 16];
+        VPXOR ymm8, ymm8, ymm8;
+        VBROADCASTSS ymm9, [r9];
+        VBROADCASTSS ymm10, [r9 + 4];
+        VMOVSS xmm11, [r9 + 8];
+        VMOVSS xmm12, [r9 + 12];
+      block_32:
+        VMOVUPS ymm0, [rax];
+        VMOVUPS ymm1, [rax + 32];
+        VMOVUPS ymm2, [rax + 64];
+        VMOVUPS ymm3, [rax + 96];
+        VANDNPS ymm13, ymm9, ymm0;
+        VANDNPS ymm14, ymm9, ymm1;
+        VANDNPS ymm15, ymm9, ymm2;
+        VANDNPS ymm4, ymm9, ymm3;
+        VMAXPS ymm13, ymm13, ymm14;
+        VMAXPS ymm15, ymm15, ymm4;
+        VMAXPS ymm13, ymm13, ymm15;
+        VEXTRACTF128 xmm14, ymm13, 1;
+        VMAXPS xmm13, xmm13, xmm14;
+        VSHUFPS xmm14, xmm13, xmm13, 14;
+        VMAXPS xmm13, xmm13, xmm14;
+        VSHUFPS xmm14, xmm13, xmm13, 1;
+        VMAXSS xmm13, xmm13, xmm14;         // the largest magnitude
+        VDIVSS xmm13, xmm13, xmm11;         // the scale
+        VDIVSS xmm14, xmm12, xmm13;         // its inverse, or 0 where it is 0
+        VCMPPS xmm15, xmm13, xmm8, 4;
+        VANDPS xmm14, xmm14, xmm15;
+        VBROADCASTSS ymm14, xmm14;
+        VMULPS ymm0, ymm0, ymm14;
+        VMULPS ymm1, ymm1, ymm14;
+        VMULPS ymm2, ymm2, ymm14;
+        VMULPS ymm3, ymm3, ymm14;
+        VANDPS ymm4, ymm0, ymm9;
+        VANDPS ymm14, ymm1, ymm9;
+        VORPS ymm4, ymm4, ymm10;
+        VORPS ymm14, ymm14, ymm10;
+        VADDPS ymm0, ymm0, ymm4;
+        VADDPS ymm1, ymm1, ymm14;
+        VANDPS ymm4, ymm2, ymm9;
+        VANDPS ymm14, ymm3, ymm9;
+        VORPS ymm4, ymm4, ymm10;
+        VORPS ymm14, ymm14, ymm10;
+        VADDPS ymm2, ymm2, ymm4;
+        VADDPS ymm3, ymm3, ymm14;
+        VCVTTPS2DQ ymm0, ymm0;
+        VCVTTPS2DQ ymm1, ymm1;
+        VCVTTPS2DQ ymm2, ymm2;
+        VCVTTPS2DQ ymm3, ymm3;
+        VPACKSSDW ymm0, ymm0, ymm1;
+        VPACKSSDW ymm2, ymm2, ymm3;
+        VPACKSSWB ymm0, ymm0, ymm2;
+        VPERMD ymm0, ymm6, ymm0;
+        VMOVDQU [r12 + 8], ymm0;
+        VPXOR ymm0, ymm0, ymm7;             // each code + 128, whose sums of 8 are quick to take
+        VPSADBW ymm0, ymm0, ymm8;
+        VEXTRACTI128 xmm1, ymm0, 1;
+        VPADDD xmm0, xmm0, xmm1;
+        VPSHUFD xmm1, xmm0, 78;
+        VPADDD xmm0, xmm0, xmm1;
+        VMOVD r11d, xmm0;
+        SUB r11d, 4096;
+        SHL r11d, 7;
+        NEG r11d;
+        MOV [r12 + 4], r11d;                // -128 times the codes' sum
+        VCVTPS2PH xmm13, xmm13, 0;
+        VCVTPH2PS xmm13, xmm13;
+        VMOVSS [r12], xmm13;                // the scale as a half keeps it
+        ADD rax, 128;
+        ADD r12, 40;
+        SUB r13, 1;
+        JNZ block_32;
+        VZEROUPPER;
+    }
+}
 #else
 #inline function largest_of(const float* x) -> float { return first_largest(x); }
+
+// A row of blocks of 32 numbers, each encoded as Q8_0.
+function encode_q8_row(const float* x, i64 blocks, u8* out) -> void {
+    for 0..blocks : b {
+        u8<Q8_BYTES> block = noinit;
+        must(low_bit_encode_q8_0(x +@ b * Q8_LEN, Q8_LEN, &block[0]));
+        u8* to = out +@ b * Q8_INPUT_BYTES;
+        i32 sum = 0;
+        for 0..Q8_LEN : e {
+            to[Q8_INPUT_CODES + e] = block[2 + e];
+            sum += i8(block[2 + e]);
+        }
+        store_u32(to, bit_cast<u32>(low_bit_load_half(&block[0])));
+        store_u32(to +@ 4, u32(-128 * sum));
+    }
+}
 
 function k_codes(const float* x, float f, u8* codes, u8* sums) -> void {
     for 0..K_LEN / 16 : j {
@@ -451,8 +546,7 @@ export function low_bit_inputs(LowBit kind, const float* x, i64 m, i64 k, u8* ou
     }
     for 0..m : i {
         switch (kind) {
-            case LowBit::q8_0:
-                for 0..k / Q8_LEN : b { encode_q8_input(x +@ (i * k + b * Q8_LEN), out +@ (i * row + b * Q8_INPUT_BYTES))!; }
+            case LowBit::q8_0: encode_q8_row(x +@ i * k, k / Q8_LEN, out +@ i * row);
             case LowBit::q4_k: encode_k_row(x +@ i * k, k, out +@ i * row);
             case LowBit::q6_k: encode_k_row(x +@ i * k, k, out +@ i * row);
         }
