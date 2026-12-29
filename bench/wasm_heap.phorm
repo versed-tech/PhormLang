@@ -1,0 +1,45 @@
+// The host constructs the live set outside the timed region.
+export function take(size_t bytes) -> u64 {
+    u8* p = malloc(bytes);
+    return bit_cast<u64>(p);
+}
+
+export function release_bytes(u8* p) -> void { free(p); }
+export function live() -> u64 { return alloc_live_count(); }
+
+// Replace a stream of live objects. Keep an address log for the host.
+export function replace_batch(u8* buffer, const int* requests, u64* log_, int count) -> void {
+    u8** slots = buffer;
+    for (int i = 0; i < count; ++i) {
+        int slot = requests[2 * i];
+        free(slots[slot]);
+        u8* p = malloc(requests[2 * i + 1]);
+        slots[slot] =@ p;
+        log_[i] = bit_cast<u64>(p);
+    }
+}
+
+export function churn(size_t bytes, int rounds) -> u64 {
+    u64 total = 0;
+    for (int i = 0; i < rounds; i++) {
+        u8* p = malloc(bytes);
+        total += bit_cast<u64>(p);
+        free(p);
+    }
+    return total;
+}
+
+// Use the caller buffer for temporary pointers to avoid another allocation.
+export function refill(u8* buffer, int count, size_t bytes) -> u64 {
+    u8** slots = buffer;
+    u64 total = 0;
+    for (int i = 0; i < count; i++) {
+        u8* p = malloc(bytes);
+        slots[i] =@ p;
+        total += bit_cast<u64>(p);
+    }
+    for (int i = 0; i < count; i++) {
+        free(slots[i]);
+    }
+    return total;
+}
