@@ -58,4 +58,23 @@ assert.equal(other.take(16n), a);
 assert.equal(other.live(), 1n);
 assert.equal(w.live(), 0n);
 assert.equal(new Uint8Array(other.memory.buffer)[start], 0);
+
+// A large allocation must leave an earlier undersized hole available.
+// Moving a live block can then create an even earlier candidate.
+const h = new WebAssembly.Instance(mod).exports;
+const first = h.take(16n);
+const hole = h.take(16n);
+const guard = h.take(16n);
+const large = h.take(112n);
+h.release_bytes(hole);
+h.release_bytes(large);
+assert.equal(h.take(48n), large);
+assert.equal(h.take(16n), hole);
+assert.equal(h.take(48n), large + 64n);
+assert.ok(h.resize_bytes(first, 1024n) > large);
+assert.equal(h.take(16n), first);
+h.release_bytes(guard);
+h.release_bytes(hole);
+assert.equal(h.take(48n), hole);
+assert.equal(h.live(), 5n);
 console.log('heap checks passed');

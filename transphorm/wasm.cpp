@@ -66,6 +66,8 @@ Flag kWasmLicm{"wasm-licm", FlagTier::Internal, CacheImpact::ModuleOutput, false
                "try pre-SSA loop-invariant code motion on Wasm bodies at O2"};
 Flag kWasmConstProp{"wasm-const-prop", FlagTier::Internal, CacheImpact::ModuleOutput, false,
                     "try pre-SSA constant propagation and branch folding on Wasm bodies at O2"};
+Flag kWasmHeapCursor{"wasm-heap-cursor", FlagTier::Internal, CacheImpact::ModuleOutput, false,
+                     "skip the known allocated prefix of the Wasm heap during first-fit search"};
 
 // Wasm consumes the virtual registers directly, without an SSA exit.
 struct WasmLicm final : LoopInvariantCodeMotion {
@@ -650,7 +652,9 @@ struct ClosureCode : Bytes {
 // requested bytes + 1 (zero marks a free block). No process addresses.
 // Global 1 is the host buffer limit and global 2 the end of the block list.
 struct HeapCode : Bytes {
-    enum Local { Old, Size, Action, Pos, Need, Span, End, Previous, Next };
+    enum Local { Old, Size, Action, Pos, Need, Span, End, Previous, Next, FirstHole };
+    // Global zero is buffer_start. A zero index here disables the cursor.
+    const size_t cursor;
     void get(Local n) { local(0x20, n); }
     void set(Local n) { local(0x21, n); }
     void number(int64_t n) { byte(0x42); literal(n); }
@@ -674,6 +678,15 @@ struct HeapCode : Bytes {
         byte(0x24); count(liveCountGlobal);
     }
 
+    void releaseOld() {
+        get(Old); number(0); store(8);
+        if (cursor) {
+            get(Old); byte(0x23); count(cursor); byte(0x54); when();
+                get(Old); byte(0x24); count(cursor);
+            end();
+        }
+    }
+
     void releaseOrResize(bool track) {
         get(Old); byte(0x50); byte(0x45); when();
             get(Old); number(15); byte(0x83); byte(0x50); byte(0x45); trapIf();
@@ -685,7 +698,7 @@ struct HeapCode : Bytes {
             read(Old, 8); plus(-1); set(Previous);
             get(Previous); read(Old, 0); plus(-16); byte(0x56); trapIf();
             get(Size); byte(0x50); when();
-                get(Old); number(0); store(8);
+                releaseOld();
                 if (track) changeCount(-1);
                 number(0); byte(0x0f);
             end();
@@ -700,7 +713,7 @@ struct HeapCode : Bytes {
     }
 
     void findSpace() {
-        byte(0x23); byte(1); set(Pos);
+        byte(0x23); count(cursor ? cursor : 1); set(Pos);
         byte(0x02); byte(Void); // exit with Pos and Span chosen
         byte(0x03); byte(Void);
             get(Pos); frontier(); byte(0x51); when();
@@ -729,14 +742,21 @@ struct HeapCode : Bytes {
                         byte(0x0c); byte(3);
                     end();
                 end();
+                // A smaller request can still use this span. Remember the
+                // first such hole after exhausting any adjacent free spans.
+                if (cursor) {
+                    get(FirstHole); byte(0x50); when();
+                        get(Pos); set(FirstHole);
+                    end();
+                }
             end();
             get(Pos); get(Span); byte(0x7c); set(Pos);
             byte(0x0c); byte(0);
         end(); end();
     }
 
-    explicit HeapCode(bool track) {
-        byte(1); byte(6); byte(I64); // six scratch locals
+    HeapCode(bool track, size_t cursorIndex) : cursor(cursorIndex) {
+        byte(1); byte(cursor ? 7 : 6); byte(I64);
         const int mb = kAllocLimitMb.asInt();
         get(Size); number(mb > 0 ? int64_t(mb) << 20 : int64_t(1) << 32); byte(0x56); trapIf();
         get(Size); plus(31); number(-16); byte(0x83); set(Need);
@@ -752,6 +772,14 @@ struct HeapCode : Bytes {
         end();
         get(Pos); get(Span); store(0);
         get(Pos); get(Size); plus(1); store(8);
+        if (cursor) {
+            // Every span before this boundary is live. Advance only after
+            // successful growth and use the actual span after splitting.
+            get(FirstHole); byte(0x50); when();
+                get(Pos); get(Span); byte(0x7c); set(FirstHole);
+            end();
+            get(FirstHole); byte(0x24); count(cursor);
+        }
         get(Pos); plus(16); set(Pos);
         is(HeapOp::Alloc); when();
             get(Pos); constant(0); get(Size); byte(0xfc); byte(11); byte(0);
@@ -760,7 +788,7 @@ struct HeapCode : Bytes {
             // Only growth that exceeded the old capacity reaches this path.
             get(Pos); get(Old); plus(16); get(Previous);
             byte(0xfc); byte(10); byte(0); byte(0);
-            get(Old); number(0); store(8);
+            releaseOld();
         if (track) {
             byte(0x05); // fresh allocation, not a move
             changeCount(1);
@@ -2195,7 +2223,9 @@ Bytes encode(const Sources& sources, const Runtime::ModuleCompileState& root, Op
     const auto hostBytes = stack ? page : page - lowGuard;
     const auto pages = (storage.bufferStart() + hostBytes + page - 1) / page;
     Bytes globals;
-    globals.count(host.busy + (imported ? 1 : 0));
+    const size_t globalCount = host.busy + (imported ? 1 : 0);
+    const size_t heapCursor = heap && kWasmHeapCursor ? globalCount : 0;
+    globals.count(globalCount + (heapCursor ? 1 : 0));
     globals.byte(I64); globals.byte(0); globals.byte(0x42);
     globals.literal(storage.bufferStart());
     globals.byte(0x0b);
@@ -2208,7 +2238,7 @@ Bytes encode(const Sources& sources, const Runtime::ModuleCompileState& root, Op
         types.byte(0x60); types.count(3); types.byte(I64); types.byte(I64); types.byte(I32);
         types.count(1); types.byte(I64);
         functions.count(wrapper++);
-        bodies.sized(HeapCode(trackHeap));
+        bodies.sized(HeapCode(trackHeap, heapCursor));
         for (uint8_t mut = 0; mut < 2; ++mut) {
             globals.byte(I64); globals.byte(mut); globals.byte(0x42);
             globals.literal(pages * page); globals.byte(0x0b);
@@ -2324,6 +2354,10 @@ Bytes encode(const Sources& sources, const Runtime::ModuleCompileState& root, Op
     }
     if (imported) {
         globals.byte(I32); globals.byte(1); globals.constant(0); globals.byte(0x0b);
+    }
+    if (heapCursor) {
+        globals.byte(I64); globals.byte(1); globals.byte(0x42);
+        globals.literal(pages * page); globals.byte(0x0b);
     }
     Bytes start;
     if (needsStart) {
