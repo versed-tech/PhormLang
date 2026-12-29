@@ -82,6 +82,14 @@ function code_spans_and_emphasis() -> int {
     fails += md("rule of three", "*foo**bar*", "<p><em>foo**bar</em></p>\n");
     fails += md("triple run inside a word", "foo***bar***baz", "<p>foo<em><strong>bar</strong></em>baz</p>\n");
     fails += md("strikethrough", "~~Hi~~ Hello", "<p><del>Hi</del> Hello</p>\n");
+    // The characters beside a run are Unicode's: a no-break space (U+00A0) is whitespace, a curly
+    // quote (U+201C, U+201D) or a pound sign (U+00A3) punctuation, a letter with an accent neither.
+    fails += md("a no-break space before a quote", "a\xC2\xA0*\"b\"* c", "<p>a\xC2\xA0<em>&quot;b&quot;</em> c</p>\n");
+    fails += md("a no-break space is not flanked", "*\xC2\xA0" "a*", "<p>*\xC2\xA0" "a*</p>\n");
+    fails += md("curly quotes inside *, in a word", "a*\xE2\x80\x9C" "b\xE2\x80\x9D*c",
+                "<p>a*\xE2\x80\x9C" "b\xE2\x80\x9D*c</p>\n");
+    fails += md("a pound sign opens no em in a word", "*\xC2\xA3*bravo.", "<p>*\xC2\xA3*bravo.</p>\n");
+    fails += md("an accented letter is a letter", "\xC3\xA9_a_", "<p>\xC3\xA9_a_</p>\n");
     return fails;
 }
 

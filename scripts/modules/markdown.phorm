@@ -23,6 +23,8 @@ import encoding;
 import parsing;
 import string;
 import umap;
+import unicode;
+import unicode_utf8;
 
 export struct MarkdownOptions {
     bool heading_ids;   // give each heading an id made from its text, for links to it
@@ -71,9 +73,24 @@ function _in(const char* set, char c) -> bool {
     return false;
 }
 
-// ASCII punctuation, as CommonMark's escapes and flanking rules define it. Whitespace, digits
-// and letters are the parsing module's classes.
+// ASCII punctuation, the characters a backslash escapes. Whitespace, digits and letters are the
+// parsing module's classes.
 function _is_punct(char c) -> bool { return _in("!\"#$%&'()*+,-./:;<=>?@[\\]^_`{|}~", c); }
+
+// What the character beside an emphasis run is to CommonMark's flanking rules: Unicode
+// whitespace (a line's start and end count as it), Unicode punctuation or symbols, or neither.
+enum _Beside { space, punctuation, other }
+
+function _beside(u32 cp) -> _Beside {
+    if (cp < 128) {
+        const char c = char(cp);
+        if (is_ws(c)) { return _Beside::space; }
+        return _is_punct(c) ? _Beside::punctuation : _Beside::other;
+    }
+    const string_view category = general_category_name(general_category(cp));
+    if (category == "Zs") { return _Beside::space; }
+    return category[0] == 'P' || category[0] == 'S' ? _Beside::punctuation : _Beside::other;
+}
 
 // =============================================================================
 // Lines
@@ -868,10 +885,10 @@ function _delimiter_run(_Node[]* nodes, string* text, string_view s, size_t i) -
     const char c = s[i];
     size_t n = 0;
     while (i + n < len(s) && s[i + n] == c) { ++n; }
-    const char before = i > 0 ? s[i - 1] : ' ';
-    const char after = i + n < len(s) ? s[i + n] : ' ';
-    const bool left = !is_ws(after) && (!_is_punct(after) || is_ws(before) || _is_punct(before));
-    const bool right = !is_ws(before) && (!_is_punct(before) || is_ws(after) || _is_punct(after));
+    const _Beside before = i > 0 ? _beside(utf8_decode_before(data(s), len(s), i).cp) : _Beside::space;
+    const _Beside after = i + n < len(s) ? _beside(utf8_decode(data(s), len(s), i + n).cp) : _Beside::space;
+    const bool left = after != _Beside::space && (after != _Beside::punctuation || before != _Beside::other);
+    const bool right = before != _Beside::space && (before != _Beside::punctuation || after != _Beside::other);
     _flush(nodes, text);
     _Node d;
     d.is_delim = true;
@@ -879,8 +896,8 @@ function _delimiter_run(_Node[]* nodes, string* text, string_view s, size_t i) -
     d.count = n;
     d.orig = n;
     if (c == '_') {
-        d.can_open = left && (!right || _is_punct(before));
-        d.can_close = right && (!left || _is_punct(after));
+        d.can_open = left && (!right || before == _Beside::punctuation);
+        d.can_close = right && (!left || after == _Beside::punctuation);
     } else {
         d.can_open = left;
         d.can_close = right;

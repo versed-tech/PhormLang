@@ -30,6 +30,7 @@ export struct SiteLook {
     string head;          // markup every page's <head> carries: stylesheets, scripts
     string header;        // markup at the top of every page's <body>
     string footer;        // markup at the foot of every page's <body>
+    bool subscriptions;   // readers may subscribe by email: the form on the pages, its routes
 };
 
 // =============================================================================
@@ -149,8 +150,9 @@ const size_t _PAGE_FIXED = 1600;
 // JavaScript, which the <blog-subscribe> component enhances (its result shown in place). The
 // `website` field is a honeypot: hidden from people, and a submission that fills it is a bot's.
 // The page renderers write it into the page's one buffer; the exported form returns it on its
-// own for callers outside the module.
+// own for callers outside the module. Nothing for a site without subscriptions.
 function _subscribe_form_into(string* out, const SiteLook look, string_view source_path) -> void {
+    if (!look.subscriptions) { return; }
     out << "<blog-subscribe class=\"blog-subscribe\">\n<form method=\"post\" action=\"";
     _esc(out, look.base);
     out << "/subscribe\">\n<label>Get new posts by email <input type=\"email\" name=\"email\" required "

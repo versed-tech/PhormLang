@@ -183,6 +183,7 @@ function main() -> int {
     cfg.look.name = "Test Blog";
     cfg.look.base = "/blog";
     cfg.look.origin = "http://example.test";
+    cfg.look.subscriptions = true;
     cfg.hooks.admin_ok = _admin_ok;
     cfg.hooks.send_confirmation = _send_confirmation;
     if (start_blog(cfg).tag != bool!::ok) { return ok("the blog starts", false); }

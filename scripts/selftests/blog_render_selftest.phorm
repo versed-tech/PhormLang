@@ -17,6 +17,7 @@ function look() -> SiteLook {
     l.head = "<link rel=\"stylesheet\" href=\"/site.css\">";
     l.header = "<header class=\"site\">site</header>";
     l.footer = "<footer class=\"site\">foot</footer>";
+    l.subscriptions = true;
     return l;
 }
 
@@ -63,6 +64,10 @@ function index_page() -> int {
     fails += has_s("its honeypot, hidden", html, "name=\"website\" tabindex=\"-1\" autocomplete=\"off\" hidden");
     fails += has_s("its source, the page", html, "name=\"source\" value=\"/blog/\"");
     fails += has_s("its component", html, "src=\"/blog/static/blog-subscribe.js\"");
+    SiteLook closed = look();
+    closed.subscriptions = false;
+    fails += ok("no form without subscriptions", !contains(render_index(closed, posts, tags), "subscribe"));
+    fails += ok("nor on a post", !contains(render_post(closed, posts[0], posts), "subscribe"));
     return fails;
 }
 

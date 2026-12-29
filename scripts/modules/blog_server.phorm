@@ -602,17 +602,21 @@ function _at(const string path) -> string {
     return out;
 }
 
-// The blog's routes, mounted at cfg.look.base. The fixed paths come before the post's `{slug}`.
+// The blog's routes, mounted at cfg.look.base, so call it after start_blog. The fixed paths come
+// before the post's `{slug}`. Without cfg.look.subscriptions there is no way to subscribe;
+// unsubscribing stays, for the links in mail already sent.
 export function blog_routes() -> Route[] {
     Route[] r;
     push(r, get(_at("/"), _index));
     push(r, get(_at("/feed.xml"), _feed));
-    push(r, get(_at("/static/blog-subscribe.js"), _subscribe_js));
     push(r, get(_at("/images/{name}"), _image));
     push(r, get(_at("/tag/{tag}"), _tag));
     push(r, get(_at("/series/{slug}"), _series));
-    push(r, post(_at("/subscribe"), _subscribe));
-    push(r, get(_at("/subscribe/confirm"), _confirm));
+    if (g_blog.cfg.look.subscriptions) {
+        push(r, get(_at("/static/blog-subscribe.js"), _subscribe_js));
+        push(r, post(_at("/subscribe"), _subscribe));
+        push(r, get(_at("/subscribe/confirm"), _confirm));
+    }
     push(r, get(_at("/unsubscribe"), _unsubscribe_ask));
     push(r, post(_at("/unsubscribe"), _unsubscribe));
     push(r, get(_at("/admin/api/posts"), _api_posts));
