@@ -435,6 +435,36 @@ function _cpus_capped(u64 mask) -> bool {
     return true;
 }
 
+// A watcher that outlives this process and puts the clock back if the process dies pinned, killed
+// before powercfg_restore: tools/cpu_pin_watch.ps1, or .sh off Windows, told what this pin changed.
+// It starts outside this run's process tree (through WMI) or process group (setsid), or whatever
+// kills the run would kill it too. A machine left pinned is slow for everyone and says nothing,
+// so a watcher that did not start is reported.
+function _watch_pin(const string pinned, const string original) -> void {
+    const string tree = compiler_tree();
+    RunOpts o = RunOpts();
+    #if (PLATFORM == "Windows")
+        string command = "powershell -NoProfile -ExecutionPolicy Bypass -File ";
+        command << quote_win_arg(join(tree, "tools/cpu_pin_watch.ps1")) << " -Owner " << current_process_id()
+                << " -Pin " << pinned << " -Original " << original;
+        o.env_keys = ["PHORM_PIN_WATCH"];
+        o.env_vals = [command];
+        string[] argv = ["powershell", "-NoProfile", "-Command",
+            "$hidden = New-CimInstance -ClassName Win32_ProcessStartup -ClientOnly -Property @{ShowWindow=[uint16]0}; exit (Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{CommandLine=$env:PHORM_PIN_WATCH; ProcessStartupInformation=$hidden}).ReturnValue"];
+    #else
+        // Its streams must not be this run's: a pipe it held open would never end.
+        o.stdin_mode = Stdio::Null;
+        o.stdout_mode = Stdio::Null;
+        o.stderr_mode = Stdio::Null;
+        string[] argv = ["setsid", "--fork", "bash", join(tree, "tools/cpu_pin_watch.sh"),
+                         to_string(current_process_id()), pinned, original];
+    #endif
+    ProcResult<ProcessResult> r = run(&argv, o);
+    if (r.tag != Result<string, ProcessResult>::ok || r.ok.exit_code != 0) {
+        print("pipeline: no watcher for the clock pin: if this run is killed, the clock stays pinned");
+    }
+}
+
 // The machine to this run alone, its clock left as it is: for the time a user sees, turbo and all.
 // The token goes to powercfg_restore, as powercfg_pin's does.
 export function cpu_hold() -> string {
@@ -454,6 +484,7 @@ export function powercfg_pin(u64 cpus) -> string {
         // said to be uncapped, as an uncapped pin is on Windows, rather than reported as pinned.
         if (cpus == u64(0)) { g_turbo_uncapped = true; return ""; }
         const string list = _cpu_list(cpus);
+        _watch_pin(list, _CPU_CAP_HELPER);
         if (!_cpu_cap("cap", list) || !_cpus_capped(cpus)) {
             const bool _undone = _cpu_cap("restore", list);   // whatever part took
             g_turbo_uncapped = true;
@@ -530,6 +561,7 @@ export function powercfg_pin(u64 cpus) -> string {
     string[] rn = ["powercfg", "/changename", plan, pin_name,
                    "Phorm bench clock pin -- safe to delete"];
     ProcResult<ProcessResult> _rn = run(&rn, RunOpts());
+    _watch_pin(plan, saved);
     string[] qs = ["powercfg", "/setactive", plan];
     ProcResult<ProcessResult> _qs = run(&qs, RunOpts());
     if (!empty(plan)) {
