@@ -15,9 +15,11 @@ import memory;
 import os;              // timer_start, timer_elapsed_us, CpuSet, run_on
 import thread;
 
-// How long a thread looks for a round, or the caller for its end, before it sleeps, in microseconds: a round that
-// wakes them costs over 100. By the clock and not by a count of looks, whose length differs from machine to machine:
-// too short, and threads sleep and are woken every round.
+// How long a thread looks for a round, or the caller for its end, before it sleeps, in microseconds, unless crew_open
+// is given another: a round that wakes them costs over 100. By the clock and not by a count of looks, whose length
+// differs from machine to machine: too short, and threads sleep and are woken every round. A program that has its CPUs
+// to itself and leaves more than this between rounds does better with longer, as long as its pauses; a machine shared
+// with other work, with shorter, down to 0, to sleep almost at once.
 const double LOOK_US = 50.0;
 const i64 LOOKS = 64;                 // between readings of the clock
 
@@ -48,6 +50,7 @@ export struct CrewState {
     i64 inside;                       // the same rounds * ROUND + SHUT once no thread may join + the threads at
                                       // work in it, the caller aside
     i64 stop;
+    double look_us;                   // how long to look before sleeping (LOOK_US's), set before the threads start
     Mutex m;
     CondVar done;
 }
@@ -68,7 +71,7 @@ function next_round(CrewState* s, i64 k, i64 did) -> i64 {
             const i64 round = atomic_load_at(&s.round);
             if (is_mine(round, k, did)) { return round; }
         }
-    } while (timer_elapsed_us(start) < LOOK_US);
+    } while (timer_elapsed_us(start) < s.look_us);
     LockGuard g = &s.m;
     i64 round = atomic_load_at(&s.round);
     while (!is_mine(round, k, did)) {
@@ -117,14 +120,19 @@ export function first_cpus(i64 n) -> i64[] {
     return cpus;
 }
 
-// A crew of one thread a CPU of cpus, the caller's own thread the first of them.
-export function crew_open(Crew* c, const i64[] cpus) -> void {
+// A crew of one thread a CPU of cpus, the caller's own thread the first of them, looking LOOK_US for a round.
+export function crew_open(Crew* c, const i64[] cpus) -> void { crew_open(c, cpus, LOOK_US); }
+
+// The same, looking look_us microseconds for a round, or the caller for its end, before sleeping (LOOK_US's).
+export function crew_open(Crew* c, const i64[] cpus, double look_us) -> void {
+    if (!(look_us >= 0.0)) { panic("crew_open: a negative time to look for a round"); }
     if (len(cpus) == 0) { panic("crew_open: no CPUs"); }
     if (len(cpus) >= MOST_THREADS) { panic("crew_open: too many CPUs"); }
     if (c.s !=@ null) { panic("crew_open: open already"); }
     c.s =@ malloc(sizeof<CrewState>());
     memset(c.s, 0, sizeof<CrewState>());
     CrewState* s = c.s;
+    s.look_us = look_us;
     s.cpus = cpus;
     s.seats =@ malloc(len(cpus) * sizeof<CrewSeat>());
     memset(s.seats, 0, len(cpus) * sizeof<CrewSeat>());
@@ -161,7 +169,7 @@ function crew_round(CrewState* s, i64 threads, bool all, closure(i64) -> void bo
     if (threads > 1) {
         if (!all) { atomic_fetch_add_at(&s.inside, SHUT); }
         const u64 start = timer_start();
-        while (at_work(s) != 0 && timer_elapsed_us(start) < LOOK_US) {
+        while (at_work(s) != 0 && timer_elapsed_us(start) < s.look_us) {
             for 0..LOOKS : i { if (at_work(s) == 0) { break; } }
         }
         if (at_work(s) != 0) {

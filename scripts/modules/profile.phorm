@@ -298,6 +298,9 @@ export enum ProfileMsg {
     // heap-allocated producer struct. Sent by the self-monitor
     // closure installed in `_producer()` at lazy-alloc time.
     FinalFlush(u8*),
+    // profile_reset: forget every zone and counter received so far. It comes after the
+    // batches the resetting producer sent before it, and before those it sends after.
+    Reset,
     // Graceful stop. The collector leaves its receive loop and
     // RETURNS, which is the only way its locals (`all_stats`,
     // `all_counters`, `out_path`) are ever dropped: a killed
@@ -510,6 +513,9 @@ actor _profile_collector(string stream_path) receives ProfileMsg {
                 // which is what makes the following `free` complete.
                 destroy(dying);
                 free(producer_raw);
+            case ProfileMsg::Reset():
+                clear(all_stats);
+                clear(all_counters);
             case ProfileMsg::Shutdown():
                 running = false;
         }
@@ -890,7 +896,8 @@ destructor ProfileSession {
 }
 
 // Drain the collected state -- used by tests that want a
-// clean slate between cases.
+// clean slate between cases. In collector mode the collector
+// forgets what it was sent too, so the next report starts here.
 export function profile_reset() -> void {
     ProfileProducer* p = _producer();
     clear(p.stats);
@@ -898,6 +905,7 @@ export function profile_reset() -> void {
     clear(p.counters);
     clear(p.batch);
     clear(p.accum);
+    if (g_collector !=@ null) { send(g_collector, ProfileMsg::Reset()); }
     // Slot ids stay valid (callers keep them); their totals restart.
     for 0..len(g_slot_names) : k {
         g_slot_events[k] = 0;

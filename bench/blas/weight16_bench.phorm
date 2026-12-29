@@ -1,0 +1,78 @@
+// Single-token weight streaming. Run with -O2, configs/bench.conf.
+// All formats encode the same exactly representable weights. Exclude setup,
+// rotate the order and check every output, including the warm-up (round 0).
+import array;
+import blas;
+import blas_low_bit;
+import memory;
+import os;
+import result;
+import string;
+
+// Read the same byte counts as the two weight sizes. Separate storage keeps
+// a read immediately before a product from warming that product's weights.
+#noinline function stream(const u64* data, i64 count, u64* sink) -> void {
+    u64 sum = 0;
+    for 0..count : i { sum += data[i]; }
+    *sink += sum;
+}
+
+function measure(i64 n, i64 k, i64 reps) -> int {
+    float[] x, w, y, expected;
+    u16[] fp, bf;
+    resize(x, size_t(k));
+    resize(w, size_t(n * k));
+    resize(fp, size_t(n * k));
+    resize(bf, size_t(n * k));
+    resize(y, size_t(n));
+    for 0..k : i { x[i] = float(i % 11 - 5) / 8.0f; }
+    for 0..n * k : i {
+        const float f = float(i % 17 - 8) / 4.0f;
+        w[i] = f;
+        fp[i] = low_bit_float_to_half(f);
+        bf[i] = u16(bit_cast<u32>(f) >> 16);
+    }
+    u64[] data;
+    resize(data, size_t(n * k / 2));
+    for data : p, i { *p = i; }
+    for 0..10 : r {
+        for 0..5 : j {
+            const int mode = int((r + j) % 5);
+            for y : a { *a = 0.0f; }
+            u64 sink = 0;
+            const i64 count = n * k / (mode == 3 ? 4 : 2);
+            const u64 start = timer_start();
+            for 0..reps : rep {
+                if (mode == 0) {
+                    must(sgemv(Layout::RowMajor, Transpose::NoTrans, n, k, 1.0f, &w[0], k, &x[0], 1, 1.0f, &y[0], 1));
+                } else if (mode == 1) {
+                    must(weight16_mm(Weight16::fp16, &x[0], 1, &fp[0], n, k, &y[0]));
+                } else if (mode == 2) {
+                    must(weight16_mm(Weight16::bf16, &x[0], 1, &bf[0], n, k, &y[0]));
+                } else {
+                    stream(&data[0], count, &sink);
+                }
+            }
+            const double us = timer_elapsed_us(start) / reps;
+            if (r == 0 && j == 0) { expected = y; }
+            if (mode < 3) {
+                for y : value, i { if (*value != expected[i]) { return 1; } }
+            } else if (sink != u64(reps * (count / 2) * (count - 1))) {
+                return 1;
+            }
+            print(`{n},{k},{r},{mode},{us}`);
+        }
+    }
+    return 0;
+}
+
+function main() -> int {
+    const CpuSet core = cpu_set(2);
+    const CpuSet previous = run_on(&core);
+    print("rows,width,round,format_0_f32_1_f16_2_bf16_3_read16_4_read32,us");
+    const int fails = measure(128, 128, 1024) + measure(512, 512, 128) + measure(1024, 1024, 16) +
+                      measure(1536, 1536, 16) + measure(2048, 2048, 8) + measure(3072, 3072, 6) +
+                      measure(4096, 4096, 8) + measure(6144, 6144, 4);
+    run_on(&previous);
+    return fails;
+}

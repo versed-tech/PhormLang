@@ -1049,11 +1049,9 @@ IRGen::Home IRGen::genScalarVarDecl(const VarDeclData& varDecl, TypeInfo::ConstP
         // body crashes before reaching a real suspend point (or the
         // coroutine is destroyed mid-yield), the cleanup path has no
         // way to walk live handles and they leak.
-        constexpr FunctionKind kSuspendableBodies =
-            FunctionKind::Actor | FunctionKind::Coroutine;
-        const bool needsHandleStackHome =
-            currentFunc_ && types_.isHandle(type) && types_.needsCleanup(type)
-            && hasKind(currentFunc_->kind, kSuspendableBodies);
+        // In any other body the slot is what drops a handle an inlined
+        // call returned: no call result is left there to own it.
+        const bool needsHandleStackHome = types_.isHandle(type) && types_.needsCleanup(type);
         // An address-taken local (`&x`, detected by scanForByRefVars) must be
         // slot-resident from its DEFINITION: otherwise it lives in a register
         // and genLValueAddr spills it to a slot only at the &-site, so a read of
@@ -1095,9 +1093,11 @@ IRGen::Home IRGen::genScalarVarDecl(const VarDeclData& varDecl, TypeInfo::ConstP
             } else if (stackHome) {
                 // Owned rvalue init (closure literal, call result, …):
                 // the value transfers directly into the stack slot.
-                VReg initReg = genExpr(*varDecl.init, type, NO_REG);
-                if (types_.isHandle(type)) {
-                    consumeTemporary(initReg);
+                const Value init = genValue(*varDecl.init, type, NO_REG, noDest());
+                const VReg initReg = init.reg;
+                if (types_.isHandle(type) && takeOwnership(init) && init.slot != INT32_MIN) {
+                    // An inlined call's value is its return slot's, which hands it over here.
+                    emit(Instr::consume_slot(init.slot));
                 }
                 emitStore(physGpr(x64::RBP), home->slot, initReg, static_cast<uint8_t>(type->size));
                 freeGpr(initReg);

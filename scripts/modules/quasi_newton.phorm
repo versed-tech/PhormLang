@@ -23,6 +23,7 @@
 // Deterministic: every sum's order depends on the shapes alone.
 
 import array;
+import blas;     // ddot, dgemv, dger
 import result;
 import math;
 import string;
@@ -57,11 +58,7 @@ export struct QnReport {
     QnStop stop;
 };
 
-function dot(const double[] a, const double[] b) -> double {
-    double s = 0.0;
-    for 0..a.len() : i { s += a[i] * b[i]; }
-    return s;
-}
+function dot(const double[] a, const double[] b) -> double { return ddot(i64(a.len()), begin(a), 1, begin(b), 1); }
 
 // The largest relative change a step makes to x.
 function relative_step(const double[] x, const double[] s) -> double {
@@ -84,17 +81,15 @@ function identity(double[] h, size_t n) -> void {
 
 // out = H v; H row-major n x n.
 function times(const double[] h, const double[] v, double[] out) -> void {
-    size_t n = v.len();
-    for 0..n : i {
-        double s = 0.0;
-        for 0..n : j { s += h[i * n + j] * v[j]; }
-        out[i] = s;
-    }
+    const i64 n = i64(v.len());
+    must(dgemv(Layout::RowMajor, Transpose::NoTrans, n, n, 1.0, begin(h), n, begin(v), 1, 0.0, begin(out), 1));
 }
 
 // H after the step s and the gradient change y, by the update chosen.
 function update(QnUpdate kind, double[] h, const double[] s, const double[] y, double[] hy) -> void {
-    size_t n = s.len();
+    const i64 n = i64(s.len());
+    const double* ps = begin(s);
+    const double* phy = begin(hy);
     double sy = dot(s, y);
     if (!(sy > 0.00000001 * sqrt(dot(s, s) * dot(y, y)))) { return; }
     times(h, y, hy);
@@ -102,16 +97,17 @@ function update(QnUpdate kind, double[] h, const double[] s, const double[] y, d
     double rho = 1.0 / sy;
     switch (kind) {
         case QnUpdate::bfgs: {
+            // H += ss s s^T - rho (s hy^T + hy s^T)
             double ss = rho * rho * yhy + rho;
-            for 0..n : i {
-                for 0..n : j { h[i * n + j] += ss * s[i] * s[j] - rho * (s[i] * hy[j] + hy[i] * s[j]); }
-            }
+            must(dger(Layout::RowMajor, n, n, ss, ps, 1, ps, 1, begin(h), n));
+            must(dger(Layout::RowMajor, n, n, -rho, ps, 1, phy, 1, begin(h), n));
+            must(dger(Layout::RowMajor, n, n, -rho, phy, 1, ps, 1, begin(h), n));
         }
         case QnUpdate::dfp: {
             if (!(yhy > 0.0)) { return; }
-            for 0..n : i {
-                for 0..n : j { h[i * n + j] += rho * s[i] * s[j] - hy[i] * hy[j] / yhy; }
-            }
+            // H += rho s s^T - (H y)(H y)^T / y.H y
+            must(dger(Layout::RowMajor, n, n, rho, ps, 1, ps, 1, begin(h), n));
+            must(dger(Layout::RowMajor, n, n, -1.0 / yhy, phy, 1, phy, 1, begin(h), n));
         }
     }
 }

@@ -655,7 +655,7 @@ TypeInfo::ConstPointer Parser::resolveKeywordType() {
             return nullptr;
         }
 
-        return lexer.callables().types().registerCoroutine(yieldType, messageType, sym::NO_MODULE);
+        return lexer.callables().types().registerCoroutine(yieldType, messageType);
     }
 
     // Special case: "ExecutableResult" identifier - requires ExecutableResult<YieldType> syntax
@@ -1904,7 +1904,7 @@ std::unique_ptr<Node> Parser::parseCoroutineLiteral() {
     auto body = parseBlock();  // never null (may be ERROR_NODE)
 
     // Create coroutine<YieldType> or coroutine<YieldType, MessageType> type for the result
-    auto coroType = lexer.callables().types().registerCoroutine(yieldType, messageType, sym::NO_MODULE);
+    auto coroType = lexer.callables().types().registerCoroutine(yieldType, messageType);
 
     // Note: captures will be filled in by the type checker after capture analysis
     auto coroNode =
@@ -2575,7 +2575,7 @@ bool Parser::parseParametricTypeExpr(const Token& tok, ISymbol identName,
                     specializedType = lexer.callables().types().registerExecutableResult(typeArgs[0]);
                 } else if (identName == sym::KW_COROUTINE && (typeArgs.size() == 1 || typeArgs.size() == 2)) {
                     specializedType = lexer.callables().types().registerCoroutine(
-                        typeArgs[0], typeArgs.size() == 2 ? typeArgs[1] : nullptr, sym::NO_MODULE);
+                        typeArgs[0], typeArgs.size() == 2 ? typeArgs[1] : nullptr);
                 }
 
                 // `Box<int>!::ok(v)`: suffixes after the arguments apply as in a type, but only
@@ -4168,7 +4168,7 @@ std::unique_ptr<Node> Parser::parseCoroutineFunctionDecl() {
     }
 
     // Create coroutine function type (return type is coroutine<yieldType> or coroutine<yieldType, messageType>)
-    auto coroReturnType = lexer.callables().types().registerCoroutine(yieldType, messageType, sym::NO_MODULE);
+    auto coroReturnType = lexer.callables().types().registerCoroutine(yieldType, messageType);
     preamble.params[0] = coroReturnType;  // Replace with coroutine<T> or coroutine<T, M>
 
     auto function_type = registerFunctionType(preamble.params, "coroutine");
@@ -5507,6 +5507,19 @@ bool resolveAsmReg(ISymbol nameSym, AsmPhysReg& out) {
     if (s[0] == 'r' && s[1] == '1' && s[2] >= '0' && s[2] <= '5' && s[3] == 'd' && s[4] == 0)
         return fill(AsmRegClass::GPR, (uint8_t)(10 + s[2] - '0'), 4);
 
+    // GPR 16-bit: ax, cx, dx, bx, sp, bp, si, di, r8w..r15w
+    static const struct { const char* n; uint8_t idx; } gpr16[] = {
+        {"ax",0},{"cx",1},{"dx",2},{"bx",3},
+        {"sp",4},{"bp",5},{"si",6},{"di",7},
+    };
+    for (auto& e : gpr16) {
+        if (nameSym == ISymbol::intern(e.n)) return fill(AsmRegClass::GPR, e.idx, 2);
+    }
+    if (s[0] == 'r' && s[1] >= '8' && s[1] <= '9' && s[2] == 'w' && s[3] == 0)
+        return fill(AsmRegClass::GPR, (uint8_t)(s[1] - '0'), 2);
+    if (s[0] == 'r' && s[1] == '1' && s[2] >= '0' && s[2] <= '5' && s[3] == 'w' && s[4] == 0)
+        return fill(AsmRegClass::GPR, (uint8_t)(10 + s[2] - '0'), 2);
+
     // GPR 8-bit low-byte (REX-visible : al/cl/dl/bl match the low-4 GPRs,
     // spl/bpl/sil/dil are the REX-prefixed variants of ah/ch/dh/bh which
     // we intentionally omit -- they encode as a different GPR register
@@ -5524,8 +5537,7 @@ bool resolveAsmReg(ISymbol nameSym, AsmPhysReg& out) {
     if (s[0] == 'r' && s[1] == '1' && s[2] >= '0' && s[2] <= '5' && s[3] == 'b' && s[4] == 0)
         return fill(AsmRegClass::GPR, (uint8_t)(10 + s[2] - '0'), 1);
 
-    // 16-bit GPR forms are not enumerated. ah/ch/dh/bh omitted
-    // deliberately -- see the 8-bit block above.
+    // ah/ch/dh/bh omitted deliberately -- see the 8-bit block above.
     return false;
 }
 

@@ -545,15 +545,9 @@ function band_args(Layout layout, i64 n, i64 w1, i64 w2, i64 nrhs, i64 ldd, i64 
             for 0..n - 1 : j {
                 const i64 lm = kl < n - 1 - j ? kl : n - 1 - j;
                 if (ipiv[j] != j) { swap_rows(nrhs, b, rs, cs, ipiv[j], j); }
-                for 0..nrhs : c {
-                    const T bj = b[j * rs + c * cs];
-                    if (bj != T(0)) {
-                        const T t = 0 - bj;
-                        for 1..lm + 1 : k {
-                            b[(j + k) * rs + c * cs] = b[(j + k) * rs + c * cs] + ab[band_at(kv, ldd, j + k, j)] * t;
-                        }
-                    }
-                }
+                // B(j+1..j+lm, :) -= L(j+1..j+lm, j) B(j, :); the band's column steps ldd + 1
+                must(vger(layout, lm, nrhs, T(-1), ab +@ band_at(kv, ldd, j + 1, j), ldd + 1, b +@ j * rs, cs,
+                          b +@ (j + 1) * rs, ldb));
             }
         }
         for 0..nrhs : c { tbsv(Uplo::Upper, Transpose::NoTrans, n, kv, ab, kv, ldd, b +@ c * cs, rs); }
@@ -563,9 +557,9 @@ function band_args(Layout layout, i64 n, i64 w1, i64 w2, i64 nrhs, i64 ldd, i64 
             for 0..n - 1 : q {
                 const i64 j = n - 2 - q;
                 const i64 lm = kl < n - 1 - j ? kl : n - 1 - j;
+                // B(j, c) -= L(j+1..j+lm, j) . B(j+1..j+lm, c)
                 for 0..nrhs : c {
-                    T t = T(0);
-                    for 1..lm + 1 : k { t = t + b[(j + k) * rs + c * cs] * ab[band_at(kv, ldd, j + k, j)]; }
+                    const T t = vdot(lm, b +@ ((j + 1) * rs + c * cs), rs, ab +@ band_at(kv, ldd, j + 1, j), ldd + 1);
                     b[j * rs + c * cs] = b[j * rs + c * cs] + T(-1) * t;
                 }
                 if (ipiv[j] != j) { swap_rows(nrhs, b, rs, cs, ipiv[j], j); }

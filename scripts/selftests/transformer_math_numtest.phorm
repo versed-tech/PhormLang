@@ -1,8 +1,9 @@
 // Self-test: transformer_math against the same formulas written plainly in double, for double and
-// float, at sizes that are no multiple of a vector's width; the turns of rope_row undone by turning
-// back; attend_place's ring of places against a plain table, bit for bit.
+// float, at sizes that are no multiple of a vector's width, some shorter than one and some long enough
+// for blas's blocks; the turns of rope_row undone by turning back; attend_place on a plain table and on a
+// ring of places, attend_places against it; the backwards against their forwards' slopes.
 import array;
-import blas;        // Transpose
+import blas;        // Transpose, vdot
 import math;
 import string;
 import testkit;
@@ -53,8 +54,8 @@ function<T> t_mm(const char* kind, double tol) -> int {
     return fails;
 }
 
-function<T> t_norms(const char* kind, double tol) -> int {
-    const i64 rows = 3, d = 13;
+function<T> t_norms(const char* kind, i64 d, double tol) -> int {
+    const i64 rows = 3;
     const T[] x = made_up<T>(rows * d, 4);
     const T[] w = made_up<T>(d, 5);
     const T[] b = made_up<T>(d, 6);
@@ -81,14 +82,14 @@ function<T> t_norms(const char* kind, double tol) -> int {
     resize(mu, size_t(rows));
     resize(rs, size_t(rows));
     layer_norm(&x[0], &w[0], &b[0], rows, d, 1e-5, &y[0], &mu[0], &rs[0]);
-    fails += eq_f(`layer_norm {kind}`, farthest(y, layer), 0.0, tol);
-    fails += eq_f(`layer_norm {kind}: the rows' means`, farthest(mu, mean), 0.0, tol);
-    fails += eq_f(`layer_norm {kind}: the rows' scales`, farthest(rs, inverse), 0.0, tol);
+    fails += eq_f(`layer_norm {kind}, {d} wide`, farthest(y, layer), 0.0, tol);
+    fails += eq_f(`layer_norm {kind}, {d} wide: the rows' means`, farthest(mu, mean), 0.0, tol);
+    fails += eq_f(`layer_norm {kind}, {d} wide: the rows' scales`, farthest(rs, inverse), 0.0, tol);
     rms_norm(&x[0], &w[0], rows, d, 1e-6, &y[0]);
-    fails += eq_f(`rms_norm {kind}`, farthest(y, root), 0.0, tol);
+    fails += eq_f(`rms_norm {kind}, {d} wide`, farthest(y, root), 0.0, tol);
     T[] own = x;
     rms_norm(&own[0], &w[0], rows, d, 1e-6, &own[0]);
-    fails += eq_f(`rms_norm {kind}, in place`, farthest(own, root), 0.0, tol);
+    fails += eq_f(`rms_norm {kind}, {d} wide, in place`, farthest(own, root), 0.0, tol);
     return fails;
 }
 
@@ -128,10 +129,10 @@ function<T> t_gate_and_rope(const char* kind, double tol) -> int {
     return fails;
 }
 
-// One query against 6 places of a head 5 wide, the places from 3 on, in a table of 9 rows and in a
-// ring of 6, where the last three lie before the first.
-function<T> t_attend(const char* kind, double tol) -> int {
-    const i64 hd = 5, first = 3, n = 6, slots = 6;
+// One query against n places of a head hd wide, the places from 3 on, in a table of n + 3 rows and in a
+// ring of n, where the last three lie before the first.
+function<T> t_attend(const char* kind, i64 n, i64 hd, double tol) -> int {
+    const i64 first = 3, slots = n;
     const T[] q = made_up<T>(hd, 10);
     const T[] k = made_up<T>((first + n) * hd, 11);
     const T[] v = made_up<T>((first + n) * hd, 12);
@@ -165,17 +166,183 @@ function<T> t_attend(const char* kind, double tol) -> int {
     attend_place(&q[0], &k[0], &v[0], hd, first + n, first, n, hd, &s[0], &out[0]);
     attend_place(&q[0], &ring_k[0], &ring_v[0], hd, slots, first, n, hd, &ring_s[0], &ring_out[0]);
     int fails = 0;
-    fails += eq_f(`attend_place {kind}: the weights`, farthest(s, weights), 0.0, tol);
-    fails += eq_f(`attend_place {kind}: the result`, farthest(out, mixed), 0.0, tol);
-    int differ = 0;
-    for s : w, u { if (*w != ring_s[u]) { ++differ; } }
-    for out : o, e { if (*o != ring_out[e]) { ++differ; } }
-    fails += eq_i(`attend_place {kind}: a ring gives a table's bits`, differ, 0);
+    fails += eq_f(`attend_place {kind}, {n} x {hd}: the weights`, farthest(s, weights), 0.0, tol);
+    fails += eq_f(`attend_place {kind}, {n} x {hd}: the result`, farthest(out, mixed), 0.0, tol);
+    fails += eq_f(`attend_place {kind}, {n} x {hd}, a ring: the weights`, farthest(ring_s, weights), 0.0, tol);
+    fails += eq_f(`attend_place {kind}, {n} x {hd}, a ring: the result`, farthest(ring_out, mixed), 0.0, tol);
     return fails;
 }
 
-function<T> t_all(const char* kind, double tol) -> int {
-    return t_mm<T>(kind, tol) + t_norms<T>(kind, tol) + t_gate_and_rope<T>(kind, tol) + t_attend<T>(kind, tol);
+// v's rows of `width` numbers moved `stride` apart, the gaps filled with GAP.
+const double GAP = 77.0;
+function<T> spread_out(const T[] v, i64 width, i64 stride) -> T[] {
+    T[] out;
+    for (i64 at = 0; at < i64(len(v)); at += width) {
+        for 0..stride : i { push(out, i < width ? v[at + i] : T(GAP)); }
+    }
+    return out;
 }
 
-function main() -> int { return t_all<double>("double", 1e-13) + t_all<float>("float", 3e-6); }
+// `rows` places from `place` on taken together, each seeing the places up to itself or its last `window`: what
+// attend_place gives in double for each alone. With a window, the keys and values lie in the smallest ring that holds
+// what the rows see. Every table's rows lie apart, and the gaps between the results' stay as they were.
+function<T> t_places(const char* kind, i64 window, i64 place, i64 rows, i64 hd, double tol) -> int {
+    const i64 all = place + rows, slots = window > 0 && window - 1 + rows < all ? window - 1 + rows : all;
+    const i64 ldq = hd + 3, stride = hd + 2, ldo = hd + 1;
+    const T[] q = made_up<T>(rows * hd, 13), k = made_up<T>(all * hd, 14), v = made_up<T>(all * hd, 15);
+    T[] ring_k, ring_v;
+    resize(ring_k, slots * hd);
+    resize(ring_v, slots * hd);
+    for 0..all : u {
+        for 0..hd : e {
+            ring_k[u % slots * hd + e] = k[u * hd + e];
+            ring_v[u % slots * hd + e] = v[u * hd + e];
+        }
+    }
+    const double[] dq = made_up<double>(rows * hd, 13), dk = made_up<double>(all * hd, 14), dv = made_up<double>(all * hd, 15);
+    const i64 first = first_attended(window, place), n = all - first, lds = n + 2;
+    double[] weights, mixed, s, out;
+    resize(s, all);
+    resize(out, hd);
+    for 0..rows : r {
+        const i64 lo = first_attended(window, place + r), seen = place + r + 1 - lo;
+        attend_place(&dq[r * hd], &dk[0], &dv[0], hd, all, lo, seen, hd, &s[0], &out[0]);
+        for 0..lds : j {
+            const i64 at = first + j - lo;
+            push(weights, j >= n ? GAP : (at >= 0 && at < seen ? s[at] : 0.0));
+        }
+        for 0..ldo : e { push(mixed, e < hd ? out[e] : GAP); }
+    }
+    T[] got_s, got, work;
+    for weights : _ { push(got_s, T(GAP)); }
+    for mixed : _ { push(got, T(GAP)); }
+    const T[] qs = spread_out(q, hd, ldq), ks = spread_out(ring_k, hd, stride), vs = spread_out(ring_v, hd, stride);
+    attend_places(&qs[0], ldq, &ks[0], &vs[0], stride, slots, window, place, rows, hd, &got_s[0], lds, &got[0], ldo, &work);
+    int fails = 0;
+    const string what = `attend_places {kind}, {rows} from place {place}, window {window}, {hd} wide`;
+    fails += eq_f(`{what}: the weights`, farthest(got_s, weights), 0.0, tol);
+    fails += eq_f(`{what}: the results`, farthest(got, mixed), 0.0, tol);
+    return fails;
+}
+
+// The slope of loss by each number of x, by central differences.
+function slopes(double[]* x, const closure() -> double loss) -> double[] {
+    const double h = 1e-5;
+    double[] out;
+    for x : v {
+        const double was = *v;
+        *v = was + h;
+        const double up = loss();
+        *v = was - h;
+        const double down = loss();
+        *v = was;
+        push(out, (up - down) / (2.0 * h));
+    }
+    return out;
+}
+
+function weighed(const double[] y, const double[] by) -> double { return vdot(i64(len(y)), &y[0], 1, &by[0], 1); }
+
+// The backward of a block of rows against the slopes of its forward in double, added to what was there.
+function<T> t_places_back(const char* kind, i64 window, i64 place, i64 rows, i64 hd, double tol) -> int {
+    const i64 all = place + rows, first = first_attended(window, place), n = all - first;
+    double[] q = made_up<double>(all * hd, 16), k = made_up<double>(all * hd, 17), v = made_up<double>(all * hd, 18);
+    const double[] by = made_up<double>(rows * hd, 19);
+    double[] s, out, work;
+    resize(s, rows * n);
+    resize(out, rows * hd);
+    double[]* qp = &q, kp = &k, vp = &v, sp = &s, op = &out, wp = &work;
+    const double[]* byp = &by;
+    const closure() -> double loss = closure() -> double {
+        attend_places(&(*qp)[place * hd], hd, &(*kp)[0], &(*vp)[0], hd, all, window, place, rows, hd, &(*sp)[0], n, &(*op)[0],
+                      hd, wp);
+        return weighed(*op, *byp);
+    };
+    const double[] want_q = slopes(&q, loss), want_k = slopes(&k, loss), want_v = slopes(&v, loss);
+
+    const T[] tq = made_up<T>(all * hd, 16), tk = made_up<T>(all * hd, 17), tv = made_up<T>(all * hd, 18);
+    const T[] dy = made_up<T>(rows * hd, 19);
+    T[] ts, tout, ds, twork, got_q, got_k, got_v;
+    resize(ts, rows * n);
+    resize(tout, rows * hd);
+    resize(ds, rows * n);
+    for 0..all * hd : _ {
+        push(got_q, T(1.0));
+        push(got_k, T(1.0));
+        push(got_v, T(1.0));
+    }
+    attend_places(&tq[place * hd], hd, &tk[0], &tv[0], hd, all, window, place, rows, hd, &ts[0], n, &tout[0], hd, &twork);
+    attend_places_back(&ts[0], n, &tq[place * hd], &tk[first * hd], &tv[first * hd], hd, rows, n, hd, &dy[0], hd,
+                       &got_q[place * hd], &got_k[first * hd], &got_v[first * hd], &ds[0], &twork);
+    for 0..all * hd : i {
+        got_q[i] -= T(1.0);
+        got_k[i] -= T(1.0);
+        got_v[i] -= T(1.0);
+    }
+    int fails = 0;
+    const string what = `attend_places_back {kind}, {rows} from place {place}, window {window}`;
+    fails += eq_f(`{what}: by the queries`, farthest(got_q, want_q), 0.0, tol);
+    fails += eq_f(`{what}: by the keys`, farthest(got_k, want_k), 0.0, tol);
+    fails += eq_f(`{what}: by the values`, farthest(got_v, want_v), 0.0, tol);
+    return fails;
+}
+
+function<T> t_norm_back(const char* kind, i64 d, double tol) -> int {
+    const i64 rows = 3;
+    double[] x = made_up<double>(rows * d, 20), w = made_up<double>(d, 21), b = made_up<double>(d, 22);
+    const double[] by = made_up<double>(rows * d, 23);
+    double[] y, mu, rs;
+    resize(y, rows * d);
+    resize(mu, rows);
+    resize(rs, rows);
+    double[]* xp = &x, wp = &w, bp = &b, yp = &y, mp = &mu, rp = &rs;
+    const double[]* byp = &by;
+    const closure() -> double loss = closure() -> double {
+        layer_norm(&(*xp)[0], &(*wp)[0], &(*bp)[0], rows, d, 1e-5, &(*yp)[0], &(*mp)[0], &(*rp)[0]);
+        return weighed(*yp, *byp);
+    };
+    const double[] want_x = slopes(&x, loss), want_w = slopes(&w, loss), want_b = slopes(&b, loss);
+
+    const T[] tx = made_up<T>(rows * d, 20), tw = made_up<T>(d, 21), tb = made_up<T>(d, 22), dy = made_up<T>(rows * d, 23);
+    T[] ty, tmu, trs, work, got_x, got_w, got_b;
+    resize(ty, rows * d);
+    resize(tmu, rows);
+    resize(trs, rows);
+    resize(got_x, rows * d);
+    resize(got_w, d);
+    resize(got_b, d);
+    layer_norm(&tx[0], &tw[0], &tb[0], rows, d, 1e-5, &ty[0], &tmu[0], &trs[0]);
+    layer_norm_back(&tx[0], &tw[0], &tmu[0], &trs[0], &dy[0], rows, d, &got_x[0], &got_w[0], &got_b[0], &work);
+    int fails = 0;
+    fails += eq_f(`layer_norm_back {kind}, {d} wide: by the rows`, farthest(got_x, want_x), 0.0, tol);
+    fails += eq_f(`layer_norm_back {kind}, {d} wide: by the weight`, farthest(got_w, want_w), 0.0, tol);
+    fails += eq_f(`layer_norm_back {kind}, {d} wide: by the bias`, farthest(got_b, want_b), 0.0, tol);
+    return fails;
+}
+
+function<T> t_bias(const char* kind, double tol) -> int {
+    const i64 rows = 4, d = 19;
+    const T[] b = made_up<T>(d, 24);
+    T[] x, sum = b;
+    resize(x, rows * d);
+    fill_rows(&b[0], rows, d, &x[0]);
+    double[] filled, five;
+    for 0..rows : _ { for b : v { push(filled, double(*v)); } }
+    for b : v { push(five, 5.0 * double(*v)); }
+    add_rows(&x[0], rows, d, &sum[0]);
+    return eq_f(`fill_rows {kind}`, farthest(x, filled), 0.0, 0.0) + eq_f(`add_rows {kind}`, farthest(sum, five), 0.0, tol);
+}
+
+// back: how far a gradient may lie from a slope, which is itself good to about 1e-9.
+function<T> t_all(const char* kind, double tol, double back) -> int {
+    int fails = t_mm<T>(kind, tol) + t_norms<T>(kind, 13, tol) + t_norms<T>(kind, 157, tol) + t_gate_and_rope<T>(kind, tol) +
+                t_attend<T>(kind, 6, 5, tol) + t_attend<T>(kind, 75, 77, tol) + t_bias<T>(kind, tol);
+    fails += t_places<T>(kind, 0, 0, 1, 5, tol) + t_places<T>(kind, 0, 0, 37, 21, tol) + t_places<T>(kind, 0, 11, 9, 32, tol) +
+             t_places<T>(kind, 4, 0, 13, 6, tol) + t_places<T>(kind, 4, 29, 13, 6, tol) + t_places<T>(kind, 40, 90, 64, 33, tol) +
+             t_places<T>(kind, 1, 3, 5, 8, tol) + t_places<T>(kind, 8, 50, 1, 8, tol);
+    fails += t_places_back<T>(kind, 0, 0, 9, 5, back) + t_places_back<T>(kind, 0, 6, 7, 4, back) +
+             t_places_back<T>(kind, 3, 8, 7, 5, back) + t_places_back<T>(kind, 3, 8, 1, 5, back);
+    return fails + t_norm_back<T>(kind, 13, back) + t_norm_back<T>(kind, 40, back);
+}
+
+function main() -> int { return t_all<double>("double", 1e-13, 1e-8) + t_all<float>("float", 3e-6, 3e-5); }

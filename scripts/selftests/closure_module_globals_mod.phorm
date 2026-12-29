@@ -1,0 +1,79 @@
+// The module of closure_module_globals_selftest: closures over its own globals, in bodies the
+// program compiles (a generic, an inline, a generic constructor).
+
+const i64 STEP = 8;
+const int WIDTH = 4;
+i64 g_total = 0;
+
+function each(i64 n, closure(i64) -> void body) -> void { for 0..n : i { body(i); } }
+function twice(int a) -> int { return a * 2; }
+function_ptr(int) -> int g_hook = twice;
+
+export function<T> in_generic(T zero, i64 n) -> i64 {
+    i64 sum = 0;
+    i64* s = &sum;
+    each(n, closure(i64 t) -> void { *s += t * STEP; });
+    return sum;
+}
+
+export #inline function in_inline(i64 n) -> i64 {
+    i64 sum = 0;
+    i64* s = &sum;
+    each(n, closure(i64 t) -> void { *s += t * STEP; });
+    return sum;
+}
+
+export function<T> in_lambda(T zero, i64 n) -> i64 {
+    const auto f = lambda(i64 t) -> i64 { return t * STEP; };
+    return f(n);
+}
+
+export function<T> in_coroutine(T zero, i64 n) -> i64 {
+    auto c = coroutine () -> i64 { for 0..n : i { yield i * STEP; } };
+    i64 sum = 0, y = 0;
+    while (try_get(resume(c).Value, &y)) { sum += y; }
+    return sum;
+}
+
+export function<T> nested(T zero, i64 n) -> i64 {
+    i64 sum = 0;
+    i64* s = &sum;
+    each(n, closure(i64 t) -> void { each(t, closure(i64 u) -> void { *s += u * STEP; }); });
+    return sum;
+}
+
+// A global the closure writes: the module's own, not a copy.
+export function<T> add_all(T zero, i64 n) -> i64 {
+    each(n, closure(i64 t) -> void { g_total += t; });
+    return g_total;
+}
+export function total() -> i64 { return g_total; }
+
+// A parameter of a global's name is a local, and is captured.
+export function<T> shadowed(T zero, i64 STEP) -> i64 {
+    i64 sum = STEP * 0;
+    i64* s = &sum;
+    each(2, closure(i64 t) -> void { *s += STEP; });
+    return sum;
+}
+
+export function<T> through_hook(T zero) -> int {
+    const auto f = closure(int a) -> int { return g_hook(a); };
+    return g_hook(5) + f(6);
+}
+
+export function<T> buffer_of(T zero) -> int {
+    const auto f = closure() -> int { int<WIDTH> b; b[WIDTH - 1] = 7; return b[3] + int(len(b)); };
+    return f();
+}
+
+export struct<T> Holder { T v; i64 sum; }
+export function<T> Holder(T v) -> Holder<T> {
+    Holder<T> h;
+    h.v = v;
+    i64 sum = 0;
+    i64* s = &sum;
+    each(3, closure(i64 t) -> void { *s += t * STEP; });
+    h.sum = sum;
+    return h;
+}

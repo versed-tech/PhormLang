@@ -2100,8 +2100,9 @@ void TypeRegistry::finalizeEnum(TypeInfo* mut, TypeInfo::ConstPointer tagType,
     finalizeDeferredTypes();
 }
 
-TypeInfo::ConstPointer TypeRegistry::registerCoroutine(TypeInfo::ConstPointer yieldType, TypeInfo::ConstPointer messageType, ISymbol module) {
-    // Components module-qualified, as a function_ptr's are: the name is the key.
+TypeInfo::ConstPointer TypeRegistry::registerCoroutine(TypeInfo::ConstPointer yieldType, TypeInfo::ConstPointer messageType) {
+    // Components module-qualified and BUILTIN ownership, as a function_ptr's: the name is the
+    // key, and resume(), dead() and the rest, registered with the type, are visible to every unit.
     std::string name = "coroutine<";
     name += moduleQualifiedSpelling(yieldType);
     if (messageType) {
@@ -2111,11 +2112,11 @@ TypeInfo::ConstPointer TypeRegistry::registerCoroutine(TypeInfo::ConstPointer yi
     name += ">";
 
     ISymbol key = ISymbol::intern(name.c_str(), name.size());
-    if (TypeInfo* existing = findInterned(key, module)) return existing;
+    if (TypeInfo* existing = findInterned(key, sym::BUILTIN)) return existing;
 
     TypeInfo ptr = TypeInfo::create(TypeInfo::Kind::COROUTINE);
     ptr.name = std::move(key);
-    ptr.module = module;
+    ptr.module = sym::BUILTIN;
     ptr.base = yieldType;
     ptr.size = sizeof(void*);
     ptr.alignment = alignof(void*);
@@ -2127,7 +2128,7 @@ TypeInfo::ConstPointer TypeRegistry::registerCoroutine(TypeInfo::ConstPointer yi
     }
 
     const ISymbol coroKey = ptr.name;
-    auto [t, inserted] = internNew(coroKey, module, std::move(ptr));
+    auto [t, inserted] = internNew(coroKey, sym::BUILTIN, std::move(ptr));
     if (inserted && callables_) callables_->registerCoroutineIntrinsics(t, yieldType);
     return t;
 }

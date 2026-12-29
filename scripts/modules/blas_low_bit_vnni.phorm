@@ -1,0 +1,312 @@
+// blas_low_bit_vnni.phorm -- blas_low_bit's kernels in AVX2 and AVX-VNNI (VPDPBUSD), for a target that has
+// both. Elsewhere low_bit_mm uses plain loops. The sums are whole numbers and each step of acc is one FMA.
+//
+// A kernel takes one compressed input row against VNNI_ROWS weight rows, `stride` bytes apart, over a
+// whole row of blocks. Those for packed weights (blas_low_bit_vnni_gen) take one block of 8 rows. What the
+// weights' scales become is worked out once for all the inputs, by the caller.
+//
+// VPDPBUSD multiplies unsigned bytes by signed ones. Q4_K's codes are unsigned already. A Q8_0 weight
+// has its top bit flipped, which adds 128, and 128 * sum(q), which an input block holds, comes off again.
+#if (#defined(X86_HAS_AVXVNNI))
+import blas_low_bit_vnni_gen;
+
+export const i64 VNNI_ROWS = 4;
+
+// One block of VNNI_ROWS Q4_K weight rows, its scales unpacked. vnni_q4_k knows the layout.
+export struct VnniQ4Scales {
+    float<4> d;
+    float<4> minus_dmin;
+    i32<32> scales;                         // row r's eight from 8 r
+    i32<32> minimums;
+}
+
+// low_bit_q4_scales of a block as row r of s: four 6-bit numbers at a time, as the bytes of a word.
+export #inline function vnni_q4_scales(const u8* block, VnniQ4Scales* s, i64 r) -> void {
+    const u32* packed = block +@ 4;
+    const u32 a = packed[0], b = packed[1], c = packed[2];
+    u32<4> bytes = noinit;
+    bytes[0] = a & 0x3F3F3F3F;
+    bytes[1] = (c & 0x0F0F0F0F) | ((a >> 2) & 0x30303030);
+    bytes[2] = b & 0x3F3F3F3F;
+    bytes[3] = ((c >> 4) & 0x0F0F0F0F) | ((b >> 2) & 0x30303030);
+    #asm in(rcx, &bytes[0]), in(rdx, &s.scales[r * 8]), in(r8, &s.minimums[r * 8]), clobber(xmm0, xmm1, memory) {
+        VPMOVZXBD xmm0, [rcx];
+        VPMOVZXBD xmm1, [rcx + 4];
+        VMOVUPS [rdx], xmm0;
+        VMOVUPS [rdx + 16], xmm1;
+        VPMOVZXBD xmm0, [rcx + 8];
+        VPMOVZXBD xmm1, [rcx + 12];
+        VMOVUPS [r8], xmm0;
+        VMOVUPS [r8 + 16], xmm1;
+    }
+}
+
+// out[r] = weight row r . x. dw holds the VNNI_ROWS rows' d of each block.
+export function vnni_q8_0(const u8* w, i64 stride, const u8* x, i64 blocks, const float* dw,
+                          float* out) -> void {
+    #asm in(rcx, w), in(rdx, stride), in(r8, x), in(r9, blocks), in(r10, dw), in(rax, out),
+         clobber(rbx, rsi, rdi, r13, r14, r15, xmm0, xmm1, xmm2, xmm3, xmm4, xmm5, xmm6, xmm7, xmm8, xmm9,
+                 memory)
+    {
+        MOV  rbx, rcx;                      // the first row's block
+        MOV  rsi, r8;                       // the input's
+        MOV  rdi, r10;
+        MOV  r13, r9;
+        LEA  r14, [rdx + rdx * 2];
+        MOV  r15d, 128;
+        VMOVD xmm8, r15d;
+        VPBROADCASTB ymm8, xmm8;            // 0x80 in every byte
+        VPXOR ymm9, ymm9, ymm9;             // acc
+      q8_block:
+        VMOVDQU ymm4, [rsi + 8];            // q
+        VPXOR ymm0, ymm0, ymm0;
+        VPXOR ymm1, ymm1, ymm1;
+        VPXOR ymm2, ymm2, ymm2;
+        VPXOR ymm3, ymm3, ymm3;
+        VPXOR ymm5, ymm8, [rbx + 2];
+        VPDPBUSD ymm0, ymm5, ymm4;
+        VPXOR ymm6, ymm8, [rbx + rdx + 2];
+        VPDPBUSD ymm1, ymm6, ymm4;
+        VPXOR ymm7, ymm8, [rbx + rdx * 2 + 2];
+        VPDPBUSD ymm2, ymm7, ymm4;
+        VPXOR ymm5, ymm8, [rbx + r14 + 2];
+        VPDPBUSD ymm3, ymm5, ymm4;
+        // the four rows' sums, one a lane of xmm0
+        VUNPCKLPS ymm4, ymm0, ymm1;
+        VUNPCKHPS ymm5, ymm0, ymm1;
+        VPADDD ymm4, ymm4, ymm5;
+        VUNPCKLPS ymm6, ymm2, ymm3;
+        VUNPCKHPS ymm7, ymm2, ymm3;
+        VPADDD ymm6, ymm6, ymm7;
+        VSHUFPS ymm0, ymm4, ymm6, 68;
+        VSHUFPS ymm1, ymm4, ymm6, 238;
+        VPADDD ymm0, ymm0, ymm1;
+        VEXTRACTI128 xmm1, ymm0, 1;
+        VPADDD xmm0, xmm0, xmm1;
+        VBROADCASTSS xmm2, [rsi + 4];       // -128 * sum(q)
+        VPADDD xmm0, xmm0, xmm2;
+        VCVTDQ2PS xmm0, xmm0;
+        VBROADCASTSS xmm3, [rsi];
+        VMULPS xmm3, xmm3, [rdi];           // dw * dx
+        VFMADD231PS xmm9, xmm0, xmm3;
+        ADD  rbx, 34;
+        ADD  rsi, 40;
+        ADD  rdi, 16;
+        SUB  r13, 1;
+        JNZ  q8_block;
+        VMOVUPS [rax], xmm9;
+        VZEROUPPER;
+    }
+}
+
+// acc[r] goes on from its value over these blocks of weight row r . x. sums holds each input block's
+// eight sums over a group.
+export function vnni_q4_k(const u8* w, i64 stride, const u8* x, i64 blocks, const VnniQ4Scales* scales,
+                          const i32* sums, float* acc) -> void {
+    i32<32> rows = noinit;                  // a row of 8: isum in four parts, then msum in four
+    #asm in(rcx, w), in(rdx, stride), in(r8, x), in(r9, blocks), in(r10, scales), in(r11, sums), in(rax, acc),
+         in(rbx, &rows[0]),
+         clobber(rsi, rdi, r12, r13, r14, r15, xmm0, xmm1, xmm2, xmm3, xmm4, xmm5, xmm6, xmm7, xmm8, xmm9, memory)
+    {
+        MOV  esi, 15;
+        VMOVD xmm7, esi;
+        VPBROADCASTB ymm7, xmm7;
+        VMOVUPS xmm8, [rax];                // acc
+        LEA  r12, [rcx + 16];              // the first row's codes
+        MOV  r13, r8;                       // the input's block
+        MOV  r14, r10;                      // the scales'
+        MOV  r15, r11;                      // the sums'
+      q4_block:
+        MOV  rsi, r12;                      // this row's codes
+        XOR  edi, edi;                      // 32 a row: into rows, and into scales and minimums
+      q4_row:
+        VPXOR ymm6, ymm6, ymm6;
+        XOR  ecx, ecx;
+        LEA  r8, [r14 + rdi];
+      q4_pair:
+        // two groups: the low four bits of 32 bytes, then the high four
+        VMOVDQU ymm0, [rsi + rcx * 4];
+        VPSRLW ymm1, ymm0, 4;
+        VPAND ymm0, ymm0, ymm7;
+        VPAND ymm1, ymm1, ymm7;
+        VPXOR ymm2, ymm2, ymm2;
+        VPXOR ymm3, ymm3, ymm3;
+        VPDPBUSD ymm2, ymm0, [r13 + rcx * 8 + 4];
+        VPDPBUSD ymm3, ymm1, [r13 + rcx * 8 + 36];
+        VBROADCASTSS ymm4, [r8 + rcx + 32];
+        VBROADCASTSS ymm5, [r8 + rcx + 36];
+        VPMULLD ymm2, ymm2, ymm4;
+        VPMULLD ymm3, ymm3, ymm5;
+        VPADDD ymm6, ymm6, ymm2;
+        VPADDD ymm6, ymm6, ymm3;
+        ADD  rcx, 8;
+        CMP  rcx, 32;
+        JNE  q4_pair;
+        VMOVDQU ymm0, [r8 + 160];
+        VMOVDQU ymm1, [r15];
+        VPMULLD ymm0, ymm0, ymm1;
+        VPERM2I128 ymm1, ymm6, ymm0, 32;
+        VPERM2I128 ymm2, ymm6, ymm0, 49;
+        VPADDD ymm1, ymm1, ymm2;
+        VMOVDQU [rbx + rdi], ymm1;
+        ADD  rsi, rdx;
+        ADD  rdi, 32;
+        CMP  rdi, 128;
+        JNE  q4_row;
+        // the rows' isums to the low half of ymm0, one a lane, their msums to the high half
+        VMOVDQU ymm0, [rbx];
+        VMOVDQU ymm1, [rbx + 32];
+        VMOVDQU ymm2, [rbx + 64];
+        VMOVDQU ymm3, [rbx + 96];
+        VUNPCKLPS ymm4, ymm0, ymm1;
+        VUNPCKHPS ymm5, ymm0, ymm1;
+        VPADDD ymm4, ymm4, ymm5;
+        VUNPCKLPS ymm6, ymm2, ymm3;
+        VUNPCKHPS ymm9, ymm2, ymm3;
+        VPADDD ymm6, ymm6, ymm9;
+        VSHUFPS ymm0, ymm4, ymm6, 68;
+        VSHUFPS ymm1, ymm4, ymm6, 238;
+        VPADDD ymm0, ymm0, ymm1;
+        VCVTDQ2PS ymm0, ymm0;
+        VBROADCASTSS ymm1, [r13];
+        VMULPS ymm1, ymm1, [r14];           // dw * dx, then -dmin * dx
+        VFMADD231PS xmm8, xmm0, xmm1;
+        VEXTRACTF128 xmm0, ymm0, 1;
+        VEXTRACTF128 xmm1, ymm1, 1;
+        VFMADD231PS xmm8, xmm0, xmm1;
+        ADD  r12, 144;
+        ADD  r13, 292;
+        ADD  r14, 288;
+        ADD  r15, 32;
+        SUB  r9, 1;
+        JNZ  q4_block;
+        VMOVUPS [rax], xmm8;
+        VZEROUPPER;
+    }
+}
+
+// ---- packed weights: 8 rows side by side --------------------------------------------------------
+
+// A packed Q4_K block's scales, unpacked for its 8 rows. The kernels know the layout.
+export struct VnniQ4Packed {
+    float<8> d;
+    float<8> minus_dmin;
+    i32<64> scales;                         // group j's eight, a row each, from 8 j
+    u8<64> minimums;                        // four groups a row, 8 rows; then the other four groups
+}
+
+// An input block's sums over a group: 64 * high + low.
+export struct VnniQ4Sums {
+    i8<8> high;
+    i8<8> low;
+}
+
+export #inline function vnni_q4_sums(const i32* sums, VnniQ4Sums* out) -> void {
+    for 0..8 : j {
+        out.high[j] = i8(sums[j] >> 6);
+        out.low[j] = i8(sums[j] & 63);
+    }
+}
+
+// The scales of the packed block w: the rows' d, then their dmin, as halves, then three registers of a 4-byte
+// word of each row.
+export function vnni_q4_packed_scales(const u8* w, VnniQ4Packed* s) -> void {
+    #asm in(rcx, w), in(rdx, s), clobber(eax, xmm0, xmm1, xmm2, xmm3, xmm4, xmm5, xmm6, xmm7, xmm8, xmm9, memory) {
+        MOV  eax, 0x80000000;
+        VMOVD xmm7, eax;
+        VPBROADCASTD ymm7, xmm7;
+        VCVTPH2PS ymm0, [rcx];
+        VMOVUPS [rdx], ymm0;
+        VCVTPH2PS ymm1, [rcx + 16];
+        VPXOR ymm1, ymm1, ymm7;             // -dmin
+        VMOVUPS [rdx + 32], ymm1;
+        MOV  eax, 0x3F3F3F3F;
+        VMOVD xmm7, eax;
+        VPBROADCASTD ymm7, xmm7;
+        MOV  eax, 0x0F0F0F0F;
+        VMOVD xmm8, eax;
+        VPBROADCASTD ymm8, xmm8;
+        MOV  eax, 0x30303030;
+        VMOVD xmm9, eax;
+        VPBROADCASTD ymm9, xmm9;
+        VMOVDQU ymm0, [rcx + 32];
+        VMOVDQU ymm1, [rcx + 64];
+        VMOVDQU ymm2, [rcx + 96];
+        VPAND ymm3, ymm1, ymm7;             // the minimums of groups 0 to 3
+        VMOVDQU [rdx + 320], ymm3;
+        VPSRLD ymm4, ymm2, 4;
+        VPAND ymm4, ymm4, ymm8;
+        VPSRLD ymm1, ymm1, 2;
+        VPAND ymm1, ymm1, ymm9;
+        VPOR ymm4, ymm4, ymm1;              // and of 4 to 7
+        VMOVDQU [rdx + 352], ymm4;
+        VPAND ymm5, ymm0, ymm7;             // the scales, likewise
+        VPAND ymm6, ymm2, ymm8;
+        VPSRLD ymm0, ymm0, 2;
+        VPAND ymm0, ymm0, ymm9;
+        VPOR ymm6, ymm6, ymm0;
+        MOV  eax, 255;
+        VMOVD xmm7, eax;
+        VPBROADCASTD ymm7, xmm7;
+        LEA  rax, [rdx + 64];
+      q4_scale:
+        VPAND ymm0, ymm5, ymm7;
+        VPAND ymm1, ymm6, ymm7;
+        VMOVDQU [rax], ymm0;
+        VMOVDQU [rax + 128], ymm1;
+        VPSRLD ymm5, ymm5, 8;
+        VPSRLD ymm6, ymm6, 8;
+        ADD  rax, 32;
+        LEA  rcx, [rdx + 192];
+        CMP  rax, rcx;
+        JNE  q4_scale;
+        VZEROUPPER;
+    }
+}
+
+// A packed Q6_K block's scales, unpacked for its 8 rows. The kernels know the layout.
+export struct VnniQ6Packed {
+    float<8> d;
+    u8<32> high;                            // 0x30: where a code's high two bits go
+    i32<128> scales;                        // group j's eight, a row each, from 8 j
+}
+
+// An input block's sums over each 16 numbers, times -32.
+export struct VnniQ6Sums { i32<16> v; }
+
+// The scales of the packed block w: the rows' d as halves, 48 registers of codes, then four of a 4-byte word of
+// each row's scales.
+export function vnni_q6_packed_scales(const u8* w, VnniQ6Packed* s) -> void {
+    #asm in(rcx, w), in(rdx, s), clobber(rax, r8, r9, xmm0, xmm1, memory) {
+        VCVTPH2PS ymm0, [rcx];
+        VMOVUPS [rdx], ymm0;
+        MOV  eax, 0x30303030;
+        VMOVD xmm0, eax;
+        VPBROADCASTD ymm0, xmm0;
+        VMOVDQU [rdx + 32], ymm0;
+        LEA  r8, [rcx + 1552];
+        LEA  r9, [rdx + 64];
+        MOV  eax, 4;
+      q6_scale:
+        VMOVDQU ymm0, [r8];
+        VPSLLD ymm1, ymm0, 24;              // each byte to the top, then down with its sign
+        VPSRAD ymm1, ymm1, 24;
+        VMOVDQU [r9], ymm1;
+        VPSLLD ymm1, ymm0, 16;
+        VPSRAD ymm1, ymm1, 24;
+        VMOVDQU [r9 + 32], ymm1;
+        VPSLLD ymm1, ymm0, 8;
+        VPSRAD ymm1, ymm1, 24;
+        VMOVDQU [r9 + 64], ymm1;
+        VPSRAD ymm1, ymm0, 24;
+        VMOVDQU [r9 + 96], ymm1;
+        ADD  r8, 32;
+        ADD  r9, 128;
+        SUB  eax, 1;
+        JNZ  q6_scale;
+        VZEROUPPER;
+    }
+}
+
+#graft packed_kernels();
+#endif

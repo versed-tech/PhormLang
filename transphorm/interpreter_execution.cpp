@@ -13,6 +13,8 @@
 #include <transphorm/interp_memory.h>  // storeSized, shared with MEM_FILL
 #include <transphorm/registry_debug.h>
 #include <transphorm/sse_round.h>   // sseRound: the ROUND* imm8, shared with ConstProp
+#include <algorithm>  // std::clamp: the saturating packs
+#include <limits>     // the packs' ranges
 #include <cmath>  // llrint/llrintf (CVT*2SI round-per-MXCSR), nearbyint/floor/ceil/trunc (ROUNDSS/SD), fma/fmaf
 #include <stdexcept>  // segmentBase rejects a segment its platform does not serve
 #include <string>     // to_string: the packed FMA width diagnostic
@@ -189,6 +191,32 @@ static uint32_t dotPairI16(uint32_t x, uint32_t y) {
     const int32_t low = static_cast<int32_t>(static_cast<int16_t>(x & 0xFFFF)) * static_cast<int16_t>(y & 0xFFFF);
     const int32_t high = static_cast<int32_t>(static_cast<int16_t>(x >> 16)) * static_cast<int16_t>(y >> 16);
     return static_cast<uint32_t>(low) + static_cast<uint32_t>(high);
+}
+
+// The saturating packs: in each 128-bit half of rd, rs1's lanes of that half and then b's, each
+// narrowed from `Wide` to `Narrow` and held to Narrow's range.
+template <typename Wide, typename Narrow>
+static void vecPack(CPUState& cpu, const Instruction& instr, const VectorReg& b) {
+    const VectorReg a = cpu.vec[hwIndex(instr.rs1)];
+    const Wide low = std::numeric_limits<Narrow>::min(), high = std::numeric_limits<Narrow>::max();
+    const int per = static_cast<int>(16 / sizeof(Wide));   // wide lanes in a half
+    const int n = static_cast<int>(encodedVecBytes(instr) / sizeof(Wide));
+    VectorReg r{};
+    for (int i = 0; i < n; ++i) {
+        const int at = i / per * 2 * per + i % per;   // the narrow lane rs1's lane i lands in
+        r.setLane<Narrow>(at, static_cast<Narrow>(std::clamp(a.lane<Wide>(i), low, high)));
+        r.setLane<Narrow>(at + per, static_cast<Narrow>(std::clamp(b.lane<Wide>(i), low, high)));
+    }
+    cpu.vec[hwIndex(instr.rd)] = r;
+}
+
+// The registers an #asm instruction writes in part. x86 keeps the rest of a register written at
+// 1 or 2 bytes, and the handlers of the ops that take their width from `size` (the BY_SIZE
+// encodings) write all 64 bits, so the block puts the kept bits back.
+static bool asmWritesPartOfRd(const EncoderInstruction& instr) {
+    if (instr.size != 1 && instr.size != 2) return false;
+    if (enc(instr.op).kind != EncDesc::EncKind::BY_SIZE) return false;
+    return opshape::operandShape(instr.op).rd.isDef() && opshape::fixedRdClass(instr.op) == opshape::Cls::Gpr;
 }
 
 // A half float as the f32 of the same value, exact; a NaN keeps its payload and comes out quiet.
@@ -3183,6 +3211,21 @@ void Interpreter::executeInstr(ExecutionContext& ctx, Instruction& instr) {
         else vecLanes2With<uint32_t>(ctx.cpu, instr, m, dotPairI16);
         break;
     }
+    // The saturating packs.
+    case Op::VPACKSSWB_RR: vecPack<int16_t, int8_t>(ctx.cpu, instr, ctx.cpu.vec[hwIndex(instr.rs2)]); break;
+    case Op::VPACKSSDW_RR: vecPack<int32_t, int16_t>(ctx.cpu, instr, ctx.cpu.vec[hwIndex(instr.rs2)]); break;
+    case Op::VPACKUSWB_RR: vecPack<int16_t, uint8_t>(ctx.cpu, instr, ctx.cpu.vec[hwIndex(instr.rs2)]); break;
+    case Op::VPACKUSDW_RR: vecPack<int32_t, uint16_t>(ctx.cpu, instr, ctx.cpu.vec[hwIndex(instr.rs2)]); break;
+    case Op::VPACKSSWB_RM_MEM: case Op::VPACKSSDW_RM_MEM:
+    case Op::VPACKUSWB_RM_MEM: case Op::VPACKUSDW_RM_MEM: {
+        VectorReg m{};
+        loadPacked(&m, effectiveAddr(ctx.cpu, instr), encodedVecBytes(instr));
+        if (instr.op == Op::VPACKSSWB_RM_MEM) vecPack<int16_t, int8_t>(ctx.cpu, instr, m);
+        else if (instr.op == Op::VPACKSSDW_RM_MEM) vecPack<int32_t, int16_t>(ctx.cpu, instr, m);
+        else if (instr.op == Op::VPACKUSWB_RM_MEM) vecPack<int16_t, uint8_t>(ctx.cpu, instr, m);
+        else vecPack<int32_t, uint16_t>(ctx.cpu, instr, m);
+        break;
+    }
 
     // Packed FMSUB and the packed pseudos (rd = rs2 * rs3 +/- rs1 per lane), over the
     // instruction's width, the bytes above it zero.
@@ -4477,6 +4520,14 @@ void Interpreter::executeInstr(ExecutionContext& ctx, Instruction& instr) {
                 continue;
             }
 
+            if (asmWritesPartOfRd(inner)) {
+                const int rd = hwIndex(tmp.rd);
+                const int64_t kept = inner.size == 1 ? ~int64_t(0xFF) : ~int64_t(0xFFFF);
+                const int64_t before = ctx.cpu.gpr[rd].val;
+                executeInstr(ctx, tmp);
+                ctx.cpu.gpr[rd].val = (before & kept) | (ctx.cpu.gpr[rd].val & ~kept);
+                continue;
+            }
             executeInstr(ctx, tmp);
         }
         if (kAsmDebug) {

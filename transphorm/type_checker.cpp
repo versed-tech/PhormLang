@@ -1,5 +1,6 @@
 #include <transphorm/type_checker.h>
 
+#include <inphorm/enc_table.h>    // enc: whether an #asm instruction has a 16-bit form
 #include <inphorm/instr_table.h>  // inline-asm mnemonic resolution + RFLAGS clobber derivation
 #include <inphorm/mem_access.h>   // isMemStore: a write mask's {z} on a store
 #include <inphorm/phys_reg_set.h>
@@ -34,7 +35,7 @@
 #include <transphorm/use_tally.h>          // import-use: mark instantiated templates / selected operators
 #include <transphorm/value_keys.h>         // the inline price's value numbering
 
-#include <algorithm>   // std::any_of (a borrow finding said once)
+#include <algorithm>   // std::any_of (a borrow finding said once), std::find_if
 #include <array>
 #include <atomic>
 #include <cfloat>    // FLT_MAX (a literal's float range)
@@ -619,10 +620,17 @@ void TypeChecker::enterScope() { scopes.emplace_back(); }
 
 // The scope a body transported from ANOTHER UNIT is checked in: a generic
 // specialization or an inline body, re-checked at the site that instantiated it.
-// See Scope::barrier for what it closes and why the sites can afford it.
-void TypeChecker::enterTransportedScope() {
+// See Scope::barrier for what it closes and why the sites can afford it. `moduleGlobals`: the
+// globals of its own module the body uses, exported or not (ARRAY_MIN_CAP, say), which the
+// instantiating unit's global scope need not have.
+void TypeChecker::enterTransportedScope(
+    const std::vector<std::pair<ISymbol, TypeInfo::ConstPointer>>& moduleGlobals) {
     scopes.emplace_back();
     scopes.back().barrier = true;
+    for (const auto& [name, type] : moduleGlobals) {
+        declare(name, type);
+        scopes.back().moduleGlobals.insert(name);
+    }
 }
 
 void TypeChecker::leaveScope() { scopes.pop_back(); }
@@ -1254,6 +1262,7 @@ void TypeChecker::declare(const StringType& name, TypeInfo::ConstPointer type) {
     currentScope().symbols[name] = type;
     currentScope().functions.erase(name);   // a variable now, whatever this scope declared before
     currentScope().borrowedParams.erase(name);
+    currentScope().moduleGlobals.erase(name);   // a parameter of the name shadows the global
 }
 
 void TypeChecker::declareFunction(const StringType& name, TypeInfo::ConstPointer type) {
@@ -1663,7 +1672,7 @@ bool TypeChecker::bindsFunction(const StringType& name, const Node* node) const 
 
 bool TypeChecker::callsLocalValue(const StringType& name) const {
     const Scope* s = bindingScope(name);
-    if (!s || s == &scopes.front() || s->functions.count(name) != 0) return false;
+    if (!s || isGlobalBinding(*s, name) || s->functions.count(name) != 0) return false;
     const TypeInfo::ConstPointer type = s->symbols.at(name);
     if (!type) return false;
     if (types.isCallable(type)) return true;
@@ -1702,11 +1711,17 @@ VisibleModulesFn TypeChecker::visibleFn() {
     return [this]() -> const VisibleSet& { return visibleHere(); };
 }
 
+bool TypeChecker::isGlobalBinding(const Scope& scope, ISymbol name) const {
+    return &scope == &scopes.front() || scope.moduleGlobals.count(name) != 0;
+}
+
 FlatMap<ISymbol, TypeInfo::ConstPointer> TypeChecker::capturableBindings() const {
     FlatMap<ISymbol, TypeInfo::ConstPointer> out;
-    // Same walk as `lookup`, minus the global scope it keeps visible past a barrier.
+    // Same walk as `lookup`, minus the globals: the global scope it keeps visible past a
+    // barrier, and those a transported body was handed.
     for (auto it = scopes.rbegin(); it != scopes.rend() && &*it != &scopes.front(); ++it) {
-        for (const auto& [name, type] : it->symbols) out.emplace(name, type);
+        for (const auto& [name, type] : it->symbols)
+            if (!isGlobalBinding(*it, name)) out.emplace(name, type);
         if (it->barrier) break;
     }
     return out;
@@ -5112,6 +5127,8 @@ void TypeChecker::registerDeclarations(Node& stmt) {
         // Global variables are declared in global scope
         // For now, just declare with the specified type
         auto& gv = stmt.globalVarDecl;
+        // Accepted, the last one's value reached every reader, those before it included.
+        if (rejectRedeclaration(stmt, gv.name, ScopeSet())) return;
         if (gv.isConst && gv.init) constGlobalInits_[gv.name] = gv.init.get();
         // A buffer length the parser could not read as a literal (`double<256 * 12>`) is a
         // deferred type of length ZERO until folded. Fold it HERE, before the global is
@@ -5783,8 +5800,7 @@ void TypeChecker::recheckConcreteInline(CallableInfo* ci) {
     // TRANSPORTED, for the same reason the specialization path is: an inline
     // body from another module, re-checked inside whatever scope the caller
     // happened to be in. `dependencyGlobals` is exactly the set it may see.
-    enterTransportedScope();
-    for (const auto& [gname, gtype] : ci->dependencyGlobals) declare(gname, gtype);
+    enterTransportedScope(ci->dependencyGlobals);
     for (size_t i = 0; i < cloned->functionDecl->paramNames.size(); ++i) {
         declareParam(cloned->functionDecl->paramNames[i], funcType->fields.types[i + 1], false);
     }
@@ -7312,16 +7328,11 @@ void TypeChecker::processPendingCtorDtorSpecializations() {
         // TRANSPORTED: this body was written in the template's module and is
         // being checked here, at the site that instantiated it, with that site's
         // locals still on the scope stack. It must not see them -- everything it
-        // may legitimately reach is injected immediately below.
-        enterTransportedScope();
+        // may legitimately reach is handed to it: its module's globals and its parameters.
+        enterTransportedScope(spec.globals);
         insideInlineFunction_ = ast->functionDecl->isInline;   // its own, not the instantiating site's
         std::optional<CheckedAsModule> asTemplateModule;
         asTemplateModule.emplace(*this, spec.module, &bindings, &ast->functionDecl->typeParams);
-
-        // Inject module globals needed by template body (e.g., non-exported globals from defining module)
-        for (const auto& [gname, gtype] : spec.globals) {
-            declare(gname, gtype);
-        }
 
         for (size_t i = 0; i < ast->functionDecl->paramNames.size(); ++i) {
             declareParam(ast->functionDecl->paramNames[i], funcType->fields.types[i + 1], false);
@@ -7712,23 +7723,24 @@ void TypeChecker::checkByValueArgsCopyable(const CallableInfo* ci,
 // Whether `decl` declares a name this scope already declared, reporting it if so. Two
 // declarations of one name conflict when their hygienic scope sets are equal: a macro's
 // expansion carries its own, so two expansions of one macro in a block do not. The same node
-// checked again is not a second declaration.
-bool TypeChecker::rejectRedeclaration(const Node& decl) {
-    std::vector<std::pair<const Node*, ScopeSet>>& seen = currentScope().localDecls[decl.varDecl.name];
+// checked again is not a second declaration. `name` and `declScopes` are the declaration's own;
+// a global carries no scope set, so its is empty.
+bool TypeChecker::rejectRedeclaration(const Node& decl, ISymbol name, const ScopeSet& declScopes) {
+    std::vector<std::pair<const Node*, ScopeSet>>& seen = currentScope().varDecls[name];
     for (const auto& [node, scopeSet] : seen) {
         if (node == &decl) return false;
-        if (scopeSet != decl.varDecl.scopeSet) continue;
-        diag.error(Strng("'") + decl.varDecl.name.c_str() + "' is already declared in this scope (line " +
+        if (scopeSet != declScopes) continue;
+        diag.error(Strng("'") + name.c_str() + "' is already declared in this scope (line " +
                        std::to_string(node->getLocation().startLine).c_str() + ")",
                    decl.getLocation(), "");
         return true;
     }
-    seen.push_back({&decl, decl.varDecl.scopeSet});
+    seen.push_back({&decl, declScopes});
     return false;
 }
 
 void TypeChecker::checkVarDecl(Node& decl) {
-    if (rejectRedeclaration(decl)) return;
+    if (rejectRedeclaration(decl, decl.varDecl.name, decl.varDecl.scopeSet)) return;
     // Resolve a deferred buffer-size expression *before* anything else
     // touches `typeInfo` — for non-generic code we never go through
     // substituteTypesInNode, so this is the only place that folds
@@ -15289,6 +15301,7 @@ bool TypeChecker::checkAsmInstr(const Node& stmt, AsmInstr& instr,
     const InstrDesc& row = kInstrTable[rowIdx];
     if (!checkAsmMemOperandWidths(stmt, instr, row)) return false;
     if (!checkAsmAvx512(stmt, instr, row)) return false;
+    if (!checkAsmWordRegisters(stmt, instr, row)) return false;
     // An immediate setting a bit the op reserves (VROUND's 7:4, VRNDSCALE's scale at EVEX).
     for (const AsmOperand& o : instr.operands)
         if (o.kind == AsmOperandKind::IMM && !immWithinDefinedBits(row.op, o.imm)) {
@@ -15441,6 +15454,46 @@ bool TypeChecker::checkAsmAvx512(const Node& stmt, const AsmInstr& instr, const 
         return false;
     }
     return true;
+}
+
+// A 16-bit register is encoded only by an instruction that takes its width from its operands,
+// and then every register of it is 16 bits wide (a shift's count, cl, aside). An extend reads one
+// and writes 32 or 64 bits. Anything else would be encoded at 32 or 64 bits without a word.
+bool TypeChecker::checkAsmWordRegisters(const Node& stmt, const AsmInstr& instr, const InstrDesc& row) {
+    const auto isGpr = [](const AsmOperand& o) {
+        return o.kind == AsmOperandKind::REG && o.reg.regClass == AsmRegClass::GPR;
+    };
+    const auto isWord = [&](const AsmOperand& o) { return isGpr(o) && o.reg.width == 2; };
+    const std::vector<AsmOperand>& ops = instr.operands;
+    const auto word = std::find_if(ops.begin(), ops.end(), isWord);
+    if (word == ops.end()) return true;
+    const std::string named = "#asm: '" + std::string(instr.opMnemonic.c_str()) + "' names " + word->reg.name.c_str();
+    std::string wrong;
+    switch (enc(row.op).kind) {
+        case EncDesc::EncKind::BY_SIZE:
+            for (size_t i = 0; i < ops.size(); ++i) {
+                // The row itself takes only cl as a shift's count.
+                if (i == 1 && row.fasm_kind == InstrDesc::FasmKind::SHIFT_BY_SIZE) continue;
+                if (isGpr(ops[i]) && !isWord(ops[i]))
+                    wrong = named + " beside " + ops[i].reg.name.c_str() + "; its registers must be of one width";
+            }
+            break;
+        case EncDesc::EncKind::BY_SIZE_SIGNED:   // the extends: the source is the narrow one
+            if (isWord(ops[0]))
+                wrong = named + " as its destination; an extend writes a 32-bit or a 64-bit register";
+            else if (asmNameIs(instr.opMnemonic.c_str(), "movsxd"))
+                wrong = named + "; it extends a 32-bit register (movsx extends a 16-bit one)";
+            break;
+        case EncDesc::EncKind::SINGLE:
+        case EncDesc::EncKind::NONE:
+            wrong = named + ", and has no 16-bit form";
+            break;
+        default:
+            throw std::logic_error("checkAsmWordRegisters: an encoding kind it does not know");
+    }
+    if (wrong.empty()) return true;
+    diag.error(Strng(wrong.c_str()), stmt.getLocation(), "");
+    return false;
 }
 
 bool TypeChecker::checkAsmMemOperandWidths(const Node& stmt, const AsmInstr& instr,
@@ -17760,15 +17813,8 @@ void TypeChecker::checkSpecializedBody(
     // `status` MODULE for every generic instantiated from that scope, so
     // `status.set_spans(s, text)` inside the template's module would become
     // UFCS on an int, an error naming a function the application never called.
-    enterTransportedScope();
+    enterTransportedScope(generic->dependencyGlobals);
     CheckedAsModule asTemplateModule(*this, genericModule, &bindings, &generic->genericAst->functionDecl->typeParams);
-
-    // Inject module globals the body relies on (e.g., ARRAY_MIN_CAP from
-    // the array module). Without these, bodies that reference module-
-    // internal constants fail to type-check in the caller's scope.
-    for (const auto& [gname, gtype] : generic->dependencyGlobals) {
-        declare(gname, gtype);
-    }
 
     for (size_t i = 0; i < specializedAst->functionDecl->paramNames.size(); ++i) {
         auto paramType = funcType->fields.types[i + 1];

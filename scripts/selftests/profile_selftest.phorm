@@ -222,6 +222,12 @@ function t_collector() -> int {
     sleep_ms(100);       // let the death-monitor FinalFlush sends land + collector drain
     f += eq_z("collector: 3 + 4 + 5 = 12 across main + 2 workers", profile_zone_count(), 12);
 
+    // A reset reaches the collector too: what it was sent before is gone from the next report.
+    profile_reset();
+    f += eq_z("collector: a reset forgets the zones sent before it", profile_zone_count(), 0);
+    { ProfileZone z = string("after_reset"); }
+    f += eq_z("collector: zones after a reset count from there", profile_zone_count(), 1);
+
     profile_counter("main_count", 7);
     profile_report();    // collector prints its tree + waits for Done (synchronous)
     profile_shutdown();  // stop the collector's receive loop -- else the program hangs

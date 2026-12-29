@@ -96,9 +96,10 @@ struct PhiLowerRun {
     struct PhiInfo { int32_t slot; RegCls cls; };
     VRegMap<PhiInfo> spilledPhi{};
     VRegMap<const Instruction*> storedAfterDef{};
-    // A value stored right after its (non-phi) def: a store-at-drop that landed at the def, in
-    // its slot wherever it is live as surely as a FLAG_STORE_AFTER_DEF one. Kept apart from
-    // storedAfterDef, which also says which phis are spilled.
+    // A value stored right after its (non-phi) def, or in the entry block: a store-at-drop that
+    // landed at the def, or a spilled parameter's, in its slot wherever it is live as surely as
+    // a FLAG_STORE_AFTER_DEF one. Kept apart from storedAfterDef, which also says which phis are
+    // spilled.
     VRegSet storedAtDef{};
     VRegMap<const Instruction*> phiOf{};
     // An edge store elided because its source is a register phi whose inputs are all in the
@@ -229,7 +230,10 @@ void PhiLowerRun::collectSpilledPhis() {
             if (in.op == OpRegistry::SPILL && in.rs1 != NO_REG) {
                 slotOf.emplace(in.rs1, in.spillSlot());
                 slotCls.emplace(in.rs1, clsOf(in.rs1, in.isRsFP()));
-                if (prev && prev->op != OpRegistry::PHI && InstrAccess::getDef(*prev) == in.rs1)
+                // A store in the entry block runs ahead of every edge: a spilled parameter's
+                // (its value has no def in the IR) holds the slot wherever it reaches one.
+                if ((prev && prev->op != OpRegistry::PHI && InstrAccess::getDef(*prev) == in.rs1) ||
+                    blk.get() == cfg.entry)
                     storedAtDef.insert(in.rs1);
             } else if (in.op == OpRegistry::RELOAD && in.rd != NO_REG) {
                 slotOf.emplace(in.rd, in.spillSlot());

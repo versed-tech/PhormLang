@@ -150,10 +150,13 @@ public:
     // pending type-substituted AST, this compile's own function's declAst. Null when there is none
     // (a closure's body, whose declaration is a lambda's).
     const Node* chargingDeclaration(const CallableInfo* plain);
-    // Whether chargingVersion can build `plain`'s charging version here: from its declaration, or,
-    // for a compiler-built lifecycle member (synthesizedLifecycleBuilder), by synthesizing it
-    // again under the charging name.
+    // Whether chargingVersion can build `plain`'s charging version here: from its declaration, a
+    // served specialization from its template (rebuildsFromTemplate), or, for a compiler-built
+    // lifecycle member (synthesizedLifecycleBuilder), by synthesizing it again under the charging name.
     bool canBuildChargingVersion(const CallableInfo* plain);
+    // A specialization this compile holds no pending AST for is specialized again from its template
+    // (Runtime::specializationAstFor), so it always has a charging version, never one body charged in place.
+    bool rebuildsFromTemplate(const CallableInfo* plain) const;
 
     // Set module name (for module compilation: cross-module specializations marked imported)
     void setModuleName(ISymbol name) { moduleName_ = name; }

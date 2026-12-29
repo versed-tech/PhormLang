@@ -110,6 +110,8 @@ function main() -> int {
     \item \textbf{Local shadowing}: Local variables shadow globals with the same name. One that can be
         called (a closure, a function pointer, a struct with \texttt{operator()}) shadows the functions of
         its name as well; one that cannot leaves them: \texttt{const size\_t len = len(s);}
+    \item \textbf{One declaration a name}: A second global of a name in one file is an error, as a second
+        local in one scope is. The two branches of an \texttt{\#if} may each declare it: one is compiled.
     \item \textbf{Pointer operations}: \texttt{\&globalVar} returns address in global memory
 \end{itemize}
 

@@ -742,6 +742,20 @@ TEST_CASE("Actor - an imported module's actor demands charging builds only when 
     }
 }
 
+// Runs src, which returns 1 when its actor's work came out right and was preempted, and requires
+// that no servable plain body was charged in place (PHORM_VERIFY's servable-body-charged).
+static void requireServableBodiesUncharged(Runtime& rt, const std::string& src) {
+    phorm_verify::begin();
+    auto r = rt.run(Strng(src.c_str()), g_testOptLevel);
+    size_t chargedInPlace = 0;
+    for (const auto& v : phorm_verify::results())
+        if (v.invariant == "servable-body-charged") ++chargedInPlace;
+    phorm_verify::end();
+    REQUIRE(r.has_value());
+    CHECK(r.value() == 1);
+    CHECK(chargedInPlace == 0);
+}
+
 TEST_CASE("Actor - a charging build's generated version calls a served specialization's charging version",
           "[actors][exec]") {
     // md_run (exported) calls md_inner<float>, which calls lf_spin<float>, a specialization another
@@ -791,15 +805,60 @@ TEST_CASE("Actor - a charging build's generated version calls a served specializ
             return result > 0.0f && preemptions >= 5 ? 1 : 0;
         }
     )PH";
-    phorm_verify::begin();
-    auto r = rt.run(Strng(src.c_str()), g_testOptLevel);
-    size_t chargedInPlace = 0;
-    for (const auto& v : phorm_verify::results())
-        if (v.invariant == "servable-body-charged") ++chargedInPlace;
-    phorm_verify::end();
-    REQUIRE(r.has_value());
-    CHECK(r.value() == 1);
-    CHECK(chargedInPlace == 0);
+    requireServableBodiesUncharged(rt, src);
+}
+
+TEST_CASE("Actor - a served specialization actor code reaches through a pointer gets a charging version",
+          "[actors][exec]") {
+    // sp_op<T> stores &sp_spin<T> in the struct it returns, and sp_float_op instantiates it in sp_ss,
+    // so the program links sp_spin<float> served, with no pending AST of it. Actor code and main both
+    // call it through the pointer. Its charging version is specialized again from its template
+    // (chargingVersion), but the split asked canBuildChargingVersion, which knew only a pending AST,
+    // so the plain body was kept and charged in place: PHORM_VERIFY's servable-body-charged in
+    // iterative_numtest (linop.residual_relax_row<float> and four below it, 2026-12-28).
+    const std::filesystem::path dir = testTempDir() / "actor_served_spec_pointer";
+    std::filesystem::remove_all(dir);
+    std::filesystem::create_directories(dir);
+    {
+        std::ofstream out(dir / "sp_ss.phorm");
+        out << "export struct<T> SpOp { function_ptr(T*, i64) -> T run; }\n"
+               "export #noinline function<T> sp_spin(T* p, i64 n) -> T {\n"
+               "    T s = p[0];\n"
+               "    for (i64 i = 1; i < n; ++i) { s = s + p[i % 4]; }\n"
+               "    return s;\n"
+               "}\n"
+               "export function<T> sp_op() -> SpOp<T> {\n"
+               "    SpOp<T> o;\n"
+               "    o.run = sp_spin<T>;\n"
+               "    return o;\n"
+               "}\n"
+               "export function sp_float_op() -> SpOp<float> { return sp_op<float>(); }\n";
+    }
+    Runtime rt;
+    rt.addModuleSearchPath(dir);
+    const std::string src = R"PH(
+        import sp_ss;
+        float result = 0.0f;
+        int preemptions = 0;
+        #noinline function through(const SpOp<float>* o, float* p, i64 n) -> float { return o.run(p, n); }
+        actor probe(i64 n) {
+            float<4> v;
+            for 0..4 : i { v[i] = 1.0f; }
+            const SpOp<float> o = sp_float_op();
+            result = through(&o, &v[0], n);
+            preemptions = actor_preemption_count(self());
+        }
+        function main() -> int {
+            float<4> w;
+            for 0..4 : i { w[i] = 2.0f; }
+            const SpOp<float> o = sp_float_op();
+            const float plain = through(&o, &w[0], i64(8));
+            actor<probe>* a = spawn(probe, )PH" + std::to_string(20000 * budgetScale()) + R"PH();
+            while (alive(a)) { }
+            return result > 0.0f && plain == 16.0f && preemptions >= 5 ? 1 : 0;
+        }
+    )PH";
+    requireServableBodiesUncharged(rt, src);
 }
 
 TEST_CASE("Actor - a charging pmod that cannot be written costs only the next run's cache",

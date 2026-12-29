@@ -497,6 +497,8 @@ static OperandShape computeOperandShape(Op op) {
         case Op::VPAND_RM_MEM: case Op::VPXOR_RM_MEM: case Op::VPADDQ_RM_MEM: case Op::VPSUBQ_RM_MEM:
         case Op::VPCMPGTQ_RM_MEM:
         case Op::VPMADDUBSW_RM_MEM: case Op::VPMADDWD_RM_MEM:
+        case Op::VPACKSSWB_RM_MEM: case Op::VPACKSSDW_RM_MEM:
+        case Op::VPACKUSWB_RM_MEM: case Op::VPACKUSDW_RM_MEM:
         case Op::VMOVHPD_RM_MEM: case Op::VPERMD_RM_MEM:
         case Op::VMASKMOVPD_RM: case Op::VMASKMOVPS_RM:
         case Op::VPMASKMOVD_RM: case Op::VPMASKMOVQ_RM: {
@@ -740,6 +742,8 @@ static OperandShape computeOperandShape(Op op) {
         case Op::VPSUBD_RR: case Op::VPSUBQ_RR:
         case Op::VPMULLW_RR: case Op::VPMULLD_RR:
         case Op::VPMADDUBSW_RR: case Op::VPMADDWD_RR:
+        case Op::VPACKSSWB_RR: case Op::VPACKSSDW_RR:
+        case Op::VPACKUSWB_RR: case Op::VPACKUSDW_RR:
         case Op::VPSHUFB_RR:
         case Op::VPAND_RR:  case Op::VPANDN_RR:
         case Op::VPOR_RR:   case Op::VPXOR_RR:

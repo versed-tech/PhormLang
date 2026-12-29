@@ -1826,6 +1826,20 @@ TEST_CASE("BeladySpill: a mask held across a lane call is spilled and comes back
     CHECK(maskAcrossCall);
 }
 
+// Runs src under PHORM_VERIFY and returns the functions whose colouring had to retry, one a line;
+// `exitCode` is the program's.
+static std::string colourRetriesOf(Runtime& rt, const std::string& src, int64_t& exitCode) {
+    phorm_verify::begin();
+    const auto result = rt.run(Strng(src.c_str(), src.size()), g_testOptLevel);
+    std::string retries;
+    for (const auto& v : phorm_verify::results())
+        if (v.invariant == "colour-retry") retries += v.function + "\n";
+    phorm_verify::end();
+    REQUIRE(result.has_value());
+    exitCode = static_cast<int64_t>(*result);
+    return retries;
+}
+
 // The constant hoist frees seats for a loop's constants by dropping values the loop only carries
 // past it. Each dropped value's store, at the preheader's tail, goes BEFORE the hoisted constants:
 // after them, both were live at once, one value over k (regex._build_byte_classes, found when an
@@ -1908,15 +1922,33 @@ TEST_CASE("BeladySpill: a value dropped for a hoisted constant is stored before 
         return h;
     }
     )";
-    phorm_verify::begin();
     Runtime rt;
-    const auto result = rt.run(Strng(src.c_str(), src.size()), g_testOptLevel);
-    std::string retries;
-    for (const auto& v : phorm_verify::results())
-        if (v.invariant == "colour-retry") retries += v.function + "\n";
-    phorm_verify::end();
-    REQUIRE(result.has_value());
-    CHECK(*result == 793723);
+    int64_t exitCode = 0;
+    const std::string retries = colourRetriesOf(rt, src, exitCode);
+    CHECK(exitCode == 793723);
+    CHECK(retries == "");
+}
+
+// The constant hoist puts its constants at the end of the loop's single predecessor from outside,
+// which for a rotated loop is its guard, branching past the loop too. The guard's end holds what
+// its other successor needs, which the loop's peak does not count, and a value displaced to seat a
+// constant there is stored on the edge, after the constants: lu_numtest's singular_cases at -O2
+// had 16 live of 15 at the guard's end, and the colourer retried. Into a guard the hoist now takes
+// only the seats free at its end and displaces nothing. The whole test, as its shape was found:
+// a reduction to singular_cases alone lost the trigger.
+// At -O1 the same file held blas.trsm_cm: a memory phi's input from a parameter, spilled at entry,
+// reached it through reconstruction phis, and SpilledPhiLower took that parameter's entry store
+// for no proof it was in its slot, so it stored the phi's register and kept the ring of phis
+// live where Belady held the value in memory (16 of 15 at an imul). A store in the entry block
+// now counts, and the input is copied slot to slot.
+TEST_CASE("BeladySpill: the constant hoist into a loop's guard stays within its free seats",
+          "[belady][spill][regalloc][exec][regression]") {
+    if (g_testOptLevel == OptLevel::O0) return;
+    Runtime rt;
+    rt.addModuleSearchPath(repoRoot() + "scripts/selftests");
+    int64_t exitCode = -1;
+    const std::string retries = colourRetriesOf(rt, readRepoFile("scripts/selftests/lu_numtest.phorm"), exitCode);
+    CHECK(exitCode == 0);
     CHECK(retries == "");
 }
 

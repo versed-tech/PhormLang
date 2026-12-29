@@ -960,7 +960,7 @@ CallableInfo* IRGen::chargingVersion(IR& forIR, const CallableInfo* plain) {
     // A served specialization this compile never instantiated -- a call in glue synthesized here
     // (another module's struct copied in actor code) -- has no pending AST: it is built again from
     // its template, the same declaration whichever compile asks.
-    const bool rebuilt = !decl && plain->instantiation && owner_;
+    const bool rebuilt = !decl && rebuildsFromTemplate(plain);
     if (rebuilt) decl = owner_->specializationAstFor(callables_.get(plain->mangledName, plain->module));
     TypeInfo::ConstPointer lifecycleType = nullptr;
     const MemberBuilder synthesize = decl ? nullptr : synthesizedLifecycleBuilder(plain, lifecycleType);
@@ -1323,7 +1323,12 @@ IRGen::MemberBuilder IRGen::synthesizedLifecycleBuilder(const CallableInfo* plai
 
 bool IRGen::canBuildChargingVersion(const CallableInfo* plain) {
     TypeInfo::ConstPointer type = nullptr;
-    return chargingDeclaration(plain) != nullptr || synthesizedLifecycleBuilder(plain, type) != nullptr;
+    return chargingDeclaration(plain) != nullptr || rebuildsFromTemplate(plain) ||
+           synthesizedLifecycleBuilder(plain, type) != nullptr;
+}
+
+bool IRGen::rebuildsFromTemplate(const CallableInfo* plain) const {
+    return plain->instantiation && owner_ != nullptr;
 }
 
 // Serve-site build-on-miss for a type's lifecycle glue (see header). The __dtor_/__copy_ glue is

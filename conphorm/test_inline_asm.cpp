@@ -4537,3 +4537,137 @@ TEST_CASE("#asm: vpermd reads its table from memory", "[asm]") {
     )";
     REQUIRE(Runtime().run(src, g_testOptLevel).value_or(-1) == 0);
 }
+
+// The saturating packs at `bytes` of vector, on registers `v`0..2 and from memory at a displacement.
+// The dwords and words run past both ends of each narrow range, and the two sources differ, so a
+// swapped source or a half in the wrong place shows.
+static Strng packsProgram(const std::string& v, int bytes) {
+    const std::string n = std::to_string(bytes);
+    const auto pack = [&](const std::string& op, const std::string& a, const std::string& b, const std::string& out) {
+        return "VMOVDQU " + v + "0, [" + a + "]; VMOVDQU " + v + "1, [" + b + "];\n" +
+               op + " " + v + "2, " + v + "0, " + v + "1; VMOVDQU [" + out + "], " + v + "2;\n" +
+               "LEA rax, [" + b + " - 40]; " + op + " " + v + "2, " + v + "0, [rax + 40];\n" +
+               "VMOVDQU [" + out + " + 64], " + v + "2;\n";
+    };
+    const std::string src = R"(
+        const int BYTES = )" + n + R"(;
+        function held(int x, int low, int high) -> int { return x < low ? low : x > high ? high : x; }
+        // Which source lane, a's before b's, lands in narrow lane `i` with `per` wide lanes in a half.
+        function source(int i, int per, int lanes) -> int {
+            const int half = i / (2 * per), place = i % (2 * per);
+            return place < per ? half * per + place : lanes + half * per + place - per;
+        }
+        function main() -> int {
+            i32<32> d;
+            i16<64> w;
+            i16<64> sdw; u16<64> udw; i8<128> swb; u8<128> uwb;
+            const int dwords = BYTES / 4, words = BYTES / 2;
+            const auto EDGES = [0, 1, -1, 32767, 32768, -32768, -32769, 65535, 65536, 2147483647, -2147483647, 40000];
+            const auto WORD_EDGES = [0, 1, -1, 127, 128, -128, -129, 255, 256, 32767, -32768, 200];
+            for 0..2 * dwords : i { d[i] = EDGES[i % 12] + (i >= 12 ? 1 - i : 0); }
+            for 0..2 * words : i { w[i] = i16(WORD_EDGES[(i * 7 + i / 12) % 12]); }
+            #asm in(rcx, &d[0]), in(rdx, &d[dwords]), in(r8, &w[0]), in(r9, &w[words]),
+                 in(r10, &sdw[0]), in(r11, &udw[0]), in(r12, &swb[0]), in(r13, &uwb[0]),
+                 clobber(rax, )" + v + "0, " + v + "1, " + v + R"(2) {
+                )" + pack("VPACKSSDW", "rcx", "rdx", "r10") + pack("VPACKUSDW", "rcx", "rdx", "r11") +
+                     pack("VPACKSSWB", "r8", "r9", "r12") + pack("VPACKUSWB", "r8", "r9", "r13") + R"(
+                VZEROUPPER;
+            }
+            int bad = 0;
+            for 0..words : i {
+                const int x = d[source(i, 4, dwords)];
+                if (int(sdw[i]) != held(x, -32768, 32767) || sdw[i + 32] != sdw[i]) { bad += 1; }
+                if (int(udw[i]) != held(x, 0, 65535) || udw[i + 32] != udw[i]) { bad += 1; }
+            }
+            for 0..BYTES : i {
+                const int x = w[source(i, 8, words)];
+                if (int(swb[i]) != held(x, -128, 127) || swb[i + 64] != swb[i]) { bad += 1; }
+                if (int(uwb[i]) != held(x, 0, 255) || uwb[i + 64] != uwb[i]) { bad += 1; }
+            }
+            return bad;
+        }
+    )";
+    return Strng(src.c_str(), src.size());
+}
+
+TEST_CASE("#asm: the packs saturate and keep their halves apart", "[asm][vec][packs]") {
+    REQUIRE(Runtime().run(packsProgram("xmm", 16), g_testOptLevel) == 0);
+    REQUIRE(Runtime().run(packsProgram("ymm", 32), g_testOptLevel) == 0);
+}
+
+TEST_CASE("#asm: the packs at 512 bits", "[asm][vec][packs][evex]") {
+    if (!runsAtLevel(4)) return;
+    REQUIRE(Runtime().run(packsProgram("zmm", 64), g_testOptLevel) == 0);
+}
+
+// A 16-bit register writes two bytes of memory, wraps at 16 bits, and leaves the rest of its
+// register as it was; an 8-bit one leaves the rest too.
+TEST_CASE("#asm: 16-bit registers", "[asm][word]") {
+    Strng src = R"(
+        function main() -> int {
+            i16<4> m;
+            for 0..4 : i { m[i] = i16(-1); }
+            u64 sum = 0, shifted = 0, loaded = 0, low = 0, set = 0;
+            u16 out_word = 0;
+            i64 wide = 0;
+            const u16 given = 0xFFFE;
+            const u64 full = 0x1122334455667788;
+            #asm in(r12, &m[0]), in(r8, full), in(dx, given), out(rax, sum), out(r9, shifted), out(r10, loaded),
+                 out(r11, low), out(rsi, set), out(r14w, out_word), out(rdi, wide), clobber(rbx, rcx, r15) {
+                MOV rax, r8;
+                ADD ax, dx;
+                MOV rbx, r8;
+                MOV [r12 + 2], bx;
+                MOV r15, r8;
+                MOV [r12 + 6], r15w;
+                MOV r9, r8;
+                MOV cl, 3;
+                SHR r9w, cl;
+                SHR r9w, 1;
+                MOV r10, r8;
+                MOV r10w, [r12];
+                MOV r11, r8;
+                MOV r11b, al;
+                MOV rsi, r8;
+                MOV si, 4660;
+                MOV r14, r8;
+                NOT r14w;
+                MOVSX rdi, dx;
+            }
+            int bad = 0;
+            if (sum != 0x1122334455667786) { bad += 1; }
+            if (shifted != 0x1122334455660778) { bad += 2; }
+            if (loaded != 0x112233445566FFFF) { bad += 4; }
+            if (low != 0x1122334455667786) { bad += 8; }
+            if (set != 0x1122334455661234) { bad += 16; }
+            if (out_word != 0x8877) { bad += 32; }
+            if (wide != -2) { bad += 64; }
+            if (m[0] != -1 || m[1] != 0x7788 || m[2] != -1 || m[3] != 0x7788) { bad += 128; }
+            return bad;
+        }
+    )";
+    REQUIRE(Runtime().run(src, g_testOptLevel) == 0);
+}
+
+// What has no 16-bit form, or mixes widths, is refused by name rather than encoded at another width.
+TEST_CASE("#asm: a 16-bit register where none fits is refused", "[asm][word]") {
+    const auto refusal = [](const char* line) {
+        const std::string src = "function main() -> int { #asm clobber(rax, rcx, xmm0) { " + std::string(line) +
+                                " } return 0; }";
+        const TypeCheckResult r = Runtime().tryTypeCheck(src.c_str());
+        return r.success ? std::string("accepted") : std::string(r.errorMessage.c_str());
+    };
+    const auto says = [&](const char* line, const char* text) {
+        INFO(line << " -> " << refusal(line));
+        CHECK(refusal(line).find(text) != std::string::npos);
+    };
+    says("TZCNT ax, cx;", "has no 16-bit form");
+    says("BSWAP ax;", "has no 16-bit form");
+    says("MOV eax, cx;", "of one width");
+    says("ADD ax, ecx;", "of one width");
+    says("SHL ax, cx;", "no encoder form");
+    says("SHL eax, cx;", "no encoder form");
+    says("MOVZX ax, cl;", "as its destination");
+    says("MOVSXD rax, cx;", "extends a 32-bit register");
+    says("MOV ax, 65536;", "out of range");
+}

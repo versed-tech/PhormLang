@@ -1,0 +1,19 @@
+// Self-test: resume(), dead() and suspended() in a module's own code, and a coroutine a module
+// makes resumed by the program. They were registered as the program's, so in a module resume()
+// was "Undefined variable".
+import coroutine_in_module_mod;
+import testkit;
+
+function main() -> int {
+    expect_checks(4);
+    int fails = 0;
+    fails += eq_i("resumed in a module's function", plain(5), 10);
+    fails += eq_i("in a module's inline", in_inline(4), 6);
+    fails += eq_i("in a module's generic, then dead", in_generic(0.0f, 3), 103);
+
+    auto c = make(4);
+    int sum = 0, y = 0;
+    while (try_get(resume(c).Value, &y)) { sum += y; }
+    fails += eq_i("a module's coroutine, resumed by the program", sum, 6);
+    return fails;
+}

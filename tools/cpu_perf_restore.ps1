@@ -25,16 +25,18 @@ param([switch]$Check)
 $HighPerf = '8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c'   # SCHEME_MIN, "High performance"
 $BoostAggressive = 2                                  # 0=disabled 1=enabled 2=aggressive
 
+# /qh, not /query: where PERFBOOSTMODE is a hidden setting (the HP), /query leaves it out.
 function Get-BoostIndexes([string]$scheme) {
-    $q = powercfg /query $scheme SUB_PROCESSOR PERFBOOSTMODE 2>$null
-    $ac = ($q | Select-String 'Current AC Power Setting Index:\s*0x([0-9a-f]+)').Matches.Groups[1].Value
-    $dc = ($q | Select-String 'Current DC Power Setting Index:\s*0x([0-9a-f]+)').Matches.Groups[1].Value
-    return @{ AC = $ac; DC = $dc }
+    $q = powercfg /qh $scheme SUB_PROCESSOR PERFBOOSTMODE 2>$null
+    $ac = $q | Select-String 'Current AC Power Setting Index:\s*0x([0-9a-f]+)'
+    $dc = $q | Select-String 'Current DC Power Setting Index:\s*0x([0-9a-f]+)'
+    if (-not $ac -or -not $dc) { return @{ AC = '(not listed)'; DC = '(not listed)' } }
+    return @{ AC = '0x' + $ac.Matches[0].Groups[1].Value; DC = '0x' + $dc.Matches[0].Groups[1].Value }
 }
 
 Write-Output "before: $(powercfg /getactivescheme)"
 $b = Get-BoostIndexes $HighPerf
-Write-Output "        High Performance boost: AC=0x$($b.AC) DC=0x$($b.DC)"
+Write-Output "        High Performance boost: AC=$($b.AC) DC=$($b.DC)"
 
 if ($Check) {
     # A pin scheme left behind is worth naming even in report-only mode: it is
@@ -60,7 +62,7 @@ if (-not $okActive) {
 
 Write-Output "after:  $(powercfg /getactivescheme)"
 $a = Get-BoostIndexes $HighPerf
-Write-Output "        High Performance boost: AC=0x$($a.AC) DC=0x$($a.DC)   (want 0x2)"
+Write-Output "        High Performance boost: AC=$($a.AC) DC=$($a.DC)   (want 0x2)"
 
 # Verify against the HARDWARE, not just the setting: a policy of "aggressive"
 # still reads back as aggressive on a machine whose turbo is disabled in

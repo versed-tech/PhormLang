@@ -1,0 +1,1228 @@
+// blas_low_bit.phorm -- serial inference products with compressed, row-major weights.
+// For X[m,k] and W[n,k], add X W^T to Y[m,n]. Use m = 1 for a single token.
+// For FP16 and BF16 use weight16_mm with float inputs and raw u16 weights.
+// For Q4_K, Q6_K and Q8_0 quantize X once with low_bit_inputs and reuse it
+// across products of the same format.
+// low_bit_mm takes weights in file order. low_bit_mm_packed takes low_bit_pack's
+// output (same byte count), reusable across calls. Buffers must not overlap. ldy is the distance
+// between two rows of Y, at least n: threads can then each take a range of W's rows (whole groups of
+// PACKED_ROWS where W is packed) and write its columns of one Y.
+//
+// In the quantized products a block
+// of an input for Q4_K or Q6_K is 292 bytes per 256 numbers, llama.cpp's Q8_K: d (float), 256 signed bytes q,
+// the sum of each 16 q (i16). A block of a Q8_0 input is 40 bytes per 32 numbers: Q8_0's scale d as a float,
+// -128 times the sum of its q (i32, for the kernels that add 128 to a weight), and its 32 signed bytes q.
+//
+// The packed and unpacked products agree bit for bit. Block sums are 32-bit integers. Blocks are
+// added in order, each step one fma:
+//
+//   Q8_0   acc = acc + float(isum) * (dw * dx)
+//   Q4_K   acc = acc + (dw * dx) * float(isum),   isum = sum over groups of sc * sum(code * q)
+//          acc = acc - (dmin * dx) * float(msum), msum = sum over groups of mn * sum(q)
+//   Q6_K   acc = acc + (dw * dx) * float(isum),   isum = sum over groups of sc * sum((code - 32) * q)
+import array;
+import math;            // fabs, fma, round, roundeven
+import memory;          // bit_cast
+import result;
+import string;
+// --define=LOW_BIT_PLAIN keeps to the loops of this file, to test and time them on any processor.
+#if (#defined(X86_HAS_AVXVNNI) && !#defined(LOW_BIT_PLAIN))
+import blas_low_bit_vnni;
+#endif
+
+// llama.cpp's 8-bit (Q8_0), 4-bit (Q4_K) and 6-bit (Q6_K) block formats and IEEE half precision
+//
+//   Q8_0  32 numbers in 34 bytes:   d (half), 32 signed bytes q.                  A number is q * d.
+//   Q4_K  256 numbers in 144 bytes: d (half), dmin (half), 12 bytes s, 128 bytes n. Eight groups of
+//         32, each with a 6-bit scale sc and minimum mn packed into s; groups j and j + 1 (j even)
+//         share 32 bytes of n, the even one in the low four bits. A number is (d * sc) * code -
+//         (dmin * mn).
+//   Q6_K  256 numbers in 210 bytes: 128 bytes with the codes' low four bits, 64 with their high two, 16
+//         signed bytes sc, d (half). Each half of a block is four runs of 32 numbers, two in the low bytes'
+//         low bits and two in their high. A number is (d * sc) * (code - 32), an sc for each 16. 4-bit
+//         files keep some of their tables in it.
+//
+// All multi-byte values are little-endian.
+export enum LowBit : u8 { q8_0, q4_k, q6_k }
+
+export const i64 LOW_BIT_Q4_GROUPS = 8;
+export const i64 LOW_BIT_Q4_GROUP_LEN = 32;
+export const i64 LOW_BIT_Q6_GROUPS = 16;
+export const i64 LOW_BIT_Q6_GROUP_LEN = 16;
+
+export function low_bit_name(LowBit kind) -> const char* {
+    switch (kind) {
+        case LowBit::q8_0: return "q8_0";
+        case LowBit::q4_k: return "q4_k";
+        case LowBit::q6_k: return "q6_k";
+    }
+}
+
+// The numbers in one block.
+export function low_bit_block_len(LowBit kind) -> i64 {
+    switch (kind) {
+        case LowBit::q8_0: return 32;
+        case LowBit::q4_k: return 256;
+        case LowBit::q6_k: return 256;
+    }
+}
+
+export function low_bit_block_bytes(LowBit kind) -> i64 {
+    switch (kind) {
+        case LowBit::q8_0: return 34;
+        case LowBit::q4_k: return 144;
+        case LowBit::q6_k: return 210;
+    }
+}
+
+// The halves of a block, which scale it, and the byte they start at.
+export function low_bit_halves(LowBit kind) -> i64 {
+    switch (kind) {
+        case LowBit::q8_0: return 1;
+        case LowBit::q4_k: return 2;
+        case LowBit::q6_k: return 1;
+    }
+}
+
+export function low_bit_halves_at(LowBit kind) -> i64 {
+    switch (kind) {
+        case LowBit::q8_0: return 0;
+        case LowBit::q4_k: return 0;
+        case LowBit::q6_k: return 208;
+    }
+}
+
+// The blocks of a row of n numbers.
+export function low_bit_blocks(LowBit kind, i64 n) -> i64! {
+    const i64 len_ = low_bit_block_len(kind);
+    if (n < 0 || n % len_ != 0) {
+        string m = "low_bit: a ";
+        m << low_bit_name(kind) << " row of " << n << " numbers is not a whole number of " << len_ << "-number blocks";
+        return Result<string, i64>::error(m);
+    }
+    return Result<string, i64>::ok(n / len_);
+}
+
+export function low_bit_row_bytes(LowBit kind, i64 n) -> i64! {
+    return Result<string, i64>::ok(low_bit_blocks(kind, n)! * low_bit_block_bytes(kind));
+}
+
+// ---- half precision -----------------------------------------------------------------------------
+
+export function low_bit_half_to_float(u16 h) -> float {
+    const u32 sign = u32(h & 0x8000) << 16;
+    const u32 e = u32(h >> 10) & 31;
+    const u32 m = u32(h) & 0x3FF;
+    if (e == 31) { return bit_cast<float>(sign | u32(0x7F800000) | (m << 13)); }
+    if (e != 0) { return bit_cast<float>(sign | ((e + 112) << 23) | (m << 13)); }
+    // zero or subnormal: m * 2^-24, exact in float
+    const float v = float(m) * bit_cast<float>(u32(0x33800000));
+    return bit_cast<float>(sign | bit_cast<u32>(v));
+}
+
+// To the nearest half, a tie to the even one.
+export function low_bit_float_to_half(float f) -> u16 {
+    const u32 b = bit_cast<u32>(f);
+    const u32 sign = (b >> 16) & 0x8000;
+    const u32 a = b & u32(0x7FFFFFFF);
+    if (a > u32(0x7F800000)) { return u16(sign | 0x7E00); }
+    if (a >= u32(0x47800000)) { return u16(sign | 0x7C00); }        // 65536 and above
+    if (a >= u32(0x38800000)) {                                     // 2^-14 and above: a normal half
+        u32 h = (a - u32(0x38000000)) >> 13;
+        const u32 rest = a & 0x1FFF;
+        // a carry out of the mantissa steps the exponent, the last one to infinity
+        if (rest > 0x1000 || (rest == 0x1000 && (h & 1) != 0)) { ++h; }
+        return u16(sign | h);
+    }
+    const u32 e = a >> 23;
+    if (e < 102) { return u16(sign); }                              // below 2^-25
+    // a subnormal half counts units of 2^-24
+    const u32 m = (a & u32(0x7FFFFF)) | u32(0x800000);
+    const u32 shift = 126 - e;
+    const u32 halfway = u32(1) << (shift - 1);
+    u32 h = m >> shift;
+    const u32 rest = m & ((u32(1) << shift) - 1);
+    if (rest > halfway || (rest == halfway && (h & 1) != 0)) { ++h; }
+    return u16(sign | h);
+}
+
+export #inline function low_bit_load_half(const u8* p) -> float {
+    return low_bit_half_to_float(u16(u32(p[0]) | (u32(p[1]) << 8)));
+}
+
+export #inline function low_bit_store_half(u8* p, float f) -> void {
+    const u16 h = low_bit_float_to_half(f);
+    p[0] = u8(h & 0xFF);
+    p[1] = u8(h >> 8);
+}
+
+// ---- blocks -------------------------------------------------------------------------------------
+
+// A Q4_K block's eight 6-bit group scales and minimums.
+export function low_bit_q4_scales(const u8* block, i32* sc, i32* mn) -> void {
+    const u8* s = block +@ 4;
+    for 0..i64(4) : j {
+        sc[j] = i32(s[j] & 63);
+        mn[j] = i32(s[j + 4] & 63);
+        sc[j + 4] = i32(s[j + 8] & 15) | i32((s[j] >> 6) << 4);
+        mn[j + 4] = i32(s[j + 8] >> 4) | i32((s[j + 4] >> 6) << 4);
+    }
+}
+
+// The 4-bit code of element e of group j.
+export #inline function low_bit_q4_code(const u8* block, i64 j, i64 e) -> i32 {
+    const u8 b = block[16 + (j / 2) * LOW_BIT_Q4_GROUP_LEN + e];
+    return j % 2 == 0 ? i32(b & 15) : i32(b >> 4);
+}
+
+// The scale of group j of a Q6_K block, and element e of it: its code less 32.
+export #inline function low_bit_q6_scale(const u8* block, i64 j) -> i32 { return i8(block[192 + j]); }
+
+export #inline function low_bit_q6_value(const u8* block, i64 j, i64 e) -> i32 {
+    const i64 half = j / 8, run = j % 8 / 2, at = j % 2 * LOW_BIT_Q6_GROUP_LEN + e;
+    const u32 low = block[half * 64 + run % 2 * 32 + at], high = block[128 + half * 32 + at];
+    return i32((run < 2 ? low & 15 : low >> 4) | (((high >> u32(2 * run)) & 3) << 4)) - 32;
+}
+
+// A row of blocks to n floats; returns the bytes read.
+export function low_bit_decode(LowBit kind, const u8* blocks, i64 n, float* out) -> i64! {
+    const i64 count = low_bit_blocks(kind, n)!;
+    switch (kind) {
+        case LowBit::q8_0:
+            for 0..count : b {
+                const u8* p = blocks +@ b * 34;
+                const float d = low_bit_load_half(p);
+                for 0..i64(32) : e { out[b * 32 + e] = float(i8(p[2 + e])) * d; }
+            }
+        case LowBit::q4_k:
+            for 0..count : b {
+                const u8* p = blocks +@ b * 144;
+                const float d = low_bit_load_half(p);
+                const float dmin = low_bit_load_half(p +@ 2);
+                i32<8> sc;
+                i32<8> mn;
+                low_bit_q4_scales(p, &sc[0], &mn[0]);
+                for 0..LOW_BIT_Q4_GROUPS : j {
+                    const float scale = d * float(sc[j]);
+                    const float least = dmin * float(mn[j]);
+                    float* o = out +@ (b * 256 + j * LOW_BIT_Q4_GROUP_LEN);
+                    for 0..LOW_BIT_Q4_GROUP_LEN : e { o[e] = scale * float(low_bit_q4_code(p, j, e)) - least; }
+                }
+            }
+        case LowBit::q6_k:
+            for 0..count : b {
+                const u8* p = blocks +@ b * 210;
+                const float d = low_bit_load_half(p +@ 208);
+                for 0..LOW_BIT_Q6_GROUPS : j {
+                    const float scale = d * float(low_bit_q6_scale(p, j));
+                    float* o = out +@ (b * 256 + j * LOW_BIT_Q6_GROUP_LEN);
+                    for 0..LOW_BIT_Q6_GROUP_LEN : e { o[e] = scale * float(low_bit_q6_value(p, j, e)); }
+                }
+            }
+    }
+    return Result<string, i64>::ok(count * low_bit_block_bytes(kind));
+}
+
+// n floats to Q8_0 blocks; returns the bytes written. The codes are taken with the unrounded 32-bit
+// scale, the block stores the scale as a half.
+export function low_bit_encode_q8_0(const float* x, i64 n, u8* out) -> i64! {
+    const i64 count = low_bit_blocks(LowBit::q8_0, n)!;
+    for 0..count : b {
+        const float* v = x +@ b * 32;
+        u8* p = out +@ b * 34;
+        float top = 0.0f;
+        for 0..i64(32) : e {
+            const float a = fabs(v[e]);
+            if (a > top) { top = a; }
+        }
+        const float d = top / 127.0f;
+        const float inverse = d != 0.0f ? 1.0f / d : 0.0f;
+        low_bit_store_half(p, d);
+        for 0..i64(32) : e { p[2 + e] = i8(i32(round(v[e] * inverse))); }
+    }
+    return Result<string, i64>::ok(count * 34);
+}
+
+const i64 K_LEN = 256;              // Q4_K's and Q6_K's
+const i64 K_INPUT_BYTES = 292;
+const i64 K_INPUT_SUMS = 260;       // where the sums of 16 start
+const i64 Q4_WEIGHT_BYTES = 144;
+const i64 Q6_WEIGHT_BYTES = 210;
+const i64 Q8_LEN = 32;
+const i64 Q8_BYTES = 34;
+const i64 Q8_INPUT_BYTES = 40;
+const i64 Q8_INPUT_CODES = 8;       // where q starts
+
+export function low_bit_input_block_bytes(LowBit kind) -> i64 {
+    switch (kind) {
+        case LowBit::q8_0: return Q8_INPUT_BYTES;
+        case LowBit::q4_k: return K_INPUT_BYTES;
+        case LowBit::q6_k: return K_INPUT_BYTES;
+    }
+}
+
+export function low_bit_input_row_bytes(LowBit kind, i64 k) -> i64! {
+    return Result<string, i64>::ok(low_bit_blocks(kind, k)! * low_bit_input_block_bytes(kind));
+}
+
+#inline function load_f32(const u8* p) -> float {
+    return bit_cast<float>(u32(p[0]) | (u32(p[1]) << 8) | (u32(p[2]) << 16) | (u32(p[3]) << 24));
+}
+
+#inline function load_i16(const u8* p) -> i32 { return i16(u32(p[0]) | (u32(p[1]) << 8)); }
+
+#inline function store_u32(u8* p, u32 v) -> void {
+    for 0..i64(4) : i { p[i] = u8((v >> u32(8 * i)) & 0xFF); }
+}
+
+// ---- the inputs ---------------------------------------------------------------------------------
+
+// One block of 32 numbers, encoded as Q8_0.
+function encode_q8_input(const float* x, u8* out) -> bool! {
+    u8<Q8_BYTES> block = noinit;
+    low_bit_encode_q8_0(x, Q8_LEN, &block[0])!;
+    i32 sum = 0;
+    for 0..Q8_LEN : e {
+        out[Q8_INPUT_CODES + e] = block[2 + e];
+        sum += i8(block[2 + e]);
+    }
+    store_u32(out, bit_cast<u32>(low_bit_load_half(&block[0])));
+    store_u32(out +@ 4, u32(-128 * sum));
+    return Result<string, bool>::ok(true);
+}
+
+// The first of a block's 256 numbers with the largest magnitude.
+function first_largest(const float* x) -> float {
+    float v = 0.0f, top = 0.0f;
+    for 0..K_LEN : i {
+        const float a = fabs(x[i]);
+        if (a > top) {
+            top = a;
+            v = x[i];
+        }
+    }
+    return v;
+}
+
+#if (X86_LEVEL >= 3 && !#defined(LOW_BIT_PLAIN))
+// The same: a block's largest and smallest numbers tell it, unless they are as far from 0 as each other.
+function largest_of(const float* x) -> float {
+    float<2> ends = noinit;             // the largest, or 0, and the smallest, or 0
+    #asm in(rcx, x), in(rdx, &ends[0]), clobber(rax, xmm0, xmm1, xmm2, xmm3, xmm4, xmm5, memory)
+    {
+        XOR eax, eax;
+        VXORPS ymm0, ymm0, ymm0;
+        VXORPS ymm1, ymm1, ymm1;
+        VXORPS ymm2, ymm2, ymm2;
+        VXORPS ymm3, ymm3, ymm3;
+      ends_16:
+        VMOVUPS ymm4, [rcx + rax * 4];
+        VMOVUPS ymm5, [rcx + rax * 4 + 32];
+        VMAXPS ymm0, ymm0, ymm4;
+        VMAXPS ymm1, ymm1, ymm5;
+        VMINPS ymm2, ymm2, ymm4;
+        VMINPS ymm3, ymm3, ymm5;
+        ADD rax, 16;
+        CMP rax, 256;
+        JNZ ends_16;
+        VMAXPS ymm0, ymm0, ymm1;
+        VMINPS ymm2, ymm2, ymm3;
+        VEXTRACTF128 xmm1, ymm0, 1;
+        VEXTRACTF128 xmm3, ymm2, 1;
+        VMAXPS xmm0, xmm0, xmm1;
+        VMINPS xmm2, xmm2, xmm3;
+        VSHUFPS xmm1, xmm0, xmm0, 14;
+        VSHUFPS xmm3, xmm2, xmm2, 14;
+        VMAXPS xmm0, xmm0, xmm1;
+        VMINPS xmm2, xmm2, xmm3;
+        VSHUFPS xmm1, xmm0, xmm0, 1;
+        VSHUFPS xmm3, xmm2, xmm2, 1;
+        VMAXSS xmm0, xmm0, xmm1;
+        VMINSS xmm2, xmm2, xmm3;
+        VMOVSS [rdx], xmm0;
+        VMOVSS [rdx + 4], xmm2;
+        VZEROUPPER;
+    }
+    if (ends[0] == -ends[1]) { return first_largest(x); }
+    return ends[0] > -ends[1] ? ends[0] : ends[1];
+}
+
+// The order of a register's eight groups of four codes once those of four registers are put together by halves.
+const auto K_ORDER = [i32(0), 4, 1, 5, 2, 6, 3, 7];
+
+// A block's 256 numbers times f as whole ones, a tie to the even one, and the sums of each 16. The numbers times f
+// are within 127 of 0.
+function k_codes(const float* x, float f, u8* codes, u8* sums) -> void {
+    #asm in(rcx, x), in(rdx, codes), in(r8, sums), in(r9, &f), in(r10, &K_ORDER[0]),
+         clobber(rax, r11, r12, r13, xmm0, xmm1, xmm2, xmm3, xmm4, xmm5, xmm6, xmm7, xmm8, memory)
+    {
+        MOV r12, r8;
+        VBROADCASTSS ymm4, [r9];
+        MOV r11d, 0x0C080400;
+        VMOVD xmm5, r11d;
+        VPBROADCASTD ymm5, xmm5;            // the low byte of each of a half's four numbers, four times over
+        VMOVDQU ymm6, [r10];
+        MOV r11d, 128;
+        VMOVD xmm7, r11d;
+        VPBROADCASTB ymm7, xmm7;            // 128 in every byte
+        VPXOR ymm8, ymm8, ymm8;
+        XOR eax, eax;
+      codes_32:
+        VMULPS ymm0, ymm4, [rcx + rax * 4];
+        VMULPS ymm1, ymm4, [rcx + rax * 4 + 32];
+        VMULPS ymm2, ymm4, [rcx + rax * 4 + 64];
+        VMULPS ymm3, ymm4, [rcx + rax * 4 + 96];
+        VCVTPS2DQ ymm0, ymm0;
+        VCVTPS2DQ ymm1, ymm1;
+        VCVTPS2DQ ymm2, ymm2;
+        VCVTPS2DQ ymm3, ymm3;
+        VPSHUFB ymm0, ymm0, ymm5;
+        VPSHUFB ymm1, ymm1, ymm5;
+        VPSHUFB ymm2, ymm2, ymm5;
+        VPSHUFB ymm3, ymm3, ymm5;
+        VPBLENDD ymm0, ymm0, ymm1, 170;
+        VPBLENDD ymm2, ymm2, ymm3, 170;
+        VPBLENDD ymm0, ymm0, ymm2, 204;
+        VPERMD ymm0, ymm6, ymm0;
+        VMOVDQU [rdx + rax], ymm0;
+        VPXOR ymm0, ymm0, ymm7;             // each code + 128, whose sums of 8 are quick to take
+        VPSADBW ymm0, ymm0, ymm8;
+        VEXTRACTI128 xmm1, ymm0, 1;
+        VPSHUFD xmm2, xmm0, 78;
+        VPSHUFD xmm3, xmm1, 78;
+        VPADDD xmm0, xmm0, xmm2;
+        VPADDD xmm1, xmm1, xmm3;
+        VMOVD r11d, xmm0;
+        VMOVD r13d, xmm1;
+        SUB r11d, 2048;
+        SUB r13d, 2048;
+        AND r11d, 65535;
+        SHL r13d, 16;
+        OR  r11d, r13d;
+        MOV [r12], r11d;                    // both sums
+        ADD r12, 4;
+        ADD rax, 32;
+        CMP rax, 256;
+        JNZ codes_32;
+        VZEROUPPER;
+    }
+}
+#else
+#inline function largest_of(const float* x) -> float { return first_largest(x); }
+
+function k_codes(const float* x, float f, u8* codes, u8* sums) -> void {
+    for 0..K_LEN / 16 : j {
+        i32 sum = 0;
+        for 0..i64(16) : e {
+            const i32 q = i32(roundeven(f * x[j * 16 + e]));
+            codes[j * 16 + e] = i8(q);
+            sum += q;
+        }
+        sums[2 * j] = u8(sum & 0xFF);
+        sums[2 * j + 1] = u8((sum >> 8) & 0xFF);
+    }
+}
+#endif
+
+// One block of 256 finite numbers to Q8_K: the first of the largest magnitude goes to -127.
+function encode_k_input(const float* x, u8* out) -> void {
+    const float v = largest_of(x);
+    float d = 0.0f, f = 0.0f;
+    if (v != 0.0f) {
+        f = -127.0f / v;
+        d = 1.0f / f;
+    }
+    store_u32(out, bit_cast<u32>(d));
+    k_codes(x, f, out +@ 4, out +@ K_INPUT_SUMS);
+}
+
+function encode_k_row(const float* x, i64 k, u8* out) -> void {
+    for 0..k / K_LEN : b { encode_k_input(x +@ b * K_LEN, out +@ b * K_INPUT_BYTES); }
+}
+
+// x's m rows of k numbers, compressed for weights of `kind`, into out (m rows of
+// low_bit_input_row_bytes); returns the bytes written.
+export function low_bit_inputs(LowBit kind, const float* x, i64 m, i64 k, u8* out) -> i64! {
+    const i64 row = low_bit_input_row_bytes(kind, k)!;
+    if (m < 0) {
+        string e = "low_bit_inputs: ";
+        e << m << " rows";
+        return Result<string, i64>::error(e);
+    }
+    for 0..m : i {
+        switch (kind) {
+            case LowBit::q8_0:
+                for 0..k / Q8_LEN : b { encode_q8_input(x +@ (i * k + b * Q8_LEN), out +@ (i * row + b * Q8_INPUT_BYTES))!; }
+            case LowBit::q4_k: encode_k_row(x +@ i * k, k, out +@ i * row);
+            case LowBit::q6_k: encode_k_row(x +@ i * k, k, out +@ i * row);
+        }
+    }
+    return Result<string, i64>::ok(m * row);
+}
+
+// ---- the reference product ----------------------------------------------------------------------
+
+// One input row times one weight row, as written above.
+function ref_dot_q8_0(const u8* x, const u8* w, i64 blocks) -> float {
+    float acc = 0.0f;
+    for 0..blocks : b {
+        const u8* xb = x +@ b * Q8_INPUT_BYTES;
+        const u8* wb = w +@ b * Q8_BYTES;
+        const float dw = low_bit_load_half(wb);
+        const float dx = load_f32(xb);
+        i32 isum = 0;
+        for 0..Q8_LEN : e { isum += i32(i8(wb[2 + e])) * i32(i8(xb[Q8_INPUT_CODES + e])); }
+        acc = fma(isum, dw * dx, acc);
+    }
+    return acc;
+}
+
+function ref_dot_q4_k(const u8* x, const u8* w, i64 blocks) -> float {
+    float acc = 0.0f;
+    for 0..blocks : b {
+        const u8* xb = x +@ b * K_INPUT_BYTES;
+        const u8* wb = w +@ b * Q4_WEIGHT_BYTES;
+        const float dw = low_bit_load_half(wb);
+        const float dmin = low_bit_load_half(wb +@ 2);
+        const float dx = load_f32(xb);
+        i32<8> sc;
+        i32<8> mn;
+        low_bit_q4_scales(wb, &sc[0], &mn[0]);
+        i32 isum = 0, msum = 0;
+        for 0..LOW_BIT_Q4_GROUPS : j {
+            i32 products = 0, inputs = 0;
+            for 0..LOW_BIT_Q4_GROUP_LEN : e {
+                const i32 q = i8(xb[4 + j * LOW_BIT_Q4_GROUP_LEN + e]);
+                products += low_bit_q4_code(wb, j, e) * q;
+                inputs += q;
+            }
+            isum += sc[j] * products;
+            msum += mn[j] * inputs;
+        }
+        acc = fma(dw * dx, isum, acc);
+        acc = fma(-(dmin * dx), msum, acc);
+    }
+    return acc;
+}
+
+function ref_dot_q6_k(const u8* x, const u8* w, i64 blocks) -> float {
+    float acc = 0.0f;
+    for 0..blocks : b {
+        const u8* xb = x +@ b * K_INPUT_BYTES;
+        const u8* wb = w +@ b * Q6_WEIGHT_BYTES;
+        const float dw = low_bit_load_half(wb +@ low_bit_halves_at(LowBit::q6_k));
+        const float dx = load_f32(xb);
+        i32 isum = 0;
+        for 0..LOW_BIT_Q6_GROUPS : j {
+            i32 products = 0;
+            for 0..LOW_BIT_Q6_GROUP_LEN : e {
+                products += low_bit_q6_value(wb, j, e) * i32(i8(xb[4 + j * LOW_BIT_Q6_GROUP_LEN + e]));
+            }
+            isum += low_bit_q6_scale(wb, j) * products;
+        }
+        acc = fma(dw * dx, isum, acc);
+    }
+    return acc;
+}
+
+// What the products check of their sizes; returns the blocks of a row.
+function checked_blocks(LowBit kind, i64 m, i64 n, i64 k, i64 ldy) -> i64! {
+    const i64 blocks = low_bit_blocks(kind, k)!;
+    if (m < 0 || n < 0) {
+        string e = "low_bit_mm: ";
+        e << m << " input rows and " << n << " weight rows";
+        return Result<string, i64>::error(e);
+    }
+    if (ldy < n) { return Result<string, i64>::error(`low_bit_mm: rows of y {ldy} apart, of {n} numbers`); }
+    return Result<string, i64>::ok(blocks);
+}
+
+// y (m x n, row-major) += the m compressed input rows xq times the n x k matrix w, plainly.
+export function low_bit_mm_ref(LowBit kind, const u8* xq, i64 m, const u8* w, i64 n, i64 k, float* y) -> bool! {
+    const i64 blocks = checked_blocks(kind, m, n, k, n)!;
+    const i64 xrow = blocks * low_bit_input_block_bytes(kind);
+    const i64 wrow = blocks * low_bit_block_bytes(kind);
+    for 0..m : i {
+        for 0..n : r {
+            float sum = 0.0f;
+            switch (kind) {
+                case LowBit::q8_0: sum = ref_dot_q8_0(xq +@ i * xrow, w +@ r * wrow, blocks);
+                case LowBit::q4_k: sum = ref_dot_q4_k(xq +@ i * xrow, w +@ r * wrow, blocks);
+                case LowBit::q6_k: sum = ref_dot_q6_k(xq +@ i * xrow, w +@ r * wrow, blocks);
+            }
+            y[i * n + r] += sum;
+        }
+    }
+    return Result<string, bool>::ok(true);
+}
+
+// ---- the product to use -------------------------------------------------------------------------
+
+// The weight rows taken at a time: each block of theirs is read once for all the inputs.
+const i64 ROWS = 4;
+
+// Weight rows r0 .. r0 + rows (rows <= ROWS) against all m inputs; acc holds rows x m floats.
+function group_q8_0(const u8* xq, i64 m, const u8* w, i64 blocks, float* y, i64 ldy, i64 r0, i64 rows,
+                    float* acc) -> void {
+    const i64 row = blocks * Q8_BYTES;
+    for 0..(rows * m) : i { acc[i] = 0.0f; }
+    for 0..blocks : b {
+        const u8* first = w +@ (r0 * row + b * Q8_BYTES);
+        float<ROWS> dw;
+        for 0..rows : g { dw[g] = low_bit_load_half(first +@ g * row); }
+        for 0..m : i {
+            const u8* xb = xq +@ (i * blocks + b) * Q8_INPUT_BYTES;
+            const float dx = load_f32(xb);
+            const i8* q = xb +@ Q8_INPUT_CODES;
+            for 0..rows : g {
+                const i8* c = first +@ (g * row + 2);
+                i32 isum = 0;
+                for 0..Q8_LEN : e { isum += i32(c[e]) * i32(q[e]); }
+                acc[i * rows + g] = fma(isum, dw[g] * dx, acc[i * rows + g]);
+            }
+        }
+    }
+    for 0..m : i {
+        for 0..rows : g { y[i * ldy + r0 + g] += acc[i * rows + g]; }
+    }
+}
+
+// A Q4_K input block's sums over each group of 32, from its sums of 16.
+#inline function group_sums(const u8* xb, i32* sums) -> void {
+    for 0..LOW_BIT_Q4_GROUPS : j {
+        sums[j] = load_i16(xb +@ (K_INPUT_SUMS + 4 * j)) + load_i16(xb +@ (K_INPUT_SUMS + 4 * j + 2));
+    }
+}
+
+// A Q4_K block's sc * code, in the inputs' order, and its minimums.
+function unpack_q4_k(const u8* wb, i32* scaled, i32* mn) -> void {
+    i32<8> sc;
+    low_bit_q4_scales(wb, &sc[0], mn);
+    for 0..LOW_BIT_Q4_GROUPS : j {
+        i32* o = scaled +@ j * LOW_BIT_Q4_GROUP_LEN;
+        for 0..LOW_BIT_Q4_GROUP_LEN : e { o[e] = sc[j] * low_bit_q4_code(wb, j, e); }
+    }
+}
+
+// A Q6_K block's sc * (code - 32).
+function unpack_q6_k(const u8* wb, i32* scaled) -> void {
+    for 0..LOW_BIT_Q6_GROUPS : j {
+        const i32 sc = low_bit_q6_scale(wb, j);
+        i32* o = scaled +@ j * LOW_BIT_Q6_GROUP_LEN;
+        for 0..LOW_BIT_Q6_GROUP_LEN : e { o[e] = sc * low_bit_q6_value(wb, j, e); }
+    }
+}
+
+// The same for Q4_K, or for Q6_K, which has no minimums. A block is unpacked once into `scaled` (rows x 256); the
+// products with q are summed in 32 bits. scaled is the caller's: over a local buffer the compiler unrolls the
+// 256 products instead of vectorizing them.
+function group_k(bool minimums, const u8* xq, i64 m, const u8* w, i64 blocks, float* y, i64 ldy, i64 r0, i64 rows,
+                 float* acc, i32* scaled) -> void {
+    const i64 xrow = blocks * K_INPUT_BYTES;
+    const i64 size = minimums ? Q4_WEIGHT_BYTES : Q6_WEIGHT_BYTES;
+    const i64 halves = low_bit_halves_at(minimums ? LowBit::q4_k : LowBit::q6_k);
+    for 0..(rows * m) : i { acc[i] = 0.0f; }
+    i32<ROWS * LOW_BIT_Q4_GROUPS> mn = noinit;
+    float<ROWS> dw, dmin;
+    for 0..blocks : b {
+        for 0..rows : g {
+            const u8* wb = w +@ ((r0 + g) * blocks + b) * size;
+            dw[g] = low_bit_load_half(wb +@ halves);
+            if (minimums) {
+                dmin[g] = low_bit_load_half(wb +@ (halves + 2));
+                unpack_q4_k(wb, scaled +@ g * K_LEN, &mn[g * LOW_BIT_Q4_GROUPS]);
+            } else {
+                unpack_q6_k(wb, scaled +@ g * K_LEN);
+            }
+        }
+        for 0..m : i {
+            const u8* xb = xq +@ (i * xrow + b * K_INPUT_BYTES);
+            const float dx = load_f32(xb);
+            const i8* q = xb +@ 4;
+            i32<8> inputs = noinit;
+            group_sums(xb, &inputs[0]);
+            for 0..rows : g {
+                const i32* c = scaled +@ g * K_LEN;
+                i32 isum = 0;
+                for 0..K_LEN : e { isum += c[e] * i32(q[e]); }
+                float a = fma(dw[g] * dx, isum, acc[i * rows + g]);
+                if (minimums) {
+                    i32 msum = 0;
+                    for 0..LOW_BIT_Q4_GROUPS : j { msum += mn[g * LOW_BIT_Q4_GROUPS + j] * inputs[j]; }
+                    a = fma(-(dmin[g] * dx), msum, a);
+                }
+                acc[i * rows + g] = a;
+            }
+        }
+    }
+    for 0..m : i {
+        for 0..rows : g { y[i * ldy + r0 + g] += acc[i * rows + g]; }
+    }
+}
+
+#if (#defined(X86_HAS_AVXVNNI) && !#defined(LOW_BIT_PLAIN))
+// Weight rows from .. to, a multiple of VNNI_ROWS of them, by blas_low_bit_vnni's kernels. A group's scales
+// are unpacked once, then the group stays in the cache while every input goes over it.
+function vnni_q8_rows(const u8* xq, i64 m, const u8* w, i64 blocks, float* y, i64 ldy, i64 from, i64 to) -> void {
+    const i64 row = blocks * Q8_BYTES;
+    float[] dw;
+    resize(dw, size_t(blocks * VNNI_ROWS));
+    for (i64 r = from; r < to; r += VNNI_ROWS) {
+        const u8* first = w +@ r * row;
+        for 0..blocks : b {
+            for 0..VNNI_ROWS : g { dw[b * VNNI_ROWS + g] = low_bit_load_half(first +@ (g * row + b * Q8_BYTES)); }
+        }
+        for 0..m : i {
+            float<VNNI_ROWS> acc = noinit;
+            vnni_q8_0(first, row, xq +@ i * blocks * Q8_INPUT_BYTES, blocks, &dw[0], &acc[0]);
+            for 0..VNNI_ROWS : g { y[i * ldy + r + g] += acc[g]; }
+        }
+    }
+}
+
+// Blocks whose scales are unpacked before their product: few, so that the wait for the weights and the
+// arithmetic overlap when they come from memory.
+const i64 Q4_BLOCKS_AT_ONCE = 2;
+
+function vnni_q4_rows(const u8* xq, i64 m, const u8* w, i64 blocks, float* y, i64 ldy, i64 from, i64 to) -> void {
+    const i64 xrow = blocks * K_INPUT_BYTES;
+    const i64 wrow = blocks * Q4_WEIGHT_BYTES;
+    i32[] sums;
+    resize(sums, size_t(m * blocks * LOW_BIT_Q4_GROUPS));
+    for 0..(m * blocks) : b { group_sums(xq +@ b * K_INPUT_BYTES, &sums[b * LOW_BIT_Q4_GROUPS]); }
+    float[] acc;
+    resize(acc, size_t(m * VNNI_ROWS));
+    VnniQ4Scales<Q4_BLOCKS_AT_ONCE> scales = noinit;
+    for (i64 r = from; r < to; r += VNNI_ROWS) {
+        for acc : a { a = 0.0f; }
+        for (i64 start = 0; start < blocks; start += Q4_BLOCKS_AT_ONCE) {
+            const i64 count = blocks - start < Q4_BLOCKS_AT_ONCE ? blocks - start : Q4_BLOCKS_AT_ONCE;
+            const u8* first = w +@ (r * wrow + start * Q4_WEIGHT_BYTES);
+            for 0..count : b {
+                VnniQ4Scales* s = &scales[b];
+                for 0..VNNI_ROWS : g {
+                    const u8* wb = first +@ (g * wrow + b * Q4_WEIGHT_BYTES);
+                    s.d[g] = low_bit_load_half(wb);
+                    s.minus_dmin[g] = -low_bit_load_half(wb +@ 2);
+                    vnni_q4_scales(wb, s, g);
+                }
+            }
+            for 0..m : i {
+                vnni_q4_k(first, wrow, xq +@ (i * xrow + start * K_INPUT_BYTES), count, &scales[0],
+                          &sums[(i * blocks + start) * LOW_BIT_Q4_GROUPS], &acc[i * VNNI_ROWS]);
+            }
+        }
+        for 0..m : i {
+            for 0..VNNI_ROWS : g { y[i * ldy + r + g] += acc[i * VNNI_ROWS + g]; }
+        }
+    }
+}
+#endif
+
+// Weight rows from .. to by the loops above, a group at a time.
+function plain_rows(LowBit kind, const u8* xq, i64 m, const u8* w, i64 blocks, float* y, i64 ldy, i64 from,
+                    i64 to) -> void {
+    if (from == to) { return; }
+    float[] acc;
+    resize(acc, size_t(ROWS * m));
+    i32[] scaled;
+    if (kind != LowBit::q8_0) { resize(scaled, size_t(ROWS * K_LEN)); }
+    for (i64 r = from; r < to; r += ROWS) {
+        const i64 rows = to - r < ROWS ? to - r : ROWS;
+        switch (kind) {
+            case LowBit::q8_0: group_q8_0(xq, m, w, blocks, y, ldy, r, rows, &acc[0]);
+            case LowBit::q4_k: group_k(true, xq, m, w, blocks, y, ldy, r, rows, &acc[0], &scaled[0]);
+            case LowBit::q6_k: group_k(false, xq, m, w, blocks, y, ldy, r, rows, &acc[0], &scaled[0]);
+        }
+    }
+}
+
+// Weight rows from .. to run through blas_low_bit_vnni for whole groups where available, the loops
+// for the rest.
+function rows_product(LowBit kind, const u8* xq, i64 m, const u8* w, i64 blocks, float* y, i64 ldy, i64 from,
+                      i64 to) -> void {
+    i64 start = from;
+    #if (#defined(X86_HAS_AVXVNNI) && !#defined(LOW_BIT_PLAIN))
+    if (blocks > 0) {
+        start = to - (to - from) % (kind == LowBit::q6_k ? PACKED_ROWS : VNNI_ROWS);
+        switch (kind) {
+            case LowBit::q8_0: vnni_q8_rows(xq, m, w, blocks, y, ldy, from, start);
+            case LowBit::q4_k: vnni_q4_rows(xq, m, w, blocks, y, ldy, from, start);
+            case LowBit::q6_k: packing_q6_rows(xq, m, w, blocks, y, ldy, from, start);
+        }
+    }
+    #endif
+    plain_rows(kind, xq, m, w, blocks, y, ldy, start, to);
+}
+
+// ---- packed weights -----------------------------------------------------------------------------
+//
+// PACKED_ROWS rows side by side, block by block: every row's d, then for Q4_K every row's dmin, then the
+// first 4 other bytes of each row, the 4 after those, and so on. A register then holds 4 bytes of every row,
+// and nothing has to be added up across one. A block takes as many bytes as before. Q8_0's numbers have their
+// top bits flipped, which makes them the unsigned bytes that VPDPBUSD takes. The rows after the last whole
+// PACKED_ROWS stay as they were.
+
+export const i64 PACKED_ROWS = 8;
+
+function pack_refused(const string why) -> Result<string, i64> {
+    return Result<string, i64>::error("low_bit_pack: " + why);
+}
+
+// The bits flipped in a block's 4-byte words, all of it but the halves.
+function packed_flip(LowBit kind) -> u32 {
+    switch (kind) {
+        case LowBit::q8_0: return 0x80808080;
+        case LowBit::q4_k: return 0;
+        case LowBit::q6_k: return 0;
+    }
+}
+
+// PACKED_ROWS rows of `blocks` blocks from `from` packed into `to`, or, where `back`, put back.
+function pack_rows(LowBit kind, const u8* from, i64 blocks, u8* to, bool back) -> void {
+    const i64 size = low_bit_block_bytes(kind), halves = low_bit_halves(kind), halves_at = low_bit_halves_at(kind);
+    const i64 words = (size - 2 * halves) / 4, words_at = halves_at == 0 ? 2 * halves : 0;
+    const u32 flip = packed_flip(kind);
+    for 0..blocks : b {
+        for 0..PACKED_ROWS : g {
+            const i64 row = (g * blocks + b) * size, packed = b * PACKED_ROWS * size;
+            const u16* half = from +@ (back ? packed : row + halves_at);
+            u16* half_to = to +@ (back ? row + halves_at : packed);
+            for 0..halves : e {
+                const i64 side = e * PACKED_ROWS + g;
+                half_to[back ? e : side] = half[back ? side : e];
+            }
+            const u32* word = from +@ (back ? packed + 2 * halves * PACKED_ROWS : row + words_at);
+            u32* word_to = to +@ (back ? row + words_at : packed + 2 * halves * PACKED_ROWS);
+            for 0..words : e {
+                const i64 side = e * PACKED_ROWS + g;
+                word_to[back ? e : side] = word[back ? side : e] ^ flip;
+            }
+        }
+    }
+}
+
+// The n x k matrix w packed for low_bit_mm_packed into out (as many bytes); returns the bytes. No scale may
+// be infinite or a NaN.
+export function low_bit_pack(LowBit kind, const u8* w, i64 n, i64 k, u8* out) -> i64! {
+    if (n < 0) { return pack_refused(`{n} rows`); }
+    const i64 blocks = low_bit_blocks(kind, k)!;
+    const i64 size = low_bit_block_bytes(kind);
+    for 0..(n * blocks) : b {
+        for 0..low_bit_halves(kind) : e {
+            if ((w[b * size + low_bit_halves_at(kind) + 2 * e + 1] & 0x7C) == 0x7C) {
+                return pack_refused(`row {b / blocks} has a scale that is not finite`);
+            }
+        }
+    }
+    const i64 row = blocks * size, whole = n - n % PACKED_ROWS;
+    for (i64 r = 0; r < whole; r += PACKED_ROWS) { pack_rows(kind, w +@ r * row, blocks, out +@ r * row, false); }
+    for whole * row..n * row : e { out[e] = w[e]; }
+    return Result<string, i64>::ok(n * row);
+}
+
+// Packed rows from .. to, both multiples of PACKED_ROWS.
+#if (#defined(X86_HAS_AVXVNNI) && !#defined(LOW_BIT_PLAIN))
+// Sets of PACKED_ROWS gone through side by side. Two beat one by a fifth for one input from memory on one
+// thread (the laptop); four were no better.
+const i64 SETS_AT_ONCE = 2;
+
+// The Q8_0 blocks a set goes over before the next set's turn.
+const i64 Q8_BLOCKS_AT_ONCE = 8;
+
+// y[i][r + g] += acc for the rows of `sets` sets from r. acc holds a set after another, m inputs each.
+function add_sets(const float* acc, i64 sets, i64 m, i64 r, float* y, i64 ldy) -> void {
+    for 0..sets : s {
+        for 0..m : i {
+            for 0..PACKED_ROWS : g { y[i * ldy + r + s * PACKED_ROWS + g] += acc[(s * m + i) * PACKED_ROWS + g]; }
+        }
+    }
+}
+
+// The packed rows from .. to by body(r, sets, acc), which adds the products of `sets` sets from row r to acc's zeros.
+function by_sets(i64 m, float* y, i64 ldy, i64 from, i64 to, closure(i64, i64, float*) -> void body) -> void {
+    float[] acc;
+    resize(acc, size_t(SETS_AT_ONCE * m * PACKED_ROWS));
+    for (i64 r = from; r < to; r += SETS_AT_ONCE * PACKED_ROWS) {
+        const i64 left = (to - r) / PACKED_ROWS;
+        const i64 sets = left < SETS_AT_ONCE ? left : SETS_AT_ONCE;
+        for acc : a { a = 0.0f; }
+        body(r, sets, &acc[0]);
+        add_sets(&acc[0], sets, m, r, y, ldy);
+    }
+}
+
+#inline function inputs_at_once(i64 left) -> i64 { return left < PACKED_INPUTS ? left : PACKED_INPUTS; }
+
+function packed_q8_rows(const u8* xq, i64 m, const u8* w, i64 blocks, float* y, i64 ldy, i64 from, i64 to) -> void {
+    const i64 row = blocks * Q8_BYTES, xrow = blocks * Q8_INPUT_BYTES;
+    by_sets(m, y, ldy, from, to, closure(i64 r, i64 sets, float* acc) -> void {
+        for (i64 b = 0; b < blocks; b += Q8_BLOCKS_AT_ONCE) {
+            const i64 some = blocks - b < Q8_BLOCKS_AT_ONCE ? blocks - b : Q8_BLOCKS_AT_ONCE;
+            for 0..sets : s {
+                const u8* wb = w +@ ((r + s * PACKED_ROWS) * row + b * PACKED_ROWS * Q8_BYTES);
+                for (i64 i = 0; i < m; i += PACKED_INPUTS) {
+                    vnni_q8_packed(inputs_at_once(m - i), wb, some, xq +@ (i * xrow + b * Q8_INPUT_BYTES), xrow,
+                                   acc +@ (s * m + i) * PACKED_ROWS);
+                }
+            }
+        }
+    });
+}
+
+function packed_q4_rows(const u8* xq, i64 m, const u8* w, i64 blocks, float* y, i64 ldy, i64 from, i64 to) -> void {
+    const i64 xrow = blocks * K_INPUT_BYTES;
+    VnniQ4Sums[] sums;
+    resize(sums, size_t(m * blocks));
+    for 0..(m * blocks) : b {
+        i32<LOW_BIT_Q4_GROUPS> whole = noinit;
+        group_sums(xq +@ b * K_INPUT_BYTES, &whole[0]);
+        vnni_q4_sums(&whole[0], &sums[b]);
+    }
+    const i64 sums_row = blocks * i64(sizeof<VnniQ4Sums>());
+    const VnniQ4Sums* sp = &sums[0];
+    by_sets(m, y, ldy, from, to, closure(i64 r, i64 sets, float* acc) -> void {
+        VnniQ4Packed scales = noinit;
+        for 0..blocks : b {
+            for 0..sets : s {
+                const u8* wb = w +@ ((r + s * PACKED_ROWS) * blocks + b * PACKED_ROWS) * Q4_WEIGHT_BYTES;
+                vnni_q4_packed_scales(wb, &scales);
+                for (i64 i = 0; i < m; i += PACKED_INPUTS) {
+                    vnni_q4_packed(inputs_at_once(m - i), wb, &scales, xq +@ (i * xrow + b * K_INPUT_BYTES), xrow,
+                                   sp +@ (i * blocks + b), sums_row, acc +@ (s * m + i) * PACKED_ROWS);
+                }
+            }
+        }
+    });
+}
+
+function packed_q6_rows(const u8* xq, i64 m, const u8* w, i64 blocks, float* y, i64 ldy, i64 from, i64 to) -> void {
+    const i64 xrow = blocks * K_INPUT_BYTES;
+    VnniQ6Sums[] sums;
+    resize(sums, size_t(m * blocks));
+    for 0..(m * blocks) : b {
+        const u8* of = xq +@ (b * K_INPUT_BYTES + K_INPUT_SUMS);
+        for 0..LOW_BIT_Q6_GROUPS : j { sums[b].v[j] = -32 * load_i16(of +@ 2 * j); }
+    }
+    const i64 sums_row = blocks * i64(sizeof<VnniQ6Sums>());
+    const VnniQ6Sums* sp = &sums[0];
+    by_sets(m, y, ldy, from, to, closure(i64 r, i64 sets, float* acc) -> void {
+        VnniQ6Packed scales = noinit;
+        for 0..blocks : b {
+            for 0..sets : s {
+                const u8* wb = w +@ ((r + s * PACKED_ROWS) * blocks + b * PACKED_ROWS) * Q6_WEIGHT_BYTES;
+                vnni_q6_packed_scales(wb, &scales);
+                for (i64 i = 0; i < m; i += PACKED_INPUTS) {
+                    vnni_q6_packed(inputs_at_once(m - i), wb, &scales, xq +@ (i * xrow + b * K_INPUT_BYTES), xrow,
+                                   sp +@ (i * blocks + b), sums_row, acc +@ (s * m + i) * PACKED_ROWS);
+                }
+            }
+        }
+    });
+}
+
+// Q6_K rows as stored, from .. to a multiple of PACKED_ROWS of them: packed a few at a time on the way.
+function packing_q6_rows(const u8* xq, i64 m, const u8* w, i64 blocks, float* y, i64 ldy, i64 from, i64 to) -> void {
+    const i64 row = blocks * Q6_WEIGHT_BYTES, most = SETS_AT_ONCE * PACKED_ROWS;
+    u8[] rows;
+    resize(rows, size_t(most * row));
+    for (i64 r = from; r < to; r += most) {
+        const i64 some = to - r < most ? to - r : most;
+        for (i64 g = 0; g < some; g += PACKED_ROWS) {
+            pack_rows(LowBit::q6_k, w +@ (r + g) * row, blocks, &rows[g * row], false);
+        }
+        packed_q6_rows(xq, m, &rows[0], blocks, y +@ r, ldy, 0, some);
+    }
+}
+
+function packed_rows(LowBit kind, const u8* xq, i64 m, const u8* w, i64 blocks, float* y, i64 ldy, i64 from,
+                     i64 to) -> void {
+    switch (kind) {
+        case LowBit::q8_0: packed_q8_rows(xq, m, w, blocks, y, ldy, from, to);
+        case LowBit::q4_k: packed_q4_rows(xq, m, w, blocks, y, ldy, from, to);
+        case LowBit::q6_k: packed_q6_rows(xq, m, w, blocks, y, ldy, from, to);
+    }
+}
+#else
+function packed_rows(LowBit kind, const u8* xq, i64 m, const u8* w, i64 blocks, float* y, i64 ldy, i64 from,
+                     i64 to) -> void {
+    const i64 row = blocks * low_bit_block_bytes(kind);
+    u8[] rows;                              // PACKED_ROWS rows as they were
+    resize(rows, size_t(PACKED_ROWS * row));
+    for (i64 r = from; r < to; r += PACKED_ROWS) {
+        pack_rows(kind, w +@ r * row, blocks, &rows[0], true);
+        plain_rows(kind, xq, m, &rows[0], blocks, y +@ r, ldy, 0, PACKED_ROWS);
+    }
+}
+#endif
+
+// 16-bit inference. Weights are contiguous rows of raw IEEE binary16 or bfloat16
+// bit patterns. Inputs and accumulators stay in float. No expanded matrix is needed.
+export enum Weight16 : u8 { fp16, bf16 }
+
+#if (X86_LEVEL >= 3 && !#defined(LOW_BIT_PLAIN))
+// Four output columns at once. Each 16-weight step reuses two input vectors
+// across four contiguous weight rows. The two sets of four partial sums keep
+// eight FMAs independent. The shuffle tree leaves one sum per output lane.
+// k must be positive and divisible by 16. Use dot16_blocks for leftover rows.
+#inline function fp16_four(const u16* w, const float* x, i64 k, float* y) -> void {
+    #asm in(rcx, w), in(rdx, x), in(r8, k), in(r9, y),
+         clobber(rax, r10, r11, r12,
+                 xmm0, xmm1, xmm2, xmm3, xmm4, xmm5, xmm6, xmm7, xmm8, xmm9, memory) {
+        LEA r10, [rcx + r8 * 2];
+        LEA r11, [r10 + r8 * 2];
+        LEA r12, [r11 + r8 * 2];
+        XOR eax, eax;
+        VXORPS ymm0, ymm0, ymm0;
+        VXORPS ymm1, ymm1, ymm1;
+        VXORPS ymm2, ymm2, ymm2;
+        VXORPS ymm3, ymm3, ymm3;
+        VXORPS ymm4, ymm4, ymm4;
+        VXORPS ymm5, ymm5, ymm5;
+        VXORPS ymm6, ymm6, ymm6;
+        VXORPS ymm7, ymm7, ymm7;
+      block:
+        VMOVUPS ymm8, [rdx + rax * 4];
+        VCVTPH2PS ymm9, [rcx + rax * 2];
+        VFMADD231PS ymm0, ymm9, ymm8;
+        VCVTPH2PS ymm9, [r10 + rax * 2];
+        VFMADD231PS ymm1, ymm9, ymm8;
+        VCVTPH2PS ymm9, [r11 + rax * 2];
+        VFMADD231PS ymm2, ymm9, ymm8;
+        VCVTPH2PS ymm9, [r12 + rax * 2];
+        VFMADD231PS ymm3, ymm9, ymm8;
+        VMOVUPS ymm8, [rdx + rax * 4 + 32];
+        VCVTPH2PS ymm9, [rcx + rax * 2 + 16];
+        VFMADD231PS ymm4, ymm9, ymm8;
+        VCVTPH2PS ymm9, [r10 + rax * 2 + 16];
+        VFMADD231PS ymm5, ymm9, ymm8;
+        VCVTPH2PS ymm9, [r11 + rax * 2 + 16];
+        VFMADD231PS ymm6, ymm9, ymm8;
+        VCVTPH2PS ymm9, [r12 + rax * 2 + 16];
+        VFMADD231PS ymm7, ymm9, ymm8;
+        ADD rax, 16;
+        CMP rax, r8;
+        JNZ block;
+        VADDPS ymm0, ymm0, ymm4;
+        VADDPS ymm1, ymm1, ymm5;
+        VADDPS ymm2, ymm2, ymm6;
+        VADDPS ymm3, ymm3, ymm7;
+        VUNPCKLPS ymm4, ymm0, ymm1;
+        VUNPCKHPS ymm5, ymm0, ymm1;
+        VADDPS ymm4, ymm4, ymm5;
+        VUNPCKLPS ymm6, ymm2, ymm3;
+        VUNPCKHPS ymm7, ymm2, ymm3;
+        VADDPS ymm6, ymm6, ymm7;
+        VSHUFPS ymm0, ymm4, ymm6, 68;
+        VSHUFPS ymm1, ymm4, ymm6, 238;
+        VADDPS ymm0, ymm0, ymm1;
+        VEXTRACTF128 xmm1, ymm0, 1;
+        VADDPS xmm0, xmm0, xmm1;
+        VADDPS xmm0, xmm0, [r9];
+        VMOVUPS [r9], xmm0;
+        VZEROUPPER;
+    }
+}
+
+#inline function bf16_four(const u16* w, const float* x, i64 k, float* y) -> void {
+    #asm in(rcx, w), in(rdx, x), in(r8, k), in(r9, y),
+         clobber(rax, r10, r11, r12,
+                 xmm0, xmm1, xmm2, xmm3, xmm4, xmm5, xmm6, xmm7, xmm8, xmm9, memory) {
+        LEA r10, [rcx + r8 * 2];
+        LEA r11, [r10 + r8 * 2];
+        LEA r12, [r11 + r8 * 2];
+        XOR eax, eax;
+        VXORPS ymm0, ymm0, ymm0;
+        VXORPS ymm1, ymm1, ymm1;
+        VXORPS ymm2, ymm2, ymm2;
+        VXORPS ymm3, ymm3, ymm3;
+        VXORPS ymm4, ymm4, ymm4;
+        VXORPS ymm5, ymm5, ymm5;
+        VXORPS ymm6, ymm6, ymm6;
+        VXORPS ymm7, ymm7, ymm7;
+      block:
+        VMOVUPS ymm8, [rdx + rax * 4];
+        VPMOVZXWD ymm9, [rcx + rax * 2];
+        VPSLLD ymm9, ymm9, 16;
+        VFMADD231PS ymm0, ymm9, ymm8;
+        VPMOVZXWD ymm9, [r10 + rax * 2];
+        VPSLLD ymm9, ymm9, 16;
+        VFMADD231PS ymm1, ymm9, ymm8;
+        VPMOVZXWD ymm9, [r11 + rax * 2];
+        VPSLLD ymm9, ymm9, 16;
+        VFMADD231PS ymm2, ymm9, ymm8;
+        VPMOVZXWD ymm9, [r12 + rax * 2];
+        VPSLLD ymm9, ymm9, 16;
+        VFMADD231PS ymm3, ymm9, ymm8;
+        VMOVUPS ymm8, [rdx + rax * 4 + 32];
+        VPMOVZXWD ymm9, [rcx + rax * 2 + 16];
+        VPSLLD ymm9, ymm9, 16;
+        VFMADD231PS ymm4, ymm9, ymm8;
+        VPMOVZXWD ymm9, [r10 + rax * 2 + 16];
+        VPSLLD ymm9, ymm9, 16;
+        VFMADD231PS ymm5, ymm9, ymm8;
+        VPMOVZXWD ymm9, [r11 + rax * 2 + 16];
+        VPSLLD ymm9, ymm9, 16;
+        VFMADD231PS ymm6, ymm9, ymm8;
+        VPMOVZXWD ymm9, [r12 + rax * 2 + 16];
+        VPSLLD ymm9, ymm9, 16;
+        VFMADD231PS ymm7, ymm9, ymm8;
+        ADD rax, 16;
+        CMP rax, r8;
+        JNZ block;
+        VADDPS ymm0, ymm0, ymm4;
+        VADDPS ymm1, ymm1, ymm5;
+        VADDPS ymm2, ymm2, ymm6;
+        VADDPS ymm3, ymm3, ymm7;
+        VUNPCKLPS ymm4, ymm0, ymm1;
+        VUNPCKHPS ymm5, ymm0, ymm1;
+        VADDPS ymm4, ymm4, ymm5;
+        VUNPCKLPS ymm6, ymm2, ymm3;
+        VUNPCKHPS ymm7, ymm2, ymm3;
+        VADDPS ymm6, ymm6, ymm7;
+        VSHUFPS ymm0, ymm4, ymm6, 68;
+        VSHUFPS ymm1, ymm4, ymm6, 238;
+        VADDPS ymm0, ymm0, ymm1;
+        VEXTRACTF128 xmm1, ymm0, 1;
+        VADDPS xmm0, xmm0, xmm1;
+        VADDPS xmm0, xmm0, [r9];
+        VMOVUPS [r9], xmm0;
+        VZEROUPPER;
+    }
+}
+
+// Four independent accumulators. Only call for a positive multiple of 32.
+#inline function dot16_blocks(Weight16 kind, const u16* w, const float* x, i64 end) -> float {
+    float total;
+    float* dst = &total;
+    if (kind == Weight16::fp16) {
+        #asm in(rcx, w), in(rdx, x), in(r8, end), in(r9, dst),
+             clobber(rax, xmm0, xmm1, xmm2, xmm3, xmm4, xmm5, memory) {
+            XOR eax, eax;
+            VXORPS ymm0, ymm0, ymm0;
+            VXORPS ymm1, ymm1, ymm1;
+            VXORPS ymm2, ymm2, ymm2;
+            VXORPS ymm3, ymm3, ymm3;
+          fp_block:
+            VCVTPH2PS ymm4, [rcx + rax * 2 + 0];
+            VFMADD231PS ymm0, ymm4, [rdx + rax * 4 + 0];
+            VCVTPH2PS ymm5, [rcx + rax * 2 + 16];
+            VFMADD231PS ymm1, ymm5, [rdx + rax * 4 + 32];
+            VCVTPH2PS ymm4, [rcx + rax * 2 + 32];
+            VFMADD231PS ymm2, ymm4, [rdx + rax * 4 + 64];
+            VCVTPH2PS ymm5, [rcx + rax * 2 + 48];
+            VFMADD231PS ymm3, ymm5, [rdx + rax * 4 + 96];
+            ADD rax, 32;
+            CMP rax, r8;
+            JNZ fp_block;
+            VADDPS ymm0, ymm0, ymm1;
+            VADDPS ymm2, ymm2, ymm3;
+            VADDPS ymm0, ymm0, ymm2;
+            VEXTRACTF128 xmm1, ymm0, 1;
+            VADDPS xmm0, xmm0, xmm1;
+            VSHUFPS xmm1, xmm0, xmm0, 14;
+            VADDPS xmm0, xmm0, xmm1;
+            VSHUFPS xmm1, xmm0, xmm0, 1;
+            VADDSS xmm0, xmm0, xmm1;
+            VMOVSS [r9], xmm0;
+            VZEROUPPER;
+        }
+    } else {
+        #asm in(rcx, w), in(rdx, x), in(r8, end), in(r9, dst),
+             clobber(rax, xmm0, xmm1, xmm2, xmm3, xmm4, xmm5, memory) {
+            XOR eax, eax;
+            VXORPS ymm0, ymm0, ymm0;
+            VXORPS ymm1, ymm1, ymm1;
+            VXORPS ymm2, ymm2, ymm2;
+            VXORPS ymm3, ymm3, ymm3;
+          bf_block:
+            VPMOVZXWD ymm4, [rcx + rax * 2 + 0];
+            VPSLLD ymm4, ymm4, 16;
+            VFMADD231PS ymm0, ymm4, [rdx + rax * 4 + 0];
+            VPMOVZXWD ymm5, [rcx + rax * 2 + 16];
+            VPSLLD ymm5, ymm5, 16;
+            VFMADD231PS ymm1, ymm5, [rdx + rax * 4 + 32];
+            VPMOVZXWD ymm4, [rcx + rax * 2 + 32];
+            VPSLLD ymm4, ymm4, 16;
+            VFMADD231PS ymm2, ymm4, [rdx + rax * 4 + 64];
+            VPMOVZXWD ymm5, [rcx + rax * 2 + 48];
+            VPSLLD ymm5, ymm5, 16;
+            VFMADD231PS ymm3, ymm5, [rdx + rax * 4 + 96];
+            ADD rax, 32;
+            CMP rax, r8;
+            JNZ bf_block;
+            VADDPS ymm0, ymm0, ymm1;
+            VADDPS ymm2, ymm2, ymm3;
+            VADDPS ymm0, ymm0, ymm2;
+            VEXTRACTF128 xmm1, ymm0, 1;
+            VADDPS xmm0, xmm0, xmm1;
+            VSHUFPS xmm1, xmm0, xmm0, 14;
+            VADDPS xmm0, xmm0, xmm1;
+            VSHUFPS xmm1, xmm0, xmm0, 1;
+            VADDSS xmm0, xmm0, xmm1;
+            VMOVSS [r9], xmm0;
+            VZEROUPPER;
+        }
+    }
+    return total;
+}
+#endif
+
+// Y[m,n] += X[m,k] W[n,k]^T, all row-major. Any k is valid, including a partial vector.
+export function weight16_mm(Weight16 kind, const float* x, i64 m, const u16* w, i64 n, i64 k, float* y) -> bool! {
+    if (m < 0 || n < 0 || k < 0) {
+        return Result<string, bool>::error(`weight16_mm: negative dimension in {m} x {n} x {k}`);
+    }
+    if (m == 0 || n == 0 || k == 0) { return Result<string, bool>::ok(true); }
+    i64 end = 0;
+    #if (X86_LEVEL >= 3 && !#defined(LOW_BIT_PLAIN))
+    end = k - k % 32;
+    #endif
+    for 0..m : i {
+        const float* input = x +@ i * k;
+        i64 start = 0;
+        #if (X86_LEVEL >= 3 && !#defined(LOW_BIT_PLAIN))
+        if (k % 16 == 0) {
+            start = n - n % 4;
+            if (kind == Weight16::fp16) {
+                for (i64 j = 0; j < start; j += 4) { fp16_four(w +@ j * k, input, k, y +@ (i * n + j)); }
+            } else {
+                for (i64 j = 0; j < start; j += 4) { bf16_four(w +@ j * k, input, k, y +@ (i * n + j)); }
+            }
+        }
+        #endif
+        for start..n : j {
+            const u16* row = w +@ j * k;
+            float sum = 0.0f;
+            #if (X86_LEVEL >= 3 && !#defined(LOW_BIT_PLAIN))
+            if (end > 0) { sum = dot16_blocks(kind, row, input, end); }
+            #endif
+            for end..k : p {
+                const float weight = kind == Weight16::fp16 ? low_bit_half_to_float(row[p]) :
+                                     bit_cast<float>(u32(row[p]) << 16);
+                sum += weight * input[p];
+            }
+            y[i * n + j] += sum;
+        }
+    }
+    return Result<string, bool>::ok(true);
+}
+
+// Raw weight rows. All dimension checks precede the first store to y.
+export function low_bit_mm(LowBit kind, const u8* xq, i64 m, const u8* w, i64 n, i64 k, float* y,
+                           i64 ldy) -> bool! {
+    const i64 blocks = checked_blocks(kind, m, n, k, ldy)!;
+    if (m > 0 && n > 0 && blocks > 0) { rows_product(kind, xq, m, w, blocks, y, ldy, 0, n); }
+    return Result<string, bool>::ok(true);
+}
+
+// Packing leaves a partial group at the end in file order.
+export function low_bit_mm_packed(LowBit kind, const u8* xq, i64 m, const u8* w, i64 n, i64 k, float* y,
+                                  i64 ldy) -> bool! {
+    const i64 blocks = checked_blocks(kind, m, n, k, ldy)!;
+    if (m == 0 || n == 0 || blocks == 0) { return Result<string, bool>::ok(true); }
+    const i64 whole = n - n % PACKED_ROWS;
+    if (whole > 0) { packed_rows(kind, xq, m, w, blocks, y, ldy, 0, whole); }
+    if (whole < n) { rows_product(kind, xq, m, w, blocks, y, ldy, whole, n); }
+    return Result<string, bool>::ok(true);
+}

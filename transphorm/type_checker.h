@@ -107,11 +107,14 @@ public:
         // the caller's value (reference ch06), which outlives the return. Recorded from the
         // DECLARED type, since a `T&&` parameter's symbol is its referent type T.
         FlatSet<ISymbol> borrowedParams;
-        // The local declarations (`T x ...;`) checked in this scope, by name: which node, and
-        // its hygienic scope set. A second declaration of a name in one scope is refused
-        // (checkVarDecl) -- unless its scope set differs (a macro's expansion is its own) or it
-        // is the same node checked again.
-        FlatMap<ISymbol, std::vector<std::pair<const Node*, ScopeSet>>> localDecls;
+        // Names that are the defining module's GLOBALS, handed to a transported body beside its
+        // parameters (enterTransportedScope): bound here, but no local (isGlobalBinding).
+        FlatSet<ISymbol> moduleGlobals;
+        // The variable declarations (`T x ...;`) checked in this scope, a file's globals in the
+        // outermost, by name: which node, and its hygienic scope set. A second declaration of a
+        // name in one scope is refused (rejectRedeclaration) -- unless its scope set differs (a
+        // macro's expansion is its own) or it is the same node checked again.
+        FlatMap<ISymbol, std::vector<std::pair<const Node*, ScopeSet>>> varDecls;
         // A LOOKUP BARRIER: `lookup` stops here instead of walking on to the
         // scopes outside. Set for the scope a GENERIC or INLINE body is
         // re-checked in, because that body is being checked at its
@@ -345,7 +348,7 @@ public:
     ~TypeChecker();
 
     void enterScope();
-    void enterTransportedScope();
+    void enterTransportedScope(const std::vector<std::pair<ISymbol, TypeInfo::ConstPointer>>& moduleGlobals);
     void leaveScope();
 
     void declare(const StringType& name, TypeInfo::ConstPointer type);
@@ -394,8 +397,10 @@ public:
     bool callsLocalValue(const StringType& name) const;
     // The struct a callee of `type` is, or points at, with its constness; null when it is neither.
     static TypeInfo::ConstPointer structCallee(TypeInfo::ConstPointer type);
+    // Whether `name`, bound in `scope`, is a global there.
+    bool isGlobalBinding(const Scope& scope, ISymbol name) const;
     // The names a closure or coroutine literal here may CAPTURE: what `lookup`
-    // would find in a non-global scope, innermost binding winning. A global is
+    // would find that is not a global, innermost binding winning. A global is
     // never captured; the body reaches it directly, as a function's does.
     FlatMap<ISymbol, TypeInfo::ConstPointer> capturableBindings() const;
 
@@ -1065,7 +1070,7 @@ public:
 
     // Statements
     void checkVarDecl(Node& decl);
-    bool rejectRedeclaration(const Node& decl);
+    bool rejectRedeclaration(const Node& decl, ISymbol name, const ScopeSet& declScopes);
 
     void checkGlobalVarDecl(Node& decl);
 
@@ -1508,6 +1513,7 @@ public:
     int resolveAsmRowOrReport(const Node& stmt, const AsmInstr& instr);
     bool checkAsmMemOperandWidths(const Node& stmt, const AsmInstr& instr, const InstrDesc& row);
     bool checkAsmAvx512(const Node& stmt, const AsmInstr& instr, const InstrDesc& row);
+    bool checkAsmWordRegisters(const Node& stmt, const AsmInstr& instr, const InstrDesc& row);
     bool requireAsmV4(const Node& stmt, const std::string& what);
     bool checkAsmLabelOperands(const Node& stmt, const AsmInstr& instr, const InstrDesc& row,
                                const std::vector<ISymbol>& labelDefs);

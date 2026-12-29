@@ -2072,6 +2072,11 @@ terminating semicolon :
     \texttt{rax}, \texttt{eax}, \texttt{r12d}, \texttt{xmm0},
     \texttt{ymm5}. Sub-registers of the same physical register
     (\texttt{rax} / \texttt{eax} / \texttt{ax} / \texttt{al}) alias.
+    The 16-bit names are \texttt{ax}, \texttt{cx}, \texttt{dx},
+    \texttt{bx}, \texttt{sp}, \texttt{bp}, \texttt{si}, \texttt{di} and
+    \texttt{r8w} to \texttt{r15w}. An instruction with no 16-bit form
+    refuses them. A write to a 16-bit or an 8-bit register leaves the
+    rest of its register as it was.
     \item \textbf{Integer-literal operands} appear as the LAST operand of
     their instruction. imm8-shaped operands are validated at parse
     against \texttt{-128 to 255}. This covers PSHUFD shuffle controls,
@@ -2101,7 +2106,8 @@ SSSE3 shuffle and align ; BMI1 / BMI2 (ANDN, PEXT, PDEP, SHLX, SHRX,
 SARX, POPCNT, LZCNT, TZCNT, BSWAP) ; the AVX2 YMM packed-integer
 family (VPADD / VPSUB / VPAND / VPOR / VPXOR / VPANDN / VPCMPEQ /
 VPCMPGT byte / word / dword / qword) ; VPSLL / VPSRL / VPSRA
-shift-by-imm8 ; VPSHUFB, VPSADBW, VBROADCASTSS/SD, VMOVUPS/UPD,
+shift-by-imm8 ; the saturating packs (VPACKSSDW, VPACKUSDW, VPACKSSWB,
+VPACKUSWB) ; VPSHUFB, VPSADBW, VBROADCASTSS/SD, VMOVUPS/UPD,
 VMOVDQU ; VFMADD213/231 PS/PD/SS/SD ; VSQRTPS/PD/SS/SD ;
 VCVTPS2DQ / VCVTDQ2PS / VCVTTPS2DQ ; VROUNDPS/PD ; VBLENDVPS/PD ;
 and the VPGATHER family.
