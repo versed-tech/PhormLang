@@ -32,6 +32,33 @@ function write(ptr, s) {
     s.copy(memory(), Number(ptr));
     memory()[ptr + BigInt(s.length)] = 0;
 }
+assert.equal(w.hex_widths(), 1);
+function parse(text, expected, ok = 1) {
+    write(a, Buffer.from(text));
+    memory().writeDoubleLE(42, Number(dst));
+    assert.equal(w.read_number(a, dst), ok, text);
+    assert.equal(memory().readDoubleLE(Number(dst)), expected, text);
+}
+for (const text of ['', ' ', '-', '.', '+.', '1.2.3', '1e', '2e+', '1\n', '1x', '0x', '0xp1',
+                    '0x1p', 'nan(', 'infini', '1 2']) parse(text, 42, 0);
+parse('nAn(payload_1)', NaN);
+parse('-INF', -Infinity);
+parse('+Infinity', Infinity);
+parse('0x1.8p+2', 6);
+parse('-0X.8P-1073', -Number.MIN_VALUE);
+parse('0x1.fffffffffffffp1023', Number.MAX_VALUE);
+const halfway = '1.00000000000000011102230246251565404236316680908203125';
+const halfMin = 5n ** 1075n;
+for (const text of ['\n +.5\t', '1.', '-0', '9007199254740993', '9007199254740995',
+                    '1.7976931348623159e308', '2.2250738585072012e-308', '5e-324',
+                    '-1e-9999999999999999999999', '1e9999999999999999999999',
+                    halfway, halfway + '0'.repeat(900) + '1', '1' + '0'.repeat(1000) + 'e-1000',
+                    halfMin + 'e-1075', (halfMin + 1n) + 'e-1075', (halfMin - 1n) + 'e-1075'])
+    parse(text, Number(text));
+for (let e = -350; e <= 300; ++e) {
+    const text = '3141592653589793238462643383279e' + e;
+    parse(text, Number(text));
+}
 for (const pattern of ['a', 'abc', 'abx', 'xyz', 'z', '']) {
     const haystack = 'a'.repeat(1000) + 'abcxyz';
     write(a, Buffer.from(haystack));

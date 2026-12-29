@@ -522,13 +522,14 @@ TEST_CASE("Wasm global initial bytes are deterministic and unsupported initializ
     CHECK(bytes.find("\x78\x56\x34\x12") != std::string::npos);
     REQUIRE(compileWasmFile(source, output, g_testOptLevel));
     CHECK(readWasmTestFile(output) == bytes);
-    std::ofstream(source) << "int base = 7;\n"
-                            "#noinline function bad(int* p) -> i16 { return i16(*p); }\n"
+    std::ofstream(source) << "#from \"libc.so.6\" { extern function abs(int x) -> int; }\n"
+                            "#noinline function bad(int* p) -> int { return abs(*p); }\n"
+                            "int base = 7; "
                             "int counter = bad(&base); export function readCount() -> int { return counter; }";
     REQUIRE_THROWS_WITH(compileWasmFile(source, output, g_testOptLevel),
         Catch::Matchers::Contains("wglobals.phorm:2:") &&
         Catch::Matchers::Contains("from initializer wglobals") &&
-        Catch::Matchers::Contains("unsupported return type"));
+        Catch::Matchers::Contains("cannot call external function"));
     std::ofstream(source) << "threadlocal int counter; export function readCount() -> int { return counter; }";
     REQUIRE_THROWS_WITH(compileWasmFile(source, output, g_testOptLevel),
                         Catch::Matchers::Contains("thread-local storage"));
@@ -611,13 +612,14 @@ TEST_CASE("Wasm diagnoses an imported function along its public call path", "[wa
     std::filesystem::create_directories(dir);
     const auto source = dir / "wentry.phorm";
     std::ofstream(dir / "whelper.phorm") <<
-        "\n#noinline function unsupported(int* p) -> i16 { return i16(*p); }\n"
+        "#from \"libc.so.6\" { extern function abs(int x) -> int; }\n"
+        "#noinline function unsupported(int* p) -> int { return abs(*p); }\n"
         "export #noinline function middle(int* p) -> int { return unsupported(p); }\n";
     std::ofstream(source) <<
         "import whelper;\nexport function outer(int* p) -> int { return middle(p); }\n";
     REQUIRE_THROWS_WITH(compileWasmFile(source, dir / "wentry.wasm", g_testOptLevel),
         Catch::Matchers::Contains("whelper.phorm:2:") &&
-        Catch::Matchers::Contains("unsupported return type") &&
+        Catch::Matchers::Contains("cannot call external function") &&
         Catch::Matchers::Contains("from export wentry.outer") &&
         Catch::Matchers::Contains(" -> whelper.middle") &&
         Catch::Matchers::Contains(" -> whelper.unsupported"));

@@ -344,6 +344,140 @@ function _write_g(const char* d, i64 p, i64 e10, i64 precision, bool negative, c
 }
 
 #if (PLATFORM == "Wasm")
+// Exact strtod fallback. Keep a separate conversion from decimal_to_f64
+// so its bit-for-bit tests still have an independent reference.
+function _read_ratio(BigNat* num, BigNat* den, i64 shift, bool sticky, bool negative) -> double {
+    // Normalize num/den into [1,2), tracking powers of two separately.
+    i64 e = bit_len(*num) - bit_len(*den);
+    if (e > 0) { shl(den, e); }
+    else { shl(num, -e); }
+    if (cmp(*num, *den) < 0) {
+        shl1(num);
+        --e;
+    }
+    e += shift;
+    if (e > 1023) { return _f64_from(0, 2047, negative); }
+    if (e < -1075) { return _f64_from(0, 0, negative); }
+
+    // Generate through the units bit of the significand. At exponent
+    // -1075 even the leading bit is part of the rounding remainder.
+    const i64 count = e >= -1022 ? 53 : e + 1075;
+    u64 m = 0;
+    for 0..count : i {
+        m <<= 1;
+        if (cmp(*num, *den) >= 0) {
+            sub(num, *den);
+            m += 1;
+        }
+        shl1(num);
+    }
+    const int half = cmp(*num, *den);
+    if (half > 0 || (half == 0 && (sticky || (m & 1) != 0))) { m += 1; }
+    // Addition folds in the leading bit and any rounding carry.
+    if (e > -1022) { m += u64(e + 1022) << 52; }
+    return _f64_from(m, 0, negative);
+}
+
+function _matches_word(const char* p, const char* word) -> bool {
+    while (*word != char(0)) {
+        if ((int(*p) | 32) != int(*word)) { return false; }
+        ++@p;
+        ++@word;
+    }
+    return true;
+}
+
+// NUL-terminated, with the same trailing whitespace rule as parse_double.
+export function f64_parse_text(const char* p, double* out) -> bool {
+    while (*p == ' ' || (*p >= char(9) && *p <= char(13))) { ++@p; }
+    const bool negative = *p == '-';
+    if (negative || *p == '+') { ++@p; }
+    double value = 0.0;
+    if (_matches_word(p, "inf")) {
+        p =@ p +@ 3;
+        if (_matches_word(p, "inity")) { p =@ p +@ 5; }
+        value = _f64_from(0, 2047, negative);
+    } else if (_matches_word(p, "nan")) {
+        p =@ p +@ 3;
+        if (*p == '(') {
+            ++@p;
+            while ((*p >= '0' && *p <= '9') || (*p >= 'a' && *p <= 'z') ||
+                   (*p >= 'A' && *p <= 'Z') || *p == '_') { ++@p; }
+            if (*p != ')') { return false; }
+            ++@p;
+        }
+        value = _f64_from(u64(1) << 51, 2047, negative);
+    } else {
+        const bool hex = *p == '0' && (p[1] == 'x' || p[1] == 'X');
+        if (hex) { p =@ p +@ 2; }
+        BigNat num;
+        bool point = false;
+        bool any = false;
+        bool sticky = false;
+        i64 kept = 0;
+        i64 scale = 0;
+        while (true) {
+            const char c = *p;
+            if (c == '.' && !point) {
+                point = true;
+                ++@p;
+                continue;
+            }
+            u32 d = 0;
+            if (c >= '0' && c <= '9') { d = u32(c - '0'); }
+            else if (hex && c >= 'a' && c <= 'f') { d = u32(c - 'a' + 10); }
+            else if (hex && c >= 'A' && c <= 'F') { d = u32(c - 'A' + 10); }
+            else { break; }
+            ++@p;
+            any = true;
+            if (point) { --scale; }
+            if (d == 0 && kept == 0) { continue; }
+            // Binary64 midpoints have at most 768 significant decimal
+            // digits (at most 54 bits times 5^1075). A longer tail can
+            // only affect which side of an exact tie we are on.
+            if (kept < 800) {
+                mul_small(&num, hex ? 16 : 10);
+                add_small(&num, d);
+                ++kept;
+            } else {
+                ++scale;
+                if (d != 0) { sticky = true; }
+            }
+        }
+        if (!any) { return false; }
+        if (hex) { scale *= 4; }
+        if (hex ? (*p == 'p' || *p == 'P') : (*p == 'e' || *p == 'E')) {
+            ++@p;
+            const bool minus = *p == '-';
+            if (minus || *p == '+') { ++@p; }
+            if (*p < '0' || *p > '9') { return false; }
+            i64 exponent = 0;
+            while (*p >= '0' && *p <= '9') {
+                if (exponent < 10000000000000000) { exponent = exponent * 10 + i64(*p - '0'); }
+                ++@p;
+            }
+            scale += minus ? -exponent : exponent;
+        }
+        const i64 order = scale + (hex ? bit_len(num) : kept) - 1;
+        if (kept == 0 || order < (hex ? -1075 : -324)) {
+            value = _f64_from(0, 0, negative);
+        } else if (order > (hex ? 1023 : 308)) {
+            value = _f64_from(0, 2047, negative);
+        } else {
+            BigNat den = bignat(1);
+            if (!hex) {
+                if (scale < 0) { den = pow_small(5, -scale); }
+                else { for 0..scale : i { mul_small(&num, 5); } }
+            }
+            value = _read_ratio(&num, &den, scale, sticky, negative);
+        }
+    }
+    while (*p == ' ' || *p == char(9)) { ++@p; }
+    if (*p != char(0)) { return false; }
+    *out = value;
+    return true;
+}
+
 // Write round(abs(v) * 10^k) backwards from end, with ties to even.
 // The largest fixed result needs 309 integer and 30 fractional digits.
 function _scaled_digits(u64 bits, i64 k, char* end) -> i64 {

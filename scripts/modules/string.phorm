@@ -1805,6 +1805,9 @@ export function to_string_exact(double val) -> string {
 export function parse_double(const string s, double* out) -> bool {
     const char* p = data(&s);
     if (p ==@ null || *p == char(0)) { return false; }
+    #if (PLATFORM == "Wasm")
+    return f64_parse_text(p, out);
+    #else
     const char* end = null;
     const double value = _c_strtod(p, &end);
     if (end ==@ p) { return false; }
@@ -1812,6 +1815,7 @@ export function parse_double(const string s, double* out) -> bool {
     if (*end != char(0)) { return false; }
     *out = value;
     return true;
+    #endif
 }
 
 // The fewest significant digits, of 15, 16 and 17, that read back as the same double: for
@@ -1832,8 +1836,14 @@ export function to_string_shortest(double val) -> string {
 export function to_string_shortest_printf(double val) -> string {
     #if (PLATFORM == "Wasm")
     if (val - val != 0.0) { return to_string(val); }
-    char<32> buf;
-    return string(begin(buf), f64_shortest_text(val, begin(buf)));
+    // Compare general formatting and exact readback with the fast
+    // shortest writer. Wasm has no libc printf.
+    for 15..17 : p {
+        string s = to_precision(val, size_t(p));
+        double back = 0.0;
+        if (parse_double(s, &back) && back == val) { return s; }
+    }
+    return to_precision(val, 17);
     #else
     for ["%.15g", "%.16g"] : fmt {
         string s = _format_g(*fmt, val);
@@ -1912,6 +1922,24 @@ union _StringDB { d(double), b(u64) };
 // interpolated debug strings, e.g. `h={to_hex(h)}`. Handy enough that
 // we don't need a printf-style format spec on the interpolation site —
 // the type-specific overload picks the width for you.
+#if (PLATFORM == "Wasm")
+function _hex_digits(u64 x, size_t width, bool upper) -> string {
+    const char* digits = upper ? "0123456789ABCDEF" : "0123456789abcdef";
+    char<16> buf;
+    for 0..width : i {
+        buf[width - i - 1] = digits[x & 15];
+        x >>= 4;
+    }
+    return string(begin(buf), width);
+}
+
+export function to_hex(int val) -> string { return _hex_digits(u32(val), 8, false); }
+export function to_hex(size_t val) -> string { return _hex_digits(val, 16, false); }
+export function to_hex(u8 val) -> string { return _hex_digits(val, 2, true); }
+export function to_hex(u16 val) -> string { return _hex_digits(val, 4, true); }
+export function to_hex(u32 val) -> string { return _hex_digits(val, 8, true); }
+export function to_hex(u64 val) -> string { return _hex_digits(val, 16, true); }
+#else
 export function to_hex(int val) -> string {
     char<16> buf;
     int n = _snprintf_int(begin(buf), 16, "%08x", val);
@@ -1951,6 +1979,7 @@ export function to_hex(u64 val) -> string {
     int n = _snprintf_uint(begin(buf), 24, "%016llX", val);
     return string(begin(buf), n);
 }
+#endif
 
 // to_hex(float / double) : the IEEE-754 bit pattern as fixed-width hex.
 // Motivation : `to_string(float)` uses `%g` (6 sig digits) which loses

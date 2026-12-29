@@ -91,14 +91,15 @@ uint8_t publicParameter(const TypeRegistry& types, const TypeInfo* t) {
     return plainElement(types, t->base) ? I64 : 0;
 }
 
-bool byteValue(const TypeRegistry& types, const TypeInfo* t) {
+bool narrowValue(const TypeRegistry& types, const TypeInfo* t) {
     const auto& b = types.builtins();
     t = t->unwrap();
-    return t == b.t_bool || t == b.t_char || t == b.t_u8 || t == b.t_i8;
+    return t == b.t_bool || t == b.t_char || t == b.t_u8 || t == b.t_i8 ||
+           t == b.t_u16 || t == b.t_i16;
 }
 
 uint8_t parameter(const TypeRegistry& types, const TypeInfo* t) {
-    if (byteValue(types, t)) return I32;
+    if (narrowValue(types, t)) return I32;
     if (t->unwrap()->isPointer() || t->isCallable() || types.passByPointer(t)) return I64;
     // Empty dispatch tags still occupy an argument slot before inlining.
     // Preserve the raw register bits of small aggregates internally.
@@ -112,7 +113,7 @@ size_t argumentCount(const Function& f) {
 }
 
 uint8_t callResultType(const TypeRegistry& types, const TypeInfo* t, bool hidden) {
-    if (byteValue(types, t)) return I32;
+    if (narrowValue(types, t)) return I32;
     if (hidden || t->unwrap()->isPointer() || t->isCallable()) return I64;
     // Small internal aggregates return their raw register contents even
     // when the value owns resources or contains pointers.
@@ -1883,7 +1884,7 @@ Bytes encode(const Sources& sources, const Runtime::ModuleCompileState& root,
         if (!sources.owner.count(f.get())) throw std::runtime_error("Wasm export requires early IR");
         if (f->returnType->unwrap()->isPointer() || f->returnType->isCallable() || f->returnType->isStruct() ||
             f->hiddenRetPtrVReg != NO_REG ||
-            byteValue(root.ir->types, f->returnType))
+            narrowValue(root.ir->types, f->returnType))
             throw std::runtime_error("Wasm unsupported return type");
         for (const auto& p : f->params)
             if (!publicParameter(root.ir->types, p.second)) throw std::runtime_error("Wasm unsupported parameter type");

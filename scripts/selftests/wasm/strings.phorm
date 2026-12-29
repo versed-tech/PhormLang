@@ -10,6 +10,17 @@ export function first_quote() -> size_t {
 }
 #assert(first_quote() == 36, "expected a quote after 36 digits");
 
+export function read_number(const char* src, double* dst) -> int {
+    return parse_double(string(src), dst) ? 1 : 0;
+}
+
+export function hex_widths() -> int {
+    return to_hex(-2) == "fffffffe" && to_hex(size_t(255)) == "00000000000000ff" &&
+           to_hex(u8(10)) == "0A" && to_hex(u16(188)) == "00BC" &&
+           to_hex(u32(255)) == "000000FF" && to_hex(u64(255)) == "00000000000000FF" &&
+           to_hex(-1.0) == "BFF0000000000000" ? 1 : 0;
+}
+
 export function decimal_text(double v, int mode, size_t precision, char* dst) -> size_t {
     string s;
     if (mode == 0) { s = to_string(v); }
