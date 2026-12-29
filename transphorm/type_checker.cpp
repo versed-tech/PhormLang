@@ -4997,24 +4997,33 @@ void TypeChecker::fillInlineSizeFacts(const FunctionDeclData& fd, const InlineAn
     }
 }
 
-// Helper to register declarations from a statement (handles BLOCK nodes for 'from' blocks)
-// Whether `e` is made of literals alone -- numbers, characters, strings, null, and buffer and
-// struct literals, enum variants and casts (`i64(2000)`) of those -- so its type depends on no
-// declaration after it (a struct literal's struct, a variant's enum and a cast's type are declared
-// above it).
-static bool literalOnly(const Node& e) {
+// Whether the type of `e` depends on no declaration after it: `e` is made of literals -- numbers,
+// characters, strings, null -- named integer constants already declared, and buffer and struct
+// literals, enum variants and casts (`i64(2000)`) of those (a struct literal's struct, a variant's
+// enum and a cast's type are declared above it).
+bool TypeChecker::typeKnownByNow(const Node& e) const {
     switch (e.kind) {
         case NodeKind::LITERAL:
         case NodeKind::CHAR_LITERAL:
         case NodeKind::STRING_LITERAL:
         case NodeKind::NULL_LITERAL:
             return true;
+        case NodeKind::IDENTIFIER: {
+            if (!e.identifier.explicitTypeArgs.empty()) return false;
+            const ISymbol name = e.identifier.name;
+            const VisibleSet& visible = visibleHere();
+            if (!e.moduleQualifier.empty())
+                return visible.count(e.moduleQualifier) && ctx.namedConstantIn(e.moduleQualifier, name);
+            // One of this unit declared further down is a named constant too, but has no binding
+            // yet. A name that several modules define waits for the statement pass and its error.
+            return ctx.resolveNamedConstant(name, visible, nullptr) && lookup(name, &e, e.getLocation());
+        }
         case NodeKind::BUFFER_LITERAL:
         case NodeKind::STRUCT_LITERAL:
         case NodeKind::ENUM_VARIANT_EXPR:
         case NodeKind::CAST_EXPR: {
             bool all = true;
-            e.forEachChild([&all](const Node& c) { if (!literalOnly(c)) all = false; });
+            e.forEachChild([this, &all](const Node& c) { if (!typeKnownByNow(c)) all = false; });
             return all;
         }
         default:
@@ -5022,6 +5031,7 @@ static bool literalOnly(const Node& e) {
     }
 }
 
+// Helper to register declarations from a statement (handles BLOCK nodes for 'from' blocks)
 void TypeChecker::registerDeclarations(Node& stmt) {
     compile_timing::TcScope _tc(compile_timing::TcPhase::Register);
     // The whole non-function-decl path (struct/enum/coroutine/actor/using/...) as one bucket, so
@@ -5144,9 +5154,9 @@ void TypeChecker::registerDeclarations(Node& stmt) {
         }
         if (gv.typeInfo) {
             declare(gv.name, globalUseType(gv.typeInfo, gv.isConst));
-        } else if (gv.init && literalOnly(*gv.init)) {
-            // An auto global whose initializer is only literals has a type that depends on
-            // nothing declared after it, so it is deduced and declared HERE, in order: a later
+        } else if (gv.init && typeKnownByNow(*gv.init)) {
+            // An auto global whose initializer has a type that depends on nothing declared
+            // after it (literals, constants declared above) is deduced and declared HERE, in order: a later
             // declaration sees it -- a struct field sized `int<len(TABLE)>`, which this pass
             // lays out. Any other auto global waits for checkGlobalVarDecl, when every
             // function is known.
