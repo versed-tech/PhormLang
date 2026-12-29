@@ -2616,6 +2616,24 @@ export function close(Window* w) -> void {
     extern function canvasHover() -> int;
     extern function canvasScale() -> double;
     extern function canvasNumLock() -> int;
+    extern function uploadBitmap(const char* path, int* dims) -> int;
+}
+
+// A browser may supply a decoded ImageBitmap instead of compressed bytes.
+// Keep the same GL ownership and sampler settings as texture().
+export function texture_bitmap(string path, Texture* out) -> bool {
+    Texture t;
+    glGenTextures(1, &t.id);
+    glBindTexture(GL_TEXTURE_2D, t.id);
+    int<2> dims;
+    if (uploadBitmap(data(path), &dims[0]) == 0) { return false; }
+    t.width = dims[0];
+    t.height = dims[1];
+    t.filter(false);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    *out = move(t);
+    return true;
 }
 
 export struct CanvasInput { InputIo io; };

@@ -131,6 +131,9 @@ void IRGen::generateInitFunction(IR& ir, CallableRegistry& callables,
     IRGen gen(nullptr, ir.ctx);   // builds the body only; the backend pipelines it
     gen.role_ = "the global initializer";
     gen.nativeCallAbi_ = nativeCallAbi_;
+    // Target initializers need source bodies even when a graft has
+    // already populated the native specialization store.
+    gen.deferGlueBuild_ = !nativeCallAbi_;
     gen.ir_ = &ir;
     gen.writesConstGlobals_ = true;   // the const initializers' stores
     // Stamp this module's identity so the init's GLOBAL_ADDRs carry
@@ -310,7 +313,10 @@ void IRGen::generateInitFunction(IR& ir, CallableRegistry& callables,
     gen.finishFunctionBody(initFunc.get());
     // A global #run evaluates through this temporary generator, but
     // its constructor bodies must outlive it for target emission.
-    if (!nativeCallAbi_) earlyBodies_.merge(gen.earlyBodies_);
+    if (!nativeCallAbi_) {
+        gen.settleDeferredSpecs(ir);
+        earlyBodies_.merge(gen.earlyBodies_);
+    }
     ir.initFunction = initFunc.get();
     ir.functions.push_back(std::move(initFunc));
 }
@@ -447,6 +453,7 @@ void IRGen::generateThawFunction(IR& ir, CallableRegistry& /*callables*/, ISymbo
     IRGen gen(nullptr, ir.ctx);   // builds the body only; the backend pipelines it
     gen.role_ = "the #run thaw";
     gen.nativeCallAbi_ = nativeCallAbi_;
+    gen.deferGlueBuild_ = !nativeCallAbi_;
     gen.ir_ = &ir;
     gen.writesConstGlobals_ = true;   // the #run globals' copies
     gen.moduleName_ = moduleName;   // own-global GLOBAL_ADDRs carry this module's identity (see init)
@@ -563,7 +570,10 @@ void IRGen::generateThawFunction(IR& ir, CallableRegistry& /*callables*/, ISymbo
     gen.genFrameExit(NO_REG, false);
 
     gen.finishFunctionBody(thawFunc.get());
-    if (!nativeCallAbi_) earlyBodies_.merge(gen.earlyBodies_);
+    if (!nativeCallAbi_) {
+        gen.settleDeferredSpecs(ir);
+        earlyBodies_.merge(gen.earlyBodies_);
+    }
     ir.thawFunction = thawFunc.get();
     ir.functions.push_back(std::move(thawFunc));
 }
@@ -1598,7 +1608,17 @@ static size_t countGarbageOps(const Function* f) {
 // cavern_look calling _arch, whose body was gone, and every warm load failed "CALL: no callTarget".
 // The specializations the sandbox builds of OTHER modules' templates are what it publishes for.
 bool IRGen::publishesBuilt(const Function* fn) const {
-    return !(comptimeEval_ && fn && fn->callable && fn->callable->module == comptimeUnit_);
+    if (!comptimeEval_ || !fn || !fn->callable) return true;
+    const auto* ci = fn->callable;
+    if (ci->module == comptimeUnit_) return false;
+    // A foreign template instantiated on a prefix type can call that
+    // type's unpublished members. A second evaluator of the same source
+    // (Wasm target and host) must build these against its own prefix.
+    for (const auto* arg : ci->specializationArgs)
+        if (arg && arg->mentionsTypeFrom(comptimeUnit_)) return false;
+    for (const auto* t : ci->signature)
+        if (t && t->mentionsTypeFrom(comptimeUnit_)) return false;
+    return true;
 }
 
 // The comptime sandbox's prefix function `ci` (comptimePrefixDecls_), lowered into its IR and

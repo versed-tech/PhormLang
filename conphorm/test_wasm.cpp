@@ -132,6 +132,53 @@ TEST_CASE("Wasm bit instructions can execute during host evaluation", "[wasm][co
     REQUIRE(compileWasmFile(source, testTempDir() / "whostbits.wasm", g_testOptLevel));
 }
 
+TEST_CASE("A foreign generic graft keeps the caller's global constructors", "[wasm][comptime][regression]") {
+    const auto dir = testTempDir();
+    std::ofstream(dir / "wformat.phorm") << R"(
+        import string;
+        export function<T> show(T x) -> string { return `value {x}`; }
+    )";
+    const auto source = dir / "wformat_user.phorm";
+    std::ofstream(source) << R"(
+        import array;
+        import string;
+        import wformat;
+        struct Art { int[] n; };
+        function Art(int[] n) -> Art { Art a; a.n = n; return a; }
+        const Art[] sprites = [Art([1]), Art([2])];
+        export function play() -> int { return int(len(show<int>(sprites[1].n[0]))); }
+        function other(int i) -> string { return `other {i}`; }
+    )";
+    REQUIRE(compileWasmFile(source, dir / "wformat.wasm", g_testOptLevel));
+}
+
+TEST_CASE("Wasm host evaluation rebuilds arrays of prefix-owned elements", "[wasm][comptime][regression]") {
+    const auto dir = testTempDir();
+    std::ofstream(dir / "wprops.phorm") << R"(
+        import string;
+        import array;
+        export struct Prop { string name; };
+        export function Prop(char* name) -> Prop { Prop p; p.name = name; return p; }
+        export struct Look { Prop[] props; };
+        export function make_look() -> Look {
+            Look l;
+            l.props = [Prop("rock"), Prop("tree")];
+            return l;
+        }
+        export const Look[] looks = [make_look(), make_look()];
+        export function text(int i) -> string { return `name {i}`; }
+    )";
+    const auto source = dir / "wprops_user.phorm";
+    std::ofstream(source) << R"(
+        import wprops;
+        import string;
+        import array;
+        const int n = #run { return int(len(looks)); };
+        export function test() -> int { return n + int(len(looks[0].props[0].name)); }
+    )";
+    REQUIRE(compileWasmFile(source, dir / "wprops.wasm", g_testOptLevel));
+}
+
 TEST_CASE("A graft can precede the helper called by a destructor", "[wasm][comptime][regression]") {
     const auto dir = testTempDir();
     // Building map cleanup while evaluating the interpolation visits other

@@ -62,6 +62,13 @@ export async function instantiateWebGL(source, canvas, imports = {}, assets = ne
         }
     };
     const api = {
+        uploadBitmap(path, dims) {
+            const bitmap = assets.get(string(path));
+            if (typeof ImageBitmap === 'undefined' || !(bitmap instanceof ImageBitmap)) return 0;
+            gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, bitmap);
+            ints(dims, 2).set([bitmap.width, bitmap.height]);
+            return 1;
+        },
         glGetString(name, dst, cap) {
             const text = gl.getParameter(name);
             return typeof text === 'string' ? write(dst, cap, text) : 0;

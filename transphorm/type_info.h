@@ -323,17 +323,21 @@ public:
     // leaves such a type bare, so the name is unique within ONE program only, and anything keyed
     // by it must not outlive that program -- two programs' `struct S` both spell `Array<S>`.
     [[nodiscard]] bool mentionsScriptLocalType() const noexcept {
-        FlatSet<const TypeInfo*> visited;
-        return mentionsScriptLocalTypeImpl(visited);
+        return mentionsTypeFrom(sym::NO_MODULE);
     }
 
-    [[nodiscard]] bool mentionsScriptLocalTypeImpl(FlatSet<const TypeInfo*>& visited) const noexcept {
+    [[nodiscard]] bool mentionsTypeFrom(ISymbol unit) const noexcept {
+        FlatSet<const TypeInfo*> visited;
+        return mentionsTypeFromImpl(unit, visited);
+    }
+
+    [[nodiscard]] bool mentionsTypeFromImpl(ISymbol unit, FlatSet<const TypeInfo*>& visited) const noexcept {
         auto* t = unwrap();
         if (!visited.insert(t).second) return false;  // cycle
-        if ((t->kind == Kind::STRUCT || t->kind == Kind::ENUM) && t->module == sym::NO_MODULE) return true;
-        if (t->base && t->base->mentionsScriptLocalTypeImpl(visited)) return true;
+        if ((t->kind == Kind::STRUCT || t->kind == Kind::ENUM) && t->module == unit) return true;
+        if (t->base && t->base->mentionsTypeFromImpl(unit, visited)) return true;
         for (auto ga : t->genericTypeArgs) {
-            if (ga && ga->mentionsScriptLocalTypeImpl(visited)) return true;
+            if (ga && ga->mentionsTypeFromImpl(unit, visited)) return true;
         }
         // A callable type's name is its signature; a nominal type's fields are not in its name.
         const bool signatureNamed = t->kind == Kind::FUNCTION_PTR || t->kind == Kind::LAMBDA ||
@@ -342,7 +346,7 @@ public:
         if (signatureNamed) {
             for (size_t i = 0; i < t->fields.size(); ++i) {
                 auto* ft = t->fields.types[i];
-                if (ft && ft->mentionsScriptLocalTypeImpl(visited)) return true;
+                if (ft && ft->mentionsTypeFromImpl(unit, visited)) return true;
             }
         }
         return false;

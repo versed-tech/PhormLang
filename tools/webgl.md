@@ -106,6 +106,14 @@ from paths to Uint8Array values. Preload font and PNG bytes there before
 calling Phorm. `save_png` and widget screenshots put bytes back into that
 map. No files are written to the user's disk.
 
+For a large sprite atlas, the page can supply an ImageBitmap at its path
+instead. Create it with `premultiplyAlpha: 'none'` and
+`colorSpaceConversion: 'none'` to keep the same straight RGBA samples.
+GL Kit's Wasm-only `texture_bitmap(path, &tex)` uploads to a normal Texture
+with the same nearest filtering and edge clamp. It returns false for a
+byte asset, so Phosphor can use its ordinary PNG decoder. Close the
+bitmap after the last upload. Keep byte entries for assets read by Phorm.
+
 ## Limits
 
 One canvas per instance. The embedding page manages CSS size, window

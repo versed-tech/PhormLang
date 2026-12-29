@@ -6908,7 +6908,9 @@ void TypeChecker::startComptimeContext(Program& prefix, bool buildsQueuedLifecyc
     // cheap at any level, and a large one runs FASTER on the comptime interpreter when optimized. ModuleLoader::optLevel_ is the process-global build level.
     comptimeGen_->setOptLevel(ModuleLoader::getOptLevel());
     comptimeGen_->setComptimeEval(true);
-    comptimeGen_->setComptimeUnit(currentModuleName_);
+    // The prefix belongs to the compilation unit even when the first
+    // graft runs while checking a specialization from an imported module.
+    comptimeGen_->setComptimeUnit(unitModule_);
     comptimeGen_->setComptimeBaseIR(comptimeBaseIR_);
     comptimeGen_->setBaseHasLifecycle(!buildsQueuedLifecycle);
     // Reuse one comptime Interpreter across this module's grafts.
