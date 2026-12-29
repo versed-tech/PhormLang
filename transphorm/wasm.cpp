@@ -228,6 +228,8 @@ struct Sources {
     std::map<ISymbol, const GlobalDataSegment*> globals;
     std::vector<ISymbol> globalCallbacks;
     std::vector<Function*> initializers;
+    std::vector<Function*> entries;
+    std::vector<Function*> exits;
     std::vector<Function*> finalizers;
     std::map<const Function*, ISymbol> lifecycleModules;
 
@@ -236,7 +238,7 @@ struct Sources {
         globals.emplace(unit.moduleNameSym, &unit.ir->globals);
         for (const auto& gv : unit.ir->globals.variables)
             if (gv.module.empty() && !gv.externInitName.empty()) globalCallbacks.push_back(gv.externInitName);
-        // Sources arrive leaves first, once per module. Retain both
+        // Sources arrive leaves first, once per module. Retain the
         // synthetic bodies in their defining IR even without a callable.
         auto retain = [&](Function* fn, std::vector<Function*>& list, const char* role) {
             if (!fn) return;
@@ -248,6 +250,8 @@ struct Sources {
             lifecycleModules.emplace(fn, unit.moduleNameSym);
         };
         retain(unit.ir->initFunction, initializers, "initializer");
+        retain(unit.ir->entryFunction, entries, "entry hook");
+        retain(unit.ir->exitFunction, exits, "exit hook");
         retain(unit.ir->finiFunction, finalizers, "finalizer");
         for (const auto& f : unit.ir->functions) {
             if (lifecycleModules.count(f.get())) continue;
@@ -1908,6 +1912,8 @@ Bytes encode(const Sources& sources, const Runtime::ModuleCompileState& root,
     };
     for (auto& e : exports) add(e.second, funcs.size());
     for (auto* init : sources.initializers) add(init, funcs.size());
+    for (auto* entry : sources.entries) add(entry, funcs.size());
+    for (auto* exit : sources.exits) add(exit, funcs.size());
     for (auto* fini : sources.finalizers) add(fini, funcs.size());
     auto addressTaken = [&](Function* target, size_t caller) {
         add(target, caller);
@@ -1933,9 +1939,13 @@ Bytes encode(const Sources& sources, const Runtime::ModuleCompileState& root,
             if (callers[i] == i) break;
             i = callers[i];
         }
-        if (sources.lifecycleModules.count(funcs[i]))
-            message += sources.owner.at(funcs[i])->finiFunction == funcs[i] ? "\n  from finalizer " : "\n  from initializer ";
-        else if (i >= exports.size()) message += "\n  from global callback ";
+        if (sources.lifecycleModules.count(funcs[i])) {
+            const auto* ir = sources.owner.at(funcs[i]);
+            if (ir->entryFunction == funcs[i]) message += "\n  from entry hook ";
+            else if (ir->exitFunction == funcs[i]) message += "\n  from exit hook ";
+            else if (ir->finiFunction == funcs[i]) message += "\n  from finalizer ";
+            else message += "\n  from initializer ";
+        } else if (i >= exports.size()) message += "\n  from global callback ";
         else message += "\n  from export ";
         for (auto it = chain.rbegin(); it != chain.rend(); ++it) {
             if (it != chain.rbegin()) message += " -> ";
@@ -2064,8 +2074,8 @@ Bytes encode(const Sources& sources, const Runtime::ModuleCompileState& root,
     host.emit(types, imports);
     const bool stack = std::any_of(funcs.begin(), funcs.end(), [](auto* f) { return f->stackSize != 0; });
     StaticData storage(stack);
-    const bool needsStart = !sources.initializers.empty();
-    const bool shutdown = !sources.finalizers.empty();
+    const bool needsStart = !sources.initializers.empty() || !sources.entries.empty();
+    const bool shutdown = !sources.finalizers.empty() || !sources.exits.empty();
     if (shutdown && exports.count("phorm_shutdown"))
         throw std::runtime_error("Wasm reserved export: phorm_shutdown");
     if (panic) heap = true;
@@ -2239,6 +2249,9 @@ Bytes encode(const Sources& sources, const Runtime::ModuleCompileState& root,
         host.guard(entry);
         entry.constant(1); entry.byte(0x24); entry.count(closed);
         clearPanic(entry);
+        // All exit hooks see live globals, including those of dependencies.
+        for (auto it = sources.exits.rbegin(); it != sources.exits.rend(); ++it)
+            invoke(entry, ids.at(*it));
         for (auto it = sources.finalizers.rbegin(); it != sources.finalizers.rend(); ++it)
             invoke(entry, ids.at(*it));
         entry.byte(0x0b);
@@ -2257,6 +2270,7 @@ Bytes encode(const Sources& sources, const Runtime::ModuleCompileState& root,
         Bytes entry;
         entry.count(0);
         for (auto* init : sources.initializers) invoke(entry, ids.at(init));
+        for (auto* hook : sources.entries) invoke(entry, ids.at(hook));
         entry.byte(0x0b);
         bodies.sized(entry);
     }
@@ -2342,9 +2356,6 @@ void finishSource(Runtime& rt, Sources& sources, bool root) {
             (!decl->functionDecl.typeParams.empty() || !decl->functionDecl.valueParams.empty()))
             throw std::runtime_error(location(rt.sourcePath, decl.get()) +
                                      "Wasm requires concrete exports. Wrap the generic in a typed function");
-        if (decl->functionDecl.onEntry || decl->functionDecl.onExit)
-            throw std::runtime_error(location(rt.sourcePath, decl.get()) +
-                                     "Wasm does not support module lifecycle hooks");
         // Check assembly during reachable call discovery. An imported
         // library can also contain native-only functions that never run.
     }

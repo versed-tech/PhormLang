@@ -625,6 +625,19 @@ TEST_CASE("Wasm diagnoses an imported function along its public call path", "[wa
         Catch::Matchers::Contains(" -> whelper.unsupported"));
 }
 
+TEST_CASE("Wasm diagnostics identify dependencies reached only by lifecycle hooks", "[wasm]") {
+    const auto source = testTempDir() / "whook.phorm";
+    const auto output = testTempDir() / "whook.wasm";
+    for (const auto* phase : {"entry", "exit"}) {
+        std::ofstream(source) << "#from \"libc.so.6\" { extern function puts(const char* s) -> int; }\n"
+                                "#on_" << phase << " function log_hook() -> void { puts(\"hello\"); }\n"
+                                "export function value() -> int { return 1; }";
+        REQUIRE_THROWS_WITH(compileWasmFile(source, output, g_testOptLevel),
+                            Catch::Matchers::Contains("cannot call external function") &&
+                            Catch::Matchers::Contains(std::string("from ") + phase + " hook whook"));
+    }
+}
+
 TEST_CASE("Wasm publishes complete files without clobbering a temporary sibling", "[wasm]") {
     const auto dir = testTempDir() / "wasm_publish";
     std::filesystem::create_directories(dir);

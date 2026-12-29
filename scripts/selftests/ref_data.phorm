@@ -5,11 +5,20 @@
 // The file, little-endian: "PHREF001", a u64 table count, then per table a u64 name length, the
 // name padded to 8 bytes, the element width (4 or 8) and the element count as u64s, and the
 // elements padded to 8.
-import fs;
-import os;
 import memory;
 import string;
 import array;
+#if (PLATFORM == "Wasm")
+// The start function runs before the host can see the instance's memory.
+// Fetch aligned words by value from the test host's fixed reference set.
+#from "wasm:host/v1/fixtures" {
+    extern function byte_count(int id) -> size_t;
+    extern function read_word(int id, size_t index) -> u64;
+}
+#else
+import fs;
+import os;
+#endif
 
 export struct RefData { u8[] bytes; }
 
@@ -22,14 +31,29 @@ function word_at(const RefData* d, u64 at) -> u64 {
     return w;
 }
 
-// `file` from the running script's directory (args()[0]), read whole; a missing file or a wrong
-// magic panics.
+// Read the whole fixture from the test host or the native script directory.
 export function ref_load(const char* file) -> RefData {
+    RefData d;
+    #if (PLATFORM == "Wasm")
+    int id = 0;
+    if (strcmp(file, "math_ref.bin") == 0) { id = 1; }
+    else if (strcmp(file, "activation_ref.bin") == 0) { id = 2; }
+    else if (strcmp(file, "colour_ref.bin") == 0) { id = 3; }
+    else { panic("ref_data: unknown Wasm fixture"); }
+    const string path = file;
+    const size_t n = byte_count(id);
+    if (n % 8 != 0) { panic("ref_data: unaligned fixture"); }
+    resize(d.bytes, n);
+    for 0..n / 8 : i {
+        u64 word = read_word(id, i);
+        memcpy(&d.bytes[8 * i], &word, 8);
+    }
+    #else
     const string path = join(parent(args()[0]), file);
     FsResult<u8[]> r = read_bytes(path);
     if (r.tag == FsResult<u8[]>::error) { panic(`ref_data: reading {path}: {r.error}`); }
-    RefData d;
     d.bytes = move(r.ok);
+    #endif
     if (len(d.bytes) < 16 || memcmp(&d.bytes[0], "PHREF001", 8) != 0) {
         panic(`ref_data: {path} is not a reference data file`);
     }

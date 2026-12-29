@@ -1839,7 +1839,7 @@ export function to_string_shortest_printf(double val) -> string {
     // Compare general formatting and exact readback with the fast
     // shortest writer. Wasm has no libc printf.
     for 15..17 : p {
-        string s = to_precision(val, size_t(p));
+        string s = to_precision(val, p);
         double back = 0.0;
         if (parse_double(s, &back) && back == val) { return s; }
     }

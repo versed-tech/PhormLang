@@ -88,6 +88,62 @@ export function ready() -> int { return prepared; }` : ''}`);
     assert.equal(a.next(), first + 2);
 }
 
+function checkHooks(level) {
+    fs.writeFileSync(file('hookleaf.phorm'), `int events;
+export function record(int digit) -> int { events = events * 10 + digit; return digit; }
+export function log_ptr() -> u64 { return bit_cast<u64>(&events); }
+#on_entry function start() -> void { record(2); }
+#on_exit function finish() -> void { record(7); }`);
+    fs.writeFileSync(file('hooks.phorm'), `import hookleaf;
+struct Marker { int id; }
+destructor Marker { record(this.id); }
+Marker marker = Marker{8};
+int initial = record(1);
+#on_entry function start() -> void { record(3); }
+#on_entry function second() -> void { record(4); }
+#on_exit function finish() -> void { record(6); }
+#on_exit function last() -> void { record(5); }
+export function location() -> u64 { return log_ptr(); }`);
+    const build = () => {
+        run([level, '--target', 'wasm64', file('hooks.phorm'), '-o', file('hooks.wasm')]);
+        return new WebAssembly.Module(fs.readFileSync(file('hooks.wasm')));
+    };
+    const mod = build();
+    for (let i = 0; i < 2; ++i) {
+        const w = new WebAssembly.Instance(mod).exports;
+        const at = Number(w.location());
+        const events = () => new DataView(w.memory.buffer).getInt32(at, true);
+        assert.equal(events(), 1234);
+        w.phorm_shutdown();
+        w.phorm_shutdown();
+        assert.equal(events(), 12345678);
+    }
+    // No owner or dynamic initializer to trigger start or shutdown.
+    fs.writeFileSync(file('hooks.phorm'), `int events;
+#on_entry function start() -> void { events = 1; }
+#on_exit function finish() -> void { events += 1; }
+export function location() -> u64 { return bit_cast<u64>(&events); }`);
+    const w = new WebAssembly.Instance(build()).exports;
+    const at = Number(w.location());
+    const events = () => new DataView(w.memory.buffer).getInt32(at, true);
+    assert.equal(events(), 1);
+    w.phorm_shutdown();
+    w.phorm_shutdown();
+    assert.equal(events(), 2);
+    assert.throws(() => w.location(), WebAssembly.RuntimeError);
+    fs.writeFileSync(file('hooks.phorm'), `#on_entry function start() -> void { panic("startup"); }
+export function value() -> int { return 1; }`);
+    const badStart = build();
+    assert.throws(() => new WebAssembly.Instance(badStart), WebAssembly.RuntimeError);
+    fs.writeFileSync(file('hooks.phorm'), `#on_exit function finish() -> void { panic("shutdown"); }
+export function value() -> int { return 1; }`);
+    const badExit = new WebAssembly.Instance(build()).exports;
+    assert.equal(badExit.value(), 1);
+    assert.throws(() => badExit.phorm_shutdown(), WebAssembly.RuntimeError);
+    badExit.phorm_shutdown();
+    assert.throws(() => badExit.value(), WebAssembly.RuntimeError);
+}
+
 function checkShutdown(level) {
     fs.writeFileSync(file('lifeleaf.phorm'), `int events = 1;
 export function record(int digit) -> void { events = events * 10 + digit; }
@@ -301,6 +357,7 @@ function compile(level, delta) {
     checkFma(level);
     checkGlobals(level);
     checkShutdown(level);
+    checkHooks(level);
     checkStartup(level, false);
     checkStartup(level, true);
     checkLiterals(level);

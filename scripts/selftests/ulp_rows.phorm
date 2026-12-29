@@ -5,6 +5,14 @@ import memory;    // alloc, free, bit_cast
 import string;
 import testkit;   // eq_i, ok
 
+#if (PLATFORM == "Wasm")
+// This helper is compiled as a separate module from the test program.
+#from "wasm:host/v1/report" {
+    extern function counted(const char* text, size_t count) -> void as report_row;
+}
+function print(string s) -> void { report_row(data(&s), len(s)); }
+#endif
+
 // A float's bits B as a position on one number line, so that the distance between two
 // positions is the count of values between them, across binades and through zero.
 export function<B> ordered(B b) -> i64 {

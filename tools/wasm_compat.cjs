@@ -1,7 +1,20 @@
 // One instance per existing self-test. Never treat an empty run as a pass.
 const fs = require('node:fs');
+const path = require('node:path');
+const files = new Map([[1, 'math_ref.bin'], [2, 'activation_ref.bin'], [3, 'colour_ref.bin']]);
+const loaded = new Map();
+function fixture(id) {
+    if (!files.has(id)) throw new RangeError('unknown reference fixture');
+    if (!loaded.has(id))
+        loaded.set(id, fs.readFileSync(path.join(__dirname, '../scripts/selftests', files.get(id))));
+    return loaded.get(id);
+}
 const mod = new WebAssembly.Module(fs.readFileSync(process.argv[2]));
 const w = new WebAssembly.Instance(mod, {
+    fixtures: {
+        byte_count(id) { return BigInt(fixture(id).length); },
+        read_word(id, index) { return fixture(id).readBigUInt64LE(Number(index * 8n)); }
+    },
     report: {
         message(pointer) {
             const bytes = Buffer.from(w.memory.buffer);
