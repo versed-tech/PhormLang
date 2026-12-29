@@ -3,6 +3,7 @@
 #include <platphorm/allocator.h>
 
 #include <transphorm/operator_fixity.h>    // Fixity (held by value)
+#include <transphorm/scope_set.h>          // ScopeSet (held by value)
 #include <transphorm/source_location.h>    // SourceLocation (getLocation)
 #include <transphorm/type_info.h>
 
@@ -24,8 +25,8 @@ inline void ast_indent(int level, std::ostream& os) {
 // =============================================================================
 // Macro hygiene -- set-of-scopes (Flatt, POPL 2016).
 //
-// Every binding occurrence and every reference carries a ScopeSet: a
-// sorted-unique vector of scope IDs identifying which lexical scopes
+// Every binding occurrence and every reference carries a ScopeSet
+// (scope_set.h): the sorted-unique scope IDs identifying which lexical scopes
 // the identifier was syntactically introduced in. Empty set = module-
 // level / global (resolution falls back to the registry). Local-scope
 // bindings (VAR_DECL inside blocks, function params, struct fields)
@@ -38,7 +39,6 @@ inline void ast_indent(int level, std::ostream& os) {
 // a reference with a non-empty set and falls back to its scope-stack
 // lookup on a miss (TypeChecker::lookup).
 // =============================================================================
-using ScopeSet = std::vector<int>;
 
 // Forward declarations
 struct Node;
@@ -637,9 +637,9 @@ struct FunctionDeclData {
     ISymbol name;
     TypeInfo::ConstPointer type = nullptr;
     std::vector<ISymbol> paramNames;
-    // Set-of-scopes hygiene. Parallel to paramNames: scope set
-    // for each parameter binding. Empty until parser populates.
-    std::vector<ScopeSet> paramScopeSets;
+    // Set-of-scopes hygiene. The scope set of every parameter binding: all are bound in the
+    // function's own scope. Empty until parser populates.
+    ScopeSet paramScopeSet;
     // Param-name splice carrier. Parallel to paramNames:
     // for each parameter, either nullptr (plain `T name` at parse
     // time) or a SPLICE_EXPR(IDENTIFIER-fill) for `T $name` inside

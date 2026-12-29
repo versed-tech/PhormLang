@@ -266,6 +266,7 @@
     <ClCompile Include="use_tally.cpp" />
     <ClCompile Include="value_keys.cpp" />
     <ClCompile Include="ast_ser_des.cpp" />
+    <ClCompile Include="scope_set.cpp" />
     <ClCompile Include="capture_analyzer.cpp" />
     <ClCompile Include="actor_stack_analysis.cpp" />
     <ClCompile Include="purity_analysis.cpp" />
@@ -641,6 +642,7 @@
     <ClInclude Include="global_at.h" />
     <ClInclude Include="ir_instruction.h" />
     <ClInclude Include="field_tag.h" />
+    <ClInclude Include="scope_set.h" />
     <ClInclude Include="line_align.h" />
     <ClInclude Include="global_block.h" />
     <ClInclude Include="mem_operand.h" />

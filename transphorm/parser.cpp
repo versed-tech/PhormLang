@@ -269,6 +269,18 @@ HygieneScopeGuard::~HygieneScopeGuard() {
     parser.hygieneExitScope();
 }
 
+void Parser::hygieneEnterScope() {
+    scopeSets_.push_back(currentScopeSet().with(nextScopeId_++));
+}
+
+void Parser::hygieneExitScope() {
+    if (!scopeSets_.empty()) scopeSets_.pop_back();
+}
+
+ScopeSet Parser::currentScopeSet() const {
+    return scopeSets_.empty() ? ScopeSet() : scopeSets_.back();
+}
+
 Parser::Parser(std::string_view source, CompileContext& ctx,
                DiagnosticEngine& diagnostics)
     : Parser(source, ctx, diagnostics,
@@ -3809,11 +3821,8 @@ std::unique_ptr<Node> Parser::parseFunctionDecl() {
     node->functionDecl.valueParams = std::move(valueParamsOrdered);
     // Hygiene -- parameters are all bound in the function's own
     // scope (the `fnScope` HygieneScopeGuard at function entry). All
-    // params share that scope set; reading it once at construction.
-    {
-        ScopeSet paramSet = currentScopeSet();
-        node->functionDecl.paramScopeSets.assign(node->functionDecl.paramNames.size(), paramSet);
-    }
+    // params share that scope set.
+    node->functionDecl.paramScopeSet = currentScopeSet();
     if (preamble.nameExpr) {
         node->functionDecl.nameExpr = std::move(preamble.nameExpr);
     }

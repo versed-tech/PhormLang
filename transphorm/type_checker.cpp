@@ -1285,18 +1285,6 @@ void TypeChecker::declareHygienic(ISymbol name, const ScopeSet& scopeSet,
     hygienicBindings_.push_back({name, scopeSet, type});
 }
 
-// Subset check: is `sub` a (sorted-unique) subset of `super`? Both are
-// sorted ascending — a single merge walk is O(|sub| + |super|).
-static bool scopeSetIsSubsetOf(const ScopeSet& sub, const ScopeSet& super) {
-    size_t i = 0, j = 0;
-    while (i < sub.size() && j < super.size()) {
-        if (sub[i] == super[j]) { ++i; ++j; }
-        else if (sub[i] > super[j]) ++j;
-        else return false;   // element in sub not present in super
-    }
-    return i == sub.size();
-}
-
 TypeInfo::ConstPointer TypeChecker::lookupHygienic(ISymbol name,
                                                     const ScopeSet& refScopeSet) const {
     // Reverse iteration: later-declared wins on tie (mirrors shadow
@@ -1307,7 +1295,7 @@ TypeInfo::ConstPointer TypeChecker::lookupHygienic(ISymbol name,
     bool haveBest = false;
     for (auto it = hygienicBindings_.rbegin(); it != hygienicBindings_.rend(); ++it) {
         if (it->name != name) continue;
-        if (!scopeSetIsSubsetOf(it->scopeSet, refScopeSet)) continue;
+        if (!it->scopeSet.isSubsetOf(refScopeSet)) continue;
         if (!haveBest || it->scopeSet.size() > bestSize) {
             best = it->type;
             bestSize = it->scopeSet.size();
@@ -1482,26 +1470,21 @@ void TypeChecker::mergeMoved(const MovedState& state) {
 // constructed the Syntax via quote+$), so this walker just visits
 // what the handler produced. That keeps the semantics aligned with
 // Flatt's "use-site bindings retain their scopes" rule.
-static void scopeSet_unionId(ScopeSet& s, int id) {
-    auto it = std::lower_bound(s.begin(), s.end(), id);
-    if (it == s.end() || *it != id) s.insert(it, id);
-}
-
 static void unionExpansionScopeRec(Node& n, int expansionId) {
     switch (n.kind) {
     case NodeKind::IDENTIFIER:
-        scopeSet_unionId(n.identifier.scopeSet, expansionId);
+        n.identifier.scopeSet = n.identifier.scopeSet.with(expansionId);
         break;
     case NodeKind::VAR_DECL:
-        scopeSet_unionId(n.varDecl.scopeSet, expansionId);
+        n.varDecl.scopeSet = n.varDecl.scopeSet.with(expansionId);
         break;
     case NodeKind::FIELD_DECL:
-        scopeSet_unionId(n.fieldDecl.scopeSet, expansionId);
+        n.fieldDecl.scopeSet = n.fieldDecl.scopeSet.with(expansionId);
         break;
     case NodeKind::FUNCTION_DECL:
-        for (auto& ps : n.functionDecl.paramScopeSets) {
-            scopeSet_unionId(ps, expansionId);
-        }
+        // Parameters the parser did not tag (a declaration read from a module) stay untagged.
+        if (!n.functionDecl.paramScopeSet.empty())
+            n.functionDecl.paramScopeSet = n.functionDecl.paramScopeSet.with(expansionId);
         break;
     default:
         break;
@@ -8150,12 +8133,10 @@ void TypeChecker::checkStructDecl(const Node& sd) {
 void TypeChecker::checkCallableBody(const std::vector<ISymbol>& paramNames,
                                     TypeInfo::ConstPointer funcType,
                                     Node& body, bool paramsOwned) {
-    static const std::vector<ScopeSet> kNoScopeSets;
-    checkCallableBody(paramNames, kNoScopeSets, funcType, body, paramsOwned);
+    checkCallableBody(paramNames, ScopeSet(), funcType, body, paramsOwned);
 }
 
-// Hygiene-aware overload. `paramScopeSets` must either be empty (skip
-// hygienic tagging) or have the same length as `paramNames`.
+// Hygiene-aware overload. An empty `paramScopeSet` skips hygienic tagging.
 //
 // A FUNCTION BODY STARTS AT BLOCK-EXPRESSION DEPTH ZERO, ALWAYS, and this is the ONE
 // place that can promise it for every body -- ordinary functions, coroutines and actors
@@ -8168,7 +8149,7 @@ void TypeChecker::checkCallableBody(const std::vector<ISymbol>& paramNames,
 // two sibling specialization paths assert it for themselves, and this is the only place
 // that covers every ordinary body.
 void TypeChecker::checkCallableBody(const std::vector<ISymbol>& paramNames,
-                                    const std::vector<ScopeSet>& paramScopeSets,
+                                    const ScopeSet& paramScopeSet,
                                     TypeInfo::ConstPointer funcType,
                                     Node& body, bool paramsOwned) {
     auto savedBlockExprDepth = blockExprDepth;
@@ -8177,12 +8158,11 @@ void TypeChecker::checkCallableBody(const std::vector<ISymbol>& paramNames,
     enterScope();
     const size_t savedBodyScopeBase = bodyScopeBase_;
     bodyScopeBase_ = scopes.size() - 1;
-    bool tagHygienic = (paramScopeSets.size() == paramNames.size());
     for (size_t i = 0; i < paramNames.size(); ++i) {
         auto paramType = funcType->fields.types[i + 1];
         declareParam(paramNames[i], paramType, paramsOwned);
-        if (tagHygienic && !paramScopeSets[i].empty()) {
-            declareHygienic(paramNames[i], paramScopeSets[i], namedVariableType(paramType));
+        if (!paramScopeSet.empty()) {
+            declareHygienic(paramNames[i], paramScopeSet, namedVariableType(paramType));
         }
     }
     checkBlock(body);
@@ -8239,7 +8219,7 @@ void TypeChecker::checkFunctionDecl(const Node& fn) {
         insideInlineFunction_ = true;
     }
 
-    checkCallableBody(fn.functionDecl.paramNames, fn.functionDecl.paramScopeSets,
+    checkCallableBody(fn.functionDecl.paramNames, fn.functionDecl.paramScopeSet,
                        fn.functionDecl.type, *fn.functionDecl.body, false);
     checkReturnsOnAllPaths(*fn.functionDecl.body, fn.functionDecl.type->fields.types[0], fn,
                            "function '" + std::string(fn.functionDecl.name.c_str()) + "'");

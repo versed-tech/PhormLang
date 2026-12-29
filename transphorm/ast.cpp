@@ -771,7 +771,7 @@ std::unique_ptr<Node> Node::cloneDeclKinds() const {
         cloned->functionDecl.onExit = functionDecl.onExit;
         cloned->functionDecl.deleted = functionDecl.deleted;
         cloned->functionDecl.mangledName = functionDecl.mangledName;
-        cloned->functionDecl.paramScopeSets = functionDecl.paramScopeSets;
+        cloned->functionDecl.paramScopeSet = functionDecl.paramScopeSet;
         // paramNameExprs: parallel splice-list. Clone the
         // contained SPLICE_EXPRs so __syn_instantiate finds the
         // SAME nodes (slot stamping) in the cloned template.

@@ -10,6 +10,7 @@
 #include <transphorm/diagnostic.h>
 #include <transphorm/ISymbol.h>
 #include <transphorm/phorm_attrs.h>   // PHORM_NOINLINE (the outlined checkExpr* members below)
+#include <transphorm/scope_set.h>
 #include <transphorm/type_info.h>
 
 #include <cstdint>
@@ -360,7 +361,7 @@ public:
     // Declare into the hygienic store with the
     // parser-tagged scope set. Caller is responsible for reading the
     // scope set off the AST node (VAR_DECL.scopeSet,
-    // FIELD_DECL.scopeSet, paramScopeSets[i]). For sites without a
+    // FIELD_DECL.scopeSet, paramScopeSet). For sites without a
     // parser-tagged scope set (synthetic bindings, etc.) skip — empty
     // scope set bindings would match every reference, which is wrong.
     void declareHygienic(ISymbol name, const ScopeSet& scopeSet,
@@ -1201,10 +1202,10 @@ public:
     // Same as above but also populates the hygienic store with each
     // parameter's parser-tagged scope set. FUNCTION_DECL callers use this
     // overload; coroutine/generator/actor callers use the form above.
-    // Pass an empty scopeSets vector to skip hygienic tagging entirely
+    // Pass an empty scope set to skip hygienic tagging entirely
     // (the same as the form above).
     void checkCallableBody(const std::vector<ISymbol>& paramNames,
-                           const std::vector<ScopeSet>& paramScopeSets,
+                           const ScopeSet& paramScopeSet,
                            TypeInfo::ConstPointer funcType,
                            Node& body, bool paramsOwned);
 

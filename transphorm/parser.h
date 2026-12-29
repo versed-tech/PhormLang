@@ -7,6 +7,7 @@
 #include <transphorm/diagnostic.h>
 #include <transphorm/ISymbol.h>
 #include <transphorm/lexer.h>
+#include <transphorm/scope_set.h>
 #include <transphorm/signature_pattern.h>
 #include <transphorm/type_info.h>
 
@@ -213,30 +214,19 @@ public:
 
     // Hygiene: set-of-scopes. `nextScopeId_` issues fresh IDs at
     // each binding form (function, block, lambda, struct body, etc.).
-    // `scopeStack_` holds the currently-active scope IDs, innermost
-    // last. Every identifier consumed in the parser gets its current
-    // stack snapshot stamped as `scopeSet`. Populated but not yet
-    // consulted by the resolver.
-    int nextScopeId_ = 1;          // 0 reserved for "no scope" sentinel
-    std::vector<int> scopeStack_;  // top-of-stack = innermost active scope
+    // `scopeSets_` holds the set of each currently-active scope, innermost
+    // last: the enclosing scope's set and its own ID. Every identifier
+    // consumed in the parser shares the innermost one as its `scopeSet`.
+    int nextScopeId_ = 1;              // 0 reserved for "no scope" sentinel
+    std::vector<ScopeSet> scopeSets_;  // top-of-stack = innermost active scope
 
     // Push/pop helpers — RAII guard below is the canonical use.
-    int hygieneEnterScope() {
-        int id = nextScopeId_++;
-        scopeStack_.push_back(id);
-        return id;
-    }
-    void hygieneExitScope() {
-        if (!scopeStack_.empty()) scopeStack_.pop_back();
-    }
-    // Snapshot the current scope stack as a ScopeSet (sorted-unique;
-    // empty when no scope is active). The parser stamps this on every
-    // binding occurrence and every IDENTIFIER reference at construction.
-    ScopeSet currentScopeSet() const {
-        // scopeStack_ is push-ordered; IDs are monotonic so it's already
-        // sorted ascending. Empty stack = empty set (module/global).
-        return scopeStack_;
-    }
+    void hygieneEnterScope();
+    void hygieneExitScope();
+    // The innermost active scope's set (empty when no scope is active:
+    // module/global). The parser stamps this on every binding occurrence
+    // and every IDENTIFIER reference at construction.
+    ScopeSet currentScopeSet() const;
 
 public:
     // Auto-registering constructor. Registers `source` with the diagnostic
