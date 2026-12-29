@@ -3,6 +3,7 @@
 #include <inphorm/instr_table.h>   // desc(op).mnemonic (decision trace)
 #include <inphorm/phys_reg_set.h>
 #include <inphorm/vreg_map.h>
+#include <inphorm/vreg_table.h>
 #include <inphorm/x64_regs.h>
 
 #include <platphorm/flat_map.h>
@@ -23,7 +24,8 @@
 #include <transphorm/cfg/bitvector.h>
 #include <transphorm/cfg/cfg_access.h>
 #include <transphorm/cfg/cfg_debug.h>
-#include <transphorm/cfg/transforms/reg_budget.h>                    // allocatableGprCount -- the allocator's k
+#include <transphorm/cfg/transforms/loop_invariance.h>               // DefInstrMap
+#include <transphorm/cfg/transforms/reg_budget.h>                   // allocatableGprCount -- the allocator's k
 
 #include <algorithm>
 #include <map>
@@ -124,32 +126,20 @@ static bool cheapMergeIsLocal(const CFGBlock* rBlk, size_t rIdx, const CFGBlock*
 }
 
 static size_t propagateCopiesThatEnableCse(CFG& cfg) {
-    VRegMap<const Instruction*> defOf;
-    for (auto& b : cfg.blocks) {
-        if (!b->reachable || !b->irBlock) continue;
-        for (const Instruction& in : b->irBlock->instructions) {
-            const VReg d = InstrAccess::getDef(in);
-            if (x64::isVirtualReg(d)) defOf[d] = &in;
-        }
-    }
+    const DefInstrMap defOf = buildDefInstrMap(cfg);
     // The walk steps only through moves that ARE the same value (valueCopySource, the gate
     // copy-prop uses): a narrow, unset-width or class-changing move ends it.
-    auto findDef = [&](VReg v) -> const Instruction* {
-        auto it = defOf.find(v);
-        return it == defOf.end() ? nullptr : it->second;
-    };
+    auto findDef = [&](VReg v) { return defInstrOf(defOf, v); };
     // Equal constants are one value too: an immediate load is not value-numbered itself
     // (exprKey: no compute to save), so `mov vA, 1 ; sub vB, vA, vN` and the same pair over
     // vC never keyed alike, and nothing computed from them merged either -- if-conversion
     // speculating two inlined copies of one arm into a block leaves exactly that. Each
-    // (immediate, width) maps to the first vreg loading it, a token only: a member is
+    // (immediate, width) maps to one vreg loading it, a token only: a member is
     // rewritten to its representative's own operands below, never to the token.
     std::map<std::pair<int64_t, uint8_t>, VReg> constToken;
-    for (auto& [v, in] : defOf)
-        if (in->op == Op::MOV_RI && !in->isRdFP()) {
-            auto [it, fresh] = constToken.emplace(std::make_pair(in->imm, in->size), v);
-            if (!fresh && v < it->second) it->second = v;   // the same token whatever the map order
-        }
+    for (const Instruction* in : defOf.entries)
+        if (in && in->op == Op::MOV_RI && !in->isRdFP() && x64::isVirtualReg(in->rd))
+            constToken.emplace(std::make_pair(in->imm, in->size), in->rd);   // the lowest-numbered
     auto origin = [&](VReg v) {
         if (!x64::isVirtualReg(v)) return v;
         const VReg o = InstrAccess::traceSsaCopyOrigin(*cfg.function, v, findDef);
@@ -214,6 +204,38 @@ static size_t propagateCopiesThatEnableCse(CFG& cfg) {
     return rewritten;
 }
 
+// The register holding each expression's value, by expression id.
+struct ExprRegs {
+    std::vector<VReg> regOf;        // NO_REG: none
+    std::vector<size_t> recorded;   // the ids given one since the last clear: what a clear costs
+    explicit ExprRegs(size_t numExprs) : regOf(numExprs, NO_REG) {}
+    VReg get(size_t exprId) const { return regOf[exprId]; }
+    void set(size_t exprId, VReg r) {
+        if (regOf[exprId] == NO_REG) recorded.push_back(exprId);
+        regOf[exprId] = r;
+    }
+    // Whether there was one to erase.
+    bool erase(size_t exprId) {
+        const bool had = !(regOf[exprId] == NO_REG);
+        regOf[exprId] = NO_REG;
+        return had;
+    }
+    void clear() {
+        for (size_t exprId : recorded) regOf[exprId] = NO_REG;
+        recorded.clear();
+    }
+};
+
+// Where a register is defined: the first block in `cfg.blocks` order with a def of it, that
+// block's first and last def, and whether another block defines it too.
+struct CseDefSite {
+    CFGBlock* block = nullptr;
+    int first = -1;
+    int last = -1;
+    bool severalBlocks = false;
+    explicit operator bool() const { return block != nullptr; }
+};
+
 // One CSE run over a function: the def index and the staleness walk over the whole
 // function, then each block's seeding and rewrite.
 struct CseRun {
@@ -228,25 +250,25 @@ struct CseRun {
     // loop below runs once per block, and computePressure walks every point in
     // the region.
     FlatMap<LoopInfo*, int> loopPressure{};
-    // exprId -> the one decline decision that applies to ALL of its reuse sites.
-    FlatMap<size_t, bool> exprDecline{};
+    // exprId -> the loop of its first reuse in a deeper loop than its def. That loop's
+    // pressure is the one decline decision that applies to ALL of its reuse sites.
+    FlatMap<size_t, LoopInfo*> exprFirstLoop{};
     size_t eliminated = 0;
 
     // Track which register holds each expression's value
-    // Map: exprId -> register that holds the value
-    FlatMap<size_t, VReg> exprToReg{};
+    ExprRegs exprToReg = ExprRegs(aea.expressions().size());
 
     // Def-site of every vreg, so a cross-block reuse candidate can be
     // dominance-checked.
     //
-    // THE PARENTHETICAL THAT USED TO SIT HERE -- "one def per vreg under SSA;
-    // the IR CSE runs on is still in SSA form" -- IS FALSE FOR THE PRE-SSA RUN,
-    // and `lastDefInBlock` below already says so in as many words. This pass runs
+    // ONE DEF PER VREG IS FALSE FOR THE PRE-SSA RUN. This pass runs
     // twice: `Pre::CSE`, before SSA construction, where a vreg is a variable and
     // is written from as many blocks as the program likes; and again in SSA form,
-    // where the claim holds. `emplace` keeps the FIRST block in `cfg.blocks`
-    // order, so for a multiply-defined vreg the recorded site is an arbitrary one
+    // where the claim holds. The site is the FIRST block in `cfg.blocks`
+    // order, so for a multiply-defined vreg it is an arbitrary one
     // of them -- and a dominance test against an arbitrary def proves nothing.
+    // Those (`severalBlocks`) are refused rather than checked against a def that
+    // may not be the reaching one.
     //
     // It silently passed in the worst way. `Pre::LoopRotation` duplicates a
     // multi-block loop condition into a guard REUSING THE SAME VREGS, so each arm
@@ -258,12 +280,7 @@ struct CseRun {
     // exactly that shape (SSO arm vs heap arm), which made every `while` loop
     // calling `data()` on a by-value string read a null pointer at -O2 whenever
     // the string was short enough to be inline.
-    VRegMap<CFGBlock*> defBlock{};
-    // Vregs with defs in MORE THAN ONE block, which is possible only on the
-    // pre-SSA run. `defBlock` cannot describe them, so they are refused rather
-    // than checked against a def that may not be the reaching one. Conservative
-    // by construction: under SSA this set stays empty and nothing changes.
-    VRegSet multiDefVreg{};
+    VRegTable<CseDefSite> defSite{};
     // The defining OP of each vreg, so the decline trace can NAME the expression
     // it refused -- without it the trace prints a vreg number and the reader
     // cannot tell an imul from a lea, which is exactly the distinction the
@@ -303,7 +320,7 @@ struct CseRun {
     // Every expression some block kills (the OR of killedInBlock): one no block kills is stale
     // nowhere but where its def block kills it after the def, so it needs no walk (staleAt).
     BitVector killedAnywhere = BitVector(numExprs);
-    // The recorded def's POSITION, not just its block. `killedInBlock` is the
+    // `CseDefSite::first`: the recorded def's POSITION, not just its block. `killedInBlock` is the
     // classic TRANSP ("an operand is modified somewhere in this block"), and
     // seeding the walk below from it asks the wrong question about the def's own
     // block: a kill that sits BEFORE the def cannot make the def stale. gcse.cc
@@ -318,15 +335,16 @@ struct CseRun {
     // insn), which is why the index is recorded here rather than reusing the
     // block-level `gen` bitmap: an expression computed twice in one block with a
     // kill between them has COMP set by the second computation while the FIRST
-    // one -- the register actually recorded in `defBlock` -- is stale.
-    VRegMap<int> defIdx{};
-    // Per block: vreg -> the LAST index in that block defining it. `defIdx` above
-    // cannot serve: it is `emplace`, so it keeps the FIRST def and is global, while
-    // the question below is "is there a def LATER THAN a given index, in THIS
-    // block". Assignment (not emplace) keeps the last, and nothing here assumes one
-    // def per vreg -- CSE also runs before SSA construction.
-    std::vector<VRegMap<int>> lastDefInBlock =
-        std::vector<VRegMap<int>>(cfg.numBlocks());
+    // one -- the register actually recorded in `defSite` -- is stale.
+    //
+    // The kill question needs the LAST def of a register in ANY block. `defSite` has it for
+    // the register's first block, which under SSA is the only one; this has it for the rest:
+    // the later blocks of a register defined in several, and the registers an ASM_BLOCK
+    // writes. By (block id, register number).
+    FlatMap<uint64_t, int> laterLastDef{};
+    static uint64_t blockRegKey(const CFGBlock* blk, VReg v) {
+        return (static_cast<uint64_t>(blk->id) << 32) | v.num();
+    }
     // Per block: the index of its last call (-1 for none), the only instruction there that can
     // kill an expression in exprsKilledByCall.
     std::vector<int> lastCallInBlock = std::vector<int>(cfg.numBlocks(), -1);
@@ -340,20 +358,20 @@ struct CseRun {
                 if (isCallOp(in.op)) lastCallInBlock[blk->id] = idx;
                 VReg d = InstrAccess::getDef(in);
                 if (d != NO_REG) {
-                    lastDefInBlock[blk->id][d] = idx;
-                    {
-                        auto ins = defBlock.emplace(d, blk.get());
-                        if (!ins.second && ins.first->second != blk.get())
-                            multiDefVreg.insert(d);
+                    CseDefSite& site = defSite.slot(d);
+                    if (!site) site = { blk.get(), idx, idx, false };
+                    else if (site.block == blk.get()) site.last = idx;
+                    else {
+                        site.severalBlocks = true;
+                        laterLastDef[blockRegKey(blk.get(), d)] = idx;
                     }
-                    defIdx.emplace(d, idx);
                     if (traceDecls) defOp.emplace(d, in.op);
                 }
                 // An ASM_BLOCK writes a SET of physregs (out() plus clobber()) and has no getDef, so
                 // without this it never enters the index and `killedAfter` below never even ASKS
                 // killsExpr about it -- an expression over one of those physregs then survives the
-                // block and gets reused. lastDefInBlock ONLY (not defBlock/defIdx): this is the
-                // "who could kill it" index, whereas those record where a reusable value is defined,
+                // block and gets reused. laterLastDef ONLY (not defSite): this is the
+                // "who could kill it" index, whereas that records where a reusable value is defined,
                 // and an asm-written physreg is not a CSE-able definition of anything.
                 //
                 // E.g. `#asm out(dl, r)` marshalled as `movx rd, dl`, CSE'd across a second copy of
@@ -361,12 +379,21 @@ struct CseRun {
                 // share one answer. See killsExpr in available_exprs.cpp, which renders the verdict.
                 if (in.op == Op::ASM_BLOCK) {
                     InstrAccess::asmWrittenRegs(in, *cfg.function).forEach([&](VReg r) {
-                        lastDefInBlock[blk->id][r] = idx;
+                        laterLastDef[blockRegKey(blk.get(), r)] = idx;
                     });
                 }
                 ++idx;
             }
         }
+    }
+
+    // The index of the last def of `v` in `blk`, -1 for none.
+    int lastDefIn(const CFGBlock* blk, VReg v) const {
+        const CseDefSite* site = defSite.get(v);
+        const int inFirst = site && site->block == blk ? site->last : -1;
+        if (x64::isVirtualReg(v) && !(site && site->severalBlocks)) return inFirst;
+        auto it = laterLastDef.find(blockRegKey(blk, v));
+        return it == laterLastDef.end() ? inFirst : std::max(inFirst, it->second);
     }
 
     // Does anything AFTER `fromIdx` in `blk` kill `exprId`? That is COMP for the
@@ -392,13 +419,9 @@ struct CseRun {
     bool killedAfter(CFGBlock* blk, int fromIdx, size_t exprId) {
         if (exprId >= aea.expressions().size()) return true;   // as killsExpr does
         const Expression& e = aea.expressions()[exprId];
-        const auto& lastDef = lastDefInBlock[blk->id];
         int cand = -1;
-        for (VReg v : { e.leftOperand, e.rightOperand }) {
-            if (v == NO_REG) continue;
-            auto it = lastDef.find(v);
-            if (it != lastDef.end() && it->second > cand) cand = it->second;
-        }
+        for (VReg v : { e.leftOperand, e.rightOperand })
+            if (v != NO_REG) cand = std::max(cand, lastDefIn(blk, v));
         // A call kills the exprsKilledByCall set; the block's last call is the only one that can.
         if (lastCallInBlock[blk->id] > cand && aea.killsExpr(
                 blk->irBlock->instructions[static_cast<size_t>(lastCallInBlock[blk->id])], exprId))
@@ -529,8 +552,62 @@ struct CseRun {
         return staleReach.emplace(key, std::move(stale)).first->second.count(block->id) != 0;
     }
 
+    // Whether declining the expression's reuse in deeper loops would ACTUALLY FIX the
+    // loop it is first reused in.
+    //
+    // Recompute frees exactly ONE register -- the one the reuse
+    // would have pinned across the loop. So it helps only when
+    // one register is precisely what the loop is missing. Over
+    // budget by more than that, you pay the recompute AND still
+    // spill, which is strictly worse than keeping the CSE.
+    //
+    // Measured, and it is why "no headroom" was the wrong rule:
+    // matmul's two kernels decline the SAME IMUL_RR at the SAME
+    // depths with the SAME operands live, and differ only here --
+    //   tiled          loop pressure 15/14   declining -4.94%
+    //   tiled_unroll4  loop pressure 18/14   declining +16.92%
+    // The LESS pressured loop is the one recompute rescues. A
+    // plain over-budget test declines both and takes the 16.92%.
+    //
+    // Memoized per loop: computePressure walks every point in the
+    // region, and the seeding loop runs once per block.
+    // ONE DECISION PER EXPRESSION, not per seed site. An
+    // expression is typically reused in several blocks at
+    // different pressures, and declining SOME of them is the
+    // worst outcome available: the register stays pinned for the
+    // sites that still reuse it, and the declined site pays a
+    // recompute for nothing. Measured -- tiled_unroll4 seeds
+    // expr8 into b22 (18), b24 (18) and b25 (15); allowing the
+    // first two and declining the third cost +17.9%. Decide on
+    // first encounter (RPO order, so deterministic) and hold.
+    bool loopShortOneRegister(size_t exprId) {
+        LoopInfo* L = exprFirstLoop.at(exprId);
+        auto pit = loopPressure.find(L);
+        if (pit == loopPressure.end()) {
+            CFG_PASS_TIME("CSE::Seed.LoopPressure");
+            pit = loopPressure.emplace(L, cseLoopPressureGpr(cfg, L, am)).first;
+        }
+        // Over budget (the reuse's +1 does not fit) AND freeing
+        // that one register is enough to get back inside it.
+        const int p = pit->second;
+        const int budget = cseGprBudget(cfg);
+        const bool noHeadroom = (p + 1 > budget) && (p - 1 <= budget);
+        CFG_DEBUG_PRINT("CSE", "  cross-loop seed expr%zu into loop@%s: loop pressure %d/%d -> %s\n",
+                        exprId, blockId(L->header).c_str(), p, budget,
+                        noHeadroom ? "DECLINE (one register short)"
+                                   : (p + 1 > budget ? "allow (over by more than one)"
+                                                     : "allow (headroom)"));
+        return noHeadroom;
+    }
+
+    // Before an edit of `block`: a loop's pressure is asked of the function as this run found
+    // it, and a loop first asked about later can hold blocks already rewritten.
+    void keepLoopRows(const CFGBlock* block) {
+        if (block->loop) keepRowsForEdit(cfg, am, block);
+    }
+
     // Track locally available expressions
-    FlatMap<size_t, VReg> localExprToReg{};
+    ExprRegs localExprToReg = ExprRegs(aea.expressions().size());
 
     void seedBlock(CFGBlock* block) {
         localExprToReg.clear();
@@ -587,12 +664,12 @@ struct CseRun {
         CFG_PASS_COUNT("CSE::Seed.Ids(1ms=1)", seedIds.size());
         for (size_t i : seedIds) {
             {
-                auto it = exprToReg.find(i);
-                if (it != exprToReg.end()) {
+                const VReg held = exprToReg.get(i);
+                if (held != NO_REG) {
                     // SKIP_CSE_DOM bypasses the dominance gate to demonstrate
                     // the latent miscompile it guards (debug only).
                     static const bool skipDom = kSkipCseDom.asBool();
-                    auto db = defBlock.find(it->second);
+                    const CseDefSite* site = defSite.get(held);
                     // CROSS-LOOP-LEVEL reuse (kCseLoopDepthGate). Seeding an
                     // expression whose def is in a SHALLOWER loop means every
                     // reuse in this block keeps that value live across this
@@ -600,87 +677,23 @@ struct CseRun {
                     // instruction; the register held is one the inner loop may
                     // not have. Decline and let the recompute stand.
                     const bool crossLoopDeeper =
-                        loopDepthGate && db != defBlock.end() &&
+                        loopDepthGate && site &&
                         LoopAnalysis::loopDepth(block) >
-                            LoopAnalysis::loopDepth(db->second);
-                    // ...and only when declining would ACTUALLY FIX the loop.
-                    //
-                    // Recompute frees exactly ONE register -- the one the reuse
-                    // would have pinned across the loop. So it helps only when
-                    // one register is precisely what the loop is missing. Over
-                    // budget by more than that, you pay the recompute AND still
-                    // spill, which is strictly worse than keeping the CSE.
-                    //
-                    // Measured, and it is why "no headroom" was the wrong rule:
-                    // matmul's two kernels decline the SAME IMUL_RR at the SAME
-                    // depths with the SAME operands live, and differ only here --
-                    //   tiled          loop pressure 15/14   declining -4.94%
-                    //   tiled_unroll4  loop pressure 18/14   declining +16.92%
-                    // The LESS pressured loop is the one recompute rescues. A
-                    // plain over-budget test declines both and takes the 16.92%.
-                    //
-                    // Memoized per loop: computePressure walks every point in the
-                    // region, and the seeding loop runs once per block.
-                    // ONE DECISION PER EXPRESSION, not per seed site. An
-                    // expression is typically reused in several blocks at
-                    // different pressures, and declining SOME of them is the
-                    // worst outcome available: the register stays pinned for the
-                    // sites that still reuse it, and the declined site pays a
-                    // recompute for nothing. Measured -- tiled_unroll4 seeds
-                    // expr8 into b22 (18), b24 (18) and b25 (15); allowing the
-                    // first two and declining the third cost +17.9%. Decide on
-                    // first encounter (RPO order, so deterministic) and hold.
-                    bool noHeadroom = false;
-                    if (crossLoopDeeper) {
-                        auto ed = exprDecline.find(i);
-                        if (ed != exprDecline.end()) {
-                            noHeadroom = ed->second;
-                        } else {
-                        LoopInfo* L = block->loop;
-                        auto pit = loopPressure.find(L);
-                        if (pit == loopPressure.end()) {
-                            CFG_PASS_TIME("CSE::Seed.LoopPressure");
-                            pit = loopPressure.emplace(
-                                      L, cseLoopPressureGpr(cfg, L, am)).first;
-                        }
-                        // Over budget (the reuse's +1 does not fit) AND freeing
-                        // that one register is enough to get back inside it.
-                        const int p = pit->second;
-                        const int budget = cseGprBudget(cfg);
-                        noHeadroom = (p + 1 > budget) &&
-                                     (p - 1 <= budget);
-                        CFG_DEBUG_PRINT("CSE",
-                            "  cross-loop seed expr%zu into %s: loop pressure "
-                            "%d/%d -> %s\n", i, blockId(block).c_str(), p, budget,
-                            noHeadroom ? "DECLINE (one register short)"
-                                       : (p + 1 > budget
-                                              ? "allow (over by more than one)"
-                                              : "allow (headroom)"));
-                        exprDecline.emplace(i, noHeadroom);
-                        }
-                    }
-                    if (crossLoopDeeper && noHeadroom) {
-                        auto dop = defOp.find(it->second);
-                        CFG_DEBUG_PRINT("CSE",
-                            "  decline cross-loop-level reuse: expr%zu reg v%d "
-                            "op=%s (def %s depth %zu) into %s depth %zu\n",
-                            i, static_cast<int>(it->second.num()),
-                            dop != defOp.end() ? desc(dop->second).mnemonic : "?",
-                            blockId(db->second).c_str(),
-                            LoopAnalysis::loopDepth(db->second),
-                            blockId(block).c_str(), LoopAnalysis::loopDepth(block));
-                    } else if (multiDefVreg.count(it->second)) {
-                        // Defined in several blocks, so `db` is an arbitrary one of
+                            LoopAnalysis::loopDepth(site->block);
+                    // The first such loop decides for the expression, whichever test
+                    // settles this reuse (loopShortOneRegister).
+                    if (crossLoopDeeper) exprFirstLoop.emplace(i, block->loop);
+                    if (site && site->severalBlocks) {
+                        // Defined in several blocks, so `site` is an arbitrary one of
                         // them and dominating it says nothing about the def that
-                        // actually reaches here. Refuse; see multiDefVreg.
+                        // actually reaches here. Refuse; see defSite.
                         CFG_DEBUG_PRINT("CSE",
                             "  refuse multi-def reuse: expr%zu reg v%d is defined "
                             "in more than one block, so no single def site can be "
                             "dominance-checked for the use in %s\n",
-                            i, static_cast<int>(it->second.num()), blockId(block).c_str());
+                            i, static_cast<int>(held.num()), blockId(block).c_str());
                     } else if (!skipDom &&
-                               !(db != defBlock.end() &&
-                                 DominanceAnalysis::dominates(db->second, block))) {
+                               !(site && DominanceAnalysis::dominates(site->block, block))) {
                         // Refused whatever the stale walk would say, so asked before it:
                         // the walk is a pass over the CFG a (expression, def), the
                         // function's size a seed (open_with: 1,070 walks of 3,484
@@ -688,13 +701,11 @@ struct CseRun {
                         CFG_DEBUG_PRINT("CSE",
                             "  refuse non-dominating reuse: expr%zu reg v%d "
                             "(def %s) does not dominate %s\n",
-                            i, static_cast<int>(it->second.num()),
-                            db != defBlock.end() ? blockId(db->second).c_str() : "<no def block>",
+                            i, static_cast<int>(held.num()),
+                            site ? blockId(site->block).c_str() : "<no def block>",
                             blockId(block).c_str());
-                    } else if (const int defAt = (db != defBlock.end() &&
-                                                  defIdx.count(it->second))
-                                                     ? defIdx[it->second] : -1;
-                               db != defBlock.end() && staleAt(i, db->second, defAt, block)) {
+                    } else if (const int defAt = site ? site->first : -1;
+                               site && staleAt(i, site->block, defAt, block)) {
                         // Some path from the recorded def to here kills the
                         // expression, so that def's register may hold a value from
                         // an earlier iteration or an earlier path. Availability
@@ -711,24 +722,37 @@ struct CseRun {
                             "  refuse stale-since-def reuse: expr%zu reg v%d "
                             "(def %s[%d], rule=%s) -- a path from there to %s "
                             "kills it, so that register may be an earlier value\n",
-                            i, static_cast<int>(it->second.num()), blockId(db->second).c_str(),
+                            i, static_cast<int>(held.num()), blockId(site->block).c_str(),
                             defAt, defAt >= 0 ? "comp" : "transp/no-index",
                             blockId(block).c_str());
+                    } else if (crossLoopDeeper && loopShortOneRegister(i)) {
+                        // Asked last: the answer needs liveness, which nothing else here
+                        // reads, so a run's first question usually builds it, for the
+                        // whole function.
+                        auto dop = defOp.find(held);
+                        CFG_DEBUG_PRINT("CSE",
+                            "  decline cross-loop-level reuse: expr%zu reg v%d "
+                            "op=%s (def %s depth %zu) into %s depth %zu\n",
+                            i, static_cast<int>(held.num()),
+                            dop != defOp.end() ? desc(dop->second).mnemonic : "?",
+                            blockId(site->block).c_str(),
+                            LoopAnalysis::loopDepth(site->block),
+                            blockId(block).c_str(), LoopAnalysis::loopDepth(block));
                     } else {
                         // RESCUED reuses are the point of the occurrence-level
                         // rule, and they are invisible otherwise: the refusal
                         // above simply stops printing. Name the ones the block
                         // bit would have refused so the change has a positive
                         // signal, not just an absent negative.
-                        if (db != defBlock.end() && defAt >= 0 &&
-                            aea.killedInBlock(db->second).test(i))
+                        if (site && defAt >= 0 &&
+                            aea.killedInBlock(site->block).test(i))
                             CFG_DEBUG_PRINT("CSE",
                                 "  rescued reuse: expr%zu reg v%d (def %s[%d]) "
                                 "into %s -- block kills it, but not after the "
                                 "def\n",
-                                i, static_cast<int>(it->second.num()), blockId(db->second).c_str(),
+                                i, static_cast<int>(held.num()), blockId(site->block).c_str(),
                                 defAt, blockId(block).c_str());
-                        localExprToReg[i] = it->second;
+                        localExprToReg.set(i, held);
                     }
                 }
             }
@@ -759,9 +783,8 @@ struct CseRun {
                                                keyScale, keySize, keyFlags);
 
                         if (expr) {
-                            auto dbgIt = localExprToReg.find(expr->exprId);
-                            const bool dbgReuse =
-                                dbgIt != localExprToReg.end() && dbgIt->second != def;
+                            const VReg held = localExprToReg.get(expr->exprId);
+                            const bool reuse = held != NO_REG && held != def;
                             // NAME THE SOURCE AND ITS DEF BLOCK, not just "REUSE".
                             // "REUSE (redundant)" alone says an expression was
                             // eliminated but not WHAT it now reads or WHERE that
@@ -774,36 +797,35 @@ struct CseRun {
                             // against a use in `while.body`, which is the bug on
                             // sight.
                             std::string dbgSrc;
-                            if (dbgReuse) {
-                                auto sb = defBlock.find(dbgIt->second);
-                                dbgSrc = "  src=v" + std::to_string(static_cast<int>(dbgIt->second.num())) +
+                            if (reuse && traceDecls) {
+                                const CseDefSite* site = defSite.get(held);
+                                dbgSrc = "  src=v" + std::to_string(static_cast<int>(held.num())) +
                                          " (def " +
-                                         (sb != defBlock.end() ? blockId(sb->second)
-                                                               : std::string("?")) +
+                                         (site ? blockId(site->block) : std::string("?")) +
                                          ")";
                             }
                             CFG_DEBUG_PRINT("CSE",
                                 "  cand %s def=v%d expr%zu size=%u flags=0x%x -> %s%s  [in %s]\n",
                                 renderInstr(instr).c_str(), static_cast<int>(def.num()), expr->exprId,
                                 (unsigned)expr->size, (unsigned)expr->flags,
-                                dbgReuse ? "REUSE (redundant)" : "first-here (record)",
+                                reuse ? "REUSE (redundant)" : "first-here (record)",
                                 dbgSrc.c_str(), blockId(block).c_str());
-                            auto it = localExprToReg.find(expr->exprId);
                             // Both rewrites below drop the instruction's flags, so one whose
                             // flags are read stays, and the earlier register stays the holder.
-                            if (it != localExprToReg.end() && it->second != def &&
-                                flagsReadAfter(*block, i, *cfg.function)) {
+                            if (reuse && flagsReadAfter(*block, i, *cfg.function)) {
                                 CFG_DEBUG_PRINT("CSE", "  keep %s: its flags are read after it\n",
                                                 renderInstr(instr).c_str());
-                            } else if (it != localExprToReg.end() && it->second != def && renameUses) {
+                            } else if (reuse && renameUses) {
                                 // SSA: the computation goes, its uses read the survivor.
-                                renames[def] = it->second;
+                                keepLoopRows(block);
+                                renames[def] = held;
                                 instr = Instr::nop();
                                 modified = true;
                                 ++eliminated;
-                            } else if (it != localExprToReg.end() && it->second != def) {
+                            } else if (reuse) {
                                 // Expression available in a different register -- replace with COPY
-                                VReg srcReg = it->second;
+                                keepLoopRows(block);
+                                VReg srcReg = held;
                                 // The COPY's source is now the PREVIOUS result of
                                 // this expression -- the SAME register file as the
                                 // def, which both registers carry (for a cross-class
@@ -855,14 +877,14 @@ struct CseRun {
                                 // dup2=a+b got COPY'd from the if.then's
                                 // dup vreg, which has no def on the
                                 // entry→if.end edge).
-                                localExprToReg[expr->exprId] = def;
+                                localExprToReg.set(expr->exprId, def);
                             } else {
                                 // First computation in this block — record
                                 // it both locally and globally. This def
                                 // dominates by virtue of being the first
                                 // hit in availIn-driven dataflow order.
-                                localExprToReg[expr->exprId] = def;
-                                exprToReg[expr->exprId] = def;
+                                localExprToReg.set(expr->exprId, def);
+                                exprToReg.set(expr->exprId, def);
                             }
                         }
                     }
@@ -908,7 +930,7 @@ struct CseRun {
             static const bool killGlobal = kCseKillGlobal.asBool();
             auto killRecordsFor = [&](VReg v) {
                 for (uint32_t exprId : aea.exprsUsingOperand(v)) {
-                    const bool wasLocal = localExprToReg.erase(exprId) != 0;
+                    const bool wasLocal = localExprToReg.erase(exprId);
                     if (killGlobal || wasLocal) exprToReg.erase(exprId);
                 }
             };
@@ -935,7 +957,7 @@ struct CseRun {
             // register.
             if (isCallOp(instr.op)) {
                 for (uint32_t exprId : aea.exprsKilledByCall()) {
-                    const bool wasLocal = localExprToReg.erase(exprId) != 0;
+                    const bool wasLocal = localExprToReg.erase(exprId);
                     if (wasLocal)
                         CFG_DEBUG_PRINT("CSE", "  expr%u not reused past the call %s\n", exprId,
                                         renderInstr(instr).c_str());

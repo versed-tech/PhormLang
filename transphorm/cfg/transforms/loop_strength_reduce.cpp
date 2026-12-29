@@ -1,6 +1,7 @@
 #include <transphorm/cfg/transforms/loop_strength_reduce.h>
 
 #include <inphorm/vreg_map.h>
+#include <inphorm/vreg_table.h>
 
 #include <platphorm/flat_map.h>
 
@@ -1792,8 +1793,8 @@ static void scanOsrCandidates(CFG& cfg, ScalarEvolution& sev, LoopInfo* L) {
 struct OsrMaps {
     bool valid = false;
     VRegMap<std::vector<std::pair<Instruction*, CFGBlock*>>> usesOf;
-    VRegMap<Instruction*> defOf;
-    VRegMap<CFGBlock*> defBlockOf;
+    VRegTable<Instruction*> defOf;
+    VRegTable<CFGBlock*> defBlockOf;
     FlatMap<CFGBlock*, std::vector<VReg>> named;   // what each block was indexed under
     void index(CFGBlock* b) {
         std::vector<VReg>& nm = named[b];
@@ -1805,7 +1806,7 @@ struct OsrMaps {
             InstrAccess::getAllUses(I, u);
             for (VReg x : u) { usesOf[x].push_back({ &I, b }); nm.push_back(x); }
             VReg d = InstrAccess::getDef(I);
-            if (d != NO_REG) { defOf[d] = &I; defBlockOf[d] = b; nm.push_back(d); }
+            if (d != NO_REG) { defOf.set(d, &I); defBlockOf.set(d, b); nm.push_back(d); }
         }
     }
     void build(CFG& cfg) {
@@ -1825,7 +1826,7 @@ struct OsrMaps {
                 if (u != usesOf.end())
                     std::erase_if(u->second, [&](const auto& pr) { return pr.second == b; });
                 auto db = defBlockOf.find(v);
-                if (db != defBlockOf.end() && db->second == b) { defBlockOf.erase(db); defOf.erase(v); }
+                if (db != defBlockOf.end() && db->second == b) { defBlockOf.erase(v); defOf.erase(v); }
             }
             index(b);
         }
@@ -2146,7 +2147,7 @@ void osrRewriteUses(LoopInfo* L, const std::vector<std::pair<VReg, VReg>>& remap
                 continue;
             }
             I.rs1 = sub(I.rs1); I.rs2 = sub(I.rs2); I.rs3 = sub(I.rs3); I.mask = sub(I.mask);
-            I.retValue = sub(I.retValue);
+            I.setRetValue(sub(I.retValue()));
             for (auto& a : I.callArgs) a = sub(a);
             // A store's base is carried in rd (memBasePos == Rd) -- a use, not a def.
             if (memBasePos(I.op) == MemBasePos::Rd)
@@ -2643,7 +2644,7 @@ void ExitTestRun::rewriteCompare() {
     Instruction& jcc = iv.exitingBlock->irBlock->instructions[cmpAt + 1];
     bool continueTaken = false;
     for (CFGBlock* b : L->blocks)
-        if (b->irBlock && b->irBlock == jcc.targetBlock) continueTaken = true;
+        if (b->irBlock && b->irBlock == jcc.targetBlock()) continueTaken = true;
     CFG_DEBUG_PRINT("LSR", "  exit-replace %s loop@%s: `%s` -> cmp v%d, v%d; %s (8 bytes; R = %s, K=%lld)\n",
                     fn, blockId(L->header).c_str(), renderInstr(cmp).c_str(),
                     (int)rUse.num(), (int)endV.num(), continueTaken ? "jne" : "je",

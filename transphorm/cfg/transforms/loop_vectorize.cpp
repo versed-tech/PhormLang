@@ -735,7 +735,7 @@ static bool interleaveMembers(const StridedAccess& s, const std::vector<const In
     };
     if (byLane.size() != 2 && byLane.size() != 3) return false;
     for (const Instruction* in : byLane)
-        if (!in || !ok(in) || !std::get_if<OpndAddr>(&in->operand)) return false;
+        if (!in || !ok(in) || !in->holdsOperand<OpndAddr>()) return false;
     return true;
 }
 
@@ -2037,7 +2037,7 @@ static bool planLanes(VecPlan& p, const Function& fn, const DefBlockMap& defBlk,
             // A LEA's scale and displacement (strength reduction's `x * 3` is `[x + x*2]`, `x * 5`
             // `[x + x*4]`), and the flags (a sign- against a zero-extension, an access's too); an
             // access's own displacement is its offset in the group.
-            if (!access && !(a.operand == b.operand)) return mismatch("another address shape");
+            if (!access && !(a.operand() == b.operand())) return mismatch("another address shape");
             if (a.flags != b.flags) return mismatch("other flags");
             const opshape::OperandShape sh = opshape::operandShape(a.op);
             const opshape::Slot* slots[] = {&sh.rs1, &sh.rs2, &sh.rs3};
@@ -2116,7 +2116,7 @@ static std::vector<CFGBlock*> earlyExitBody(const CFG& cfg, const LoopInfo* L, C
         return {};
     }
     early.cmp = cmp;
-    early.jccToExit = jcc->targetBlock == X->irBlock ? jcc->op : invertJccOp(jcc->op);
+    early.jccToExit = jcc->targetBlock() == X->irBlock ? jcc->op : invertJccOp(jcc->op);
     early.exitBlock = X;
     std::vector<CFGBlock*> chain = straightChain(L, in, M);
     if (chain.empty() || chain.size() + 1 != L->blocks.size()) {
@@ -2189,7 +2189,7 @@ static std::vector<CFGBlock*> sentinelBody(CFG& cfg, LoopInfo* L, AffineIV& iv, 
     iv.ivStepped = unit->stepped;
     iv.step = 1;
     early.cmp = cmp;
-    early.jccToExit = jcc->targetBlock == X->irBlock ? jcc->op : invertJccOp(jcc->op);
+    early.jccToExit = jcc->targetBlock() == X->irBlock ? jcc->op : invertJccOp(jcc->op);
     early.exitBlock = X;
     early.sentinel = true;
     return chain;
@@ -2237,7 +2237,7 @@ static std::vector<CFGBlock*> predicatedBody(const CFG& cfg, LoopInfo* L, CFGBlo
         if (B == M) return out;   // its successors are H and the exit
         const Instruction *cmp, *jcc, *jmp;
         if (B->successors.size() == 2 && blockBranch(cfg, B, cmp, jcc, jmp)) {
-            for (const BasicBlock* t : {jcc->targetBlock, jmp->targetBlock})
+            for (const BasicBlock* t : {jcc->targetBlock(), jmp->targetBlock()})
                 for (CFGBlock* S : B->successors)
                     if (S->irBlock == t && std::find(out.begin(), out.end(), S) == out.end()) out.push_back(S);
         } else {
@@ -2302,14 +2302,14 @@ static std::vector<CFGBlock*> predicatedBody(const CFG& cfg, LoopInfo* L, CFGBlo
             why = "a block of the body does not end in a compare and `jcc ; jmp` (" + blockId(B) + ")";
             return {};
         }
-        if (jcc->targetBlock == jmp->targetBlock) continue;   // both sides to one block: no condition
+        if (jcc->targetBlock() == jmp->targetBlock()) continue;   // both sides to one block: no condition
         VecPlan::Branch br;
         br.cmp = cmp;
         br.jcc = jcc->op;
         br.block = static_cast<int>(k);
         for (CFGBlock* S : B->successors) {
-            if (S->irBlock == jcc->targetBlock) br.taken = idx.at(S);
-            else if (S->irBlock == jmp->targetBlock) br.fall = idx.at(S);
+            if (S->irBlock == jcc->targetBlock()) br.taken = idx.at(S);
+            else if (S->irBlock == jmp->targetBlock()) br.fall = idx.at(S);
         }
         if (br.taken < 0 || br.fall < 0) {
             why = "a branch whose targets are not its block's successors (" + blockId(B) + ")";
@@ -3075,7 +3075,7 @@ static bool planFlatGroups(VecPlan& p, const std::vector<FlatGroup>& groups, con
             if (same && loadAt.count(&a))
                 same = loadAt.count(&b) && loadAt.at(&b).first == loadAt.at(&a).first;
             else if (same)   // a LEA's scale and displacement too: `x * 3` against `x * 5`
-                same = a.operand == b.operand && counterpart(a.rs1, b.rs1, m) && counterpart(a.rs2, b.rs2, m);
+                same = a.operand() == b.operand() && counterpart(a.rs1, b.rs1, m) && counterpart(a.rs2, b.rs2, m);
             if (!same) {
                 why = "member " + std::to_string(m) + " does not repeat member " + std::to_string(first) + " (" +
                       renderInstr(b) + " for " + renderInstr(a) + ")";
@@ -3272,7 +3272,7 @@ bool FlatMapRun::indexMembers() {
             }
             // Every access is moved by its place in the body, through a register address.
             auto placed = [&](const Instruction* x) {
-                if (bodyPos.count(x) && std::holds_alternative<OpndAddr>(x->operand)) return true;
+                if (bodyPos.count(x) && x->holdsOperand<OpndAddr>()) return true;
                 why = "a group member outside the body or not at a register address (" + renderInstr(*x) + ")";
                 return false;
             };
@@ -3481,7 +3481,7 @@ bool FlatMapRun::repeats(size_t r, size_t m) {
         if (sh.rs1.isUse() && !repeatsOperand(a.rs1, b.rs1, r, m)) return false;
         if (sh.rs2.isUse() && !repeatsOperand(a.rs2, b.rs2, r, m)) return false;
         if (a.imm != b.imm && !immOperand(a)) return false;
-        if (!(a.operand == b.operand)) return false;   // a LEA's scale and displacement (`x * 3`, `x * 5`)
+        if (!(a.operand() == b.operand())) return false;   // a LEA's scale and displacement (`x * 3`, `x * 5`)
     }
     return true;
 }
@@ -4548,8 +4548,8 @@ void PlanRun::planLiveOuts() {
 // with an FP result and an argument. Its values' widths need the lane type, which the scan
 // itself decides: laneCallWidthRefusal, from chooseLaneType.
 const char* laneCallRefusal(const Instruction& in, const VecPlan& p) {
-    if (in.op != OpRegistry::CALL || !in.callTarget) return "not a direct call";
-    if (in.callTarget->purity == CallableInfo::Purity::NEITHER) return "a callee that may write memory";
+    if (in.op != OpRegistry::CALL || !in.callTarget()) return "not a direct call";
+    if (in.callTarget()->purity == CallableInfo::Purity::NEITHER) return "a callee that may write memory";
     if (!p.pred.predicated(&in)) return "in a block every lane runs";
     if (!in.hasFlag(FLAG_RESULT_FP)) return "a result that is not FP";
     if (in.callArgs.empty()) return "no argument";
@@ -4568,7 +4568,7 @@ std::string laneCallWidthRefusal(const Instruction& in, const VecPlan& p, const 
                (t.xmm ? "xmm" : "gpr") + ", " + (t.known ? std::to_string(t.bytes) + " bytes" : "no width") +
                "; lanes " + std::to_string(eb) + " bytes)";
     };
-    if (std::string why = refusal("a result that is not an FP lane", in.callResult); !why.empty()) return why;
+    if (std::string why = refusal("a result that is not an FP lane", in.callResult()); !why.empty()) return why;
     for (VReg a : in.callArgs)
         if (std::string why = refusal("an argument that is not an FP lane", a); !why.empty()) return why;
     return std::string();
@@ -5563,10 +5563,7 @@ void PlanRun::planInvariantPoints() {
         for (size_t j = i + 1; j < pts.size(); ++j) {
             if (!pts[i].writes && !pts[j].writes) continue;
             if (separated(*pts[i].in, *pts[j].in)) continue;
-            const Scev* a = pts[i].addr;
-            const Scev* b = pts[j].addr;
-            if (a->id > b->id) std::swap(a, b);
-            p.checks.push_back({a, b, {{0, std::max(pts[i].bytes, pts[j].bytes), 0}}, 0});
+            p.checks.push_back({pts[i].addr, pts[j].addr, {{0, std::max(pts[i].bytes, pts[j].bytes), 0}}, 0});
         }
 
 }
@@ -6007,7 +6004,7 @@ bool PlanRun::edgeUpperBound(VReg v, CFGBlock* from, CFGBlock* to, int depth, in
             const bool withConst = cmp->size == 8 && (cmp->op == Op::CMP_RI ? (c = cmp->imm, true)
                                                      : cmp->op == Op::CMP_RR && constantBits(cmp->rs2, defIns, true, c));
             if (withConst && ssaCopyOrigin(fn, cmp->rs1, defIns) == x && c < (int64_t(1) << 40)) {
-                const bool taken = jcc->targetBlock == next->irBlock;
+                const bool taken = jcc->targetBlock() == next->irBlock;
                 const Op j = taken ? jcc->op : invertJccOp(jcc->op);   // what holds on this edge
                 if (j == Op::X86_JL) { ub = c - 1; return true; }
                 if (j == Op::X86_JLE) { ub = c; return true; }
@@ -6796,7 +6793,7 @@ void PlanRun::checkDependences() {
             // The access on baseA after the swap below: a, or b when the bases swap.
             const VecAccess* onA = &a;
             const VecAccess* onB = &b;
-            if (ba->id > bb->id) {
+            if (scevBefore(bb, ba)) {
                 std::swap(ba, bb);
                 std::swap(oa, ob);
                 std::swap(onA, onB);
@@ -7056,7 +7053,7 @@ void PlanRun::capChecksByTrip() {
 void PlanRun::dropProvedChecks() {
     if (!epilogue || !epilogue->unproved || !declines.empty() || !p.iv.preheader) return;
     const InstrVec& way = epilogue->unproved->instructions;
-    if (way.size() != 1 || way.front().targetBlock != p.iv.preheader->irBlock) return;
+    if (way.size() != 1 || way.front().targetBlock() != p.iv.preheader->irBlock) return;
     if (p.checks.size() != epilogue->checks.size()) return;
     for (const OverlapCheck& c : p.checks) {
         const auto z = std::find_if(epilogue->checks.begin(), epilogue->checks.end(),
@@ -8223,7 +8220,7 @@ VReg WidenRun::scaleByElem(InstrVec& out, VReg v, bool down) {
 
 void WidenRun::emitEntryCheck() {
     for (Instruction& in : P->instructions)
-        if (in.targetBlock == H) in.targetBlock = vcs[0];
+        if (in.targetBlock() == H) in.setTargetBlock(vcs[0]);
 
     // VC0: the trip and the vector trip. VCE has passed, so init < bound and
     // `bound - init` read unsigned at the compare's width w is the exact count; if the
@@ -9728,7 +9725,7 @@ void WidenRun::mapAccess(const Instruction* inp, int chunk) {
     const VecPlan::MapGroup& g = p.mapGroups[gi];
     auto at = [&](int ch) {
         Instruction c = cfgCloneRemap(*g.src, M);
-        OpndAddr* a = std::get_if<OpndAddr>(&c.operand);
+        OpndAddr* a = c.operandIf<OpndAddr>();
         if (!a) throw std::logic_error("widenLoop: a flat map's access has no register address");
         a->disp += (ch * p.vf - g.srcMember) * laneBytes;
         c.size = W;
@@ -9782,7 +9779,7 @@ void WidenRun::mapAccess(const Instruction* inp, int chunk) {
 // source's, is narrower than the lane).
 void WidenRun::flatChunk(const Instruction* inp, Instruction& c, int chunk, uint8_t elemBytes) {
     if (!p.flatLoads.count(inp)) return;
-    OpndAddr* a = std::get_if<OpndAddr>(&c.operand);
+    OpndAddr* a = c.operandIf<OpndAddr>();
     if (!a) throw std::logic_error("widenLoop: a flat group's load has no register address");
     a->disp += chunk * p.vf * elemBytes;
 }
@@ -10440,7 +10437,7 @@ bool WidenRun::emitBitMove(const Instruction* inp, int chunk) {
     if (p.intMemLanes.count(inp)) {   // the loop's integer data at its width: moved as they are
         Instruction c = cfgCloneRemap(in, M);
         c.size = W;
-        c.fieldTag = fieldTagOfWidth(c.fieldTag, W);
+        c.setFieldTag(fieldTagOfWidth(c.fieldTag(), W));
         const bool q = laneBytes == 8;
         if (isMemLoad(in.op)) {
             c.op = Op::VMOVDQU_RM;
@@ -11217,7 +11214,7 @@ bool WidenRun::emitInterleaveZmm(const Instruction* inp, const VecPlan::Interlea
                                               [&](const Instruction* a, const Instruction* b) { return at(a) < at(b); });
         if (inp != *firstIt || vec.count(g.lane[0]->rd)) return true;
         Instruction l0 = cfgCloneRemap(in, M);
-        OpndAddr* a = std::get_if<OpndAddr>(&l0.operand);
+        OpndAddr* a = l0.operandIf<OpndAddr>();
         if (!a) throw std::logic_error("widenLoop: an interleave group's access has no register address");
         a->disp -= static_cast<int32_t>(firstIt - g.lane.begin()) * laneBytes;
         l0.op = Op::VMOVUPD_RM;
@@ -11260,7 +11257,7 @@ bool WidenRun::emitInterleave(const Instruction* inp) {
         // A vector past an access of the group: the next vector of it.
         const uint8_t width = W;
         auto secondHalf = [width](Instruction c) {
-            OpndAddr* a = std::get_if<OpndAddr>(&c.operand);
+            OpndAddr* a = c.operandIf<OpndAddr>();
             if (!a) throw std::logic_error("widenLoop: an interleave group's access has no register address");
             a->disp += width;
             return c;
@@ -11333,7 +11330,7 @@ bool WidenRun::emitInterleave(const Instruction* inp) {
                 Instruction l0 = cfgCloneRemap(in, M);
                 // A member read before lane 0: lane 0's address is its k elements back, as the
                 // group's one base and step make it on every iteration.
-                OpndAddr* a = std::get_if<OpndAddr>(&l0.operand);
+                OpndAddr* a = l0.operandIf<OpndAddr>();
                 if (!a) throw std::logic_error("widenLoop: an interleave group's access has no register address");
                 a->disp -= static_cast<int32_t>(firstIt - g->lane.begin()) * (dwords ? 4 : 8);
                 l0.op = Op::VMOVUPD_RM;
@@ -11404,7 +11401,7 @@ bool WidenRun::emitInterleave(const Instruction* inp) {
             s.size = HW;
             s.rs1 = lo;
             VB->instructions.push_back(s);
-            OpndAddr* ad = std::get_if<OpndAddr>(&s.operand);
+            OpndAddr* ad = s.operandIf<OpndAddr>();
             if (!ad) throw std::logic_error("widenLoop: an interleave group's access has no register address");
             ad->disp += HW;
             s.rs1 = hi;
@@ -11459,7 +11456,7 @@ bool WidenRun::emitIntLane(const Instruction* inp, int chunk) {
         c.size = W;
         // As the FP moves': one access's elements stay in its field (an extending load reads
         // fewer bytes than W, and says nothing).
-        c.fieldTag = p.flatLoads.count(inp) || p.extLoads.count(inp) ? 0 : fieldTagOfWidth(c.fieldTag, W);
+        c.setFieldTag(p.flatLoads.count(inp) || p.extLoads.count(inp) ? 0 : fieldTagOfWidth(c.fieldTag(), W));
         flatChunk(inp, c, chunk, in.size);
         if (laneStore) {
             c.rs1 = in.op == Op::MOV_MI ? vectorOfImm(in.imm) : vectorOf(in.rs1);
@@ -11793,7 +11790,7 @@ void WidenRun::emitPlain(const Instruction* inp, int chunk) {
         c.rd = exp.mintVector(width);
         c.size = width;
         // One access's elements stay in its field; a flat group's vector spans its members'.
-        if (!p.flatLoads.count(inp)) c.fieldTag = fieldTagOfWidth(c.fieldTag, width);
+        if (!p.flatLoads.count(inp)) c.setFieldTag(fieldTagOfWidth(c.fieldTag(), width));
         flatChunk(inp, c, chunk, in.op == Op::MOVSD_RM ? 8 : 4);
         maskLoadIfInArm(inp, c, p.f64 ? Op::VMASKMOVPD_RM : Op::VMASKMOVPS_RM);
         M[in.rd] = c.rd;
@@ -11807,7 +11804,7 @@ void WidenRun::emitPlain(const Instruction* inp, int chunk) {
         c.op = packedMoveOf(in.op);
         c.rs1 = vectorOfFor(in.rs1, half);
         c.size = width;
-        c.fieldTag = fieldTagOfWidth(c.fieldTag, width);   // as the load's
+        c.setFieldTag(fieldTagOfWidth(c.fieldTag(), width));   // as the load's
         maskIfInArm(inp, c, p.f64 ? Op::VMASKMOVPD_MR : Op::VMASKMOVPS_MR);
         VB->instructions.push_back(c);
         return;
@@ -12114,7 +12111,7 @@ void WidenRun::emitLaneCall(const Instruction* inp) {
     std::vector<LaneParts> argParts;
     for (size_t k = 0; k < in.callArgs.size(); ++k) argParts.push_back(partsOf(vectorOf(in.callArgs[k])));
     const VReg zeroBits = exp.mint();
-    const VReg zero = exp.mintLike(in.callResult);
+    const VReg zero = exp.mintLike(in.callResult());
     VB->instructions.push_back(Instr::mov_ri(zeroBits, 0));
     VB->instructions.push_back(Instr::lift_xr(zero, zeroBits, elemBytes));
     std::vector<VReg> results;
@@ -12134,11 +12131,11 @@ void WidenRun::emitLaneCall(const Instruction* inp) {
         Instruction call = in;
         for (size_t k = 0; k < in.callArgs.size(); ++k)
             call.callArgs[k] = laneOf(in.callArgs[k], l, argParts[k], elemBytes);
-        const VReg r = exp.mintLike(in.callResult);
-        call.callResult = r;
+        const VReg r = exp.mintLike(in.callResult());
+        call.setCallResult(r);
         C->instructions.push_back(call);
         C->instructions.push_back(Instr::jmp(N));
-        Instruction phi = Instr::phi(exp.mintLike(in.callResult), {});
+        Instruction phi = Instr::phi(exp.mintLike(in.callResult()), {});
         phi.size = elemBytes;
         addPhiFixup(fixups, N, static_cast<int>(N->instructions.size()), "loopvec-lane-call", {{C, r}, {T, zero}});
         N->instructions.push_back(phi);
@@ -12156,8 +12153,8 @@ void WidenRun::emitLaneCall(const Instruction* inp) {
     addPhiFixup(fixups, D, static_cast<int>(D->instructions.size()), "loopvec-lane-any", {{VB, packed}, {T0, none}});
     D->instructions.push_back(phi);
     VB = D;
-    M[in.callResult] = phi.rd;
-    vec.insert(in.callResult);
+    M[in.callResult()] = phi.rd;
+    vec.insert(in.callResult());
 }
 
 void WidenRun::finishBody() {
@@ -12448,8 +12445,8 @@ void WidenRun::emitTail() {
                         throw std::logic_error("widenLoop: the masked tail copies a read before its def: " +
                                                renderInstr(in));
                 Instruction c = cloneForPart(in, R);
-                if (c.targetBlock)
-                    if (auto t = bm.find(c.targetBlock); t != bm.end()) c.targetBlock = t->second;
+                if (c.targetBlock())
+                    if (auto t = bm.find(c.targetBlock()); t != bm.end()) c.setTargetBlock(t->second);
                 // A lane past `tend` reads (or faults) nothing, writes nothing, and keeps its sum:
                 // the tail's k, ANDed with an arm's where the instruction has one.
                 auto underTail = [&](Instruction& x) {
@@ -12900,7 +12897,7 @@ void WidenRun::emitMaskedFirstWindow() {
     BasicBlock* F = cfgMakeBlock(cfg, "vec.first").ir;
     FX = cfgMakeBlock(cfg, "vec.first.exit").ir;
     BasicBlock* FN = cfgMakeBlock(cfg, "vec.first.next").ir;
-    BasicBlock* entry = VP->instructions.back().targetBlock;
+    BasicBlock* entry = VP->instructions.back().targetBlock();
     VP->instructions.back() = Instr::jmp(F);
     InstrVec& f = F->instructions;
     // The lanes below `bound`: min(bound - init, VF) bits.
@@ -14136,7 +14133,7 @@ void OuterWidenRun::makeBlocks() {
     SP = cfgMakeBlock(cfg, "vec.outer.scalar.ph").ir;
 
     for (Instruction& in : P->instructions)
-        if (in.targetBlock == H) in.targetBlock = vcs[0];
+        if (in.targetBlock() == H) in.setTargetBlock(vcs[0]);
 }
 
 void OuterWidenRun::emitEntryCheck() {
@@ -14274,7 +14271,7 @@ void OuterWidenRun::bind(VReg d, size_t c, VReg v, bool perLane) {
 
 // A per-lane access of copy c: copy 0's address, c vectors on.
 Instruction OuterWidenRun::moved(Instruction in, size_t c) {
-    OpndAddr* a = std::get_if<OpndAddr>(&in.operand);   // a per-lane address is in registers
+    OpndAddr* a = in.operandIf<OpndAddr>();   // a per-lane address is in registers
     if (!a) throw std::logic_error("widenOuterLoop: a per-lane access not a register address: " + renderInstr(in));
     const int64_t d = static_cast<int64_t>(a->disp) + static_cast<int64_t>(c) * W;
     if (d > INT32_MAX)
@@ -14297,7 +14294,7 @@ void OuterWidenRun::cloneOne(const Instruction& in, BasicBlock* nb, InstrVec& ou
             Instruction c = moved(cfgCloneRemap(in, M), k);
             c.op = packedMoveOf(in.op);
             c.size = W;
-            c.fieldTag = fieldTagOfWidth(c.fieldTag, W);   // one access, W bytes of its iterations
+            c.setFieldTag(fieldTagOfWidth(c.fieldTag(), W));   // one access, W bytes of its iterations
             if (st) {
                 c.rs1 = vectorOf(in.rs1, k, nb, out);
             } else {
@@ -14391,10 +14388,10 @@ void OuterWidenRun::cloneBlocks() {
 // A branch of the nest onto the clone's blocks (bmap); one leaving the nest is a bug in the plan.
 void OuterWidenRun::cloneTerminator(const Instruction& in, InstrVec& out) {
     Instruction t = cfgCloneRemap(in, M);
-    auto it = bmap.find(t.targetBlock);
-    if (t.targetBlock && it == bmap.end())
+    auto it = bmap.find(t.targetBlock());
+    if (t.targetBlock() && it == bmap.end())
         throw std::logic_error("widenOuterLoop: an exit outside the nest's latch: " + renderInstr(in));
-    if (t.targetBlock) t.targetBlock = it->second;
+    if (t.targetBlock()) t.setTargetBlock(it->second);
     out.push_back(t);
 }
 
@@ -15130,7 +15127,7 @@ static bool vectorizeRound(CFG& cfg, AnalysisManager& am, bool trace, bool late,
         for (CFGBlock* B : wu.grown) {
             mentions.noteBlock(B);
             for (const Instruction& in : B->irBlock->instructions)
-                if (const VReg d = InstrAccess::getDef(in); d != NO_REG) liveDefs[d] = &in;
+                if (const VReg d = InstrAccess::getDef(in); d != NO_REG) liveDefs.set(d, &in);
         }
         if (!chosen[i]->liveOut.empty()) {
             stale.insert(wu.grown.begin(), wu.grown.end());

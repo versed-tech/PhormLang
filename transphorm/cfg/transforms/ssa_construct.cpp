@@ -56,7 +56,7 @@ bool SsaConstructor::run(CFG& cfg, AnalysisManager& am) {
         std::vector<const BasicBlock*> jccTargets;   // this block's conditional jumps so far
         for (auto& instr : blk->irBlock->instructions) {
             const VReg def = InstrAccess::getDef(instr);
-            if (isCondJumpOp(instr.op)) jccTargets.push_back(instr.targetBlock);
+            if (isCondJumpOp(instr.op)) jccTargets.push_back(instr.targetBlock());
             if (!x64::isVirtualReg(def)) continue;
             for (const BasicBlock* t : jccTargets)
                 defsAfterJcc.push_back({blk.get(), t, def, &instr});

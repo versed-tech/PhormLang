@@ -51,6 +51,13 @@ int countDropInstructions(Function* func) {
     return count + static_cast<int>(expandedDropDestructors(func).size());
 }
 
+// Whether `in` releases an array: a drop site, or the free of an array destructor expanded in
+// place, whose blocks later passes may have merged away with the names they carried.
+static bool releasesArray(const Instruction& in) {
+    return isDropSite(in) ||
+           (in.op == OpRegistry::CALL && in.callTarget() && in.callTarget()->name == ISYM("free"));
+}
+
 // The destructor each drop expanded inline in `func` ran, by expansion id: its blocks are named
 // drop.inl.<id>.<k>.<destructor's call name>.
 static std::map<std::string, std::string> expandedDropDestructors(Function* func) {
@@ -126,7 +133,7 @@ static int pipelinedTestDrops(const char* functions) {
     return countDropInstructions(pipelinedFunction(rt, ir, "test"));
 }
 
-// Whether a return is reached after some drop site: later in the drop's own block, or in a
+// Whether a return is reached after an array's release: later in the release's own block, or in a
 // block reachable from it. Reachability rather than "same block", because the explicit drop
 // form puts the destructor call in a block of its own (drop.call -> drop.skip -> ...).
 bool dropBeforeReturn(Function* func) {
@@ -138,7 +145,7 @@ bool dropBeforeReturn(Function* func) {
     for (const auto& block : func->blocks) {
         const auto& ins = block->instructions;
         size_t k = 0;
-        while (k < ins.size() && !isDropSite(ins[k])) ++k;
+        while (k < ins.size() && !releasesArray(ins[k])) ++k;
         if (k == ins.size()) continue;
         for (size_t i = k + 1; i < ins.size(); ++i)
             if (isReturn(ins[i])) return true;
@@ -252,7 +259,7 @@ TEST_CASE("DropElaboration - Multiple arrays get multiple DROPs", "[drop][arrays
 
 
     // Count EXECUTED drops (not static IR drop sites) - should be 3 for 3 arrays
-    REQUIRE(executedDropCount(*ir) == 3);
+    REQUIRE(executedFreeCount(*ir) == 3);
 }
 
 TEST_CASE("DropElaboration - Returned array not dropped", "[drop][arrays]") {
@@ -507,12 +514,9 @@ TEST_CASE("DropElaboration - Multiple strings get multiple DROPs", "[drop][strin
     )");
     runTestPipeline(rt, ir);
 
-    // Each string torn down once: three heap buffers, three frees. Counted as FREES, which
-    // every form of a drop executes -- its destructor call, or (inline-drops) the destructor's
-    // body expanded in place, which executes no drop instruction. Strings too long for the
+    // Each string torn down once: three heap buffers, three frees. Strings too long for the
     // inline buffer, so each has a buffer to free.
-    const int executedFrees = countExecutedPattern(executeWithTrace(*ir), R"(call __builtin__\.free@u8\*)");
-    REQUIRE(executedFrees == 3);
+    REQUIRE(executedFreeCount(*ir) == 3);
 }
 
 TEST_CASE("DropElaboration Exec - Returned string not dropped", "[drop][strings][exec]") {
@@ -538,15 +542,10 @@ TEST_CASE("DropElaboration Exec - Returned string not dropped", "[drop][strings]
     Function* makeStringFunc = findFunctionByName(ir, "makeString");
     REQUIRE(makeStringFunc != nullptr);
 
-    std::string trace = executeWithTrace(*ir);
-
     // makeString builds one string; the return transfers it, so only main drops it: its heap
-    // buffer is freed exactly once. Counted as FREES, which every form of the drop executes --
-    // a DROP, its destructor call, or (inline-drops) the destructor's body expanded in place,
-    // which executes no DROP at all. A string too long for the inline buffer, so it has one.
+    // buffer is freed exactly once. A string too long for the inline buffer, so it has one.
     // A drop in makeString as well would free it twice.
-    const int executedFrees = countExecutedPattern(trace, R"(call __builtin__\.free@u8\*)");
-    REQUIRE(executedFrees == 1);
+    REQUIRE(executedFreeCount(*ir) == 1);
 }
 
 TEST_CASE("DropElaboration Exec - String cleanup doesn't crash", "[drop][strings][exec]") {
@@ -977,7 +976,7 @@ TEST_CASE("DropElaboration - Multiple returns each get DROP", "[drop][multiret]"
 
     // Count EXECUTED drops - should be 1 (only one path is taken at runtime)
     // The array is dropped exactly once on whichever path is taken
-    REQUIRE(executedDropCount(*ir) == 1);  // One drop executed for the single array
+    REQUIRE(executedFreeCount(*ir) == 1);  // One drop executed for the single array
 }
 
 TEST_CASE("DropElaboration - Early return skips DROP for unallocated", "[drop][multiret]") {
@@ -987,7 +986,7 @@ TEST_CASE("DropElaboration - Early return skips DROP for unallocated", "[drop][m
     (void)pipelinedFunction(rt, ir, "test");
 
     // Count EXECUTED drops - should be 1 (array allocated and dropped on x >= 0 path)
-    REQUIRE(executedDropCount(*ir) == 1);
+    REQUIRE(executedFreeCount(*ir) == 1);
 }
 
 TEST_CASE("DropElaboration - Multiple arrays multiple returns", "[drop][multiret]") {
@@ -1005,7 +1004,7 @@ TEST_CASE("DropElaboration - Multiple arrays multiple returns", "[drop][multiret
     rt.runPipeline(*ir, g_testOptLevel);
 
     // Count EXECUTED drops - should be 2 (both arrays dropped on whichever path taken)
-    REQUIRE(executedDropCount(*ir) == 2);  // Two arrays dropped at runtime
+    REQUIRE(executedFreeCount(*ir) == 2);  // Two arrays dropped at runtime
 }
 
 TEST_CASE("DropElaboration Exec - Multiple returns take true branch", "[drop][multiret][exec]") {
@@ -1072,7 +1071,7 @@ TEST_CASE("DropElaboration - Allocation inside if branch", "[drop][multiret]") {
     (void)pipelinedFunction(rt, ir, "test");
 
     // Count EXECUTED drops - should be 1 (array dropped on true path)
-    REQUIRE(executedDropCount(*ir) == 1);
+    REQUIRE(executedFreeCount(*ir) == 1);
 }
 
 TEST_CASE("DropElaboration Exec - Allocation inside if branch (true path)", "[drop][multiret][exec]") {
@@ -1105,7 +1104,7 @@ TEST_CASE("DropElaboration IR - Array copy generates two DROPs", "[drop][regtrac
 
 
     // Count EXECUTED drops - should be 2 (original arr + cloned arr2)
-    REQUIRE(executedDropCount(*ir) == 2);
+    REQUIRE(executedFreeCount(*ir) == 2);
 }
 
 TEST_CASE("DropElaboration IR - Multiple array copies generate correct DROPs", "[drop][regtrack]") {
@@ -1125,7 +1124,7 @@ TEST_CASE("DropElaboration IR - Multiple array copies generate correct DROPs", "
 
 
     // Count EXECUTED drops - should be 3 (a, b, c are all independent after cloning)
-    REQUIRE(executedDropCount(*ir) == 3);
+    REQUIRE(executedFreeCount(*ir) == 3);
 }
 
 TEST_CASE("DropElaboration IR - Nested array extraction generates DROPs", "[drop][regtrack]") {
@@ -1143,11 +1142,11 @@ TEST_CASE("DropElaboration IR - Nested array extraction generates DROPs", "[drop
     runTestPipeline(rt, ir);
 
 
-    // Count EXECUTED drops - should be 4:
+    // Six buffers, each freed once:
     //   2 inner array literal temps ([1,2] and [3,4]) dropped at scope exit
     //   1 cloned inner (nested[0] extraction)
-    //   1 nested array (contains 2 inner arrays destroyed recursively)
-    REQUIRE(executedDropCount(*ir) == 4);
+    //   1 nested array, and the 2 inner arrays it holds, destroyed with it
+    REQUIRE(executedFreeCount(*ir) == 6);
 }
 
 TEST_CASE("DropElaboration IR - DROP before each RETURN with array", "[drop][regtrack]") {
@@ -1158,7 +1157,7 @@ TEST_CASE("DropElaboration IR - DROP before each RETURN with array", "[drop][reg
     (void)pipelinedFunction(rt, ir, "test");
 
     // Count EXECUTED drops - should be 1 (only one path taken at runtime)
-    REQUIRE(executedDropCount(*ir) == 1);
+    REQUIRE(executedFreeCount(*ir) == 1);
 }
 
 TEST_CASE("DropElaboration IR - Returned array not dropped in callee", "[drop][regtrack]") {
@@ -1170,7 +1169,7 @@ TEST_CASE("DropElaboration IR - Returned array not dropped in callee", "[drop][r
 
     // Count EXECUTED drops - should be 1 total (main drops the received array,
     // makeArray doesn't drop because ownership transfers to caller)
-    REQUIRE(executedDropCount(*ir) == 1);
+    REQUIRE(executedFreeCount(*ir) == 1);
 }
 
 // ============================================================================
@@ -2649,12 +2648,15 @@ TEST_CASE("DE CFG: Dominance - allocation in entry block dropped at all returns"
     REQUIRE(ir);
     rt.runPipeline(*ir, g_testOptLevel);
 
-    // if.then: 1 DROP (temp copy before return)
-    // if.end: 1 DROP before X86_RET
+    // if.then: 1 release (temp copy before return)
+    // if.end: 1 release before X86_RET
     // Total = 2 (no unreachable drop after RET: popScope skips SCOPE_END
     // after terminators).
-    int dropCount = countDropInstructions(ir->mainFunction);
-    REQUIRE(dropCount == 2);
+    int releases = 0;
+    for (const auto& block : ir->mainFunction->blocks)
+        for (const auto& instr : block->instructions)
+            if (releasesArray(instr)) ++releases;
+    REQUIRE(releases == 2);
 }
 
 TEST_CASE("DE CFG: Dominance - conditional allocation with multiple returns", "[cfg][drop][dominance]") {
@@ -2773,7 +2775,7 @@ static Function* requireEnumDtor(IR* ir, const char* name, int minDrops) {
 static bool blockCallsNamed(const BasicBlock* block, const char* part) {
     for (const auto& instr : block->instructions)
         if (instr.op == OpRegistry::CALL &&
-            std::string(instr.funcName.c_str()).find(part) != std::string::npos)
+            std::string(instr.funcName().c_str()).find(part) != std::string::npos)
             return true;
     return false;
 }
@@ -3309,7 +3311,7 @@ TEST_CASE("DropElaboration Exec - Enum with array payload assignment", "[drop][e
 // =============================================================================
 
 TEST_CASE("Move IR - moved array has fewer DROPs than copied", "[move][drop]") {
-    // Without move: int[] b = a; clones → 2 executed DROPs (a + b)
+    // Without move: int[] b = a; clones, so 2 arrays dropped (a + b), each freeing its buffer
     Runtime rtCopy;
     IR* irCopy = generateTestIR(rtCopy, R"(
         import array;
@@ -3321,10 +3323,9 @@ TEST_CASE("Move IR - moved array has fewer DROPs than copied", "[move][drop]") {
     )");
     REQUIRE(irCopy != nullptr);
     rtCopy.runPipeline(*irCopy, g_testOptLevel);
-    std::string traceCopy = executeWithTrace(*irCopy);
-    int dropsCopy = countExecutedDrops(traceCopy);
+    int dropsCopy = executedFreeCount(*irCopy);
 
-    // With move: int[] b = move(a); transfers → 1 fewer executed DROP
+    // With move: int[] b = move(a); transfers, so 1 fewer
     Runtime rtMove;
     IR* irMove = generateTestIR(rtMove, R"(
         import array;
@@ -3336,8 +3337,7 @@ TEST_CASE("Move IR - moved array has fewer DROPs than copied", "[move][drop]") {
     )");
     REQUIRE(irMove != nullptr);
     rtMove.runPipeline(*irMove, g_testOptLevel);
-    std::string traceMove = executeWithTrace(*irMove);
-    int dropsMove = countExecutedDrops(traceMove);
+    int dropsMove = executedFreeCount(*irMove);
 
     // Move should produce exactly one fewer DROP than copy
     REQUIRE(dropsMove == dropsCopy - 1);

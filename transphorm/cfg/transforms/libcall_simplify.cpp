@@ -1,6 +1,6 @@
 #include <transphorm/cfg/transforms/libcall_simplify.h>
 
-#include <inphorm/vreg_map.h>
+#include <inphorm/vreg_table.h>
 #include <inphorm/x64_regs.h>   // x64::isVirtualReg
 
 #include <platphorm/flag_registry.h>   // Flag
@@ -30,25 +30,29 @@ size_t simplifyLibCalls(CFG& cfg, const CallableRegistry& callables, const Rodat
     const bool dbg = cfgDebugActive();
     const char* fnName = cfg.function->name.c_str();
 
-    // Each name's def, kept only when it is the name's ONLY def.
-    VRegMap<Instruction*> soleDef;
-    VRegSet multiDef;
+    // Each name's def, read only when it is the name's ONLY def.
+    struct NameDef {
+        const Instruction* in = nullptr;
+        bool several = false;
+        explicit operator bool() const { return in && !several; }
+    };
+    VRegTable<NameDef> soleDef;
     for (auto& bp : cfg.blocks) {
         if (!bp->irBlock) continue;
         for (Instruction& in : bp->irBlock->instructions) {
             const VReg d = InstrAccess::getDef(in);
             if (d == NO_REG || !x64::isVirtualReg(d)) continue;
-            if (!soleDef.emplace(d, &in).second) multiDef.insert(d);
+            NameDef& def = soleDef.slot(d);
+            def = { &in, def.in != nullptr };
         }
     }
-    for (VReg v : multiDef) soleDef.erase(v);
 
     // The instruction producing `v`'s value, through full-width register copies.
     auto origin = [&](VReg v) -> const Instruction* {
         for (int hop = 0; hop < 16; ++hop) {
-            auto it = soleDef.find(v);
-            if (it == soleDef.end()) return nullptr;
-            const Instruction* def = it->second;
+            const NameDef* sole = soleDef.get(v);
+            if (!sole) return nullptr;
+            const Instruction* def = sole->in;
             if (!isRegToRegMove(def->op) || (def->size != 0 && def->size != 8)) return def;
             if (def->rs1 == NO_REG || !x64::isVirtualReg(def->rs1)) return def;
             v = def->rs1;
@@ -81,7 +85,7 @@ size_t simplifyLibCalls(CFG& cfg, const CallableRegistry& callables, const Rodat
                     const VReg result = InstrAccess::getDef(in);
                     const Instruction* src = origin(in.callArgs[0]);
                     if (result == NO_REG || !src || src->op != OpRegistry::RODATA_ADDR) continue;
-                    const OpndRodata* ro = std::get_if<OpndRodata>(&src->operand);
+                    const OpndRodata* ro = src->operandIf<OpndRodata>();
                     size_t len = 0;
                     if (!ro || !rodata->constantCStrLen(static_cast<uint32_t>(ro->offset), len)) continue;
                     if (dbg) CFG_DEBUG_PRINT("LibcallSimplify", "%s: strlen(rodata+%d) -> %zu\n",

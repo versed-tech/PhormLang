@@ -19,7 +19,7 @@
 //
 // Dependencies: ReachabilityAnalysis
 
-#include <inphorm/vreg_map.h>
+#include <inphorm/vreg_lists.h>
 
 #include <transphorm/cfg/analysis.h>
 #include <transphorm/cfg/bit_matrix.h>
@@ -168,11 +168,7 @@ public:
     // walking its entire live expression->register map at every defining
     // instruction -- the same O(instructions x expressions) shape the index
     // removes from computeGenKill. One index, two consumers, one authority.
-    const std::vector<uint32_t>& exprsUsingOperand(VReg v) const {
-        static const std::vector<uint32_t> kNone;
-        auto it = exprsByOperand_.find(v);
-        return it == exprsByOperand_.end() ? kNone : it->second;
-    }
+    VRegLists<uint32_t>::Range exprsUsingOperand(VReg v) const { return exprsByOperand_.of(v); }
 
     // The ids of every expression a CALL kills: the frame-slot LEAs, and the cheap
     // computations (isCheapAsAMove) of at most one register. Their value survives a call,
@@ -203,7 +199,7 @@ private:
     // Inverting the relation changes no answer. killsExpr REMAINS THE AUTHORITY and
     // is still asked about each candidate -- the index only narrows WHO it is asked
     // about -- so CSE and these block sets never disagree about a kill.
-    VRegMap<std::vector<uint32_t>> exprsByOperand_;
+    VRegLists<uint32_t> exprsByOperand_;
 
     // exprsKilledByCall's list, and the same fact per expression id for killsExpr.
     std::vector<uint32_t> callKilled_;

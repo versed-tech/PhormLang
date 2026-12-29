@@ -233,7 +233,13 @@
     <ClInclude Include="allocator.h">
       <Filter>Header Files</Filter>
     </ClInclude>
+    <ClInclude Include="thin_vector.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
     <ClInclude Include="flat_map.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="grouped_lists.h">
       <Filter>Header Files</Filter>
     </ClInclude>
     <ClInclude Include="heap.h">

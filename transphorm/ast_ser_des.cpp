@@ -39,7 +39,7 @@ static void writeNode(std::vector<uint8_t>& buf, const Node* n, AstSerializeCont
     }
 }
 
-static void writeNodeVec(std::vector<uint8_t>& buf, const std::vector<std::unique_ptr<Node>>& v, AstSerializeContext& ctx) {
+static void writeNodeVec(std::vector<uint8_t>& buf, const NodeList& v, AstSerializeContext& ctx) {
     writeU32(buf, static_cast<uint32_t>(v.size()));
     for (const auto& n : v) {
         n->serialize(buf, ctx);
@@ -58,10 +58,10 @@ static void writeCaseClauses(std::vector<uint8_t>& buf, const std::vector<CaseCl
     }
 }
 
-static void writeOperatorQualifier(std::vector<uint8_t>& buf, const OperatorQualifier& q,
+static void writeOperatorQualifier(std::vector<uint8_t>& buf, bool qualified, ISymbol module,
                                    AstSerializeContext& ctx) {
-    writeU8(buf, q.qualified ? 1 : 0);
-    writeSym(buf, q.module, ctx);
+    writeU8(buf, qualified ? 1 : 0);
+    writeSym(buf, module, ctx);
 }
 
 static void writeSymVec(std::vector<uint8_t>& buf, const std::vector<ISymbol>& v, AstSerializeContext& ctx) {
@@ -117,12 +117,11 @@ static TypeInfo::ConstPointer readType(const uint8_t* d, size_t& o, size_t sz, A
     return ctx.resolveTypeId(readU32(d, o, sz));
 }
 
-static OperatorQualifier readOperatorQualifier(const uint8_t* d, size_t& o, size_t sz,
-                                               AstDeserializeContext& ctx) {
-    OperatorQualifier q;
-    q.qualified = readU8(d, o, sz) != 0;
-    q.module = readSym(d, o, sz, ctx);
-    return q;
+// writeOperatorQualifier's inverse: `qualified` is `op`'s own.
+static void readOperatorQualifier(const uint8_t* d, size_t& o, size_t sz, AstDeserializeContext& ctx,
+                                  Node& op, bool& qualified) {
+    qualified = readU8(d, o, sz) != 0;
+    op.moduleQualifier = readSym(d, o, sz, ctx);
 }
 
 static std::unique_ptr<Node> readNode(const uint8_t* d, size_t& o, size_t sz, AstDeserializeContext& ctx) {
@@ -133,9 +132,9 @@ static std::unique_ptr<Node> readNode(const uint8_t* d, size_t& o, size_t sz, As
     return nullptr;
 }
 
-static std::vector<std::unique_ptr<Node>> readNodeVec(const uint8_t* d, size_t& o, size_t sz, AstDeserializeContext& ctx) {
+static NodeList readNodeVec(const uint8_t* d, size_t& o, size_t sz, AstDeserializeContext& ctx) {
     uint32_t count = readU32(d, o, sz);
-    std::vector<std::unique_ptr<Node>> result;
+    NodeList result;
     result.reserve(count);
     for (uint32_t i = 0; i < count; i++) {
         result.push_back(Node::deserialize(d, o, sz, ctx));
@@ -481,13 +480,13 @@ void Node::serialize(std::vector<uint8_t>& buf, AstSerializeContext& ctx) const 
         break;
     case NodeKind::STRUCT_LITERAL:
         writeSym(buf, structLiteral.typeName, ctx);
-        writeSym(buf, structLiteral.module, ctx);
+        writeSym(buf, moduleQualifier, ctx);
         writeNodeVec(buf, structLiteral.fieldValues, ctx);
         writeType(buf, structLiteral.inferredType, ctx);
         break;
     case NodeKind::IDENTIFIER:
         writeSym(buf, identifier.name, ctx);
-        writeSym(buf, identifier.module, ctx);
+        writeSym(buf, moduleQualifier, ctx);
         writeType(buf, identifier.inferredType, ctx);
         writeU8(buf, identifier.isFunctionRef ? 1 : 0);
         writeU8(buf, static_cast<uint8_t>(identifier.explicitTypeArgs.size()));
@@ -500,14 +499,14 @@ void Node::serialize(std::vector<uint8_t>& buf, AstSerializeContext& ctx) const 
         // The POSITION, which decides which overload this resolves to. An imported
         // body that lost it would re-resolve `x!` as a prefix `!`.
         writeU8(buf, unary.postfix ? 1 : 0);
-        writeOperatorQualifier(buf, unary.qualifier, ctx);
+        writeOperatorQualifier(buf, unary.qualified, moduleQualifier, ctx);
         break;
     case NodeKind::BINARY:
         writeSym(buf, binary.lexeme, ctx);
         writeNode(buf, binary.left.get(), ctx);
         writeNode(buf, binary.right.get(), ctx);
         writeType(buf, binary.inferredType, ctx);
-        writeOperatorQualifier(buf, binary.qualifier, ctx);
+        writeOperatorQualifier(buf, binary.qualified, moduleQualifier, ctx);
         break;
     case NodeKind::PREFIX_INC_DEC:
     case NodeKind::SUFFIX_INC_DEC:
@@ -519,9 +518,9 @@ void Node::serialize(std::vector<uint8_t>& buf, AstSerializeContext& ctx) const 
         writeNode(buf, call.callee.get(), ctx);
         writeNodeVec(buf, call.args, ctx);
         writeType(buf, call.inferredType, ctx);
-        writeU8(buf, call.isConstructorCall ? 1 : 0);
-        writeType(buf, call.constructedType, ctx);
-        writeSym(buf, call.moduleQualifier, ctx);
+        writeU8(buf, isConstructorCall ? 1 : 0);
+        writeType(buf, constructedType(), ctx);
+        writeSym(buf, moduleQualifier, ctx);
         break;
     case NodeKind::INDEX:
         writeNode(buf, index.array.get(), ctx);
@@ -543,20 +542,20 @@ void Node::serialize(std::vector<uint8_t>& buf, AstSerializeContext& ctx) const 
         writeNode(buf, lambda.body.get(), ctx);
         break;
     case NodeKind::CLOSURE:
-        writeSymVec(buf, closure.paramNames, ctx);
-        writeType(buf, closure.type, ctx);
-        writeNode(buf, closure.body.get(), ctx);
-        writeSymVec(buf, closure.capturedNames, ctx);
-        writeTypeVec(buf, closure.capturedTypes, ctx);
+        writeSymVec(buf, closure->paramNames, ctx);
+        writeType(buf, closure->type, ctx);
+        writeNode(buf, closure->body.get(), ctx);
+        writeSymVec(buf, closure->capturedNames, ctx);
+        writeTypeVec(buf, closure->capturedTypes, ctx);
         break;
     case NodeKind::COROUTINE_LITERAL:
-        writeSymVec(buf, coroutineLiteral.paramNames, ctx);
-        writeType(buf, coroutineLiteral.type, ctx);
-        writeType(buf, coroutineLiteral.yieldType, ctx);
-        writeType(buf, coroutineLiteral.messageType, ctx);
-        writeNode(buf, coroutineLiteral.body.get(), ctx);
-        writeSymVec(buf, coroutineLiteral.capturedNames, ctx);
-        writeTypeVec(buf, coroutineLiteral.capturedTypes, ctx);
+        writeSymVec(buf, coroutineLiteral->paramNames, ctx);
+        writeType(buf, coroutineLiteral->type, ctx);
+        writeType(buf, coroutineLiteral->yieldType, ctx);
+        writeType(buf, coroutineLiteral->messageType, ctx);
+        writeNode(buf, coroutineLiteral->body.get(), ctx);
+        writeSymVec(buf, coroutineLiteral->capturedNames, ctx);
+        writeTypeVec(buf, coroutineLiteral->capturedTypes, ctx);
         break;
     case NodeKind::BLOCK_EXPR:
         writeNodeVec(buf, blockExpr.statements, ctx);
@@ -565,7 +564,7 @@ void Node::serialize(std::vector<uint8_t>& buf, AstSerializeContext& ctx) const 
     case NodeKind::ENUM_VARIANT_EXPR:
         writeSym(buf, enumVariantExpr.enumName, ctx);
         writeSym(buf, enumVariantExpr.variantName, ctx);
-        writeSym(buf, enumVariantExpr.module, ctx);
+        writeSym(buf, moduleQualifier, ctx);
         writeNode(buf, enumVariantExpr.payload.get(), ctx);
         writeType(buf, enumVariantExpr.inferredType, ctx);
         writeType(buf, enumVariantExpr.enumType, ctx);
@@ -616,8 +615,8 @@ void Node::serializeStmtKinds(std::vector<uint8_t>& buf, AstSerializeContext& ct
         // survives pmod load. Without these, the deserialized template
         // body diverges from the IR-baked content hash and
         // __syn_instantiate misses on lookup.
-        writeNode(buf, varDecl.nameExpr.get(), ctx);
-        writeNode(buf, varDecl.typeExpr.get(), ctx);
+        writeNode(buf, varDecl.splices.name(), ctx);
+        writeNode(buf, varDecl.splices.type(), ctx);
         break;
     case NodeKind::BLOCK:
         writeNodeVec(buf, block.statements, ctx);
@@ -627,36 +626,36 @@ void Node::serializeStmtKinds(std::vector<uint8_t>& buf, AstSerializeContext& ct
         writeAliasVec(buf, block.typeAliases, ctx);
         break;
     case NodeKind::FUNCTION_DECL:
-        writeSym(buf, functionDecl.name, ctx);
-        writeType(buf, functionDecl.type, ctx);
-        writeSymVec(buf, functionDecl.paramNames, ctx);
-        writeNode(buf, this == ctx.omitBodyOf ? nullptr : functionDecl.body.get(), ctx);
-        writeU8(buf, functionDecl.isOperator ? 1 : 0);
-        writeU8(buf, static_cast<uint8_t>(functionDecl.fixity));
-        writeSymVec(buf, functionDecl.typeParams, ctx);
-        writeSymVec(buf, functionDecl.valueParams, ctx);
-        writeU8(buf, functionDecl.isInline ? 1 : 0);
+        writeSym(buf, functionDecl->name, ctx);
+        writeType(buf, functionDecl->type, ctx);
+        writeSymVec(buf, functionDecl->paramNames, ctx);
+        writeNode(buf, this == ctx.omitBodyOf ? nullptr : functionDecl->body.get(), ctx);
+        writeU8(buf, functionDecl->isOperator ? 1 : 0);
+        writeU8(buf, static_cast<uint8_t>(functionDecl->fixity));
+        writeSymVec(buf, functionDecl->typeParams, ctx);
+        writeSymVec(buf, functionDecl->valueParams, ctx);
+        writeU8(buf, functionDecl->isInline ? 1 : 0);
         // Both halves of the pair, or the missing one is silently dropped across a pmod
         // and the directive does nothing on any IMPORTED module, with no diagnostic.
-        writeU8(buf, functionDecl.noInline ? 1 : 0);
+        writeU8(buf, functionDecl->noInline ? 1 : 0);
         // Likewise: lost here, an imported function's #nodiscard would warn nowhere.
-        writeU8(buf, functionDecl.noDiscard ? 1 : 0);
-        writeU8(buf, functionDecl.deleted ? 1 : 0);
+        writeU8(buf, functionDecl->noDiscard ? 1 : 0);
+        writeU8(buf, functionDecl->deleted ? 1 : 0);
         // Splice carriers — round-trip so a quote-body
         // `function $name(T $p) -> R { ... }` template survives pmod
         // load. nameExpr contributes to astHash (template-hash
         // mismatch on miss); paramNameExprs doesn't affect the hash
         // but its absence breaks the apply-time fill stamping for
         // param-name positions. Both written / read as optional.
-        writeNode(buf, functionDecl.nameExpr.get(), ctx);
-        writeU32(buf, static_cast<uint32_t>(functionDecl.paramNameExprs.size()));
-        for (const auto& pe : functionDecl.paramNameExprs) {
+        writeNode(buf, functionDecl->nameExpr.get(), ctx);
+        writeU32(buf, static_cast<uint32_t>(functionDecl->paramNameExprs.size()));
+        for (const auto& pe : functionDecl->paramNameExprs) {
             writeNode(buf, pe.get(), ctx);
         }
         // Type splices in the signature, likewise.
-        writeNode(buf, functionDecl.returnTypeExpr.get(), ctx);
-        writeU32(buf, static_cast<uint32_t>(functionDecl.paramTypeExprs.size()));
-        for (const auto& te : functionDecl.paramTypeExprs) {
+        writeNode(buf, functionDecl->returnTypeExpr.get(), ctx);
+        writeU32(buf, static_cast<uint32_t>(functionDecl->paramTypeExprs.size()));
+        for (const auto& te : functionDecl->paramTypeExprs) {
             writeNode(buf, te.get(), ctx);
         }
         break;
@@ -668,18 +667,18 @@ void Node::serializeStmtKinds(std::vector<uint8_t>& buf, AstSerializeContext& ct
         writeU8(buf, externDecl.isVariadic ? 1 : 0);
         break;
     case NodeKind::ENUM_DECL: {
-        writeSym(buf, enumDecl.name, ctx);
-        writeType(buf, enumDecl.tagType, ctx);
-        writeU32(buf, static_cast<uint32_t>(enumDecl.variants.size()));
-        for (const auto& v : enumDecl.variants) {
+        writeSym(buf, enumDecl->name, ctx);
+        writeType(buf, enumDecl->tagType, ctx);
+        writeU32(buf, static_cast<uint32_t>(enumDecl->variants.size()));
+        for (const auto& v : enumDecl->variants) {
             writeSym(buf, v.name, ctx);
             writeType(buf, v.payloadType, ctx);
         }
-        writeSymVec(buf, enumDecl.typeParams, ctx);
+        writeSymVec(buf, enumDecl->typeParams, ctx);
         break;
     }
     case NodeKind::STRUCT_DECL: {
-        writeSym(buf, structDecl.name, ctx);
+        writeSym(buf, structDecl->name, ctx);
         // Per-field AST nodes — the AST-side carrier (FIELD_DECL has
         // its own serialization that writes name + type + optional
         // nameExpr). The runtime-side flat field table lives on the
@@ -687,12 +686,12 @@ void Node::serializeStmtKinds(std::vector<uint8_t>& buf, AstSerializeContext& ct
         // these FIELD_DECL nodes; it doesn't go through pmod itself.
         // Use writeNodeVec (no per-element present-byte) so the wire
         // format mirrors `_read_node_vec` on the Phorm-side reader.
-        writeNodeVec(buf, structDecl.fieldDecls, ctx);
-        writeSymVec(buf, structDecl.typeParams, ctx);
+        writeNodeVec(buf, structDecl->fieldDecls, ctx);
+        writeSymVec(buf, structDecl->typeParams, ctx);
         // Scoped type aliases
-        writeAliasVec(buf, structDecl.typeAliases, ctx);
+        writeAliasVec(buf, structDecl->typeAliases, ctx);
         // Optional struct-name splice carrier.
-        writeNode(buf, structDecl.nameExpr.get(), ctx);
+        writeNode(buf, structDecl->nameExpr.get(), ctx);
         break;
     }
     case NodeKind::RETURN_STMT:
@@ -721,7 +720,7 @@ void Node::serializeStmtKinds(std::vector<uint8_t>& buf, AstSerializeContext& ct
     case NodeKind::RANGE_FOR_STMT:
         writeNode(buf, rangeForStmt.start.get(), ctx);
         writeNode(buf, rangeForStmt.end.get(), ctx);
-        writeU8(buf, rangeForStmt.inclusive ? 1 : 0);
+        writeU8(buf, rangeInclusive ? 1 : 0);
         writeSym(buf, rangeForStmt.varName, ctx);
         writeType(buf, rangeForStmt.loopVarType, ctx);
         writeNode(buf, rangeForStmt.body.get(), ctx);
@@ -738,13 +737,13 @@ void Node::serializeStmtKinds(std::vector<uint8_t>& buf, AstSerializeContext& ct
         writeNode(buf, withStmt.body.get(), ctx);
         break;
     case NodeKind::FOREACH_STMT:
-        writeNode(buf, forEachStmt.source.get(), ctx);
-        writeSym(buf, forEachStmt.elementName, ctx);
-        writeSym(buf, forEachStmt.indexName, ctx);
-        writeU8(buf, forEachStmt.hasIndex ? 1 : 0);
-        writeU8(buf, forEachStmt.isConst ? 1 : 0);
-        writeNode(buf, forEachStmt.body.get(), ctx);
-        writeType(buf, forEachStmt.inferredEntryType, ctx);
+        writeNode(buf, forEachStmt->source.get(), ctx);
+        writeSym(buf, forEachStmt->elementName, ctx);
+        writeSym(buf, forEachStmt->indexName, ctx);
+        writeU8(buf, forEachStmt->hasIndex ? 1 : 0);
+        writeU8(buf, forEachStmt->isConst ? 1 : 0);
+        writeNode(buf, forEachStmt->body.get(), ctx);
+        writeType(buf, forEachStmt->inferredEntryType, ctx);
         break;
     case NodeKind::SWITCH_STMT: {
         writeNode(buf, switchStmt.expr.get(), ctx);
@@ -755,12 +754,12 @@ void Node::serializeStmtKinds(std::vector<uint8_t>& buf, AstSerializeContext& ct
         // No fields
         break;
     case NodeKind::COROUTINE_FUNCTION_DECL:
-        writeSym(buf, coroutineFunctionDecl.name, ctx);
-        writeType(buf, coroutineFunctionDecl.type, ctx);
-        writeType(buf, coroutineFunctionDecl.yieldType, ctx);
-        writeType(buf, coroutineFunctionDecl.messageType, ctx);
-        writeSymVec(buf, coroutineFunctionDecl.paramNames, ctx);
-        writeNode(buf, coroutineFunctionDecl.body.get(), ctx);
+        writeSym(buf, coroutineFunctionDecl->name, ctx);
+        writeType(buf, coroutineFunctionDecl->type, ctx);
+        writeType(buf, coroutineFunctionDecl->yieldType, ctx);
+        writeType(buf, coroutineFunctionDecl->messageType, ctx);
+        writeSymVec(buf, coroutineFunctionDecl->paramNames, ctx);
+        writeNode(buf, coroutineFunctionDecl->body.get(), ctx);
         break;
     case NodeKind::YIELD_STMT:
         writeNode(buf, yieldStmt.value.get(), ctx);
@@ -773,11 +772,11 @@ void Node::serializeStmtKinds(std::vector<uint8_t>& buf, AstSerializeContext& ct
         writeNode(buf, globalVarDecl.init.get(), ctx);
         break;
     case NodeKind::ACTOR_FUNCTION_DECL:
-        writeSym(buf, actorFunctionDecl.name, ctx);
-        writeType(buf, actorFunctionDecl.type, ctx);
-        writeType(buf, actorFunctionDecl.messageType, ctx);
-        writeSymVec(buf, actorFunctionDecl.paramNames, ctx);
-        writeNode(buf, actorFunctionDecl.body.get(), ctx);
+        writeSym(buf, actorFunctionDecl->name, ctx);
+        writeType(buf, actorFunctionDecl->type, ctx);
+        writeType(buf, actorFunctionDecl->messageType, ctx);
+        writeSymVec(buf, actorFunctionDecl->paramNames, ctx);
+        writeNode(buf, actorFunctionDecl->body.get(), ctx);
         break;
     default:
         serializeMetaKinds(buf, ctx);
@@ -814,17 +813,17 @@ void Node::serializeMetaKinds(std::vector<uint8_t>& buf, AstSerializeContext& ct
         break;
     }
     case NodeKind::TYPESUFFIX_DECL:
-        writeSym(buf, typeSuffixDecl.binderName, ctx);
-        writeSymVec(buf, typeSuffixDecl.suffixTokens, ctx);
-        writeType(buf, typeSuffixDecl.rhsType, ctx);
-        writeSym(buf, typeSuffixDecl.module, ctx);
+        writeSym(buf, typeSuffixDecl->binderName, ctx);
+        writeSymVec(buf, typeSuffixDecl->suffixTokens, ctx);
+        writeType(buf, typeSuffixDecl->rhsType, ctx);
+        writeSym(buf, typeSuffixDecl->module, ctx);
         break;
     // Macro kernel. Lazy-expansion shape — the type-checker normally
     // replaces QUOTE/GRAFT nodes with their expansions before
     // serialization, but emit the payload to keep .pmod / LSP-blob
     // layout consistent if a stage hits the writer.
     case NodeKind::QUOTE_EXPR: {
-        writeNode(buf, quoteExpr.body.get(), ctx);
+        writeNode(buf, quoteExpr->body.get(), ctx);
         // The fills travel WITH the body, and they have to: the body written
         // above is the POST-collection one -- collectSplices has already moved
         // each placeholder's operand out into fillExprs and left the
@@ -835,25 +834,25 @@ void Node::serializeMetaKinds(std::vector<uint8_t>& buf, AstSerializeContext& ct
         //
         // Reached whenever a function holding a `quote` is exported for
         // inlining, which is ordinary for a macro handler.
-        uint32_t fc = static_cast<uint32_t>(quoteExpr.fillExprs.size());
+        uint32_t fc = static_cast<uint32_t>(quoteExpr->fillExprs.size());
         writeU32(buf, fc);
         for (uint32_t i = 0; i < fc; i++) {
-            writeNode(buf, quoteExpr.fillExprs[i].get(), ctx);
+            writeNode(buf, quoteExpr->fillExprs[i].get(), ctx);
         }
         // Separate counts rather than one: IRGen reads these defensively
         // (`fi < modes.size() ? ... : Identity`), so they are not required to
         // be the same length as fillExprs and the format should not assume it.
-        uint32_t lc = static_cast<uint32_t>(quoteExpr.isListSplice.size());
+        uint32_t lc = static_cast<uint32_t>(quoteExpr->isListSplice.size());
         writeU32(buf, lc);
         for (uint32_t i = 0; i < lc; i++) {
-            writeU8(buf, quoteExpr.isListSplice[i] ? 1 : 0);
+            writeU8(buf, quoteExpr->isListSplice[i] ? 1 : 0);
         }
-        uint32_t mc = static_cast<uint32_t>(quoteExpr.modes.size());
+        uint32_t mc = static_cast<uint32_t>(quoteExpr->modes.size());
         writeU32(buf, mc);
         for (uint32_t i = 0; i < mc; i++) {
-            writeU8(buf, static_cast<uint8_t>(quoteExpr.modes[i]));
+            writeU8(buf, static_cast<uint8_t>(quoteExpr->modes[i]));
         }
-        writeU8(buf, quoteExpr.splicesCollected ? 1 : 0);
+        writeU8(buf, quoteExpr->splicesCollected ? 1 : 0);
         break;
     }
     case NodeKind::SPLICE_EXPR:
@@ -886,8 +885,8 @@ void Node::serializeMetaKinds(std::vector<uint8_t>& buf, AstSerializeContext& ct
     case NodeKind::FIELD_DECL:
         writeSym(buf, fieldDecl.name, ctx);
         writeType(buf, fieldDecl.typeInfo, ctx);
-        writeNode(buf, fieldDecl.nameExpr.get(), ctx);
-        writeNode(buf, fieldDecl.typeExpr.get(), ctx);
+        writeNode(buf, fieldDecl.splices.name(), ctx);
+        writeNode(buf, fieldDecl.splices.type(), ctx);
         break;
     case NodeKind::TYPE_APPLY:
         writeSym(buf, typeApply.templateName, ctx);
@@ -899,7 +898,7 @@ void Node::serializeMetaKinds(std::vector<uint8_t>& buf, AstSerializeContext& ct
         writeNode(buf, decoratorDecl.decoratedDecl.get(), ctx);
         break;
     case NodeKind::ASM_BLOCK:
-        writeAsmBlock(buf, asmBlock, ctx);
+        writeAsmBlock(buf, *asmBlock, ctx);
         break;
     case NodeKind::ERROR_NODE:
         // Error-recovery placeholder — no payload beyond kind + position.
@@ -969,7 +968,7 @@ std::unique_ptr<Node> Node::deserialize(const uint8_t* d, size_t& o, size_t sz, 
         bool isFuncRef = readU8(d, o, sz) != 0;
         uint8_t numTypeArgs = readU8(d, o, sz);
         result = makeIdentifier(name);
-        result->identifier.module = mod;
+        result->moduleQualifier = mod;
         result->identifier.inferredType = infType;
         result->identifier.isFunctionRef = isFuncRef;
         for (uint8_t i = 0; i < numTypeArgs; ++i)
@@ -981,11 +980,10 @@ std::unique_ptr<Node> Node::deserialize(const uint8_t* d, size_t& o, size_t sz, 
         auto operand = readNode(d, o, sz, ctx);
         auto infType = readType(d, o, sz, ctx);
         bool postfix = readU8(d, o, sz) != 0;
-        auto qualifier = readOperatorQualifier(d, o, sz, ctx);
         result = makeUnary(lexeme, std::move(operand));
         result->unary.inferredType = infType;
         result->unary.postfix = postfix;
-        result->unary.qualifier = qualifier;
+        readOperatorQualifier(d, o, sz, ctx, *result, result->unary.qualified);
         break;
     }
     case NodeKind::BINARY: {
@@ -993,10 +991,9 @@ std::unique_ptr<Node> Node::deserialize(const uint8_t* d, size_t& o, size_t sz, 
         auto left = readNode(d, o, sz, ctx);
         auto right = readNode(d, o, sz, ctx);
         auto infType = readType(d, o, sz, ctx);
-        auto qualifier = readOperatorQualifier(d, o, sz, ctx);
         result = makeBinary(lexeme, std::move(left), std::move(right));
         result->binary.inferredType = infType;
-        result->binary.qualifier = qualifier;
+        readOperatorQualifier(d, o, sz, ctx, *result, result->binary.qualified);
         break;
     }
     case NodeKind::PREFIX_INC_DEC:
@@ -1018,9 +1015,8 @@ std::unique_ptr<Node> Node::deserialize(const uint8_t* d, size_t& o, size_t sz, 
         ISymbol qual = readSym(d, o, sz, ctx);
         result = makeCall(std::move(callee), std::move(args));
         result->call.inferredType = infType;
-        result->call.isConstructorCall = isCtor;
-        result->call.constructedType = ctorType;
-        result->call.moduleQualifier = qual;
+        if (isCtor) result->setConstructorCall(ctorType);
+        result->moduleQualifier = qual;
         break;
     }
     case NodeKind::INDEX: {
@@ -1055,8 +1051,8 @@ std::unique_ptr<Node> Node::deserialize(const uint8_t* d, size_t& o, size_t sz, 
         auto captNames = readSymVec(d, o, sz, ctx);
         auto captTypes = readTypeVec(d, o, sz, ctx);
         result = makeClosure(std::move(paramNames), type, std::move(body));
-        result->closure.capturedNames = std::move(captNames);
-        result->closure.capturedTypes = std::move(captTypes);
+        result->closure->capturedNames = std::move(captNames);
+        result->closure->capturedTypes = std::move(captTypes);
         break;
     }
     case NodeKind::COROUTINE_LITERAL: {
@@ -1068,8 +1064,8 @@ std::unique_ptr<Node> Node::deserialize(const uint8_t* d, size_t& o, size_t sz, 
         auto captNames = readSymVec(d, o, sz, ctx);
         auto captTypes = readTypeVec(d, o, sz, ctx);
         result = makeCoroutineLiteral(std::move(paramNames), type, yieldType, msgType, std::move(body));
-        result->coroutineLiteral.capturedNames = std::move(captNames);
-        result->coroutineLiteral.capturedTypes = std::move(captTypes);
+        result->coroutineLiteral->capturedNames = std::move(captNames);
+        result->coroutineLiteral->capturedTypes = std::move(captTypes);
         break;
     }
     case NodeKind::BLOCK_EXPR: {
@@ -1141,12 +1137,10 @@ std::unique_ptr<Node> Node::deserialize(const uint8_t* d, size_t& o, size_t sz, 
     result->column = col;
     result->sourceId = ctx.sourceId;
     if (ctx.includeEndPosition) {
-        result->endLine = endLn;
-        result->endColumn = endCol;
+        result->setEnd(endLn, endCol);
     } else {
         // No end was written: a point at the start, not a span ending on line 0.
-        result->endLine = ln;
-        result->endColumn = col;
+        result->setEnd(ln, col);
     }
     return result;
 }
@@ -1172,8 +1166,8 @@ std::unique_ptr<Node> Node::deserializeStmtKinds(NodeKind nk, const uint8_t* d, 
         result = makeVarDecl(typeInfo, name, isConst, std::move(init));
         result->varDecl.noInit = noInit;
         result->varDecl.extendTemporaries = extendTemporaries;
-        if (nameExpr) result->varDecl.nameExpr = std::move(nameExpr);
-        if (typeExpr) result->varDecl.typeExpr = std::move(typeExpr);
+        result->varDecl.splices.setName(std::move(nameExpr));
+        result->varDecl.splices.setType(std::move(typeExpr));
         break;
     }
     case NodeKind::BLOCK: {
@@ -1197,14 +1191,14 @@ std::unique_ptr<Node> Node::deserializeStmtKinds(NodeKind nk, const uint8_t* d, 
         bool deleted = readU8(d, o, sz) != 0;
         auto nameExpr = readNode(d, o, sz, ctx);
         uint32_t pec = readU32(d, o, sz);
-        std::vector<std::unique_ptr<Node>> paramNameExprs;
+        NodeList paramNameExprs;
         paramNameExprs.reserve(pec);
         for (uint32_t i = 0; i < pec; ++i) {
             paramNameExprs.push_back(readNode(d, o, sz, ctx));
         }
         auto returnTypeExpr = readNode(d, o, sz, ctx);
         uint32_t ptc = readU32(d, o, sz);
-        std::vector<std::unique_ptr<Node>> paramTypeExprs;
+        NodeList paramTypeExprs;
         paramTypeExprs.reserve(ptc);
         for (uint32_t i = 0; i < ptc; ++i) {
             paramTypeExprs.push_back(readNode(d, o, sz, ctx));
@@ -1214,22 +1208,22 @@ std::unique_ptr<Node> Node::deserializeStmtKinds(NodeKind nk, const uint8_t* d, 
         } else {
             result = makeFunctionDecl(name, type, std::move(paramNames), std::move(body));
         }
-        result->functionDecl.typeParams = std::move(typeParams);
-        result->functionDecl.valueParams = std::move(valueParams);
-        result->functionDecl.isInline = isInline;
-        result->functionDecl.noInline = noInline;
-        result->functionDecl.noDiscard = noDiscard;
-        result->functionDecl.deleted = deleted;
-        if (nameExpr) result->functionDecl.nameExpr = std::move(nameExpr);
+        result->functionDecl->typeParams = std::move(typeParams);
+        result->functionDecl->valueParams = std::move(valueParams);
+        result->functionDecl->isInline = isInline;
+        result->functionDecl->noInline = noInline;
+        result->functionDecl->noDiscard = noDiscard;
+        result->functionDecl->deleted = deleted;
+        if (nameExpr) result->functionDecl->nameExpr = std::move(nameExpr);
         // Only attach the parallel vector if any entry is non-null
         // (mirrors parseFunctionPreamble's "skip empty" rule).
         bool anyPe = false;
         for (const auto& pe : paramNameExprs) { if (pe) { anyPe = true; break; } }
-        if (anyPe) result->functionDecl.paramNameExprs = std::move(paramNameExprs);
-        if (returnTypeExpr) result->functionDecl.returnTypeExpr = std::move(returnTypeExpr);
+        if (anyPe) result->functionDecl->paramNameExprs = std::move(paramNameExprs);
+        if (returnTypeExpr) result->functionDecl->returnTypeExpr = std::move(returnTypeExpr);
         bool anyTe = false;
         for (const auto& te : paramTypeExprs) { if (te) { anyTe = true; break; } }
-        if (anyTe) result->functionDecl.paramTypeExprs = std::move(paramTypeExprs);
+        if (anyTe) result->functionDecl->paramTypeExprs = std::move(paramTypeExprs);
         break;
     }
     case NodeKind::EXTERN_DECL: {
@@ -1256,7 +1250,7 @@ std::unique_ptr<Node> Node::deserializeStmtKinds(NodeKind nk, const uint8_t* d, 
         }
         auto typeParams = readSymVec(d, o, sz, ctx);
         result = makeEnumDecl(name, tagType, std::move(variants));
-        result->enumDecl.typeParams = std::move(typeParams);
+        result->enumDecl->typeParams = std::move(typeParams);
         break;
     }
     case NodeKind::STRUCT_DECL: {
@@ -1271,10 +1265,10 @@ std::unique_ptr<Node> Node::deserializeStmtKinds(NodeKind nk, const uint8_t* d, 
         // auto-recompiles rather than wire-failing).
         auto nameExpr = (o < sz) ? readNode(d, o, sz, ctx) : nullptr;
         result = makeStructDecl(name);
-        result->structDecl.typeParams = std::move(typeParams);
-        result->structDecl.typeAliases = std::move(typeAliases);
-        result->structDecl.fieldDecls = std::move(fieldDecls);
-        result->structDecl.nameExpr = std::move(nameExpr);
+        result->structDecl->typeParams = std::move(typeParams);
+        result->structDecl->typeAliases = std::move(typeAliases);
+        result->structDecl->fieldDecls = std::move(fieldDecls);
+        result->structDecl->nameExpr = std::move(nameExpr);
         break;
     }
     case NodeKind::RETURN_STMT: {
@@ -1351,7 +1345,7 @@ std::unique_ptr<Node> Node::deserializeStmtKinds(NodeKind nk, const uint8_t* d, 
         auto body = readNode(d, o, sz, ctx);
         auto infEntryType = readType(d, o, sz, ctx);
         result = makeForEachStmt(std::move(source), elemName, idxName, hasIndex, isConst, std::move(body));
-        result->forEachStmt.inferredEntryType = infEntryType;
+        result->forEachStmt->inferredEntryType = infEntryType;
         break;
     }
     case NodeKind::SWITCH_STMT: {
@@ -1463,17 +1457,17 @@ std::unique_ptr<Node> Node::deserializeMetaKinds(NodeKind nk, const uint8_t* d, 
         result = makeQuoteExpr(std::move(body));
         uint32_t fc = readU32(d, o, sz);
         for (uint32_t i = 0; i < fc; i++) {
-            result->quoteExpr.fillExprs.push_back(readNode(d, o, sz, ctx));
+            result->quoteExpr->fillExprs.push_back(readNode(d, o, sz, ctx));
         }
         uint32_t lc = readU32(d, o, sz);
         for (uint32_t i = 0; i < lc; i++) {
-            result->quoteExpr.isListSplice.push_back(readU8(d, o, sz) != 0);
+            result->quoteExpr->isListSplice.push_back(readU8(d, o, sz) != 0);
         }
         uint32_t mc = readU32(d, o, sz);
         for (uint32_t i = 0; i < mc; i++) {
-            result->quoteExpr.modes.push_back(static_cast<SpliceMode>(readU8(d, o, sz)));
+            result->quoteExpr->modes.push_back(static_cast<SpliceMode>(readU8(d, o, sz)));
         }
-        result->quoteExpr.splicesCollected = readU8(d, o, sz) != 0;
+        result->quoteExpr->splicesCollected = readU8(d, o, sz) != 0;
         break;
     }
     case NodeKind::SPLICE_EXPR: {
@@ -1510,8 +1504,8 @@ std::unique_ptr<Node> Node::deserializeMetaKinds(NodeKind nk, const uint8_t* d, 
         auto ne = readNode(d, o, sz, ctx);
         auto te = readNode(d, o, sz, ctx);
         result = makeFieldDecl(name, t);
-        result->fieldDecl.nameExpr = std::move(ne);
-        result->fieldDecl.typeExpr = std::move(te);
+        result->fieldDecl.splices.setName(std::move(ne));
+        result->fieldDecl.splices.setType(std::move(te));
         break;
     }
     case NodeKind::TYPE_APPLY: {

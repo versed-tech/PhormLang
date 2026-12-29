@@ -34,15 +34,20 @@ bool AnalysisManager::isSettled(const std::type_info& transform) const {
     return it != settledAt_.end() && it->second == irVersion_;
 }
 
+bool AnalysisManager::isSettled(const char* step) const {
+    auto it = stepSettledAt_.find(step);
+    return it != stepSettledAt_.end() && it->second == irVersion_;
+}
+
 bool AnalysisManager::verifiesSettled() {
     static const bool verify = kVerify.asBool();
     return verify;
 }
 
 void AnalysisManager::throwUnsettled(const char* transform, const CFG& cfg) {
-    throw std::logic_error(std::string("runTransform: ") + transform + " changed " + cfg.function->name.c_str() +
-                           " after leaving the same IR alone: an edit in between did not invalidate, or the "
-                           "transform reads something besides the function");
+    throw std::logic_error(std::string("AnalysisManager: ") + transform + " changed " + cfg.function->name.c_str() +
+                           " after leaving the same IR alone: an edit in between did not invalidate, or it "
+                           "reads something besides the function");
 }
 
 void AnalysisManager::invalidate() {

@@ -5,7 +5,9 @@
 
 #include <inphorm/color_set.h>
 #include <inphorm/encoder_instruction.h>
+#include <inphorm/instr_table.h>
 #include <inphorm/ir_ops.h>
+#include <inphorm/mem_access.h>
 #include <inphorm/operand_constraints.h>
 #include <inphorm/phys_reg_set.h>
 #include <inphorm/x64_regs.h>
@@ -205,6 +207,50 @@ TEST_CASE("inphorm::implicitOperands -- SHL_RR with rs1 == RCX does NOT clobber 
     instr.rs2 = physGpr(x64::RDX);
     ImplicitOperands ins = implicitOperands(instr);
     REQUIRE_FALSE(ins.defs.contains(physGpr(x64::RCX)));
+}
+
+// Every op, builtin and runtime-registered: the packed facts are its row's columns, and the
+// register queries that read the facts first answer as implicitOperands does.
+TEST_CASE("inphorm::opFacts -- agrees with every op's row", "[inphorm][implicit]") {
+    const size_t end = static_cast<size_t>(RUNTIME_OPS_BEGIN) + numRuntimeInstrs();
+    for (size_t i = 0; i < end; ++i) {
+        const Op op = static_cast<Op>(i);
+        const InstrDesc& d = desc(op);
+        const uint32_t f = opFacts(op);
+        INFO(d.mnemonic);
+        REQUIRE(((f & kOpRdUse) != 0) == d.is_rd_use);
+        REQUIRE(((f & kOpNoDef) != 0) == d.is_no_def);
+        REQUIRE(((f & kOpPure) != 0) == d.is_pure);
+        REQUIRE(((f & kOpSideEffects) != 0) == (d.has_side_effects || d.may_trap));
+        REQUIRE(((f & kOpFullClobber) != 0) == d.is_full_clobber_call);
+        REQUIRE(memBasePos(op) == d.mem_base_pos);
+        REQUIRE(d.clobbers_by_operand == (isClCountShift(op) || isVecGather(op)));
+
+        REQUIRE(implicitDefs(op) == d.clobbers);
+        REQUIRE(implicitUses(op) == d.implicit_uses);
+        for (VReg rs1 : {physGpr(x64::RAX), physGpr(x64::RCX), physVec(3)}) {
+            EncoderInstruction instr;
+            instr.op   = op;
+            instr.rs1  = rs1;
+            instr.mask = physMask(1);
+            REQUIRE(implicitDefs(instr) == implicitOperands(instr).defs);
+            REQUIRE(implicitUses(instr) == implicitOperands(instr).uses);
+        }
+    }
+    REQUIRE_THROWS_AS(opFacts(static_cast<Op>(end)), std::runtime_error);
+    REQUIRE_THROWS_AS(opFacts(static_cast<Op>(MAX_OPS)), std::runtime_error);
+}
+
+TEST_CASE("inphorm::implicitOperands -- a gather writes its mask", "[inphorm][implicit]") {
+    EncoderInstruction vex;
+    vex.op  = Op::VGATHERDPS_RM;
+    vex.rs1 = physVec(3);
+    REQUIRE(implicitDefs(vex) == PhysRegSet({physVec(3)}));
+
+    EncoderInstruction evex;
+    evex.op   = Op::VGATHERDPS_K;
+    evex.mask = physMask(1);
+    REQUIRE(implicitDefs(evex) == PhysRegSet({physMask(1)}));
 }
 
 TEST_CASE("inphorm::implicitOperands -- runtime adjustment applies to all 5 shift ops",

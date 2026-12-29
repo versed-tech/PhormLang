@@ -101,7 +101,7 @@ TEST_CASE("Structs - Copy ctor when struct field is borrowed array", "[structs][
     for (const auto& block : ir->mainFunction->blocks) {
         for (const auto& instr : block->instructions) {
             if (instr.op == OpRegistry::CALL &&
-                std::string(instr.funcName.c_str()).find("Array@const Array<int>*") != std::string::npos) {
+                std::string(instr.funcName().c_str()).find("Array@const Array<int>*") != std::string::npos) {
                 foundCopyCtor = true;
                 break;
             }

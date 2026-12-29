@@ -69,23 +69,24 @@ static uint64_t digestOf(const CFG& cfg) {
         mix(block->predecessors.size());
         for (const Instruction& in : block->instructions) {
             mix(static_cast<uint64_t>(in.op));
-            for (VReg r : {in.rd, in.rs1, in.rs2, in.rs3, in.mask, in.callResult, in.retValue}) mixReg(r);
+            for (VReg r : {in.rd, in.rs1, in.rs2, in.rs3, in.mask, in.callResult(), in.retValue()}) mixReg(r);
             mix(in.flags);
             mix(in.size);
             mix(static_cast<uint64_t>(in.evexBits));
             mix(static_cast<uint64_t>(in.imm));
             mix(static_cast<uint64_t>(in.xmmArgMask));
-            mix(operandDigest(in.operand));
-            mix(static_cast<uint64_t>(in.asmBlockPayloadIdx));
-            mixPtr(in.targetBlock);   // the union's 8 bytes, whichever member is live
+            mix(operandDigest(in.operand()));
+            mix(static_cast<uint64_t>(in.asmBlockPayloadIdx()));
+            mixPtr(in.targetBlock());
+            mix(in.funcName().index());
             for (VReg r : in.callArgs) mixReg(r);
             mix(in.callArgs.size());
-            for (const SwitchCaseEntry& c : in.switchCases) {
+            for (const SwitchCaseEntry& c : in.switchCases()) {
                 mix(static_cast<uint64_t>(c.caseValue));
                 mixPtr(c.target);
             }
-            mix(in.numStackArgs);
-            mix(in.fieldTag);
+            mix(in.numStackArgs());
+            mix(in.fieldTag());
         }
         mix(block->instructions.size());
     }

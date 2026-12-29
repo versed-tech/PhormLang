@@ -447,7 +447,7 @@ size_t foldNegatedFmaAddends(CFG& cfg) {
     if (!on || !cfg.function) return 0;
     const Function& fn = *cfg.function;
     const SsaDefUse du = buildSsaDefUse(cfg, [](Instruction&, CFGBlock&) {});
-    const DefInstrMap defIns(du.defOf.begin(), du.defOf.end());
+    const DefInstrMap defIns(du.defOf);
     size_t folded = 0;
     for (auto& blk : cfg.blocks) {
         if (!blk->reachable || !blk->irBlock) continue;

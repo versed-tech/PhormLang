@@ -863,6 +863,34 @@ TEST_CASE("LICM: the same in-place widen in two arms hoists without an order", "
     CHECK(elsewhere == 2);
 }
 
+// A load that stays in the loop while the address it reads is hoisted. T's own address is as
+// cheap to recompute, so it stays and is cloned into the preheader for the hoisted `T + s*8`:
+// the load's address now comes from the clone, and the memory analysis LICM keeps across the
+// hoist has to say so (math_tables' casc_m_hi). Under the flag a difference from a rebuild is
+// a compile error.
+TEST_CASE("LICM: a load's kept location follows its hoisted address to the cloned base "
+          "(needs PHORM_VERIFY_LICM_UPDATES=1)", "[.licm-updates-verified]") {
+    requireLegFlag("verify-licm-updates", 1, "licm-updates-verified");
+    Runtime rt;
+    auto result = rt.run(R"(
+        double<16> T;
+        #noinline function f(i64 s, i64 n) -> double {
+            double m = 0.0;
+            for i64(0)..n : j {
+                if (T[s] != 0.0) { m = m + T[s]; }
+                T[j] = m;
+            }
+            return m;
+        }
+        function main() -> int {
+            T[3] = 2.0;
+            return f(3, 5) == 16.0 ? 0 : 1;
+        }
+    )", g_testOptLevel);
+    REQUIRE(result.has_value());
+    CHECK(*result == 0);
+}
+
 // An atomic load is a read of memory another thread writes: two of them are not one, and one
 // in a wait loop is read on every iteration. Lowered as a plain load it would be hoisted, and
 // the loop become `L: jmp L` -- a wait that never sees the store it waits for.
@@ -886,7 +914,7 @@ function main() -> int {
     for (auto& b : cfg->function->blocks) {
         if (!b || b->instructions.size() != 1) continue;
         const Instruction& in = b->instructions.back();
-        if (in.op == Op::X86_JMP && in.targetBlock == b.get()) blind = true;
+        if (in.op == Op::X86_JMP && in.targetBlock() == b.get()) blind = true;
     }
     REQUIRE_FALSE(blind);
 }

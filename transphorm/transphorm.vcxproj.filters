@@ -226,6 +226,12 @@
     <ClCompile Include="field_tag.cpp">
       <Filter>Source Files</Filter>
     </ClCompile>
+    <ClCompile Include="decl_splices.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
+    <ClCompile Include="scope_set.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
     <ClCompile Include="line_align.cpp">
       <Filter>Source Files</Filter>
     </ClCompile>
@@ -937,6 +943,18 @@
       <Filter>Header Files</Filter>
     </ClInclude>
     <ClInclude Include="field_tag.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="decl_splices.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="node_list.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="scope_set.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="owning_ptr.h">
       <Filter>Header Files</Filter>
     </ClInclude>
     <ClInclude Include="line_align.h">

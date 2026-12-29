@@ -22,14 +22,16 @@
 //      and the predecessor is in a different region, we use the predecessor's
 //      region's local id for v -- vreg ids stay global, but each region has
 //      its own local-id space.
-//   3. Per-PP materialisation : for each block, walk instructions backward
-//      starting from liveOut. Every PP gets a per-region local bitvec row
-//      written into the region's flat word buffer. Parallel-copy runs are
+//   3. Per-PP materialisation, for a block at its first query (writeRows) : walk
+//      its instructions backward starting from liveOut. Every PP gets a per-region
+//      local bitvec row. Parallel-copy runs are
 //      handled identically to the flat path (atomic transition over the run).
 
 #include <inphorm/operand_constraints.h>
 #include <inphorm/phys_reg_set.h>
 #include <inphorm/x64_regs.h>
+
+#include <platphorm/grouped_lists.h>
 
 #include <transphorm/bump_arena.h>
 #include <transphorm/cfg_pass_timer.h>
@@ -52,6 +54,7 @@
 #include <unordered_set>
 #include <memory>
 #include <stdexcept>
+#include <string>
 #include <type_traits>
 #include <vector>
 
@@ -136,6 +139,16 @@ struct LiveSet {
         ids.clear();
         stored = static_cast<int64_t>(lastRow) + 1;
     }
+    // Room for a universe of `n`, before a restart. An untracked set is exactly that wide (a
+    // row is a copy of its words); a tracked one only grows, its marks being all 0 between
+    // blocks.
+    void fit(size_t n) {
+        if (!track) { bits.resize(n); return; }
+        if (n <= bits.size()) return;
+        bits.resize(n);
+        top.resize(n);
+        rows.resize(n);
+    }
     // The set as row `row`'s, the one below the last stored. At a chunk's first row its list
     // is appended to `out` and described in `chunk`.
     void storeRow(size_t row, std::vector<Result::LiveRows>& out, Result::RowChunk* chunks) {
@@ -177,29 +190,39 @@ private:
 
 
 
-// Phase 0 : assign blocks to regions and compute per-block rowBase
-// (where each block's PP rows start in its region's flat liveWords).
-// Does NOT populate vregOfLocalId / liveWords -- those depend on the
+// What writing a block's rows needs once the build is done: the gen / kill lists (the
+// result is cached on `flat`, so they outlive it) and the working sets its walks share.
+struct RegionalRowWriter {
+    const SsaLivenessResult& flat;
+    const CFG& cfg;
+    const size_t numVars;
+    // Shared across blocks and regions: constructing one per block would allocate and zero
+    // a universe-wide bitmap every time (blocks x universe).
+    LiveSet narrow{0, false};
+    LiveSet wide{0, true};
+    BitVector liveOutOfSucc{};   // addEdgeNeeds: one successor's live-out set, by vreg
+    std::vector<RegionalLivenessResult::LiveRows> made{};   // a sparse block's lists as the walk makes them
+
+    [[noreturn]] void refuse(const CFGBlock* B, const char* what) const;
+};
+
+// Phase 0 : assign blocks to regions and count each block's PP rows.
+// Does NOT populate vregOfLocalId -- it depends on the
 // region universe, which is derived from propagation output in Phase 3.
 void setupRegionLayout(RegionalLivenessResult& r,
                        const RegionMap&         rmap,
-                       CFG&                     cfg,
-                       std::vector<size_t>&     regionRowsOut)
+                       CFG&                     cfg)
 {
-    const size_t nblocks = cfg.blocks.size();
     r.numRegions = rmap.numRegions();
     r.regions.resize(r.numRegions);
-    r.blockRegion.assign(nblocks, SIZE_MAX);
-    r.rowBaseByBlock.assign(nblocks, SIZE_MAX);
-    r.rowCountByBlock.assign(nblocks, 0);
 
     // Shared with the flat-derived build: one layout, so rowCountByBlock cannot be
     // populated by one path and left zero by the other.
-    regionRowsOut = r.layoutBlockRows(cfg, rmap);
+    r.layoutBlockRows(cfg, rmap);
 }
 
 // Phase 3 : derive each region's universe from per-vreg live-extent
-// rows in the contiguous arena buffers, then allocate per-region storage.
+// rows in the contiguous arena buffers, and choose how its rows are stored.
 //
 // A vreg v belongs to region R iff its LOCAL bit needs to be touched at
 // any PP in any block of R during materialisation. That covers :
@@ -213,14 +236,12 @@ void setupRegionLayout(RegionalLivenessResult& r,
 // choice at the allocation site for the break-even arithmetic.
 static constexpr size_t kSparseMinWordsPerRow = 15;
 
-void deriveRegionUniversesAndAllocateStorage(
+void deriveRegionUniverses(
     RegionalLivenessResult&             r,
     CFG&                                cfg,
     const SsaLivenessResult&            flat,
-    const std::vector<std::vector<uint32_t>>& liveOutOfBlock,
-    const std::vector<size_t>&          regionRows,
-    size_t                              numVars,
-    size_t                              /*nblocks*/)
+    const GroupedLists<uint32_t>&       liveOutOfBlock,
+    size_t                              numVars)
 {
     BumpArena& arena = *r.arena_;
 
@@ -302,27 +323,9 @@ void deriveRegionUniversesAndAllocateStorage(
         // sparse row of 30 ids would be 120. This is why the choice is per region
         // and not a global flag.
         rs.sparse = rs.wordsPerRow > kSparseMinWordsPerRow;
-        if (rs.sparse) {
-            // The chunks are made by Materialise (rows are produced there).
-            rs.liveWords    = nullptr;
-            rs.liveWordsLen = 0;
-            continue;
-        }
-        rs.liveWordsLen = regionRows[rid] * rs.wordsPerRow;
-        rs.liveWords    = arena.allocate_n<uint64_t>(rs.liveWordsLen);
-        // This memset is O(n^2) -- liveWordsLen is (program points) x
-        // (localNumVars/64), a 50 MB zero-fill at 20,000 instructions (~121 ms of
-        // a ~529 ms compile). Deleting it is safe -- Phase 4 writes every
-        // allocated row (setupRegionLayout and Materialise share the block
-        // filter, and storeRow covers the liveOut row plus every instruction
-        // row) -- but does not move wall clock: the 121 ms is PAGE FAULTS on
-        // fresh arena, not zeroing work, and Materialise pays them instead
-        // (40 -> 175 ms). Not worth making "every row is written" load-bearing
-        // for correctness. The real cost is the O(n^2) per-program-point storage
-        // itself: Univ::Alloc is ~96% of DeriveUniverses at 4,000 statements
-        // (exponent 1.98), the Scan and GenKill parts the rest.
-        std::memset(rs.liveWords, 0, rs.liveWordsLen * sizeof(uint64_t));
-        r.totalLiveWordsBytes += rs.liveWordsLen * sizeof(uint64_t);
+        // The rows themselves are allocated by the walk that writes them (writeRows),
+        // a block at a time: (program points) x (localNumVars/64) words is the O(n^2)
+        // part of a dense region, and most of its cost is page faults on fresh arena.
     }
 }
 
@@ -338,7 +341,7 @@ struct RegionalLivenessBuild {
     size_t wordsPerRow = 0;
     size_t bufWords = 0;
     // The live-out facts, BLOCK-major: the vregs live out of each block (see propagate).
-    std::vector<std::vector<uint32_t>> liveOutOfBlock{};
+    GroupedLists<uint32_t> liveOutOfBlock{};
     uint64_t* liveOutBuf = nullptr;
 
     void setRow(uint64_t* buf, size_t v, size_t b) const {
@@ -356,14 +359,6 @@ struct RegionalLivenessBuild {
     void propagate();
     void fillLiveOutBuf();
     void probePropagation();
-    void materialise();
-    // A sparse region's chunks and their lists as its blocks make them.
-    struct SparseRows {
-        std::vector<RegionalLivenessResult::RowChunk> chunks;
-        std::vector<RegionalLivenessResult::LiveRows> liveRows;
-    };
-    void materialiseBlock(CFGBlock* B, std::vector<std::unique_ptr<LiveSet>>& working,
-                          std::vector<SparseRows>& sparse);
     void verify();
 };
 
@@ -391,20 +386,18 @@ RegionalLivenessResult buildRegionalLivenessNative(
     RegionalLivenessBuild b{flat, cfg, am, r, numVars};
     b.traceRebuild();
 
-    // Set up the per-block region assignment + rowBase. Does NOT populate
-    // vregOfLocalId / liveWords -- those need regionVRegs which is derived
+    // Set up the per-block region assignment + row counts. Does NOT populate
+    // vregOfLocalId -- it needs regionVRegs which is derived
     // AFTER propagation (Phase 3 below).
-    std::vector<size_t> regionRows;
     {
         CFG_PASS_TIME("Regional::SetupShell");
-        setupRegionLayout(r, rmap, cfg, regionRows);
+        setupRegionLayout(r, rmap, cfg);
     }
     if (r.numRegions == 0) return r;
 
     b.nblocks = cfg.numBlocks();
     b.wordsPerRow = (b.nblocks + 63) / 64;
     b.bufWords    = numVars * b.wordsPerRow;
-    b.liveOutOfBlock.assign(b.nblocks, {});
     b.propagate();
 
     static const bool probeProp = kRegionalProbeProp.asBool();
@@ -422,14 +415,11 @@ RegionalLivenessResult buildRegionalLivenessNative(
     // ------------------------------------------------------------------
     {
         CFG_PASS_TIME("Regional::DeriveUniverses");
-        deriveRegionUniversesAndAllocateStorage(
-            r, cfg, flat, b.liveOutOfBlock,
-            regionRows, numVars, b.nblocks);
+        deriveRegionUniverses(r, cfg, flat, b.liveOutOfBlock, numVars);
     }
-    b.materialise();
-    b.verify();
-
     r.liveOutOfBlock = std::move(b.liveOutOfBlock);
+    r.rowWriter = std::shared_ptr<RegionalRowWriter>(new RegionalRowWriter{flat, cfg, numVars});
+    b.verify();
     return r;
 }
 
@@ -545,7 +535,7 @@ void RegionalLivenessBuild::traceRebuild() {
     // truth consulted by the verifier probes (DeriveUniverses uses the
     // equivalent set-union form). It reads liveOutBuf by reference, so it's
     // valid once liveOutBuf is assigned inside the propagation block.
-    // The live-out facts, BLOCK-major: the vregs live out of each block. Materialise
+    // The live-out facts, BLOCK-major: the vregs live out of each block. writeRows
     // reads exactly this list per block, and DeriveUniverses builds the universes from
     // it. The same facts as a vregs x blocks bit buffer (a visited marker, memset
     // and scanned on every build) would be the largest quadratic term in regional
@@ -565,7 +555,7 @@ void RegionalLivenessBuild::propagate() {
     //       distinct input vreg -- is live-out of P. Skipping NO_REG would leave phiDst
     //       invisible at P, and the colorer would overlay co-reloaded phis on one
     //       register at the back-edge.
-    std::vector<std::pair<uint32_t, uint32_t>> seeds;   // (vreg, block id)
+    std::vector<GroupedLists<uint32_t>::Entry> seeds;   // (vreg, block id)
     for (auto& blkPtr : cfg.blocks) {
         if (!blkPtr->reachable || !blkPtr->irBlock) continue;
         CFGBlock* B = blkPtr.get();
@@ -586,14 +576,8 @@ void RegionalLivenessBuild::propagate() {
             }
         }
     }
-    std::vector<uint32_t> seedStart(numVars + 1, 0);
-    for (const auto& s : seeds) ++seedStart[s.first + 1];
-    for (size_t vi = 0; vi < numVars; ++vi) seedStart[vi + 1] += seedStart[vi];
-    std::vector<uint32_t> seedBlock(seeds.size());
-    {
-        std::vector<uint32_t> fill(seedStart.begin(), seedStart.end() - 1);
-        for (const auto& s : seeds) seedBlock[fill[s.first]++] = s.second;
-    }
+    GroupedLists<uint32_t> seedBlocks;   // by vreg
+    seedBlocks.build(numVars, seeds);
 
     // Boissinot per-variable upward propagation: v is live out of every block reached
     // backward from its seeds, and a block that defines v stops the walk upward.
@@ -601,23 +585,26 @@ void RegionalLivenessBuild::propagate() {
     std::vector<uint32_t> defStamp(nblocks, 0);
     std::vector<CFGBlock*> stack;
     stack.reserve(nblocks);
+    std::vector<GroupedLists<uint32_t>::Entry> liveOut;   // (block id, vreg)
+    liveOut.reserve(seeds.size());
     uint32_t epoch = 0;
     for (size_t vi = 0; vi < numVars; ++vi) {
-        if (seedStart[vi] == seedStart[vi + 1]) continue;
+        const auto seedsOfV = seedBlocks[vi];
+        if (seedsOfV.empty()) continue;
         ++epoch;
         flat.stampDefBlocks(cfg.function->regOf(VRegId{static_cast<uint32_t>(vi)}), defStamp, epoch);
-        for (uint32_t k = seedStart[vi]; k < seedStart[vi + 1]; ++k)
-            stack.push_back(cfg.blocks[seedBlock[k]].get());
+        for (uint32_t bid : seedsOfV) stack.push_back(cfg.blocks[bid].get());
         while (!stack.empty()) {
             CFGBlock* B = stack.back(); stack.pop_back();
             if (visited[B->id] == epoch) continue;
             visited[B->id] = epoch;
-            liveOutOfBlock[B->id].push_back(static_cast<uint32_t>(vi));
+            liveOut.push_back({static_cast<uint32_t>(B->id), static_cast<uint32_t>(vi)});
             if (defStamp[B->id] == epoch) continue;  // def kills upward flow
             for (CFGBlock* P : B->predecessors)
                 if (P->reachable && visited[P->id] != epoch) stack.push_back(P);
         }
     }
+    liveOutOfBlock.build(nblocks, liveOut);
     }  // end Regional::Propagate scope
 }
 
@@ -694,91 +681,79 @@ void RegionalLivenessBuild::probePropagation() {
     }  // end of the probe block
 }
 
+void RegionalRowWriter::refuse(const CFGBlock* B, const char* what) const {
+    std::string stack;
+    for (const char* s : cfg_pass_timer::scopeStack()) { stack += s; stack += " > "; }
+    throw std::logic_error("regional liveness: the first query of block " + blockId(B) + " of " +
+                           (cfg.function ? cfg.function->name.c_str() : "?") + " comes after " + what +
+                           " -- take its rows before the edit, keepRowsForEdit (under: " + stack + ")");
+}
+
+bool RegionalLivenessResult::isLiveInto(const CFGBlock* B, VReg v) const {
+    if (!rowWriter) throw std::logic_error("regional liveness: no lists for block " + blockId(B));
+    const SsaLivenessResult& flat = rowWriter->flat;
+    if (flat.usesBeforeDefIn(B->id, v)) return true;
+    // Ascending: propagation visits the vregs in order.
+    const auto out = liveOutOfBlock[B->id];
+    return std::binary_search(out.begin(), out.end(), v.num()) && !flat.definesIn(B->id, v);
+}
+
     // ------------------------------------------------------------------
-    // Phase 4 : Per-PP materialisation in REGIONAL local bitvecs.
+    // Phase 4 : Per-PP materialisation in REGIONAL local bitvecs, for one block.
     //
-    //     For each block B with region R(B), build liveOut[B] as a local
-    //     bitvec of width localNumVars(R(B)) by checking each vreg in
-    //     vregOfLocalId against its `liveOutByVReg` bit. Then walk
+    //     For the block B with region R(B), build liveOut[B] as a local
+    //     bitvec of width localNumVars(R(B)) from its liveOutOfBlock list. Then walk
     //     instructions backward, mutating the local bitvec, storing each PP.
     //
     //     Parallel-copy run handling : a contiguous run of FLAG_PARALLEL_COPY
     //     instructions is atomic (kill all dsts, add all srcs, stamp the
     //     same row at every interior position). Mirrors ssa_liveness.cpp.
     // ------------------------------------------------------------------
-void RegionalLivenessBuild::materialise() {
+void RegionalLivenessResult::writeRows(const CFGBlock* B) const {
     cfg_pass_timer::Scope _mat("Regional::Materialise");
-    std::vector<SparseRows> sparse(r.numRegions);
-    r.chunkBaseByBlock.assign(cfg.blocks.size(), SIZE_MAX);
-    // One working set per region, reused across its blocks: constructing one per block
-    // would allocate and zero a universe-wide bitmap every time (blocks x universe). A
-    // sparse set is reset by clearing just the ids it holds; a dense one (a small
-    // universe, by the layout's choice) by clearing its few words.
-    std::vector<std::unique_ptr<LiveSet>> working(r.numRegions);
-    for (auto& blkPtr : cfg.blocks) {
-        if (!blkPtr->reachable || !blkPtr->irBlock) continue;
-        materialiseBlock(blkPtr.get(), working, sparse);
-    }
-
-    // Copy each sparse region's chunks into the arena, which is what the accessors
-    // read. Done after the block walk because a region's rows come from several
-    // blocks and the total is not known until all of them are materialised.
-    auto toArena = [&](const auto& from, auto*& to) {
-        using T = std::remove_reference_t<decltype(*to)>;
-        to = r.arena_->allocate_n<T>(from.size() ? from.size() : 1);
-        std::copy(from.begin(), from.end(), to);
-        r.totalLiveWordsBytes += from.size() * sizeof(T);
-    };
-    for (size_t rid = 0; rid < r.numRegions; ++rid) {
-        RegionalLivenessResult::RegionStorage& rs = r.regions[rid];
-        if (!rs.sparse) continue;
-        toArena(sparse[rid].chunks, rs.chunks);
-        toArena(sparse[rid].liveRows, rs.liveRows);
-    }
-}
-
-// One block's per-PP rows, walked backward from its live-out set.
-void RegionalLivenessBuild::materialiseBlock(CFGBlock* B,
-                                             std::vector<std::unique_ptr<LiveSet>>& working,
-                                             std::vector<SparseRows>& sparse) {
+    if (!rowWriter) throw std::logic_error("regional liveness: no rows for block " + blockId(B));
+    RegionalRowWriter& w = *rowWriter;
+    const SsaLivenessResult& flat = w.flat;
+    const CFG& cfg = w.cfg;
+    const size_t numVars = w.numVars;
     {
-        size_t rid = r.blockRegion[B->id];
-        if (rid == SIZE_MAX) return;
-        RegionalLivenessResult::RegionStorage& rs = r.regions[rid];
+        const RegionStorage& rs = regions[blockRegion[B->id]];
+        BlockRows& out = blockRows[B->id];
         const VReg*  locId  = rs.vregOfLocalId;
         const size_t locN   = rs.localNumVars;
-        size_t localN = rs.localNumVars;
-        size_t startRow = r.rowBaseByBlock[B->id];
 
         // liveOut(B) in the local universe: each vreg live out of B (liveOutOfBlock)
         // that the region's universe holds.
         const auto& instrs = B->irBlock->instructions;
         size_t n = instrs.size();
-        std::unique_ptr<LiveSet>& slot = working[rid];
-        if (!slot) slot = std::make_unique<LiveSet>(localN, rs.sparse);
-        slot->restart(n);
-        LiveSet& cur = *slot;
+        if (n + 1 != rowCountByBlock[B->id]) w.refuse(B, "its instruction count changed");
+        StreamSig sig;   // of the instructions walked, against the ones the build saw
+        LiveSet& cur = rs.sparse ? w.wide : w.narrow;
+        cur.fit(locN);
+        cur.restart(n);
         for (uint32_t vi : liveOutOfBlock[B->id]) {
             if (vi >= numVars) continue;
             const size_t lid = lookupLid(locId, locN, cfg.function->regOf(VRegId{vi}));
             if (lid != SIZE_MAX) cur.set(lid);
         }
 
-        SparseRows& made = sparse[rid];
-        const size_t chunkBase = made.chunks.size();
-        if (rs.sparse) {
-            r.chunkBaseByBlock[B->id] = chunkBase;
-            made.chunks.resize(chunkBase + n / RegionalLivenessResult::kChunkRows + 1);
-        }
+        auto inArena = [&](size_t count, auto*& to) {
+            using T = std::remove_reference_t<decltype(*to)>;
+            to = arena_->allocate_n<T>(count);
+            totalLiveWordsBytes += count * sizeof(T);
+        };
+        w.made.clear();
+        if (rs.sparse) inArena(n / kChunkRows + 1, out.chunks);
+        else inArena((n + 1) * rs.wordsPerRow, out.words);
         // ONE storeRow for both representations, so the walk below -- which carries
         // the parallel-copy-run and PHI handling that mirrors flat liveness -- is
         // untouched by the representation change. Every row once, from the last up.
         auto storeRow = [&](size_t pp, LiveSet& ls) {
             if (rs.sparse) {
-                ls.storeRow(pp, made.liveRows, made.chunks.data() + chunkBase);
+                ls.storeRow(pp, w.made, out.chunks);
                 return;
             }
-            std::memcpy(rs.liveWords + (startRow + pp) * rs.wordsPerRow,
+            std::memcpy(out.words + pp * rs.wordsPerRow,
                         ls.bits.words(), rs.wordsPerRow * sizeof(uint64_t));
         };
 
@@ -789,7 +764,11 @@ void RegionalLivenessBuild::materialiseBlock(CFGBlock* B,
         const size_t tailJmp = edgeSplitTailJmp(instrs);
         auto addEdgeNeeds = [&](const BasicBlock* target) {
             const CFGBlock* S = B->requireSuccessor(cfg, target);
-            BitVector outS(numVars);
+            if (phiStreamSig(S->irBlock->instructions) != flat.phiSig_[S->id])
+                w.refuse(B, "a successor's phis changed");
+            BitVector& outS = w.liveOutOfSucc;
+            outS.resize(numVars);
+            outS.clearAll();
             for (uint32_t vi : liveOutOfBlock[S->id]) if (vi < numVars) outS.set(vi);
             for (uint32_t vi : liveOutOfBlock[B->id]) {
                 if (vi >= numVars) continue;
@@ -808,7 +787,7 @@ void RegionalLivenessBuild::materialiseBlock(CFGBlock* B,
         // After the trailing jmp, and before it (it reads nothing): its target's needs.
         if (tailJmp != SIZE_MAX) {
             cur.restart(n);
-            addEdgeNeeds(instrs[tailJmp].targetBlock);
+            addEdgeNeeds(instrs[tailJmp].targetBlock());
         }
         storeRow(n, cur);                  // the point after the last instruction
 
@@ -816,16 +795,15 @@ void RegionalLivenessBuild::materialiseBlock(CFGBlock* B,
         for (size_t i = n; i-- > 0; ) {
             const Instruction& I = instrs[i];
             if (i == tailJmp) {
+                uses.clear();
+                InstrAccess::getUses(I, uses);
+                sig.step(I, InstrAccess::getDef(I), uses);
                 storeRow(i, cur);
                 continue;
             }
             if (I.hasFlag(FLAG_PARALLEL_COPY)) {
                 // Find the parallel-copy run's beginning. Mirrors flat.
-                size_t s = i;
-                while (s > 0 && instrs[s - 1].hasFlag(FLAG_PARALLEL_COPY) &&
-                       !instrs[s - 1].hasFlag(FLAG_PM_LAST)) {
-                    --s;
-                }
+                const size_t s = parallelCopyRunStart(instrs, i);
                 for (size_t j = s; j <= i; ++j) {
                     VReg d = InstrAccess::getDef(instrs[j]);
                     if (d != NO_REG && d.num() < numVars) {
@@ -833,9 +811,10 @@ void RegionalLivenessBuild::materialiseBlock(CFGBlock* B,
                         if (lid != SIZE_MAX) cur.clear(lid);
                     }
                 }
-                for (size_t j = s; j <= i; ++j) {
+                for (size_t j = i + 1; j-- > s;) {
                     uses.clear();
                     InstrAccess::getUses(instrs[j], uses);
+                    sig.step(instrs[j], InstrAccess::getDef(instrs[j]), uses);
                     for (VReg u : uses) {
                         if (u == NO_REG || u.num() >= numVars) continue;
                         size_t lid = lookupLid(locId, locN, u);
@@ -848,6 +827,8 @@ void RegionalLivenessBuild::materialiseBlock(CFGBlock* B,
             }
             if (I.op == OpRegistry::PHI) {
                 VReg def = InstrAccess::getDef(I);
+                uses.clear();
+                sig.step(I, def, uses);
                 if (def != NO_REG && def.num() < numVars) {
                     size_t lid = lookupLid(locId, locN, def);
                     if (lid != SIZE_MAX) cur.clear(lid);
@@ -863,15 +844,22 @@ void RegionalLivenessBuild::materialiseBlock(CFGBlock* B,
             markGprsLiveLocal(cur, inphorm::implicitDefs(I.core()), locId, locN, false);
             uses.clear();
             InstrAccess::getUses(I, uses);
+            sig.step(I, def, uses);
             for (VReg u : uses) {
                 if (u == NO_REG || u.num() >= numVars) continue;
                 size_t lid = lookupLid(locId, locN, u);
                 if (lid != SIZE_MAX) cur.set(lid);
             }
             markGprsLiveLocal(cur, inphorm::implicitUses(I.core()), locId, locN, true);
-            if (tailJmp != SIZE_MAX && isCondJumpOp(I.op)) addEdgeNeeds(I.targetBlock);
+            if (tailJmp != SIZE_MAX && isCondJumpOp(I.op)) addEdgeNeeds(I.targetBlock());
             storeRow(i, cur);
         }
+        if (sig.value != flat.streamSig_[B->id]) w.refuse(B, "its instructions changed");
+        if (rs.sparse) {
+            inArena(w.made.size(), out.liveRows);
+            std::copy(w.made.begin(), w.made.end(), out.liveRows);
+        }
+        out.written = true;
     }
 }
 

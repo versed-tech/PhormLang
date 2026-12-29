@@ -99,6 +99,13 @@ struct OperandShape {
 // The authority. Returns the IR operand shape for `op`. Each op's answer is kept once worked out.
 OperandShape operandShape(Op op);
 
+// The source slots of `op` whose role is Present -- encoded, but no value is read there -- as
+// kSlot bits. What a walk over an instruction's uses needs of the shape. Kept per op, as shapes are.
+constexpr uint32_t kSlotRs1 = 1u;
+constexpr uint32_t kSlotRs2 = 2u;
+constexpr uint32_t kSlotRs3 = 4u;
+uint32_t valuelessSources(Op op);
+
 // Forget every kept answer: the runtime ops were registered again (initOpRegistry after a test's
 // reset), so an Op value may now name another op.
 void clearOperandShapeCache();

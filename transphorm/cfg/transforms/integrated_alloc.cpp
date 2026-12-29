@@ -6,6 +6,7 @@
 #include <inphorm/x64_regs.h>
 
 #include <platphorm/flat_map.h>
+#include <platphorm/grouped_lists.h>
 
 #include <transphorm/cfg_pass_timer.h>  // per-module sub-phase attribution
 #include <transphorm/compile_trace.h>  // [verify-ipa] per-value clobber-mask verdicts
@@ -94,20 +95,18 @@ IntegratedSpillColor::buildBiasAdjacency(CFG& cfg, AnalysisManager& am) {
     // for v, a free color held by a copy-or-phi-related neighbour is preferred
     // so the relating MOV becomes a self-move that the rewrite pass drops.
     //
-    // Dense vector indexed by VReg : `biasAdj[v]` is the list of copy/phi-related
-    // partners, O(1) lookup ; the vector grows lazily as addEdge sees
-    // higher-numbered vregs. Each edge carries its copy's block frequency (see
-    // BiasEdge); bias-freq-rank orders partners by it, copy-cost-color sums it.
-    std::vector<std::vector<std::pair<uint64_t, VReg>>> weighted;
+    // Indexed by VReg : `biasAdj[v]` is the list of copy/phi-related partners, O(1)
+    // lookup, up to the highest-numbered vreg with one. Each edge carries its copy's
+    // block frequency (see BiasEdge); bias-freq-rank orders partners by it,
+    // copy-cost-color sums it.
+    std::vector<BiasAdj::Entry> edges;
+    size_t groups = 0;
     uint64_t curFreq = 0;
-    auto ensure = [&](VReg v) {
-        if (v.num() >= weighted.size()) weighted.resize(v.num() + 1);
-    };
     auto addEdge = [&](VReg a, VReg b) {
         if (a == NO_REG || b == NO_REG || a == b) return;
-        ensure(a); ensure(b);
-        weighted[a.num()].push_back({curFreq, b});
-        weighted[b.num()].push_back({curFreq, a});
+        groups = std::max<size_t>(groups, size_t(std::max(a.num(), b.num())) + 1);
+        edges.push_back({a.num(), {curFreq, b}});
+        edges.push_back({b.num(), {curFreq, a}});
     };
     // Two-address affinity bias. An SSE binop `rd = rs1 OP rs2` lowers
     // (emit_prepare) to a 2-address `op rd, src` that requires rd to share a
@@ -183,23 +182,19 @@ IntegratedSpillColor::buildBiasAdjacency(CFG& cfg, AnalysisManager& am) {
     // Off because it measured a regression: it removes the hot copy it targets,
     // but ranking partners changes colour choices program-wide, and the net is
     // worse (callpress `pin` -10.84% -> -9.84%, no kernel improved).
-    BiasAdj adj(weighted.size());
+    //
+    // The frequency stays on the edge either way: under `copy-cost-color`
+    // pickBiasColor sums it per candidate colour, which ordering the list
+    // cannot express.
+    BiasAdj adj;
+    adj.build(groups, edges);
     static const bool rank = kBiasFreqRank.asBool();
-    for (size_t v = 0; v < weighted.size(); ++v) {
-        auto& w = weighted[v];
-        if (rank) {
-            std::stable_sort(w.begin(), w.end(),
-                             [](const std::pair<uint64_t, VReg>& a,
-                                const std::pair<uint64_t, VReg>& b) {
-                                 return a.first > b.first;
-                             });
+    if (rank)
+        for (size_t v = 0; v < adj.size(); ++v) {
+            const auto partners = adj[v];
+            std::stable_sort(partners.begin(), partners.end(),
+                             [](const BiasEdge& a, const BiasEdge& b) { return a.freq > b.freq; });
         }
-        adj[v].reserve(w.size());
-        // The frequency is carried on the edge: under `copy-cost-color`
-        // pickBiasColor sums it per candidate colour, which ordering the list
-        // (kBiasFreqRank) cannot express.
-        for (const auto& e : w) adj[v].push_back(BiasEdge{e.first, e.second});
-    }
     return adj;
 }
 
@@ -223,8 +218,8 @@ static void forEachReturnRegisterValue(const CFG& cfg, F&& f) {
     for (const auto& blk : cfg.blocks) {
         if (!blk->reachable || !blk->irBlock) continue;
         for (const Instruction& in : blk->irBlock->instructions) {
-            if (isCallOp(in.op)) { if (x64::isVirtualReg(in.callResult)) f(in.callResult, blk.get()); }
-            else if (in.op == OpRegistry::RETURN) { if (x64::isVirtualReg(in.retValue)) f(in.retValue, blk.get()); }
+            if (isCallOp(in.op)) { if (x64::isVirtualReg(in.callResult())) f(in.callResult(), blk.get()); }
+            else if (in.op == OpRegistry::RETURN) { if (x64::isVirtualReg(in.retValue())) f(in.retValue(), blk.get()); }
         }
     }
 }
@@ -312,11 +307,11 @@ void IntegratedSpillColor::brokenCopyWeights(CFG& cfg, AnalysisManager& am,
 // never the decision): the partner list with each partner's colour AND weight,
 // the per-colour totals, what first-free would have taken, and what cost took.
 static int pickBiasColor(VReg v,
-                         const std::vector<BiasEdge>* partners,
+                         BiasPartners partners,
                          const ClassState& cs, uint32_t k, ColorSet used,
                          bool trace)
 {
-    if (!partners || partners->empty()) return -1;
+    if (partners.empty()) return -1;
     static const bool noCoalesce = noCoalesceOn();   // diagnostic toggle
     if (noCoalesce) return -1;
 
@@ -327,7 +322,7 @@ static int pickBiasColor(VReg v,
     // ties are common, and an arbitrary tie-break alone moves code).
     static const bool byCost = kCopyCostColor.asBool();
     int firstFree = -1;
-    for (const BiasEdge& e : *partners) {
+    for (const BiasEdge& e : partners) {
         int c = cs.colorOf(e.partner);
         if (c < 0 || static_cast<uint32_t>(c) >= k) continue;
         if (!used.contains(c)) { firstFree = c; break; }
@@ -336,7 +331,7 @@ static int pickBiasColor(VReg v,
 
     uint64_t score[ColorSet::kCapacity] = {0};
     bool any = false;
-    for (const BiasEdge& e : *partners) {
+    for (const BiasEdge& e : partners) {
         int c = cs.colorOf(e.partner);
         if (c < 0 || static_cast<uint32_t>(c) >= k) continue;
         if (used.contains(c)) continue;          // not available: no vote
@@ -359,7 +354,7 @@ static int pickBiasColor(VReg v,
 
     if (trace) {
         std::string ps;
-        for (const BiasEdge& e : *partners) {
+        for (const BiasEdge& e : partners) {
             const int c = cs.colorOf(e.partner);
             ps += " v" + std::to_string(static_cast<int>(e.partner.num()))
                 + "=c" + std::to_string(c)
@@ -373,7 +368,7 @@ static int pickBiasColor(VReg v,
         fprintf(stderr,
             "[BIAS] v%d used=0x%04x parts=%zu |%s | totals:%s | firstFree=c%d "
             "cost=c%d %s\n",
-            static_cast<int>(v.num()), used.bits, partners->size(), ps.c_str(),
+            static_cast<int>(v.num()), used.bits, partners.size(), ps.c_str(),
             ss.empty() ? " -" : ss.c_str(), firstFree, best,
             (firstFree == best) ? "AGREE" : "DIVERGE");
     }
@@ -498,7 +493,7 @@ bool pickCalleeSavedFirst(ClassState& cs, VReg v, ColorSet& used, ColorSet forbi
 // (`reserve`), falling back to the smallest free when every free
 // colour is reserved -- affinity never forces a spill. -1 when none is free.
 // `reserveBy[c]` names the affiliate holding c, for the trace only.
-static int pickColor(VReg v, int preferred, const std::vector<BiasEdge>* biasPartners,
+static int pickColor(VReg v, int preferred, BiasPartners biasPartners,
                      const ClassState& cs, uint32_t k, ColorSet used,
                      ColorSet reserve, const VReg* reserveBy, bool trace,
                      PickVia& via) {
@@ -865,8 +860,7 @@ bool IntegratedSpillColor::tryColorOnce(
         used |= forbidden;
 
         const int preferred = cs.preferredColorOf(v);
-        const std::vector<BiasEdge>* biasPartners =
-            (v.num() < biasAdj.size()) ? &biasAdj[v.num()] : nullptr;
+        const BiasPartners biasPartners = biasAdj[v.num()];
         auto pick = [&](ColorSet taken) {
             return pickColor(v, preferred, biasPartners, cs, k, taken, reserve,
                              reserveBy, colorTrace_, pickVia);
@@ -972,7 +966,7 @@ struct DomWalkColorRun {
     ColorSet forbid{};
     ColorSet forbidden{};   // forbid's colours the class has
     int preferred{};
-    const std::vector<BiasEdge>* biasPartners{};
+    BiasPartners biasPartners{};
     PickVia pickVia{};
     bool needCallee{};
     // Who holds each value (values' copy roots), built on first use.
@@ -1101,8 +1095,7 @@ bool DomWalkColorRun::colorEntryVreg(VReg v, F&& forEachLiveCb) {
     forbidden = cs.forbidOf(v) & palette;
     used |= forbidden;
     preferred = cs.preferredColorOf(v);
-    biasPartners =
-        (v.num() < biasAdj.size()) ? &biasAdj[v.num()] : nullptr;
+    biasPartners = biasAdj[v.num()];
     pickVia = PickVia::None;
     needCallee =
         haveMask && cs.mustBeCallee(v);
@@ -1224,8 +1217,7 @@ bool DomWalkColorRun::colorDef(CFGBlock* b, size_t at) {
     addDefConstraints(instr);
 
     preferred = cs.preferredColorOf(def);
-    biasPartners =
-        (def.num() < biasAdj.size()) ? &biasAdj[def.num()] : nullptr;
+    biasPartners = biasAdj[def.num()];
     pickVia = PickVia::None;   // see [COLOR-DOM]
 
     // Live-across-CALL: prefer callee-saved first; on exhaustion fall
@@ -2569,7 +2561,7 @@ void LiveVictimRound::emitRegularUses(VRegMinter& minter) {
         if (I.rs3 == victim) I.rs3 = fresh;
         if (I.mask == victim) I.mask = fresh;
         for (auto& a : I.callArgs) if (a == victim) a = fresh;
-        if (I.op == OpRegistry::RETURN && I.retValue == victim) I.retValue = fresh;
+        if (I.op == OpRegistry::RETURN && I.retValue() == victim) I.setRetValue(fresh);
         // rd is a use for stores / DROP — see InstrAccess::isRdUse.
         if (InstrAccess::isRdUse(I.op) && I.rd == victim) I.rd = fresh;
 
@@ -2969,8 +2961,7 @@ struct ColourOccupancy {
     uint32_t numPoints = 0;
     uint32_t k = 0;
     std::vector<uint32_t> pointBase;   // block id -> that block's first point id
-    std::vector<uint32_t> vregOffset;  // CSR: vreg -> range in `points`
-    std::vector<uint32_t> points;      // point ids, grouped by vreg
+    GroupedLists<uint32_t> points;     // point ids, by vreg
     std::vector<uint16_t> occ;         // k * numPoints live-value counts
     // Per cell, the XOR of (vreg id + 1) over the values counted there: where the count is 1 it
     // names the one holder, so a value's blockers on a colour are read off its own points
@@ -2997,19 +2988,15 @@ struct ColourOccupancy {
         idXor[cell] ^= vi + 1u;
     }
 
-    // A value's points, as a half-open CSR range.
-    uint32_t begin(size_t vi) const { return vregOffset[vi]; }
-    uint32_t end(size_t vi)   const { return vregOffset[vi + 1]; }
-
-    bool inRange(size_t vi) const { return vi + 1 < vregOffset.size(); }
+    bool inRange(size_t vi) const { return vi < points.size(); }
 
     // Is colour c already held at any point where v is live (or defined)?
     bool taken(VReg v, int c) const {
         const size_t vi = v.num();
         if (!usable || c < 0 || static_cast<uint32_t>(c) >= k || !inRange(vi)) return true;
         const uint16_t* row = occ.data() + static_cast<size_t>(c) * numPoints;
-        for (uint32_t i = begin(vi), e = end(vi); i < e; ++i)
-            if (row[points[i]] != 0u) return true;
+        for (uint32_t p : points[vi])
+            if (row[p] != 0u) return true;
         return false;
     }
 
@@ -3019,8 +3006,8 @@ struct ColourOccupancy {
         const size_t vi = v.num();
         if (!usable || c < 0 || static_cast<uint32_t>(c) >= k || !inRange(vi)) return false;
         const size_t row = static_cast<size_t>(c) * numPoints;
-        for (uint32_t i = begin(vi), e = end(vi); i < e; ++i) {
-            const size_t cell = row + points[i];
+        for (uint32_t p : points[vi]) {
+            const size_t cell = row + p;
             if (occ[cell] == 0u) continue;
             if (occ[cell] == 1u) f(idXor[cell] - 1u);
             else for (uint32_t id : shared.at(static_cast<uint32_t>(cell))) f(id);
@@ -3035,8 +3022,7 @@ struct ColourOccupancy {
     void moved(VReg v, int oldC, int newC) {
         const size_t vi = v.num();
         if (!usable || !inRange(vi)) return;
-        for (uint32_t i = begin(vi), e = end(vi); i < e; ++i) {
-            const uint32_t p = points[i];
+        for (uint32_t p : points[vi]) {
             if (oldC >= 0 && static_cast<uint32_t>(oldC) < k)
                 remove(static_cast<size_t>(oldC) * numPoints + p, static_cast<uint32_t>(vi));
             if (newC >= 0 && static_cast<uint32_t>(newC) < k)
@@ -3086,7 +3072,7 @@ static bool buildColourOccupancy(ColourOccupancy& o, const CFG& cfg,
     // defined there, and counted twice that point would hide its id in the cell's XOR. Points
     // are visited in increasing order within a block, so a repeat is the value's last point.
     std::vector<uint32_t> lastPoint(numVars, UINT32_MAX);
-    auto forEachPoint = [&](auto&& visit) {
+    auto forEachPoint = [&](auto&& add) {
         std::fill(lastPoint.begin(), lastPoint.end(), UINT32_MAX);
         for (auto& blkPtr : cfg.blocks) {
             if (!blkPtr || !blkPtr->reachable || !blkPtr->irBlock || blkPtr->id >= nb) continue;
@@ -3096,7 +3082,7 @@ static bool buildColourOccupancy(ColourOccupancy& o, const CFG& cfg,
             auto at = [&](VReg v, uint32_t p) {
                 if (!inClass(v) || lastPoint[v.num()] == p) return;
                 lastPoint[v.num()] = p;
-                visit(v, p);
+                add(v.num(), p);
             };
             for (size_t i = 0; i <= n; ++i) {
                 const uint32_t p = base + static_cast<uint32_t>(i);
@@ -3109,19 +3095,8 @@ static bool buildColourOccupancy(ColourOccupancy& o, const CFG& cfg,
         }
     };
 
-    std::vector<uint32_t> cnt(numVars + 1, 0u);
-    uint64_t total = 0;
-    forEachPoint([&](VReg v, uint32_t) { ++cnt[v.num()]; });
-    for (size_t vi = 0; vi < numVars; ++vi) total += cnt[vi];
-    if (total > (12u << 20)) return false;             // 48MB of point ids
-
-    o.vregOffset.assign(numVars + 1, 0u);
-    for (size_t vi = 0; vi < numVars; ++vi)
-        o.vregOffset[vi + 1] = o.vregOffset[vi] + cnt[vi];
-    o.points.assign(static_cast<size_t>(total), 0u);
-
-    std::vector<uint32_t> fill(o.vregOffset.begin(), o.vregOffset.end() - 1);
-    forEachPoint([&](VReg v, uint32_t p) { o.points[fill[v.num()]++] = p; });
+    if (o.points.count(numVars, forEachPoint) > (12u << 20)) return false;   // 48MB of point ids
+    o.points.place(forEachPoint);
 
     o.occ.assign(static_cast<size_t>(occCells), 0u);
     o.idXor.assign(static_cast<size_t>(occCells), 0u);
@@ -3130,11 +3105,10 @@ static bool buildColourOccupancy(ColourOccupancy& o, const CFG& cfg,
         if (c < 0 || static_cast<uint32_t>(c) >= k) continue;
         if (!inClass(cfg.function->regOf(VRegId{static_cast<uint32_t>(vi)}))) continue;
         const size_t row = static_cast<size_t>(c) * o.numPoints;
-        for (uint32_t i = o.vregOffset[vi], e = o.vregOffset[vi + 1]; i < e; ++i)
-            o.place(row + o.points[i], static_cast<uint32_t>(vi));
+        for (uint32_t p : o.points[vi]) o.place(row + p, static_cast<uint32_t>(vi));
     }
     CFG_DEBUG_PRINT("BiasOccupancy", "  %s: points=%u colours=%u valuePoints=%zu sharedCells=%zu\n",
-                    cfg.function->name.c_str(), o.numPoints, k, o.points.size(), o.shared.size());
+                    cfg.function->name.c_str(), o.numPoints, k, o.points.values.size(), o.shared.size());
     o.usable = true;
     return true;
 }
@@ -3314,14 +3288,10 @@ static size_t biasRepairColorsCore(
     // Whether v interferes with the partner of `e`, one of its own bias edges. Interference does
     // not depend on the colours, so it is fixed for the whole repair, while the fixpoint and the
     // rotation ask it of the same copies round after round: asked once per edge and kept.
-    std::vector<uint32_t> edgeBase(biasAdj.size() + 1, 0u);
-    for (size_t i = 0; i < biasAdj.size(); ++i)
-        edgeBase[i + 1] = edgeBase[i] + static_cast<uint32_t>(biasAdj[i].size());
     enum class Meets : uint8_t { Unasked, No, Yes };
-    std::vector<Meets> edgeMeets(edgeBase.back(), Meets::Unasked);
+    std::vector<Meets> edgeMeets(biasAdj.values.size(), Meets::Unasked);
     auto copyInterferes = [&](VReg v, const BiasEdge& e) -> bool {
-        const size_t vi = v.num();
-        Meets& kept = edgeMeets[edgeBase[vi] + static_cast<size_t>(&e - biasAdj[vi].data())];
+        Meets& kept = edgeMeets[static_cast<size_t>(&e - biasAdj.values.data())];
         if (kept == Meets::Unasked) {
             ++st.interferesCalls;
             kept = interferesQ(v, e.partner) ? Meets::Yes : Meets::No;
@@ -3355,7 +3325,6 @@ static size_t biasRepairColorsCore(
         uint64_t w = 0;
         if (xi < fixedWant.size() && c != retColour)
             for (const FixedWant& f : fixedWant[xi]) w += f.w;
-        if (xi >= biasAdj.size()) return w;
         for (const BiasEdge& e : biasAdj[xi])
             if (colorOf(e.partner) != c) w += biasEdgeWeight(e);
         return w;
@@ -3431,7 +3400,7 @@ static size_t biasRepairColorsCore(
             changed = false;
             ++st.rounds;
             for (size_t vi = 0; vi < biasAdj.size(); ++vi) {
-                const std::vector<BiasEdge>& partners = biasAdj[vi];
+                const BiasPartners partners = biasAdj[vi];
                 if (partners.empty()) continue;
                 VReg v = cfg.function->regOf(VRegId{static_cast<uint32_t>(vi)});
                 int cv = colorOf(v);
@@ -3587,9 +3556,7 @@ static size_t biasRepairColorsCore(
             met.clear();
             met.add(x);
             for (size_t at = 0; at < g.size(); ++at) {
-                const size_t gi = g[at].num();
-                if (gi >= biasAdj.size()) continue;
-                for (const BiasEdge& e : biasAdj[gi]) {
+                for (const BiasEdge& e : biasAdj[g[at].num()]) {
                     const VReg p = e.partner;
                     if (colorOf(p) != c || !movable(p) || !met.add(p)) continue;
                     g.push_back(p);
@@ -3608,9 +3575,7 @@ static size_t biasRepairColorsCore(
             std::array<uint64_t, ColorSet::kCapacity> byColour{};
             auto want = [&](int c, uint64_t w) { wanted.add(c); byColour[static_cast<size_t>(c)] += w; };
             for (VReg m : g) {
-                const size_t mi = m.num();
-                if (mi >= biasAdj.size()) continue;
-                for (const BiasEdge& e : biasAdj[mi]) {
+                for (const BiasEdge& e : biasAdj[m.num()]) {
                     const int cp = colorOf(e.partner);
                     if (cp < 0 || cp == cg || protectedV.count(e.partner) || contains(g, e.partner)) continue;
                     if (!sameTier(cg, cp) || copyInterferes(m, e)) continue;
@@ -3760,8 +3725,7 @@ static size_t biasRepairColorsCore(
                     inSet[m.num()] = static_cast<int>(groups);
                     ++setHolds[static_cast<size_t>(colorOf(m))];
                     consult(colorOf(m));
-                    if (m.num() < biasAdj.size())
-                        for (const BiasEdge& e : biasAdj[m.num()]) consult(colorOf(e.partner));
+                    for (const BiasEdge& e : biasAdj[m.num()]) consult(colorOf(e.partner));
                 }
                 ++groups;
                 to.push_back(-1);
@@ -3863,7 +3827,7 @@ static size_t biasRepairColorsCore(
                 from[i] = colorOf(chain[i].front());
                 for (VReg m : chain[i]) {
                     before += brokenWeight(m, from[i]);
-                    if (!dbg || m.num() >= biasAdj.size()) continue;
+                    if (!dbg) continue;
                     for (const BiasEdge& e : biasAdj[m.num()])
                         if (seenEdge.insert(pairOf(m, e.partner)).second)
                             edges.push_back({ m, e.partner, biasEdgeWeight(e), colorOf(e.partner) != from[i] });
@@ -5814,7 +5778,7 @@ struct RegisterValueFlow {
                     if (!callerSavedKey(key)) return;
                     if (std::find(kept.begin(), kept.end(), key) == kept.end()) val = CLOB;
                 });
-                if (x64::isVirtualReg(in.callResult)) { int k = colourKey(in.callResult); if (k >= 0) st.reg.set(k, classOf(in.callResult)); }
+                if (x64::isVirtualReg(in.callResult())) { int k = colourKey(in.callResult()); if (k >= 0) st.reg.set(k, classOf(in.callResult())); }
             } else if (in.op != OpRegistry::SPILL) {
                 VReg d = InstrAccess::getDef(in);
                 if (x64::isVirtualReg(d)) { int k = colourKey(d); if (k >= 0) st.reg.set(k, classOf(d)); }

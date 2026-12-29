@@ -70,6 +70,7 @@
 
 #include <inphorm/encoder_instruction.h>   // VReg
 #include <inphorm/vreg_map.h>
+#include <inphorm/vreg_table.h>
 
 #include <cstddef>
 #include <cstdint>
@@ -95,5 +96,5 @@ struct ScanLatch {
     VReg bound{};
 };
 const char* readScanLatch(const BasicBlock* again, const CFGBlock* Lt, VReg iv, VReg ivNext,
-                          const VRegMap<const Instruction*>& defIns,
+                          const VRegTable<const Instruction*>& defIns,
                           const VRegMap<VReg>& alongScan, int U, ScanLatch& out);

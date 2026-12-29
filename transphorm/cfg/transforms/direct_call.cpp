@@ -23,14 +23,14 @@ size_t directKnownCalls(CFG& cfg, TypeRegistry& types) {
                 haveDefs = true;
             }
             const Instruction* def = defThroughCopies(in.rs1, defIns, false);
-            if (!def || def->op != OpRegistry::FUNC_ADDR || !def->callTarget) continue;
-            const CallableInfo* target = def->callTarget;
+            if (!def || def->op != OpRegistry::FUNC_ADDR || !def->callTarget()) continue;
+            const CallableInfo* target = def->callTarget();
             if (in.hasFlag(FLAG_ACTOR_DISPATCH) && target->actorCharging) target = target->actorCharging;
             if (!linkedFunction(target)) continue;
             if (ownedRegisterResultType(in, types)) continue;
             in.op = OpRegistry::CALL;
-            in.funcName = qualifiedCallName(target);
-            in.callTarget = target;
+            in.setFuncName(qualifiedCallName(target));
+            in.setCallTarget(target);
             in.rs1 = NO_REG;
             in.clearFlag(FLAG_ACTOR_DISPATCH);
             ++rewritten;

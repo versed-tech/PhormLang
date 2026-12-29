@@ -541,6 +541,7 @@ struct LicmLoopRun {
     PhysRegSet loopWrittenAny{};   // every register the loop writes
     std::vector<size_t> emitOrder{};
     std::vector<std::vector<MemorySSAResult::HoistEdit::Item>> hoistSegments{};
+    VRegSet clonedDefs{};   // in-loop defs a hoisted instruction now reads through a clone
     bool modified = false;
 
     // The pressure gate's register budget and running count.
@@ -572,7 +573,9 @@ struct LicmLoopRun {
     bool setUp();
     void findInvariants();
     void prepareHoist();
-    void decideHoists();
+    bool decideHoists();
+    bool anyToHoist() const;
+    void declineLiveIntoHeader();
     void pressureGate();
     void gateEachInstr(HoistBudget& budget, VRegMap<int>& useByAccepted);
     void gateByGroup(HoistBudget& budget, const GatePoints& near);
@@ -583,6 +586,7 @@ struct LicmLoopRun {
     void traceNotHoisted();
     void computeEmitOrder();
     void emitHoists();
+    bool locationsPredateClones(const MemorySSAResult& mssa) const;
     void settleAnalyses();
     bool promote();
 };
@@ -603,8 +607,12 @@ bool LoopInvariantCodeMotion::processLoop(CFG& cfg, LoopInfo* loop, AnalysisMana
 
     r.prepareHoist();
     CFG_PASS_TIME("LICM::Hoist");
-    { CFG_PASS_TIME("LICM::Decide");
-      r.decideHoists(); }
+    const bool anyLeft = [&]{ CFG_PASS_TIME("LICM::Decide");
+                              return r.decideHoists(); }();
+    if (!anyLeft) {   // the steps up to the promotion act only for a candidate to hoist
+        if (cfgDebugActive()) r.traceNotHoisted();
+        return r.promote();
+    }
     static const bool licmPressureGate = kLicmPressureGate.asBool();
     if (licmPressureGate) { CFG_PASS_TIME("LICM::Gate");
                             r.pressureGate(); }
@@ -825,8 +833,9 @@ void LicmLoopRun::prepareHoist() {
     }
 }
 
-// The first `willHoist` verdict per candidate: safe to hoist, and worth it.
-void LicmLoopRun::decideHoists() {
+// The first `willHoist` verdict per candidate: safe to hoist, and worth it. False when no
+// candidate is left.
+bool LicmLoopRun::decideHoists() {
     const bool rematGate = !kSkipLicmRematGate;
     static const bool speculateStackLoads = kLicmSpeculateStackLoads.asBool();
     willHoist.assign(invariantInstrs.size(), false);
@@ -846,39 +855,11 @@ void LicmLoopRun::decideHoists() {
         }
     }
 
-    // WHAT IS LIVE INTO THE HEADER cannot be hoisted's destination. This IR is not SSA: a
-    // def writes a register that may already hold a value. Hoisting moves the write to
-    // before the loop's first instruction, so a register whose value from before the loop
-    // is still read -- inside the loop before the def, or after it along a path that skips
-    // the def -- would read the hoisted value instead. Both tiers of isSafeToHoist argue
-    // about whether the def may RUN early (it cannot trap; its block dominates the exits),
-    // neither about what it OVERWRITES; for a fresh value that question does not arise,
-    // which is why speculation is sound for LLVM's SSA and was not here (`a = 0.92` under
-    // a branch that never runs, hoisted over the `a = 0.0` the return read).
-    const KeptLiveness* kept = licmKeptLiveness(cfg, am, licm.gateLive_, *licm.minter_);
-    const BitVector headerLiveIn = kept ? kept->liveInOf(*loop->header) : BitVector{};
-
     for (size_t i = 0; i < invariantInstrs.size(); ++i) {
         CFGBlock* b = invariantInstrs[i].first;
         size_t k = invariantInstrs[i].second;
         if (k >= b->irBlock->instructions.size()) continue;
         const Instruction& cand = b->irBlock->instructions[k];
-        {
-            // EXCEPT AN IN-PLACE WIDEN (`movsxd v21, v21`, an outer IV widened to index the
-            // inner loop): it writes its register's own value back, only wider, so running it
-            // once before the loop leaves every reader the value it read -- and its register is
-            // live in by construction, the widen reading it. (collectLoopDefinitions draws the
-            // same line: a self-widen is not an assignment.)
-            const VReg d = InstrAccess::getDef(cand);
-            const bool selfWiden = cand.op == Op::MOVX_RR && cand.rd == cand.rs1;
-            if (!kept || (!selfWiden && d != NO_REG && static_cast<size_t>(d.num()) < headerLiveIn.size() &&
-                          headerLiveIn.test(static_cast<size_t>(d.num())))) {
-                if (cfgDebugActive())
-                    CFG_DEBUG_PRINT("LICM", "      DECLINE %s : %s\n", renderInstr(cand).c_str(),
-                                    kept ? "its destination is live into the loop" : "no liveness");
-                continue;
-            }
-        }
         // Decline trivially-rematerializable candidates (see kSkipLicmRematGate):
         // recompute-at-use is as cheap as the hoist and avoids pinning a register
         // / blocking address-mode folding. The closure pass below then drops any
@@ -930,6 +911,50 @@ void LicmLoopRun::decideHoists() {
                 b == loop->header ? "" : " -- NOT the header",
                 undominatedExit ? ", does not dominate exiting " : "",
                 undominatedExit ? blockId(undominatedExit).c_str() : "");
+        }
+    }
+
+    // Asked last, and only with a candidate left: it brings the kept liveness up to date.
+    if (!anyToHoist()) return false;
+    declineLiveIntoHeader();
+    return anyToHoist();
+}
+
+bool LicmLoopRun::anyToHoist() const {
+    return std::find(willHoist.begin(), willHoist.end(), true) != willHoist.end();
+}
+
+// WHAT IS LIVE INTO THE HEADER cannot be hoisted's destination. This IR is not SSA: a
+// def writes a register that may already hold a value. Hoisting moves the write to
+// before the loop's first instruction, so a register whose value from before the loop
+// is still read -- inside the loop before the def, or after it along a path that skips
+// the def -- would read the hoisted value instead. Both tiers of isSafeToHoist argue
+// about whether the def may RUN early (it cannot trap; its block dominates the exits),
+// neither about what it OVERWRITES; for a fresh value that question does not arise,
+// which is why speculation is sound for LLVM's SSA and was not here (`a = 0.92` under
+// a branch that never runs, hoisted over the `a = 0.0` the return read).
+void LicmLoopRun::declineLiveIntoHeader() {
+    const KeptLiveness* kept = licmKeptLiveness(cfg, am, licm.gateLive_, *licm.minter_);
+    const BitVector headerLiveIn = kept ? kept->liveInOf(*loop->header) : BitVector{};
+    for (size_t i = 0; i < invariantInstrs.size(); ++i) {
+        const Instruction* cand = candInstr(i);
+        if (!cand) continue;
+        // EXCEPT AN IN-PLACE WIDEN (`movsxd v21, v21`, an outer IV widened to index the
+        // inner loop): it writes its register's own value back, only wider, so running it
+        // once before the loop leaves every reader the value it read -- and its register is
+        // live in by construction, the widen reading it. (collectLoopDefinitions draws the
+        // same line: a self-widen is not an assignment.)
+        const VReg d = InstrAccess::getDef(*cand);
+        const bool selfWiden = cand->op == Op::MOVX_RR && cand->rd == cand->rs1;
+        if (!kept || (!selfWiden && d != NO_REG && static_cast<size_t>(d.num()) < headerLiveIn.size() &&
+                      headerLiveIn.test(static_cast<size_t>(d.num())))) {
+            if (cfgDebugActive())
+                CFG_DEBUG_PRINT("LICM", "      DECLINE %s : %s\n", renderInstr(*cand).c_str(),
+                                kept ? "its destination is live into the loop" : "no liveness");
+            // A remat decline goes too: it lets the closure take the def along for a hoisted
+            // user, and this one may not move for anyone.
+            willHoist[i] = false;
+            rematDeclined[i] = false;
         }
     }
 }
@@ -1888,8 +1913,10 @@ void LicmLoopRun::emitHoists() {
                     CFG_DEBUG_PRINT("LICM", "      REMAT-EMIT %s -> v%d\n",
                                     renderInstr(clone).c_str(), (int)newDef.num());
                 }
-                for (const auto& pr : chainRenames)
+                for (const auto& pr : chainRenames) {
                     replaceVRegUse(instr, pr.first, pr.second);
+                    clonedDefs.insert(pr.first);
+                }
                 renamed = !chainRenames.empty();
             }
 
@@ -1930,6 +1957,24 @@ void LicmLoopRun::emitHoists() {
     }
 }
 
+// Whether resolving `L` ended at one of `names`.
+static bool locationNamesAny(const MemoryLocation& L, const VRegSet& names) {
+    return names.count(L.root) || names.count(L.index) || names.count(L.loadedFromRoot);
+}
+
+// Whether some access's location ends at a def that was cloned. When a hoisted instruction
+// computes that access's address, it now computes it from the clone, and resolved again the
+// location would end there. Same value, but the old name is defined inside the loop, which
+// refuses the location to promotion. An access that reads the def directly keeps its name; it
+// is not told apart, and costs a rebuild.
+bool LicmLoopRun::locationsPredateClones(const MemorySSAResult& mssa) const {
+    return !clonedDefs.empty() &&
+           std::any_of(mssa.accesses.begin(), mssa.accesses.end(), [&](const auto& a) {
+               return locationNamesAny(a->loc, clonedDefs) ||
+                      (a->hasWriteLoc && locationNamesAny(a->writeLoc, clonedDefs));
+           });
+}
+
 // The hoist staled every index-keyed analysis. MemorySSA is renumbered in place
 // (LLVM's MemorySSAUpdater::moveToPlace) rather than rebuilt for the next loop:
 // rebuilding it -- with ReachingDefs and escape under it -- once per hoisting
@@ -1952,10 +1997,15 @@ void LicmLoopRun::settleAnalyses() {
         for (CFGBlock* b : loop->blocks)
             if (b) licm.gateLive_.dirty.insert(b->id);
         licm.gateLive_.dirty.insert(preheader->id);
-        if (updateMssa && cachedIsOurs && updatableMemorySSA(mssaPtr).applyHoist(edit)) {
+        const bool updated = updateMssa && cachedIsOurs && updatableMemorySSA(mssaPtr).applyHoist(edit);
+        if (updated && !locationsPredateClones(*mssaPtr)) {
             am.invalidateExcept<MemorySSAAnalysis>(ChangeKind::Instrs);
             if (verifyUpdate) verifyMemorySSAAgainstRebuild(cfg, am, *mssaPtr, edit);
         } else {
+            CFG_DEBUG_PRINT("LicmMssa", "%s: loop@%s: MemorySSA dropped after a hoist of %zu: %s\n",
+                            cfg.function ? cfg.function->name.c_str() : "?", blockId(loop->header).c_str(),
+                            edit.inserted.size(), updated ? "a location ends at a cloned def"
+                                                          : "not updated in place");
             am.invalidate(ChangeKind::Instrs);
         }
     }
@@ -2999,8 +3049,8 @@ static bool runsFirstInLoop(const LoopInfo* loop, const CFGBlock* preheader, con
             continue;
         if (op == Op::COPY || op == Op::MOV_RR || op == Op::MOV_RI || op == Op::LEA_R) continue;
         if (isSpeculativeHoistOp(op) || isTrapFreeXmmOp(op)) continue;
-        if (op == OpRegistry::CALL && before.callTarget &&
-            before.callTarget->purity != CallableInfo::Purity::NEITHER)
+        if (op == OpRegistry::CALL && before.callTarget() &&
+            before.callTarget()->purity != CallableInfo::Purity::NEITHER)
             continue;
         return false;
     }
@@ -3063,22 +3113,22 @@ bool LoopInvariantCodeMotion::isLoopInvariant(
     static const bool licmPureCalls = kLicmPureCalls.asBool();
     static const bool firstPureCalls = kLicmFirstPureCalls.asBool();
     const bool pureCallee =
-        licmPureCalls && instr.op == OpRegistry::CALL && instr.callTarget &&
-        instr.callTarget->purity != CallableInfo::Purity::NEITHER;
-    const bool runsFirst = pureCallee && !instr.callTarget->alwaysTerminates && firstPureCalls &&
+        licmPureCalls && instr.op == OpRegistry::CALL && instr.callTarget() &&
+        instr.callTarget()->purity != CallableInfo::Purity::NEITHER;
+    const bool runsFirst = pureCallee && !instr.callTarget()->alwaysTerminates && firstPureCalls &&
                            runsFirstInLoop(loop, preheader, useBlock, useIdx);
-    const bool isPureCall = pureCallee && (instr.callTarget->alwaysTerminates || runsFirst);
+    const bool isPureCall = pureCallee && (instr.callTarget()->alwaysTerminates || runsFirst);
     // Only a PURE callee reads memory; a CONST one reads nothing, so no store
     // in the loop can change its answer and the clobber walk below is moot.
     const bool pureCallReadsMemory =
-        isPureCall && instr.callTarget->purity == CallableInfo::Purity::PURE;
+        isPureCall && instr.callTarget()->purity == CallableInfo::Purity::PURE;
 
     // Trace the CALL decision at the point it is made. The candidate line at the
     // end of this function only prints once every later gate has passed, so a
     // call rejected here would produce no output at all -- indistinguishable from
     // one LICM never looked at.
     if (instr.op == OpRegistry::CALL && cfgDebugActive()) {
-        const CallableInfo* c = instr.callTarget;
+        const CallableInfo* c = instr.callTarget();
         CFG_DEBUG_PRINT("LICM", "      call '%s' purity=%s terminates=%d first-in-loop=%d -> %s\n",
                         c ? c->mangledName.c_str() : "(no target)",
                         !c ? "?"
@@ -3237,7 +3287,7 @@ bool LoopInvariantCodeMotion::isLoopInvariant(
     }
     if (isPureCall)
         CFG_DEBUG_PRINT("LICM", "      pure-call hoist candidate '%s' (%s)\n",
-                        instr.callTarget->mangledName.c_str(),
+                        instr.callTarget()->mangledName.c_str(),
                         pureCallReadsMemory ? "PURE" : "CONST");
 
     CFG_DEBUG_PRINT("LICM", "      INVARIANT %s\n", renderInstr(instr).c_str());
@@ -3464,9 +3514,9 @@ HoistSafety LoopInvariantCodeMotion::hoistSafety(CFGBlock* block, LoopInfo* loop
     //     in this file already established; this only decides whether to act on them
     //     where dominance fails.
     static const bool speculatePureCalls = kLicmSpeculatePureCalls.asBool();
-    if (speculatePureCalls && instr.op == OpRegistry::CALL && instr.callTarget &&
-        instr.callTarget->purity != CallableInfo::Purity::NEITHER &&
-        instr.callTarget->alwaysTerminates) {
+    if (speculatePureCalls && instr.op == OpRegistry::CALL && instr.callTarget() &&
+        instr.callTarget()->purity != CallableInfo::Purity::NEITHER &&
+        instr.callTarget()->alwaysTerminates) {
         return HoistSafety::PureCall;
     }
 

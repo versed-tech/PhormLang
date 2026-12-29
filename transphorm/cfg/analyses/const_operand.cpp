@@ -1,7 +1,5 @@
 #include <transphorm/cfg/analyses/const_operand.h>
 
-#include <inphorm/vreg_map.h>
-
 #include <transphorm/cfg_pass_timer.h>   // CFG_PASS_TIME
 
 #include <transphorm/cfg/analyses/dominance.h>   // the dom-tree interval test
@@ -10,7 +8,6 @@
 void ConstOperandResolver::build(const CFG& cfg) {
     CFG_PASS_TIME("Build::ConstOperandResolver");
     fnDef.clear();
-    VRegSet multi;
     for (auto& blk : cfg.blocks) {
         if (!blk->reachable || !blk->irBlock) continue;
         const auto& instrs = blk->irBlock->instructions;
@@ -18,11 +15,9 @@ void ConstOperandResolver::build(const CFG& cfg) {
             const Instruction& in = instrs[i];
             const VReg d = InstrAccess::getDef(in);
             if (d == NO_REG) continue;
-            if (multi.count(d)) continue;
-            if (!fnDef.emplace(d, DefSite{&in, blk.get(), i}).second) {
-                multi.insert(d);
-                fnDef.erase(d);
-            }
+            DefSite& site = fnDef.slot(d);
+            if (site.block) site.instr = nullptr;   // a second def
+            else site = { &in, blk.get(), i };
         }
     }
 }

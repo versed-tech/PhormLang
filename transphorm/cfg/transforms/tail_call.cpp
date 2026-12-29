@@ -59,9 +59,9 @@ bool TailCallOptimization::run(CFG& cfg, AnalysisManager& am) {
             // to pass through, and frame reuse can corrupt stack-addressed
             // parameters the callee still references (e.g., move constructors
             // calling memset on a parameter address).
-            if (instrs[retIdx].retValue != NO_REG &&
-                callInstr.callResult != NO_REG &&
-                instrs[retIdx].retValue == callInstr.callResult) {
+            if (instrs[retIdx].retValue() != NO_REG &&
+                callInstr.callResult() != NO_REG &&
+                instrs[retIdx].retValue() == callInstr.callResult()) {
                 if (!hasStackArgs(cfg, instrs, retIdx - 1)) {
                     callInstr.setFlag(FLAG_TAIL_CALL);
                     modified = true;
@@ -127,7 +127,7 @@ bool TailCallOptimization::run(CFG& cfg, AnalysisManager& am) {
 
         // The CALL must produce a return value. Void calls are excluded
         // (see high-level path comment above).
-        if (callInstr.callResult == NO_REG) continue;
+        if (callInstr.callResult() == NO_REG) continue;
 
         // Check no stack args feed into the call
         if (hasStackArgs(cfg, instrs, idx - 1)) continue;
@@ -189,7 +189,7 @@ bool TailCallOptimization::hasStackArgs(const CFG& cfg, const InstrVec& instrs, 
     // catches it regardless of where the address was formed. Genuine pointer
     // args (`int*`) are size 8 / isPointer and are NOT flagged here.
     bool anyAddressArg = false;
-    for (const TypeInfo* t : call.callArgTypes) {
+    for (const TypeInfo* t : call.callArgTypes()) {
         if (!t) continue;
         // A `T&&` argument is a pointer, not a by-value T: it is an
         // address-carrying argument, handled below.

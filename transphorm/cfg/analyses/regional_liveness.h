@@ -23,11 +23,18 @@
 // Storage layout per region:
 //   localId : VReg (global) -> size_t (local). Size = global numVars.
 //             SIZE_MAX if the vreg isn't in this region's universe.
-//   liveWords : per-region flat word buffer. Row = local-id-compressed
-//               bitvec for one program point in this region. Width =
-//               ceil(localNumVars / 64) words.
-//   rowBase : per-block local row start. Block B's rows are at
-//             liveWords[rowBase[B.id] .. rowBase[B.id]+instrCount(B)].
+//
+// Storage layout per block (BlockRows):
+//   words : the block's rows, one per program point. Row = local-id-compressed
+//           bitvec, ceil(localNumVars / 64) words wide.
+//
+// ROWS ARE WRITTEN A BLOCK AT A TIME, AT THE FIRST QUERY OF THAT BLOCK. Most are never
+// asked for: over std and ast, 61% of the rows are in blocks no query names, and several
+// passes read only liveOutOfBlock. So a pass that edits a block and still needs the rows
+// it had must take them first (keepRowsForEdit): rows made after an edit would describe
+// the new instructions with the old live-out set, and writeRows throws instead.
+
+#include <platphorm/grouped_lists.h>
 
 #include <transphorm/bump_arena.h>
 #include <transphorm/ir_core.h>   // Function::regOf (the row walks below)
@@ -58,6 +65,10 @@
 inline size_t rowsForBlock(const CFGBlock* block) {
     return (block && block->irBlock) ? block->irBlock->instructions.size() + 1 : 0;
 }
+
+// What the native build leaves behind for writing a block's rows later
+// (regional_liveness_build.cpp).
+struct RegionalRowWriter;
 
 struct RegionalLivenessResult {
     // The function the rows describe: a register number turns back into its register
@@ -117,19 +128,22 @@ struct RegionalLivenessResult {
         uint32_t rows;   // bit r: live at the chunk's row r
     };
     struct RowChunk {
-        uint32_t start;   // in liveRows
+        uint32_t start;   // in the block's liveRows
         uint32_t count;
+    };
+    // One block's rows, in its region's representation ; arena-owned.
+    struct BlockRows {
+        bool      written  = false;
+        uint64_t* words    = nullptr;   // dense: rows * wordsPerRow
+        RowChunk* chunks   = nullptr;   // sparse: one per kChunkRows rows
+        LiveRows* liveRows = nullptr;   // sparse: the chunks' lists
     };
     struct RegionStorage {
         size_t    localNumVars  = 0;
         size_t    wordsPerRow   = 0;
-        uint64_t* liveWords     = nullptr;   // rows * wordsPerRow ; arena-owned
-        size_t    liveWordsLen  = 0;
         VReg*     vregOfLocalId = nullptr;   // localNumVars, SORTED ASCENDING
 
         bool      sparse        = false;
-        RowChunk* chunks        = nullptr;   // a block's from chunkBaseByBlock ; arena-owned
-        LiveRows* liveRows      = nullptr;   // the chunks' lists ; arena-owned
 
         // Helper : returns SIZE_MAX if v isn't in this region's universe.
         // Binary search on the sorted vregOfLocalId array.
@@ -153,15 +167,30 @@ struct RegionalLivenessResult {
     std::vector<RegionStorage>   regions;
     // Per-block region id (copied from RegionMap for direct lookup).
     std::vector<size_t>          blockRegion;
-    // Per-block row start within its REGION'S liveWords. ONE entry per
-    // block (each block belongs to exactly one region). A per-region
-    // rowBase[nblocks] table would be numRegions x nblocks of mostly-SIZE_MAX
-    // padding (3 008 regions x 3 215 blocks = 77 MB on _read_node).
-    std::vector<size_t>          rowBaseByBlock;
-    // Per block of a sparse region, its first chunk; SIZE_MAX for a block with no rows.
-    std::vector<size_t>          chunkBaseByBlock;
+    // Per-block rows. ONE entry per block (each block belongs to exactly one
+    // region). A per-region table of nblocks would be numRegions x nblocks of
+    // mostly-empty padding (3 008 regions x 3 215 blocks = 77 MB on _read_node).
+    mutable std::vector<BlockRows> blockRows;
+    // Writes a block's rows at its first query; null when the build wrote them all.
+    std::shared_ptr<RegionalRowWriter> rowWriter;
 
-    // Rows allocated for each block AT BUILD TIME (see rowsForBlock). Kept so a
+    // The block's rows, written now if no query has asked for them yet.
+    const BlockRows& rowsOf(const CFGBlock* block) const {
+        const BlockRows& rows = blockRows[block->id];
+        if (!rows.written) writeRows(block);
+        return rows;
+    }
+    void writeRows(const CFGBlock* block) const;
+    // Row 0's answer for `v` from the build's per-block lists, with no rows written: `v` is
+    // read before any def of it here, or live out and not defined here. Like a written row it
+    // describes the block as built, whatever was inserted since (phi placement asks this of
+    // blocks it is adding phis to).
+    bool isLiveInto(const CFGBlock* block, VReg v) const;
+    // Every block's rows, for a reader that measures them all.
+    void writeAllRows(const CFG& cfg) const;
+
+    // Rows each block has, counted AT BUILD TIME (see rowsForBlock); 0 for a block this
+    // structure does not describe. Kept so a
     // point query can tell a legitimate `ppIdx == numInstrs` (liveOut, the last
     // row) from a query against a block that has GROWN since the structure was
     // built -- which reads into the next block's rows, or off the arena entirely
@@ -174,25 +203,24 @@ struct RegionalLivenessResult {
     // here rather than being restated at each call site.
     const CFGBlock* firstStaleBlock(const CFG& cfg) const;
 
-    // Assign every reachable block to its region and lay out its rows, filling
-    // blockRegion / rowBaseByBlock / rowCountByBlock. Returns each region's total
-    // row count so the caller can size its buffers.
+    // Assign every reachable block to its region and count its rows, sizing and filling
+    // blockRegion / blockRows / rowCountByBlock.
     //
     // ONE layout for BOTH builders (the native one and the flat-derived oracle):
     // with two copies, a field added to one (rowCountByBlock) stays zero in the
     // other build and every staleness check silently passes.
-    std::vector<size_t> layoutBlockRows(CFG& cfg, const RegionMap& rmap);
+    void layoutBlockRows(CFG& cfg, const RegionMap& rmap);
 
-    // Total bytes consumed by `liveWords` across every region. Compared
+    // Total bytes of the rows written so far, across every block. Compared
     // against the flat buffer's byte count to report the compression
     // ratio.
-    size_t                       totalLiveWordsBytes = 0;
+    mutable size_t               totalLiveWordsBytes = 0;
     size_t                       flatLiveWordsBytes  = 0;
 
     // The block-level live-out sets by block id, global vreg ids: the union over
     // each block's successors. NOT the row after its last instruction, which the edge
     // rule (ssa_liveness.h, walkBlockLiveBefore) narrows to the trailing jmp's target.
-    std::vector<std::vector<uint32_t>> liveOutOfBlock;
+    GroupedLists<uint32_t> liveOutOfBlock;
 
     // Validation : returns the number of (block, idx, vreg) cells where
     // regional storage disagrees with `flat`. Zero means the two
@@ -226,24 +254,22 @@ struct RegionalLivenessResult {
         size_t rid = blockRegion[bid];
         if (rid >= numRegions) return;
         const RegionStorage& rs = regions[rid];
-        size_t startRow = rowBaseByBlock[bid];
-        if (startRow == SIZE_MAX) return;
+        if (rowCountByBlock[bid] == 0) return;
         requireCurrentRow("RegionalLiveness::forEachLiveVRegAt", bid, ppIdx);
+        const BlockRows& rows = rowsOf(block);
         if (rs.sparse) {
             // The chunk is the live set and what starts or ends within it, so this costs
             // the live set rather than the universe (no zero words to step over).
-            if (chunkBaseByBlock[bid] == SIZE_MAX) return;
-            const RowChunk& c = rs.chunks[chunkBaseByBlock[bid] + ppIdx / kChunkRows];
+            const RowChunk& c = rows.chunks[ppIdx / kChunkRows];
             const uint32_t row = static_cast<uint32_t>(ppIdx % kChunkRows);
-            for (const LiveRows* p = rs.liveRows + c.start; p != rs.liveRows + c.start + c.count; ++p) {
+            for (const LiveRows* p = rows.liveRows + c.start; p != rows.liveRows + c.start + c.count; ++p) {
                 if (!((p->rows >> row) & 1u)) continue;
                 VReg v = rs.vregOfLocalId[p->lid];
                 if (v != NO_REG) f(v);
             }
             return;
         }
-        const uint64_t* row = rs.liveWords
-                            + (startRow + ppIdx) * rs.wordsPerRow;
+        const uint64_t* row = rows.words + ppIdx * rs.wordsPerRow;
         for (size_t w = 0; w < rs.wordsPerRow; ++w) {
             uint64_t word = row[w];
             while (word) {
@@ -271,7 +297,6 @@ struct RegionalLivenessResult {
     // physical registers included where liveness tracks them (implicit uses and defs).
     template <class F>
     void forEachLiveOutVReg(const CFGBlock* block, F&& f) const {
-        if (block->id >= liveOutOfBlock.size()) return;
         for (uint32_t vi : liveOutOfBlock[block->id]) f(fn->regOf(VRegId{vi}));
     }
 
@@ -285,22 +310,21 @@ struct RegionalLivenessResult {
         size_t rid = blockRegion[bid];
         if (rid >= numRegions) return false;
         const RegionStorage& rs = regions[rid];
-        size_t startRow = rowBaseByBlock[bid];
-        if (startRow == SIZE_MAX) return false;
+        if (rowCountByBlock[bid] == 0) return false;
         requireCurrentRow("RegionalLiveness::isVRegLiveAt", bid, ppIdx);
         size_t lid = rs.lookupLocalId(v);
         if (lid == SIZE_MAX) return false;
+        if (ppIdx == 0 && !blockRows[bid].written) return isLiveInto(block, v);
+        const BlockRows& rows = rowsOf(block);
         if (rs.sparse) {
-            if (chunkBaseByBlock[bid] == SIZE_MAX) return false;
-            const RowChunk& c = rs.chunks[chunkBaseByBlock[bid] + ppIdx / kChunkRows];
-            const LiveRows* b = rs.liveRows + c.start;
+            const RowChunk& c = rows.chunks[ppIdx / kChunkRows];
+            const LiveRows* b = rows.liveRows + c.start;
             const LiveRows* e = b + c.count;
             const LiveRows* it = std::lower_bound(b, e, static_cast<uint32_t>(lid),
                                                   [](const LiveRows& r, uint32_t key) { return r.lid < key; });
             return it != e && it->lid == lid && ((it->rows >> (ppIdx % kChunkRows)) & 1u);
         }
-        const uint64_t* row = rs.liveWords
-                            + (startRow + ppIdx) * rs.wordsPerRow;
+        const uint64_t* row = rows.words + ppIdx * rs.wordsPerRow;
         return (row[lid / 64] >> (lid % 64)) & 1u;
     }
 
@@ -319,6 +343,11 @@ struct RegionalLivenessResult {
     // 0 it does not lack it, 1 the region has no slot for it, 2 its regional bit is clear.
     int flatOnlyKind(const CFGBlock* blk, size_t i, const RegionStorage& rs, VReg gv) const;
 };
+
+// For a pass that rewrites instructions in place and goes on asking about liveness as it was
+// before the pass: called before each edit of `block`, it takes the block's rows from the
+// cached liveness. Nothing to do when none is cached.
+void keepRowsForEdit(CFG& cfg, AnalysisManager& am, const CFGBlock* block);
 
 // The live vregs just before (block, ppIdx), read from whichever representation was
 // built: `regional` when regional allocation is on (the flat rows are then empty),

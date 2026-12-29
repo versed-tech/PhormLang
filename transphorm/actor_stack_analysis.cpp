@@ -80,7 +80,7 @@ struct NodeResult {
 // Resolve a CALL's callee to a Function, or null, through linkedFunction() --
 // see its declaration for what reading the wrong union arm costs.
 static Function* calleeOf(const Instruction& in) {
-    return linkedFunction(in.callTarget);
+    return linkedFunction(in.callTarget());
 }
 
 // Every function whose parameter types match this indirect call site's
@@ -115,10 +115,10 @@ static void widenIndirect(const Instruction& in,
         const Function* f = nodes[i].fn;
         if (f->isActor()) continue;
         if (!addressTaken.count(f->callable)) continue;
-        if (f->params.size() != in.callArgTypes.size()) continue;
+        if (f->params.size() != in.callArgTypes().size()) continue;
         bool same = true;
         for (size_t k = 0; k < f->params.size(); ++k) {
-            if (f->params[k].second != in.callArgTypes[k]) { same = false; break; }
+            if (f->params[k].second != in.callArgTypes()[k]) { same = false; break; }
         }
         if (same) out.push_back(static_cast<int>(i));
     }
@@ -225,8 +225,8 @@ static std::vector<StackNode> buildGraph(IR& ir,
                     // (__check_preempt alone would do it). An `extern` into a
                     // DLL is the real blind spot -- third-party code we cannot
                     // see or bound.
-                    if (in.callTarget &&
-                        in.callTarget->kind == CallableInfo::ImplKind::EXTERN)
+                    if (in.callTarget() &&
+                        in.callTarget()->kind == CallableInfo::ImplKind::EXTERN)
                         n.callsExtern = true;
                 } else {
                     continue;
@@ -235,11 +235,11 @@ static std::vector<StackNode> buildGraph(IR& ir,
                     // A Phorm function the bound cannot follow into: at a module's compile,
                     // one of an imported module, whose body is not linked in.
                     if (in.op == OpRegistry::CALL &&
-                        (!in.callTarget || in.callTarget->kind == CallableInfo::ImplKind::FUNCTION)) {
+                        (!in.callTarget() || in.callTarget()->kind == CallableInfo::ImplKind::FUNCTION)) {
                         CFG_DEBUG_PRINT("ActorStack", "  unfollowed CALL in %s -> %s (callTarget=%p)\n",
-                                        n.fn->name.c_str(), in.funcName.c_str(),
-                                        static_cast<const void*>(in.callTarget));
-                        unfollowed(in.callTarget, in.funcName);
+                                        n.fn->name.c_str(), in.funcName().c_str(),
+                                        static_cast<const void*>(in.callTarget()));
+                        unfollowed(in.callTarget(), in.funcName());
                     }
                     continue;
                 }

@@ -27,6 +27,7 @@
 #include <transphorm/execution_context.h>
 #include <transphorm/ir_core.h>
 #include <transphorm/ISymbol.h>
+#include <transphorm/node_list.h>
 
 #include <map>
 #include <functional>
@@ -126,8 +127,8 @@ public:
     void lazyImportRoots(IR& forIR, const std::vector<const CallableInfo*>& roots);
     // The charging version of `plain`, generated in this compile: a specialization actor
     // code reaches whose body this compile was served already pipelined, or this compile's
-    // own function that both actor and other code call. A
-    // specialization's comes from the spec store when another compile built it; otherwise it is
+    // own function that both actor and other code call. A program takes a
+    // specialization's from the spec store when another compile built it; otherwise it is
     // generated here from `plain`'s declaration under the charging name, actor-reachable and NOT
     // pipelined, so this compile's pipeline charges it. Throws when the declaration is gone.
     // Generates into `forIR`, as lazyImportRoots does: generate() has let go of the IR by now.
@@ -412,9 +413,18 @@ public:
     // a fixpoint. Run on an IR after its last synthesis and before its pipeline, or a pmod ships
     // a caller whose callee is resident nowhere. Full narrative at the definition.
     void buildLifecycleClosure(IR& target, LifecycleHome home);
-    // One walk of that closure: the types whose members `target` needs and lacks. Under
-    // InTarget a member whose body sits in another IR is unlinked, so the drain rebuilds it here.
-    std::vector<TypeInfo::ConstPointer> missingLifecycleTypes(IR& target, LifecycleHome home);
+    // A compiler-built lifecycle member and the type it belongs to.
+    struct LifecycleMember {
+        TypeInfo::ConstPointer type;
+        const CallableInfo* callable;
+        using Vector = std::vector<LifecycleMember>;
+    };
+    // One walk of that closure: the members `target` needs and lacks. Under InTarget a member
+    // whose body sits in another IR is unlinked, so the closure rebuilds it here.
+    LifecycleMember::Vector missingLifecycleMembers(IR& target, LifecycleHome home);
+    // `member`'s body, which `target` does not have linked: the one already in `target`, or the
+    // one another build published, or a new one.
+    void linkOrBuildLifecycle(const LifecycleMember& member, IR& target);
     void synthesizeEnumDestructor(TypeInfo::ConstPointer enumType, IR& target);
     void synthesizeEnumCopyCtor(TypeInfo::ConstPointer enumType, IR& target);
     // Struct "drop glue" __dtor_<name>: user dtor first, then leaf-DROP each managed
@@ -1025,6 +1035,9 @@ public:
     // Pipeline every un-pipelined function in ir_ from index `first` on, and publish each to the spec
     // store: the tail of every serve-site build. Only the freshly-added range -- see buildTypeLifecycleBody.
     void pipelineAndPublishFrom(size_t first, SpecSite site);
+    // The specializations `fn` calls that have no body in this compile and are not being built
+    // further up this stack. One called twice is listed twice.
+    std::vector<const CallableInfo*> calledSpecsWithoutBody(const Function& fn) const;
     // frontend-build-debug: a front-end build of `set` (at `site`) is about to pipeline. Prints each
     // unpipelined callee outside the set and outside the set's call cycles -- the backend pipelines
     // those first -- and whether a keyed backend job exists for it (to steal) or none does.
@@ -1475,7 +1488,7 @@ public:
     // through destAddr) types. Caller owns userArgs — this helper does
     // NOT free them, only destAddr stays untouched.
     void emitCtorToAddr(VReg destAddr, const CallableInfo* ctor,
-                         std::vector<VReg> userArgs,
+                         VRegArgs userArgs,
                          std::vector<TypeInfo::ConstPointer> userArgTypes,
                          TypeInfo::ConstPointer type);
 
@@ -2047,7 +2060,7 @@ public:
                                const std::function<void(VReg, VReg, int32_t)>& perElement);
     // CALL a void-returning callable: the IR CALL wants an rd, so mint
     // a dummy result reg and free it immediately.
-    void emitVoidCall(const CallableInfo* callable, std::vector<VReg> args,
+    void emitVoidCall(const CallableInfo* callable, VRegArgs args,
                       std::vector<TypeInfo::ConstPointer> argTypes,
                       int64_t scopeId);
     // Bind each env slot's variable. `writer`: a CLOSURE's body, which runs once per call: a plain
@@ -2066,7 +2079,7 @@ public:
     EnvironmentLayout paramEnvLayout(const std::vector<ISymbol>& paramNames,
                                      TypeInfo::ConstPointer fnType);
     VReg emitEnvAllocStore(const EnvironmentLayout& envLayout,
-                           const std::vector<VReg>& valueRegs);
+                           const VRegArgs& valueRegs);
 
     // Lambda counter for unique names
     int lambdaCounter_ = 0;
@@ -2346,7 +2359,7 @@ public:
     // `cmpType`: widened by its own signedness when narrower. Frees `v` when it widens.
     VReg widenToCompare(VReg v, TypeInfo::ConstPointer from, TypeInfo::ConstPointer cmpType);
     VReg prepareCallResult(TypeInfo::ConstPointer returnType,
-                           std::vector<VReg>& args,
+                           VRegArgs& args,
                            std::vector<TypeInfo::ConstPointer>& argTypes,
                            bool& resultIsFP, const Dest& dest, int32_t& owned);
     VReg genUnary(const Node& expr, const Dest& dest, int32_t& owned);
@@ -2366,7 +2379,7 @@ public:
     void genCalleePointers(const Node& expr, bool isDirectCall, bool isClosureCall,
                            VReg& funcPtrReg, VReg& envPtrReg);
     void genCallArguments(const Node& expr, const std::vector<TypeInfo::ConstPointer>& signature,
-                          std::vector<VReg>& argRegs, std::vector<TypeInfo::ConstPointer>& argTypes);
+                          VRegArgs& argRegs, std::vector<TypeInfo::ConstPointer>& argTypes);
     // A function literal's synthesized name: `<enclosing fn>_<kind>_L<line>_C<col>`, the
     // enclosing name reduced to identifier characters -- deterministic, so a spec built in one
     // IRGen and consumed in another agree on it. With no enclosing function (a global
@@ -2438,7 +2451,7 @@ public:
     bool tryMoveConstructEnumPayload(const Node& payload, TypeInfo::ConstPointer payloadType,
                                      size_t payloadOffset, VReg enumAddrReg);
     VReg genEnumMemberAccess(const Node& expr, TypeInfo::ConstPointer enumType, bool isPointer);
-    VReg genEnumTagCheck(const std::vector<std::unique_ptr<Node>>& args);  // __enum_tag_check
+    VReg genEnumTagCheck(const NodeList& args);  // __enum_tag_check
     VReg genIncDec(const Node& expr);         // ++i, --i, i++, i--
     VReg genCastExpr(const Node& expr);       // type(value) explicit cast
     VReg genCastFloatToInt(VReg srcReg, TypeInfo::ConstPointer srcType, TypeInfo::ConstPointer targetType);   // genCastExpr: float -> int
@@ -2460,7 +2473,7 @@ public:
     VReg genClosure(const Node& expr);     // Closure with captures
     // The value (or source address) each captured variable contributes to a new env,
     // read in the enclosing scope; one entry per layout slot, for emitEnvAllocStore.
-    std::vector<VReg> emitCaptureSources(const EnvironmentLayout& envLayout);
+    VRegArgs emitCaptureSources(const EnvironmentLayout& envLayout);
     // The word a NON-owning variable of `type` contributes to an env slot: a
     // register-carried value's bits, a <= 8-byte buffer's bytes, or a larger value's
     // address. peer: emitEnvLoadVars.
@@ -2652,8 +2665,8 @@ public:
 
     void genStmt(const Node& stmt);
     // genStmt for `stmts[i]`, first noting a declaration fieldwiseInitialized finds.
-    void genStmtInList(const std::vector<std::unique_ptr<Node>>& stmts, size_t i);
-    bool fieldwiseInitialized(const std::vector<std::unique_ptr<Node>>& stmts, size_t i) const;
+    void genStmtInList(const NodeList& stmts, size_t i);
+    bool fieldwiseInitialized(const NodeList& stmts, size_t i) const;
     void genBlock(const Node& block);
     void genVarDecl(const Node& decl);
     // genVarDecl's storage kinds (irgen_stmts.cpp): each places the variable, runs its
@@ -3118,10 +3131,10 @@ public:
     // Intrinsic Code Generation
     // =========================================================================
 
-    VReg genIntrinsic(const CallableInfo* resolved, const std::vector<std::unique_ptr<Node>>& args);
+    VReg genIntrinsic(const CallableInfo* resolved, const NodeList& args);
     // genIntrinsic's families. A tryGen* returns whether it lowered the call, with the
     // result in `out` (NO_REG for a void intrinsic).
-    using IntrinsicArgs = std::vector<std::unique_ptr<Node>>;
+    using IntrinsicArgs = NodeList;
     VReg genBitCast(const Node& expr);
     bool tryGenBufferIntrinsic(ISymbol name, const IntrinsicArgs& args, VReg& out);
     VReg genBufferFind(const IntrinsicArgs& args, TypeInfo::ConstPointer bufType, bool isFind);
@@ -3140,7 +3153,7 @@ public:
     // The IEEE-exact math intrinsics behind `math` (__sqrt, __fma, __floor, __ceil, __trunc,
     // __roundeven, __fabs, __copysign): one instruction each, or NO_REG for another name.
     VReg genFpMathIntrinsic(ISymbol name, TypeInfo::ConstPointer type,
-                            const std::vector<std::unique_ptr<Node>>& args);
+                            const NodeList& args);
     VReg genRecvIntrinsic(TypeInfo::ConstPointer actualReturnType, int32_t& owned);
 
     // =========================================================================
@@ -3211,7 +3224,7 @@ public:
     // split and the call, emitCallOrInline chooses between inlining and calling,
     // and the array-intrinsic path builds its own result.
     CallConv beginCall(const CallableInfo* callee,
-                       std::vector<VReg>& args,
+                       VRegArgs& args,
                        std::vector<TypeInfo::ConstPointer>& argTypes,
                        TypeInfo::ConstPointer returnType, const Dest& dest);
 
@@ -3241,7 +3254,7 @@ public:
     // split its arguments hands `string(some_view)` a pointer where it reads two
     // eightbytes.
     VReg emitCallReturning(const CallableInfo* callee,
-                           std::vector<VReg>& args,
+                           VRegArgs& args,
                            std::vector<TypeInfo::ConstPointer>& argTypes,
                            TypeInfo::ConstPointer returnType,
                            int64_t scopeId,
@@ -3273,7 +3286,7 @@ public:
     // Phorm's own by-pointer convention, so splitting would hand it an
     // eightbyte where it wants an address.
     void splitAggregateArgs(const CallableInfo* callee,
-                            std::vector<VReg>& args,
+                            VRegArgs& args,
                             std::vector<TypeInfo::ConstPointer>& argTypes);
 
     // Copy each SysV MEMORY-class argument (an aggregate over 16 bytes) into
@@ -3290,7 +3303,7 @@ public:
     // because both build their descriptors with sysv::fillArgClass -- IRGen
     // writes at the ordinal cc_lowering skips, so they must not drift.
     void stageMemoryArgs(const CallableInfo* callee,
-                         const std::vector<VReg>& args,
+                         const VRegArgs& args,
                          const std::vector<TypeInfo::ConstPointer>& argTypes);
 
     // Move a SysV register-returned aggregate out of RAX:RDX / XMM0:XMM1 into

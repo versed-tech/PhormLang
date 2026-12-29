@@ -338,6 +338,9 @@
     <ClCompile Include="test_flat_map.cpp">
       <Filter>Source Files</Filter>
     </ClCompile>
+    <ClCompile Include="test_thin_vector.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
     <ClCompile Include="test_cfg_escape.cpp">
       <Filter>Source Files</Filter>
     </ClCompile>

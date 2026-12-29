@@ -49,7 +49,7 @@ function through_a_value(const string dir) -> int {
 
 // MACRO. Expanding a macro generates code in the middle of the check. A copy constructor built
 // then inlines the constructors it calls as one built at the end does: umap's, whose keys are
-// strings, called `string`'s.
+// strings, called `string`'s. `main` copies the struct, so that both programs need the constructor.
 function macro_in_file(const string dir) -> int {
     const string before = "import result;\nimport string;\nimport umap;\n" +
                           string("struct Uniforms { umap<string, int> locs; };\n") +
@@ -58,7 +58,9 @@ function macro_in_file(const string dir) -> int {
                          "    Uniforms u;\n    set(u.locs, describe(n), n);\n" +
                          "    return Result<string, Uniforms>::ok(u);\n}\n" +
                          "function main() -> int {\n    Result<string, Uniforms> r = uniforms(3);\n" +
-                         "    return r.tag == Result<string, Uniforms>::ok && len(r.ok.locs) == 1 ? 0 : 1;\n}\n";
+                         "    if (r.tag != Result<string, Uniforms>::ok) { return 1; }\n" +
+                         "    Uniforms copy = r.ok;\n" +
+                         "    return len(copy.locs) == 1 && len(r.ok.locs) == 1 ? 0 : 1;\n}\n";
     return same_function("macro", dir, before + "`n={n}`" + after, before + "n > 0 ? \"n\" : \"\"" + after,
                          "umap.umap@const umap<string.string,int>*");
 }

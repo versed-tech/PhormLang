@@ -7,6 +7,8 @@
 #include <transphorm/diagnostic.h>
 #include <transphorm/ISymbol.h>
 #include <transphorm/lexer.h>
+#include <transphorm/node_list.h>
+#include <transphorm/scope_set.h>
 #include <transphorm/signature_pattern.h>
 #include <transphorm/type_info.h>
 
@@ -73,10 +75,10 @@ struct FunctionPreamble {
     // `T $name`. Empty when no params carry splices (the common case
     // outside quote bodies). Caller hands this off to
     // FunctionDeclData.paramNameExprs.
-    std::vector<std::unique_ptr<Node>> paramNameExprs;
+    NodeList paramNameExprs;
     // Type-position splices in the signature (FunctionDeclData.paramTypeExprs /
     // returnTypeExpr): parallel to paramNames, empty when no parameter type is spliced.
-    std::vector<std::unique_ptr<Node>> paramTypeExprs;
+    NodeList paramTypeExprs;
     std::unique_ptr<Node> returnTypeExpr;
 };
 
@@ -140,10 +142,10 @@ public:
     // and moves the splices onto `FunctionDeclData.paramNameExprs`.
     // Caller is responsible for clearing before each parseTypes that
     // it intends to read from. Default-empty between uses.
-    std::vector<std::unique_ptr<Node>> pendingParamNameSplices_;
+    NodeList pendingParamNameSplices_;
     // The same for the signature's type splices: one carrier per parameter (nullptr for a type
     // written plainly) and the return type's, inside a quote body.
-    std::vector<std::unique_ptr<Node>> pendingParamTypeSplices_;
+    NodeList pendingParamTypeSplices_;
     std::unique_ptr<Node> pendingReturnTypeSplice_;
 
     // Type-position `#graft <expr>` support. When parseType encounters
@@ -167,7 +169,7 @@ public:
     // no caller.
     enum class GraftAliasKind : uint8_t { None, Struct, Enum };
     GraftAliasKind pendingGraftAliasKind_ = GraftAliasKind::None;
-    std::vector<std::unique_ptr<Node>> pendingGraftTypeDecls_;
+    NodeList pendingGraftTypeDecls_;
     int graftTypeGensymCounter_ = 0;
 
     // Type-expression carrier. When `parseType` runs inside
@@ -186,13 +188,13 @@ public:
     // that takes the first (`first`) to put them after it (appendStatement).
     struct SiblingDecls {
         const Node* first = nullptr;
-        std::vector<std::unique_ptr<Node>> decls;
+        NodeList decls;
         Token at;   // the first sibling's name, where a misplaced group is reported
     };
     SiblingDecls pendingSiblingDecls_;
     // Push `stmt` onto a block's statement list, then the sibling declarations of a comma
     // declaration it began (reporting siblings left by a body that was no list's statement).
-    void appendStatement(std::vector<std::unique_ptr<Node>>& list, std::unique_ptr<Node> stmt);
+    void appendStatement(NodeList& list, std::unique_ptr<Node> stmt);
     // Where only one declaration can stand: report the siblings waiting, if any, and drop them.
     void refuseSiblings(const char* message);
     // `$T a, b;` in a quote: the spliced type (null: none) on the declaration just parsed and on
@@ -213,30 +215,19 @@ public:
 
     // Hygiene: set-of-scopes. `nextScopeId_` issues fresh IDs at
     // each binding form (function, block, lambda, struct body, etc.).
-    // `scopeStack_` holds the currently-active scope IDs, innermost
-    // last. Every identifier consumed in the parser gets its current
-    // stack snapshot stamped as `scopeSet`. Populated but not yet
-    // consulted by the resolver.
-    int nextScopeId_ = 1;          // 0 reserved for "no scope" sentinel
-    std::vector<int> scopeStack_;  // top-of-stack = innermost active scope
+    // `scopeSets_` holds the set of each currently-active scope, innermost
+    // last: the enclosing scope's set and its own ID. Every identifier
+    // consumed in the parser shares the innermost one as its `scopeSet`.
+    int nextScopeId_ = 1;              // 0 reserved for "no scope" sentinel
+    std::vector<ScopeSet> scopeSets_;  // top-of-stack = innermost active scope
 
     // Push/pop helpers — RAII guard below is the canonical use.
-    int hygieneEnterScope() {
-        int id = nextScopeId_++;
-        scopeStack_.push_back(id);
-        return id;
-    }
-    void hygieneExitScope() {
-        if (!scopeStack_.empty()) scopeStack_.pop_back();
-    }
-    // Snapshot the current scope stack as a ScopeSet (sorted-unique;
-    // empty when no scope is active). The parser stamps this on every
-    // binding occurrence and every IDENTIFIER reference at construction.
-    ScopeSet currentScopeSet() const {
-        // scopeStack_ is push-ordered; IDs are monotonic so it's already
-        // sorted ascending. Empty stack = empty set (module/global).
-        return scopeStack_;
-    }
+    void hygieneEnterScope();
+    void hygieneExitScope();
+    // The innermost active scope's set (empty when no scope is active:
+    // module/global). The parser stamps this on every binding occurrence
+    // and every IDENTIFIER reference at construction.
+    ScopeSet currentScopeSet() const;
 
 public:
     // Auto-registering constructor. Registers `source` with the diagnostic
@@ -342,9 +333,9 @@ public:
     // A module-qualified operator starting at `current`: `mod.OP` (current is the module
     // IDENT, the dot directly after it) or `.OP` (current is the DOT; the unit's own
     // module). Looks ahead only --
-    // nothing is consumed; on a match fills the operator token, the qualifier, and how
-    // many tokens the form spans.
-    bool peekQualifiedOperator(Token& opTok, OperatorQualifier& qualifier, int& tokenCount);
+    // nothing is consumed; on a match fills the operator token, the module as written, and
+    // how many tokens the form spans.
+    bool peekQualifiedOperator(Token& opTok, ISymbol& module, int& tokenCount);
 
     // Compute the end position immediately past the last-consumed token.
     // Lexemes are stored as ISymbol (an interned string); for single-line
@@ -432,7 +423,7 @@ public:
     // `A, B, ...>` after the `<` of `name<...>`, checked against `arity`. argSplices[i] is arg
     // i's deferred SPLICE_EXPR / TYPE_APPLY (from pendingTypeExpr_), else null. False on error.
     bool parseTypeArgList(ISymbol name, size_t arity, std::vector<TypeInfo::ConstPointer>& typeArgs,
-                          std::vector<std::unique_ptr<Node>>& argSplices);
+                          NodeList& argSplices);
     // The arguments of generic template `module.name` after its `<`, specialized; or, when an
     // argument defers to instantiate time, the splice placeholder with a TYPE_APPLY left in
     // pendingTypeExpr_ for the calling decl. Null on error.
@@ -533,7 +524,7 @@ public:
     bool tryParseTypeArgs(std::vector<TypeInfo::ConstPointer>& typeArgs, std::string& why);
     void traceRejectedTypeArgs(ISymbol name, const Token& tok, const std::string& why,
                                const DiagnosticEngine::Mark& mark);
-    bool parseCallArgs(std::vector<std::unique_ptr<Node>>& args);
+    bool parseCallArgs(NodeList& args);
     std::unique_ptr<Node> parseConstructorCall(TypeInfo::ConstPointer type, const Token& tok);
 
     // Enum try_get desugaring
@@ -558,7 +549,7 @@ public:
     std::unique_ptr<Node> parseStructBody(
         const Token& structTok, TypeInfo::Fields& fields,
         std::vector<std::pair<ISymbol, TypeInfo::ConstPointer>>& typeAliases,
-        std::vector<std::unique_ptr<Node>>& fieldDecls);
+        NodeList& fieldDecls);
     std::unique_ptr<Node> parseSwitchStmt();
     // `<T, size_t N>` after `struct` / `enum` (the `<` is current): one index space for type
     // and value parameters, registered in typeParamScope_ / valueParamScope_. False, after
@@ -575,7 +566,7 @@ public:
     // Dispatch from parseStatementBody after a type has been parsed: consume
     // either an IDENT name or `$ident` (the latter only inside a quote body
     // — see quoteDepth_) and produce a VAR_DECL. The `$ident` form builds
-    // the VAR_DECL with name = sym::SPLICE_NAME (sentinel) and nameExpr =
+    // the VAR_DECL with name = sym::SPLICE_NAME (sentinel) and name splice =
     // SPLICE_EXPR(IDENT(ident)); __syn_instantiate fills the actual name at
     // comptime. Returns nullptr if the next token is neither IDENT nor a
     // legal `$ident` so the caller can fall through to expression parsing.
@@ -615,10 +606,10 @@ public:
     std::unique_ptr<Node> parseBlock();
     // A directive in a statement list (a block's, a switch case's, a block expression's) into
     // `out`; false, nothing consumed, when the current token is not one.
-    bool parseStatementDirective(std::vector<std::unique_ptr<Node>>& out);
+    bool parseStatementDirective(NodeList& out);
     // `#assert`, `#trait` or `#addTrait`, which a statement list and the top level take alike,
     // but that only one `inBody` may mark the type a variable holds.
-    bool parseAssertOrTraitDirective(std::vector<std::unique_ptr<Node>>& out, bool inBody);
+    bool parseAssertOrTraitDirective(NodeList& out, bool inBody);
     std::unique_ptr<Node> parseBlockExpr();
     std::unique_ptr<Node> parseBlockExprBody();  // '{' already consumed
     std::unique_ptr<Node> parseBraceExpr();      // '{' already consumed; always a block expr

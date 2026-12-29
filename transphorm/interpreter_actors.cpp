@@ -334,14 +334,14 @@ ActorInterceptOutcome actorInterceptIo(RuntimeActor& runtimeActor, ActorState& s
         setInterceptResult(ctx, instr, out);
         return ActorInterceptOutcome::Continue;
     }
-    ACTOR_DEBUG("Actor %p: I/O parked (%s)", (void*)state.runtimeActor, instr.funcName.c_str());
+    ACTOR_DEBUG("Actor %p: I/O parked (%s)", (void*)state.runtimeActor, instr.funcName().c_str());
     ctx.instrIndex--;
     return ActorInterceptOutcome::SwitchOut;
 }
 
 static ActorInterceptOutcome actorInterceptParking(ActorState& state, ExecutionContext& ctx,
                                                    const Instruction& instr, const CallableRegistry::Builtins& bi) {
-    const CallableInfo* tgt = instr.callTarget;
+    const CallableInfo* tgt = instr.callTarget();
     auto* runtime = static_cast<ActorRuntime*>(phorm_actor_runtime());
 
     // actor_sleep_ms parks the actor on a timer, as the JIT's phorm_actor_sleep_ms does, rather than
@@ -410,7 +410,7 @@ ActorInterceptOutcome interpActorParkingCall(Interpreter& interp, ActorState& st
 // Identity-compare against builtins_ pointers -- no name lookups.
 static ActorInterceptOutcome actorInterceptCall(ActorRuntime* runtime, ActorState& state, ExecutionContext& ctx,
                                                 const Instruction& instr, const CallableRegistry::Builtins& bi) {
-    const CallableInfo* tgt = instr.callTarget;
+    const CallableInfo* tgt = instr.callTarget();
     if (tgt == bi.actor_receive || tgt == bi.actor_receive_tmo) {
         return actorInterceptReceive(runtime, state, ctx, instr, tgt, bi);
     }
@@ -462,7 +462,7 @@ void Interpreter::runActorFromRuntime(RuntimeActor& runtimeActor, ActorState& st
         int64_t instrStart = perfNow();
         actorTrace("INTERP actor %lld %s %s (idx=%zu)",
             (void*)state.runtimeActor, opToString(instr.op),
-            instr.funcName.c_str(), ctx.instrIndex - 1);
+            instr.funcName().c_str(), ctx.instrIndex - 1);
 #endif
 
         if (instr.op == OpRegistry::CALL) {
@@ -536,7 +536,7 @@ void Interpreter::runActorFromRuntime(RuntimeActor& runtimeActor, ActorState& st
             if (us > 1000.0) {
                 actorTrace("INTERP actor %lld SLOW %s %s %.1fus",
                     (void*)state.runtimeActor, opToString(instr.op),
-                    instr.funcName.c_str(), us);
+                    instr.funcName().c_str(), us);
             }
         }
 #endif

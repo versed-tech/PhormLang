@@ -511,7 +511,7 @@ void IRGen::generateThawFunction(IR& ir, CallableRegistry& /*callables*/, ISymbo
         gen.setCurrentBlock(headerBlock);
         gen.emit(Instr::cmp_rr(cur, end));
         Instruction jae{Op::X86_JAE};              // cursors are addresses: UNSIGNED
-        jae.targetBlock = exitBlock;
+        jae.setTargetBlock(exitBlock);
         gen.emit(jae);
         gen.addSuccessor(gen.currentBlock_, exitBlock);
         gen.emit(Instr::jmp(bodyBlock));
@@ -867,7 +867,7 @@ bool IRGen::helpUntilBackendTail(ISymbol module) {
 const Node* IRGen::pendingSpecAst(ISymbol mangledName, ISymbol module) {
     for (const auto& spec : callables_.getPendingSpecializations())
         if (spec.module == module && spec.ast && spec.ast->kind == NodeKind::FUNCTION_DECL
-            && spec.ast->functionDecl.mangledName == mangledName && !spec.ast->functionDecl.isInline)
+            && spec.ast->functionDecl->mangledName == mangledName && !spec.ast->functionDecl->isInline)
             return spec.ast.get();
     return nullptr;
 }
@@ -916,6 +916,7 @@ void IRGen::settleDeferredSpecs(IR& forIR) {
     // (appended to deferredSpecs_, settled by this same loop) and queues its glue, as Pass 3 would.
     const bool savedDefer = deferGlueBuild_;
     deferGlueBuild_ = true;
+    std::vector<const Function*> builtHere;
     for (size_t i = 0; i < deferredSpecs_.size(); ++i) {
         const auto [mangled, home] = deferredSpecs_[i];
         const Node* specAst = pendingSpecAst(mangled, home);
@@ -940,10 +941,20 @@ void IRGen::settleDeferredSpecs(IR& forIR) {
             if (needsBody(ci))
                 throw std::runtime_error(std::string("settleDeferredSpecs: generating '") + mangled.c_str() +
                                          "' linked no body");
+            builtHere.push_back(linkedFunction(ci));
         }
         compileTrace("[t%lu] [spec] settle outcome=%s '%s' home='%s' consumer='%s'", getCurrentThreadId(),
                      outcome, mangled.c_str(), home.c_str(), moduleName_.c_str());
     }
+    // A body built here is served to every other compile, so what it takes from a callee (the
+    // registers a call destroys) must not depend on whether this compile's own code happens to call
+    // that callee too. One this compile never instantiated is an import's, whose store entry is
+    // filled. It is read for its facts only: a compile served the caller's body does not get it, and
+    // the two must write the same module.
+    for (const Function* fn : builtHere)
+        for (const CallableInfo* ci : calledSpecsWithoutBody(*fn))
+            if (needsBody(ci) && materializeFromSpecEntry(ci->mangledName, ci->module))
+                if (Function* body = linkedFunction(ci)) body->readForFacts = true;
     deferredSpecs_.clear();
     deferredSpecCis_.clear();
     deferGlueBuild_ = savedDefer;
@@ -957,7 +968,12 @@ CallableInfo* IRGen::chargingVersion(IR& forIR, const CallableInfo* plain) {
         return ci;
     }
     const ISymbol name = ci->mangledName;
-    if (plain->instantiation && materializeFromSpecEntry(name, plain->module) && linkedFunction(ci)) {
+    // A program takes one another compile built. A module generates it even then: generating it
+    // makes its callees' charging versions here too, where a served body, finished, asks for none,
+    // so the functions the module writes would depend on whether another compile had built it yet.
+    // (A program drops what it does not reach.)
+    if (moduleName_.empty() && plain->instantiation && materializeFromSpecEntry(name, plain->module) &&
+        linkedFunction(ci)) {
         actorChargeTrace("[ACTOR-VERSION] %s: served from the spec store", qualifiedCallName(ci).c_str());
         return ci;
     }
@@ -1026,7 +1042,7 @@ bool IRGen::buildSpecLocally(ISymbol mangledName, ISymbol templateModule) {
     // Its body is being generated further up this stack (it needs itself): served, once.
     if (specsBuilding_.count(specCi)) return true;
     // `= delete`: it never gets a body (genFunction lowers nothing), so it is never served.
-    if (specAst->functionDecl.deleted) return false;
+    if (specAst->functionDecl->deleted) return false;
 
     // In the no-execution window (deferGlueBuild_) the front end needs only the callable, which the
     // type checker registered and every Pass-3 CALL site links to; nothing runs a body before Pass 4.
@@ -1209,6 +1225,21 @@ void IRGen::preserveEarlyBody(Function* f) {
     earlyBodies_.emplace(f, std::move(copy));
 }
 
+std::vector<const CallableInfo*> IRGen::calledSpecsWithoutBody(const Function& fn) const {
+    std::vector<const CallableInfo*> out;
+    for (const auto& blk : fn.blocks) {
+        if (!blk) continue;
+        for (const auto& in : blk->instructions) {
+            const CallableInfo* ci = in.callTarget();
+            if ((in.op == OpRegistry::CALL || in.op == OpRegistry::TAIL_JMP) && ci &&
+                ci->kind == CallableInfo::ImplKind::FUNCTION && ci->instantiation && needsBody(ci) &&
+                !specsBuilding_.count(ci))
+                out.push_back(ci);
+        }
+    }
+    return out;
+}
+
 void IRGen::pipelineAndPublishFrom(size_t first, SpecSite site) {
     auto config = optLevelToConfig(static_cast<OptLevel>(optLevel_));
     config.useSsaRegalloc = ssaRegallocAtOptLevel(optLevel_);
@@ -1248,18 +1279,7 @@ void IRGen::pipelineAndPublishFrom(size_t first, SpecSite site) {
             for (size_t i = first; i < end; ++i) {
                 Function* fn = ir_->functions[i].get();
                 if (!fn || fn->isPipelined()) continue;
-                std::vector<const CallableInfo*> wanted;
-                for (const auto& blk : fn->blocks) {
-                    if (!blk) continue;
-                    for (const auto& in : blk->instructions) {
-                        const CallableInfo* ci = in.callTarget;
-                        if ((in.op == OpRegistry::CALL || in.op == OpRegistry::TAIL_JMP) && ci &&
-                            ci->kind == CallableInfo::ImplKind::FUNCTION && ci->instantiation && needsBody(ci) &&
-                            !specsBuilding_.count(ci))
-                            wanted.push_back(ci);
-                    }
-                }
-                for (const CallableInfo* ci : wanted)
+                for (const CallableInfo* ci : calledSpecsWithoutBody(*fn))
                     if (needsBody(ci) && materializeFromSpecEntry(ci->mangledName, ci->module) && !needsBody(ci))
                         grew = true;   // progress only once it HAS a body: no loop on a serve that linked none
             }
@@ -1276,8 +1296,8 @@ void IRGen::pipelineAndPublishFrom(size_t first, SpecSite site) {
             for (const auto& blk : fn->blocks) {
                 if (!blk) continue;
                 for (const auto& in : blk->instructions) {
-                    if ((in.op != OpRegistry::CALL && in.op != OpRegistry::TAIL_JMP) || !in.callTarget) continue;
-                    Function* callee = linkedFunction(in.callTarget);
+                    if ((in.op != OpRegistry::CALL && in.op != OpRegistry::TAIL_JMP) || !in.callTarget()) continue;
+                    Function* callee = linkedFunction(in.callTarget());
                     if (callee && pending.count(callee)) visit(callee);
                 }
             }
@@ -1403,6 +1423,11 @@ std::unique_ptr<Function> IRGen::decodeImageFunction(const FunctionPayload& e, I
     return fn;
 }
 
+// A served function's entry, with the facts of its body, which is finished.
+static void registerServedEntry(CallableRegistry& callables, const ModuleInterface::FunctionSig& sig, ISymbol owner) {
+    if (CallableInfo* ci = registerImportedCallable(callables, sig, owner)) applyBackendFacts(*ci, sig.flags, sig.stack);
+}
+
 // A payload's interface lists exactly the one function (collectInternals over a one-function IR);
 // an image's lists the whole module, so the image path registers the same one entry, built as
 // collectInternals builds it.
@@ -1420,7 +1445,7 @@ void IRGen::registerServedSignature(ISymbol mangledName, const FunctionPayload& 
         const ISymbol name = imageReader.functionNameOf(fn->mangledName()).value_or(fn->mangledName());
         // A charging version actor code calls keeps no facts from its body (opaqueChargingCallee).
         if (!opaqueChargingCallee(callables_.get(fn->mangledName(), fn->module)))
-            registerImportedCallable(callables_,
+            registerServedEntry(callables_,
                 ModuleInterface::FunctionSig{name, fn->mangledName(),
                                              fn->returnType, fn->params, flags ? *flags : uint16_t(0),
                                              fn->module, imageReader.functionBorrowFactsOf(fn->mangledName()),
@@ -1453,7 +1478,7 @@ void IRGen::registerServedSignature(ISymbol mangledName, const FunctionPayload& 
             if (opaqueChargingCallee(callables_.get(ifunc.mangledName,
                                                     ifunc.sourceModule.empty() ? owner : ifunc.sourceModule)))
                 continue;
-            registerImportedCallable(callables_, ifunc, owner);
+            registerServedEntry(callables_, ifunc, owner);
         }
     }
     if (fn->mangledName() != mangledName)
@@ -1568,36 +1593,23 @@ Function* IRGen::consumePayloadFunction(ISymbol mangledName, const FunctionPaylo
     // is the deferral that fails at real-runtime (CALL-FAIL hook-set=0).
     if (kLazyIrDebug && linked) {
         for (const auto& b : linked->blocks) if (b) for (const auto& in : b->instructions) {
-            if (!in.callTarget) continue;
+            if (!in.callTarget()) continue;
             fprintf(stderr, "[consume-callee] served '%s' -> CALL '%s' fn=%p %s\n",
-                    mangledName.c_str(), in.callTarget->mangledName.c_str(),
-                    (const void*)linkedFunction(in.callTarget),
-                    isLinked(in.callTarget) ? "LINKED" : "UNLINKED<<<");
+                    mangledName.c_str(), in.callTarget()->mangledName.c_str(),
+                    (const void*)linkedFunction(in.callTarget()),
+                    isLinked(in.callTarget()) ? "LINKED" : "UNLINKED<<<");
         }
     }
     if (kPmodDebug && linked) {
         // Consume-time corruption probe: scan the just-linked body for obviously-garbage opcodes.
         // Garbage HERE => relocation/decode bug; clean here but faulting at exec => a later clobber.
-        size_t total = 0, bad = 0;
-        for (const auto& b : linked->blocks) for (const auto& in : b->instructions) {
-            ++total;
-            if (static_cast<uint32_t>(in.op) > 100000u) ++bad;
-        }
+        size_t total = 0;
+        for (const auto& b : linked->blocks) total += b->instructions.size();
+        const size_t bad = countUnknownOps(linked);
         PMOD_LOG("C3 consume-verify '" << mangledName.c_str() << "' instrs=" << total
                  << " GARBAGE_OPS=" << bad << (bad ? "  <<< CORRUPT AT CONSUME" : ""));
     }
     return linked;
-}
-
-// Corruption probe: count obviously-garbage opcodes in a body (a clobbered op field reads as a huge
-// value). Gated by callers on kPmodDebug.
-static size_t countGarbageOps(const Function* f) {
-    if (!f) return 0;
-    size_t bad = 0;
-    for (const auto& b : f->blocks)
-        if (b) for (const auto& in : b->instructions)
-            if (static_cast<uint32_t>(in.op) > 100000u) ++bad;
-    return bad;
 }
 
 // Whether `fn`, built here, is published to the spec store. Not the comptime sandbox's build of a
@@ -1661,7 +1673,7 @@ Function* IRGen::materializeImportedFunction(CallableInfo* ci) {
         if (Function* f = buildComptimePrefixFunction(ci)) return f;
     auto matLog = [&](const char* path) {
         if (kPmodDebug) {
-            size_t g = countGarbageOps(linkedFunction(ci));
+            size_t g = countUnknownOps(linkedFunction(ci));
             PMOD_LOG("MATERIALIZE '" << ci->mangledName.c_str() << "' via " << path
                      << " owner='" << ci->module.c_str()
                      << "' reused=" << (ModuleLoader::storeFullyBuilt(ci->module) ? 1 : 0)
@@ -1863,14 +1875,14 @@ void IRGen::lazyImportRoots(IR& forIR, const std::vector<const CallableInfo*>& r
 
 // Gives a CALL or TAIL_JMP the callable its name resolved to; with none, it keeps what it has.
 static void bindCall(Instruction& call, CallableInfo* target) {
-    if (target) call.callTarget = target;
-    if (call.callTarget && !call.callReturnType) call.callReturnType = call.callTarget->returnType();
+    if (target) call.setCallTarget(target);
+    if (call.callTarget() && !call.callReturnType()) call.setCallReturnType(call.callTarget()->returnType());
 }
 
 // A call to a charging version that nothing has bound yet.
 static bool isOpenChargingCall(const Instruction& in) {
-    return (in.op == OpRegistry::CALL || in.op == OpRegistry::TAIL_JMP) && !in.callTarget &&
-           isChargingName(in.funcName);
+    return (in.op == OpRegistry::CALL || in.op == OpRegistry::TAIL_JMP) && !in.callTarget() &&
+           isChargingName(in.funcName());
 }
 
 void IRGen::materializeReachableImports() {
@@ -2051,8 +2063,8 @@ void IRGen::materializeReachableImports() {
         // charging build is demanded only in the window, which this closure may be running in.
         // The stub's body arrived pipelined, so no pipeline run moves these instructions.
         for (Instruction* call : openCalls) {
-            bindCall(*call, resolveOrServeCallName(call->funcName));
-            if (call->callTarget) callTargets.push_back(call->callTarget);
+            bindCall(*call, resolveOrServeCallName(call->funcName()));
+            if (call->callTarget()) callTargets.push_back(call->callTarget());
         }
         // Safe to mutate now: no live `instr` reference into fn's blocks.
         // matTypeDtors serves the type's glue destructor on demand and recurses
@@ -2223,31 +2235,31 @@ Function* IRGen::cloneAndLinkImportedFunction(const Function* func, const Import
                         // store Runtime (serveDepInitFunctions) keeps a FOREIGN non-null ci, and one kept
                         // survives the reachability closure to run with foreign inner callTargets
                         // ("function body not linked").
-                        bindCall(instr, resolveOrServeCallName(instr.funcName));
+                        bindCall(instr, resolveOrServeCallName(instr.funcName()));
                         // Unresolved and not a charging stub (materializeReachableImports binds
                         // that one, in the link window): nothing will ever bind this call, and
                         // the JIT's lowering would throw far from here with only its name
                         // (2026-12-14, a beast gate: `array.push<string_view>`'s call to
                         // `memory.store_at<string_view>`). Said here, with the entry's state.
-                        if (!instr.callTarget && !isChargingName(instr.funcName))
+                        if (!instr.callTarget() && !isChargingName(instr.funcName()))
                             throw std::runtime_error("cloneAndLink: '" + std::string(qualFuncName.c_str()) +
-                                                     "' calls '" + instr.funcName.c_str() +
+                                                     "' calls '" + instr.funcName().c_str() +
                                                      "', which resolves to nothing here (" +
-                                                     specEntryStateOf(instr.funcName) + ")");
-                        if (!instr.callTarget) {
+                                                     specEntryStateOf(instr.funcName()) + ")");
+                        if (!instr.callTarget()) {
                             PMOD_LOG("cloneAndLink '" << qualFuncName.c_str()
-                                     << "': CALL '" << instr.funcName.c_str() << "' UNRESOLVED");
+                                     << "': CALL '" << instr.funcName().c_str() << "' UNRESOLVED");
                             // A charging stub the link does not bind either fails at emit, with only
                             // its name. Whether its module's charging build ran is that module's
                             // [ACTOR-CHARGE] / [ACTOR-DEMAND] line.
                             ISymbol stubModule, stubMangled;
-                            if (actorChargeTraceOn() && isChargingName(instr.funcName) &&
-                                splitModuleQualified(instr.funcName, stubModule, stubMangled)) {
+                            if (actorChargeTraceOn() && isChargingName(instr.funcName()) &&
+                                splitModuleQualified(instr.funcName(), stubModule, stubMangled)) {
                                 const ISymbol plain = plainOfChargingName(stubMangled);
                                 const CallableInfo* plainCi = callables_.get(plain, stubModule);
                                 actorChargeTrace("[ACTOR-LINK] stub %s UNRESOLVED in fn=%s: plain %s, "
                                                  "charging build of '%s' lacks it=%d",
-                                                 instr.funcName.c_str(), qualFuncName.c_str(),
+                                                 instr.funcName().c_str(), qualFuncName.c_str(),
                                                  !plainCi ? "not registered"
                                                  : linkedFunction(plainCi) ? "registered and linked"
                                                                            : "registered, not linked",
@@ -2269,27 +2281,27 @@ Function* IRGen::cloneAndLinkImportedFunction(const Function* func, const Import
                     // Its OWN address is the body being linked here, never one to serve: served
                     // again, its clone would reach this same FUNC_ADDR and serve itself without end.
                     ISymbol serveModule, serveName;
-                    if (instr.funcName != qualFuncName &&
-                        splitModuleQualified(instr.funcName, serveModule, serveName)) {
+                    if (instr.funcName() != qualFuncName &&
+                        splitModuleQualified(instr.funcName(), serveModule, serveName)) {
                         CallableInfo* home = callables_.get(serveName, serveModule);
                         if (!linkedFunction(home)) {
                             bool inIr = false;
                             for (const auto& f : ir_->functions)
-                                if (f && f->name == instr.funcName) { inIr = true; break; }
+                                if (f && f->name == instr.funcName()) { inIr = true; break; }
                             if (!inIr)
                                 materializeFromSpecEntry(serveName, serveModule);
                         }
                     }
                     // Bind into THIS registry: the clone copied the source's (possibly foreign)
                     // callTarget, which handle_func_addr and the JIT lowering read first.
-                    instr.callTarget = callables_.resolveCallName(instr.funcName);
+                    instr.setCallTarget(callables_.resolveCallName(instr.funcName()));
                 }
                 // An #asm block's `CALL f` / `JMP f`: its inner `imm` is a dispatch id of the
                 // registry the body came from. Resolve the callee by NAME, as the CALL arm does
                 // (serving an internal it has not registered), and rebind the id to this one's.
-                else if (instr.op == Op::ASM_BLOCK && instr.asmBlockPayloadIdx >= 0 &&
-                         static_cast<size_t>(instr.asmBlockPayloadIdx) < cloned->asmBlockPayloads.size()) {
-                    AsmBlockPayload& pl = cloned->asmBlockPayloads[instr.asmBlockPayloadIdx];
+                else if (instr.op == Op::ASM_BLOCK && instr.asmBlockPayloadIdx() >= 0 &&
+                         static_cast<size_t>(instr.asmBlockPayloadIdx()) < cloned->asmBlockPayloads.size()) {
+                    AsmBlockPayload& pl = cloned->asmBlockPayloads[instr.asmBlockPayloadIdx()];
                     for (const auto& [idx, name] : pl.callees) {
                         CallableInfo* resolved = resolveOrServeCallName(name);
                         if (!resolved || idx >= pl.instructions.size())
@@ -2520,11 +2532,11 @@ void IRGen::dropCalledOnceBodies(const Program& program) {
         const Node* target = stmt.get();
         if (target->kind == NodeKind::EXPORT_DECL && target->exportDecl.declaration)
             target = target->exportDecl.declaration.get();
-        if (target->kind != NodeKind::FUNCTION_DECL || !target->functionDecl.body) continue;
-        const CallableInfo* ci = callables_.get(target->functionDecl.mangledName, moduleName_);
+        if (target->kind != NodeKind::FUNCTION_DECL || !target->functionDecl->body) continue;
+        const CallableInfo* ci = callables_.get(target->functionDecl->mangledName, moduleName_);
         const bool builtHere = linkedFunction(ci) != nullptr;
         const bool travels = ci && !ci->inlineBodyRemovable && (ci->isInline || ci->inlineHotOnly);
-        if (!builtHere || travels) collect(*target->functionDecl.body);
+        if (!builtHere || travels) collect(*target->functionDecl->body);
     }
 
     FlatSet<const CallableInfo*> done;
@@ -2572,7 +2584,7 @@ void IRGen::indexComptimePrefixDecls(const Program& program) {
     for (const auto& stmt : program.statements) {
         const Node* d = stmt.get();
         if (d->kind == NodeKind::EXPORT_DECL && d->exportDecl.declaration) d = d->exportDecl.declaration.get();
-        if (d->kind != NodeKind::FUNCTION_DECL || !d->functionDecl.typeParams.empty()) continue;
+        if (d->kind != NodeKind::FUNCTION_DECL || !d->functionDecl->typeParams.empty()) continue;
         if (const CallableInfo* ci = callables_.callableForDecl(*d, comptimeUnit_)) comptimePrefixDecls_[ci] = d;
     }
 }
@@ -2602,7 +2614,7 @@ void IRGen::collectEntryExitHooks(const Program& program) {
         if (target->kind == NodeKind::EXPORT_DECL && target->exportDecl.declaration)
             target = target->exportDecl.declaration.get();
         if (target->kind != NodeKind::FUNCTION_DECL) continue;
-        const auto& fd = target->functionDecl;
+        const auto& fd = *target->functionDecl;
         if (!fd.onEntry && !fd.onExit) continue;
         // The comptime sandbox never runs hooks (its __phorm_entry is discarded),
         // and its throwaway IR carries a prefix of decls -- possibly an imported
@@ -2643,7 +2655,7 @@ void IRGen::indexOwnCoroutineDecls(const Program& program) {
         if (target->kind == NodeKind::EXPORT_DECL && target->exportDecl.declaration)
             target = target->exportDecl.declaration.get();
         if (target->kind != NodeKind::COROUTINE_FUNCTION_DECL) continue;
-        const auto& coro = target->coroutineFunctionDecl;
+        const auto& coro = *target->coroutineFunctionDecl;
         if (const CallableInfo* ci = callables_.get(suspendableWrapperName(coro.name, coro.type), moduleName_))
             coroutineDecls_[ci] = target;
     }
@@ -2651,7 +2663,7 @@ void IRGen::indexOwnCoroutineDecls(const Program& program) {
 
 void IRGen::genOwnCoroutineDecl(const Node& decl) {
     // Already built into THIS IR by a #run's demand (as genProgramFunctions skips a function).
-    const auto& coro = decl.coroutineFunctionDecl;
+    const auto& coro = *decl.coroutineFunctionDecl;
     if (builtInThisIr(callables_.get(suspendableWrapperName(coro.name, coro.type), moduleName_))) return;
     homeSource_ = !moduleName_.empty();
     genCoroutineFunctionDecl(decl);
@@ -2669,27 +2681,27 @@ void IRGen::genProgramFunctions(const Program& program) {
 
         if (target->kind == NodeKind::FUNCTION_DECL) {
             // Skip inline functions (expanded at call sites, not compiled standalone)
-            if (target->functionDecl.isInline) continue;
+            if (target->functionDecl->isInline) continue;
 
             // Skip generic function templates (they produce no IR). A value-param-only
             // generic (`function<size_t N>`, empty typeParams) is equally a template --
             // its body references N, realised as an injected const only in each
             // specialization. Compiling the template directly would hit "Unknown
             // variable N" in IRGen.
-            if (!target->functionDecl.typeParams.empty()
-                || !target->functionDecl.valueParams.empty()) continue;
+            if (!target->functionDecl->typeParams.empty()
+                || !target->functionDecl->valueParams.empty()) continue;
 
             // Skip template ctor/dtor for generic structs (specialized later
             // via pending specializations). Constructors recognized by shape
             // (`function T(args...) -> T` with TYPE_PARAM in T's fields);
             // destructors by name (KW_DESTRUCTOR).
             {
-                const auto& paramTypes = target->functionDecl.type->fields.types;
+                const auto& paramTypes = target->functionDecl->type->fields.types;
                 const TypeInfo* tmplStruct = nullptr;
                 if (auto ctorStructType = CallableRegistry::classifyAsCtor(
-                        target->functionDecl.name, paramTypes)) {
+                        target->functionDecl->name, paramTypes)) {
                     tmplStruct = ctorStructType->unwrap();
-                } else if (target->functionDecl.name == sym::KW_DESTRUCTOR
+                } else if (target->functionDecl->name == sym::KW_DESTRUCTOR
                            && paramTypes.size() >= 2 && paramTypes[1]->isPointer() && paramTypes[1]->base) {
                     tmplStruct = paramTypes[1]->base->unwrap();
                 }
@@ -2705,12 +2717,12 @@ void IRGen::genProgramFunctions(const Program& program) {
             // Already built into THIS IR on demand, by a #run that called it before Pass 3 got
             // here (evaluateRunBlock's demand BFS). A second genFunction appends a second body
             // under the same name and funcId, and the pmod then carries both in an arbitrary order.
-            if (builtInThisIr(callables_.get(target->functionDecl.mangledName, moduleName_))) continue;
+            if (builtInThisIr(callables_.get(target->functionDecl->mangledName, moduleName_))) continue;
 
             uint64_t _tIr = kTimingsDetail ? compile_timing::now_ns() : 0;
             genFunction(*target, moduleName_);
             if (kTimingsDetail)
-                compile_timing::recordIrgenFunc(moduleName_, target->functionDecl.name,
+                compile_timing::recordIrgenFunc(moduleName_, target->functionDecl->name,
                                                 compile_timing::now_ns() - _tIr);
         }
         else if (target->kind == NodeKind::COROUTINE_FUNCTION_DECL) {
@@ -2729,17 +2741,17 @@ void IRGen::genPendingSpecializations() {
     for (const auto& spec : callables_.getPendingSpecializations()) {
         if (spec.ast->kind == NodeKind::FUNCTION_DECL) {
             if (!spec.compiles()) {
-                PMOD_LOG("  skipping inline specialization: " << spec.ast->functionDecl.name.c_str());
+                PMOD_LOG("  skipping inline specialization: " << spec.ast->functionDecl->name.c_str());
                 continue;
             }
             // Single serve path: already-linked CI, or consume/helpUntil/build via the canonical spec
             // store, before falling back to a direct build. Prevents a build-order-divergent second copy.
-            if (servePendingSpec(spec.ast->functionDecl.mangledName, spec.module)) continue;
-            PMOD_LOG("  compiling specialization: " << spec.ast->functionDecl.name.c_str());
+            if (servePendingSpec(spec.ast->functionDecl->mangledName, spec.module)) continue;
+            PMOD_LOG("  compiling specialization: " << spec.ast->functionDecl->name.c_str());
             uint64_t _tIr = kTimingsDetail ? compile_timing::now_ns() : 0;
             genFunction(*spec.ast, spec.module);
             if (kTimingsDetail)
-                compile_timing::recordIrgenFunc(spec.module, spec.ast->functionDecl.name,
+                compile_timing::recordIrgenFunc(spec.module, spec.ast->functionDecl->name,
                                                 compile_timing::now_ns() - _tIr);
         } else {
             PMOD_LOG("  skipping non-FUNCTION_DECL specialization kind=" << static_cast<int>(spec.ast->kind));
@@ -3025,7 +3037,7 @@ void IRGen::flushDtorValidation() {
         : nullptr;
     if (verbose && !printCallable) return;  // verbose requested, but no print
 
-    std::vector<std::unique_ptr<Node>> statements;
+    NodeList statements;
     statements.reserve(reg.dtorTypes().size() * (verbose ? 2 : 1));
 
     for (auto type : reg.dtorTypes()) {
@@ -3041,7 +3053,7 @@ void IRGen::flushDtorValidation() {
             label += "\n";
             auto lit = Node::makeStringLiteral(ISymbol::intern(label.c_str()));
             auto callee = Node::makeIdentifier(ISYM("print"));
-            std::vector<std::unique_ptr<Node>> args;
+            NodeList args;
             args.push_back(std::move(lit));
             auto printCall = Node::makeCall(std::move(callee), std::move(args));
             // Stamp the resolution that TypeChecker would normally fill in.
@@ -3051,7 +3063,7 @@ void IRGen::flushDtorValidation() {
         }
 
         // { T _v; } — pure zero-init followed by scope-exit DROP.
-        std::vector<std::unique_ptr<Node>> innerStmts;
+        NodeList innerStmts;
         innerStmts.push_back(Node::makeVarDecl(type, ISYM("_v"), false, nullptr));
         statements.push_back(Node::makeBlock(std::move(innerStmts)));
     }
@@ -3590,7 +3602,7 @@ void IRGen::emitEnvLoadVars(VReg envReg, const EnvironmentLayout& envLayout, con
 // Allocate an environment buffer and store captured values into it.
 // Returns the env pointer register. If envLayout is empty, returns a null pointer reg.
 VReg IRGen::emitEnvAllocStore(const EnvironmentLayout& envLayout,
-                              const std::vector<VReg>& valueRegs) {
+                              const VRegArgs& valueRegs) {
     VReg envPtrReg;
     if (!envLayout.empty()) {
         int64_t envTotalSize = static_cast<int64_t>(envLayout.totalSize);
@@ -3599,7 +3611,7 @@ VReg IRGen::emitEnvAllocStore(const EnvironmentLayout& envLayout,
         emit(Instr::mov_ri(sizeReg, envTotalSize));
 
         envPtrReg = allocGprWord();   // heap address of the env buffer
-        std::vector<VReg> allocArgs = {sizeReg};
+        VRegArgs allocArgs = {sizeReg};
         std::vector<TypeInfo::ConstPointer> allocArgTypes = {types_.builtins().t_size_t};
         emit(Instr::call(callables_.builtins().env_alloc, allocArgs, std::move(allocArgTypes),
                          envPtrReg, false, currentScopeId(), nullptr));
@@ -4386,7 +4398,7 @@ void IRGen::tagFieldAccess(Instruction& in) {
     auto it = fieldAddrs_.find(r->base);
     if (it == fieldAddrs_.end()) return;
     if (r->disp >= 0 && static_cast<uint64_t>(r->disp) + in.operandBytes() <= it->second.bytes)
-        in.fieldTag = fieldTagOfWidth(it->second.tag, in.operandBytes());
+        in.setFieldTag(fieldTagOfWidth(it->second.tag, in.operandBytes()));
 }
 
 // The access just emitted reads the whole of a scalar field.
@@ -4394,7 +4406,7 @@ void IRGen::tagLastFieldAccess(VReg base, TypeInfo::ConstPointer structType, siz
     Instruction& in = currentBlock_->instructions.back();
     if (!isScalarAccessOp(in.op))
         throw std::logic_error("tagLastFieldAccess: not a scalar access: " + renderInstr(in));
-    in.fieldTag = fieldTagOfWidth(fieldTagAt(base, *structType->unwrap(), field), in.operandBytes());
+    in.setFieldTag(fieldTagOfWidth(fieldTagAt(base, *structType->unwrap(), field), in.operandBytes()));
 }
 
 // Tags the access just emitted with `valueType`'s alias class (FLAG_TBAA_*). Opt-in:
@@ -4625,7 +4637,7 @@ void IRGen::emitVariantTagCheck(VReg enumAddr, TypeInfo::ConstPointer enumType, 
 
     // Error block: call __enum_wrong_variant
     setCurrentBlock(errorBlock);
-    std::vector<VReg> noArgs;
+    VRegArgs noArgs;
     std::vector<TypeInfo::ConstPointer> noArgTypes;
     emit(Instr::call(callables_.builtins().enum_wrong_variant, noArgs, std::move(noArgTypes), NO_REG, false, 0, nullptr));
     emit(Instr::jmp(continueBlock));  // Unreachable, but needed for CFG
@@ -4790,7 +4802,7 @@ void IRGen::emitInlineZero(VReg destReg, size_t bytes) {
 // for freeing the user-arg registers; this helper does not free them.
 // =========================================================================
 void IRGen::emitCtorToAddr(VReg destAddr, const CallableInfo* ctor,
-                            std::vector<VReg> userArgs,
+                            VRegArgs userArgs,
                             std::vector<TypeInfo::ConstPointer> userArgTypes,
                             TypeInfo::ConstPointer type) {
     // Routed through emitCallReturning, which owns the whole convention.
@@ -4960,7 +4972,7 @@ void IRGen::emitFieldOp(VReg baseReg, int32_t offset, TypeInfo::ConstPointer typ
             }
             auto ptrType = types_.registerPointer(type);
             VReg addrReg = emitAddrAt(baseReg, offset);
-            std::vector<VReg> args = {addrReg};
+            VRegArgs args = {addrReg};
             std::vector<TypeInfo::ConstPointer> argTypes = {ptrType};
             VReg dummyResult = allocGprWord();   // a destructor returns nothing
             emit(Instr::call(dtorInfo, args, std::move(argTypes), dummyResult, false, currentScopeId(), nullptr));
@@ -5851,13 +5863,13 @@ std::optional<ComptimeValue> IRGen::evalComptimeIntrinsic(const Node& call) {
         call.call.callee->kind != NodeKind::IDENTIFIER) return std::nullopt;
     const auto* comptime = callables_.comptimeIntrinsicFor(call);
     if (!comptime) return std::nullopt;
-    return comptime->eval(call.call.callee->identifier.explicitTypeArgs, call.call.args, call.call.askedFrom);
+    return comptime->eval(call.call.callee->identifier.explicitTypeArgs, call.call.args, call.askedFrom());
 }
 
 const IRGen::GlobalInfo* IRGen::globalBoundBy(const Node& id) {
     if (id.kind != NodeKind::IDENTIFIER) return nullptr;
-    auto lookup = id.identifier.module.empty() ? lookupVarOrGlobal(id.identifier.name)
-                                               : lookupVarOrGlobal(id.identifier.name, id.identifier.module);
+    auto lookup = id.moduleQualifier.empty() ? lookupVarOrGlobal(id.identifier.name)
+                                             : lookupVarOrGlobal(id.identifier.name, id.moduleQualifier);
     return lookup.local ? nullptr : lookup.global;
 }
 
@@ -6997,8 +7009,8 @@ void IRGen::scanForByRefVarsNode(const Node& node, std::vector<const Node*>& wor
             break;
 
         case NodeKind::FOREACH_STMT:
-            scanForByRefVars(*node.forEachStmt.source);
-            scanForByRefVars(*node.forEachStmt.body);
+            scanForByRefVars(*node.forEachStmt->source);
+            scanForByRefVars(*node.forEachStmt->body);
             break;
 
         case NodeKind::SWITCH_STMT:
@@ -7064,7 +7076,7 @@ void IRGen::scanForByRefVarsNode(const Node& node, std::vector<const Node*>& wor
             // iteration, silently discarding whatever the asm accumulated
             // through the pointer. The asm body's own operands need no scan:
             // they name machine registers, not Phorm variables.
-            for (const auto& c : node.asmBlock.constraints) {
+            for (const auto& c : node.asmBlock->constraints) {
                 if (c.valueExpr) scanForByRefVars(*c.valueExpr);
             }
             break;
@@ -7273,7 +7285,7 @@ void IRGen::collectReturnStmts(const Node& node, std::vector<const Node*>& retur
             break;
 
         case NodeKind::FOREACH_STMT:
-            collectReturnStmts(*node.forEachStmt.body, returns);
+            collectReturnStmts(*node.forEachStmt->body, returns);
             break;
 
         case NodeKind::SWITCH_STMT:
@@ -7436,7 +7448,7 @@ void IRGen::genFunction(const Node& decl, ISymbol module) {
         ~InProgress() { if (pushed) t_genInProgress.pop_back(); }
     } inProgress;
 
-    const auto& fd = decl.functionDecl;
+    const auto& fd = *decl.functionDecl;
     CTRACE_D("genFunction", fd.mangledName.c_str());
     // A charging version is generated from the same declaration under its own name
     // (chargingVersion). Taken first, so no early return leaves it for another function.
@@ -7566,7 +7578,7 @@ void IRGen::genDropTemplates() {
     for (auto& b : currentFunc_->blocks) {
         for (const Instruction& in : b->instructions) {
             TypeInfo::ConstPointer t = nullptr;
-            if (in.op == OpRegistry::STACK_ALLOC && !in.callArgTypes.empty()) t = in.callArgTypes[0];
+            if (in.op == OpRegistry::STACK_ALLOC && !in.callArgTypes().empty()) t = in.callArgTypes()[0];
             else if (in.op == OpRegistry::DROP) t = in.dropType();
             if (!t) continue;
             t = types_.canonical(t);
@@ -7634,11 +7646,8 @@ void IRGen::genDropTemplates() {
                 InstrAccess::getUses(i, us);
                 for (VReg u : us)
                     if (x64::isVirtualReg(u) && !defined.count(u)) decline = "a register defined outside it";
-                // targetBlock is a union arm: only a jump or a switch carries a block there.
-                const bool branches = isJumpOp(i.op) || i.op == OpRegistry::SWITCH_BR;
-                bool escapes = branches && i.targetBlock && !own.count(i.targetBlock);
-                if (i.op == OpRegistry::SWITCH_BR)
-                    for (const auto& sc : i.switchCases) escapes = escapes || !own.count(sc.target);
+                bool escapes = i.targetBlock() && !own.count(i.targetBlock());
+                for (const auto& sc : i.switchCases()) escapes = escapes || !own.count(sc.target);
                 if (escapes) {
                     decline = "a jump out of it";
                     escape = renderInstr(i) + " in " + b->label.c_str();
@@ -7701,7 +7710,7 @@ void IRGen::emitBufferElementWalk(
 
     emit(Instr::cmp_rr(destCur, endCur));
     Instruction jae{Op::X86_JAE};              // cursors are addresses: UNSIGNED
-    jae.targetBlock = exitBlock;
+    jae.setTargetBlock(exitBlock);
     emit(jae);
     addSuccessor(currentBlock_, exitBlock);
     emit(Instr::jmp(bodyBlock));
@@ -7731,7 +7740,7 @@ VReg IRGen::emitAddrAt(VReg base, int32_t offset) {
     return addrReg;
 }
 
-void IRGen::emitVoidCall(const CallableInfo* callable, std::vector<VReg> args,
+void IRGen::emitVoidCall(const CallableInfo* callable, VRegArgs args,
                          std::vector<TypeInfo::ConstPointer> argTypes,
                          int64_t scopeId) {
     VReg dummy = allocGprWord();   // the result is discarded
@@ -7813,7 +7822,7 @@ VReg IRGen::emitCoroCreate(const CallableInfo* body, VReg envPtrReg, const Calla
     VReg interpReg = allocGprWord();
     emit(Instr::mov_ri(interpReg, 0));
     VReg handleReg = allocGprWord();   // coroutine handle
-    std::vector<VReg> createArgs = {funcPtrReg, envPtrReg, envDropReg, interpReg};
+    VRegArgs createArgs = {funcPtrReg, envPtrReg, envDropReg, interpReg};
     std::vector<TypeInfo::ConstPointer> createArgTypes = {
         types_.builtins().t_byte_ptr,
         types_.builtins().t_byte_ptr,
@@ -7924,7 +7933,7 @@ const CallableInfo* IRGen::genSuspendableFunctionDecl(ISymbol name, TypeInfo::Co
     // Materialize each param's value into a GPR (XMM params transfer
     // their raw bits) for emitEnvAllocStore's store -- the
     // same value-then-store shape the closure creation path uses.
-    std::vector<VReg> valueRegs;
+    VRegArgs valueRegs;
     for (size_t i = 0; i < paramNames.size(); ++i) {
         TypeInfo::ConstPointer paramType = type->fields.types[i + 1];
         auto paramLookup = lookupVarOrGlobal(paramNames[i]);
@@ -7977,7 +7986,7 @@ const CallableInfo* IRGen::genSuspendableFunctionDecl(ISymbol name, TypeInfo::Co
 void IRGen::genCoroutineFunctionDecl(const Node& decl) {
     assert(decl.kind == NodeKind::COROUTINE_FUNCTION_DECL);
     GenNodeFrame frame(this, decl);   // the opener of the body's outermost scope
-    const auto& coro = decl.coroutineFunctionDecl;
+    const auto& coro = *decl.coroutineFunctionDecl;
     // Coroutine FUNCTION decl (vs literal) — body still captures via
     // __env for any closed-over state, so flag it Coroutine | Closure.
     const bool chargingVersion = !mangledNameOverride_.empty();

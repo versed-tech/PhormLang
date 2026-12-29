@@ -1414,6 +1414,37 @@ TEST_CASE("SCEV: symbolic int bound proves no-wrap for a negative-start IV",
     CHECK(sawNoWrapAddRec);
 }
 
+// Two counters of one start and step are one node, and only `i` has an exit test. The node
+// carries the proof whichever counter is asked for first.
+TEST_CASE("SCEV: a counter's proof does not depend on which value is asked for first",
+          "[scev][affine_iv]") {
+    Runtime rt;
+    std::unique_ptr<CFG> cfg;
+    scevOf(rt, R"(
+        function f(int lo, int hi, int* out) -> int {
+            int t = 0;
+            int i = lo;
+            int k = lo;
+            while (i < hi) { t = t ^ out[k]; k = k + 1; i = i + 1; }
+            return t + k;
+        }
+    )", "f", cfg);
+
+    int counters = 0;
+    for (auto& blk : cfg->blocks) {
+        if (!blk->reachable || !blk->irBlock) continue;
+        for (auto& in : blk->irBlock->instructions) {
+            if (in.op != OpRegistry::PHI || in.rd == NO_REG) continue;
+            AnalysisManager am(rt.callables);
+            const Scev* s = am.getResult<ScalarEvolutionAnalysis>(*cfg)->getSCEV(in.rd);
+            if (!ScalarEvolution::isAddRec(s)) continue;
+            ++counters;
+            CHECK(s->noWrap);
+        }
+    }
+    CHECK(counters == 2);
+}
+
 // ---------------------------------------------------------------------------
 // No-wrap for a NON-UNIT ascending step (type-range path).
 //

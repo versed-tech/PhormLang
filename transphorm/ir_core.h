@@ -22,6 +22,7 @@
 #include <transphorm/freeze_reloc.h>   // FreezeReloc — shared with irgen.h / callable_registry.h
 #include <transphorm/ir_instruction.h>
 #include <transphorm/ISymbol.h>
+#include <transphorm/node_list.h>
 
 #include <atomic>   // Function::returnPointsBuilt publishes stamps across threads
 #include <memory>
@@ -867,6 +868,11 @@ public:
     // stable pmod, so it is serialized like any own function -- see consumeFunctionPayload.
     bool imported = false;
 
+    // A specialization's body brought here only so that a body built here can be decided from it
+    // (IRGen::settleDeferredSpecs): nothing this module's own source needs. A module lets go of it
+    // once its functions are pipelined (IR::releaseBodiesReadForFacts).
+    bool readForFacts = false;
+
     // Built by its home module from that module's OWN source declaration (or a lambda inside
     // one): the module's pmod always holds it, whoever serves it. Not a specialization, not a
     // compiler-synthesized body, not an inline function's on-demand body. Round-trips through
@@ -1312,6 +1318,11 @@ struct IR {
     TypeRegistry& types;          // = ctx.types
 
     std::vector<std::unique_ptr<Function>> functions;
+    // Moves each Function::readForFacts body out of `functions` and unlinks its callable, so what
+    // follows (the glue, the exports, the stack summaries, the writer) sees what a module that was
+    // served the callers finished sees. Kept, not freed: those callers' call lists name them.
+    void releaseBodiesReadForFacts();
+    std::vector<std::unique_ptr<Function>> bodiesReadForFacts;
     FlatMap<ISymbol, ISymbol> globalStrings;
 
     // Which build this IR is, for traces: "program", "module:<m>", or "charging:<m>" (a module's
@@ -1474,7 +1485,7 @@ struct IR {
     // back into the loading process's TemplateStore — the hash baked
     // into the IR by `mov_ri tidReg, <hash>` is content-stable, so the
     // baked hash continues to resolve after load. See comptime_arena.h.
-    std::vector<std::unique_ptr<Node>> templateBodies;
+    NodeList templateBodies;
 
     // The constructors compiled to run at compile time for constant rows (IRGen::constRowBuilder).
     // Each one's interpreter runs `functions` and clears pointers in them as it dies, so this is

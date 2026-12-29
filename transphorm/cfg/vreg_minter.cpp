@@ -29,8 +29,8 @@ static uint32_t fullWatermark(const CFG& cfg) {
             bump(in.rs2);
             bump(in.rs3);
             bump(in.mask);
-            bump(in.callResult);
-            bump(in.retValue);
+            bump(in.callResult());
+            bump(in.retValue());
             for (VReg a : in.callArgs) bump(a);
             VRegList uses;   // and every slot InstrAccess knows (an address's registers)
             InstrAccess::getAllUses(in, uses);

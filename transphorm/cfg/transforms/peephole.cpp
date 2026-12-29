@@ -439,7 +439,7 @@ static std::vector<PhysRegSet> xmmLiveOuts(CFG& cfg) {
 static PhysRegSet callGprClobber(const Instruction& in) {
         const PhysRegSet abi = inphorm::implicitDefs(in.core()).onlyFile(RegCls::Gpr);
         if (!kIpaClobber || in.op != OpRegistry::CALL) return abi;
-        const Function* callee = InstrAccess::clobberMaskCallee(in.callTarget);
+        const Function* callee = InstrAccess::clobberMaskCallee(in.callTarget());
         return callee ? abi & callee->clobberMask : abi;
 }
 

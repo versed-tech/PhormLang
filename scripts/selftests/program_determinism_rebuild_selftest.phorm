@@ -14,6 +14,9 @@
 //   string    at -O0: a fact its dependency's early interface gives a function and its final image
 //             does not (SysV: unicode_utf8's `utf8_decode_before`, pure until its result is
 //             returned in registers)
+//   held_count  at -O0, written here: a specialization its compile-time code needs, built in the
+//             front end, calling another module's function whose backend facts (bits' `ilog2`: safe
+//             to call plain from an actor) only a cached image had by then
 //
 // ONE CONFIG: every check compares images child compiles wrote.
 // selftest-configs: jit-O2
@@ -22,28 +25,20 @@ import array;
 import fs;
 import testkit;
 import test_env;
+import determinism_kit;
 
-// The image of `module` in `dir`; its name may also carry the opt level and the build variant.
-function image_of(const string dir, const char* module) -> string {
-    string name = `{module}.pmod`;
-    string suffix = `.{name}`;
-    DirEntry[] entries = must(list_dir(dir));
-    for entries : e {
-        if (e.name == name || ends_with(e.name, suffix)) { return e.path; }
-    }
-    return "";
-}
+const auto HELD_COUNT = "import stable_array;\n\n" +
+    string("export struct Held { int a; }\n\n") +
+    "function count_held() -> int {\n" +
+    "    stable_array<Held, 4> held;\n" +
+    "    push_empty(&held);\n" +
+    "    push_empty(&held);\n" +
+    "    return int(len(held));\n" +
+    "}\n\n" +
+    "export const int HELD = #run { return count_held(); };\n";
 
-function same_bytes(const u8[] a, const u8[] b) -> bool {
-    if (len(a) != len(b)) { return false; }
-    for a : byte, i {
-        if (*byte != b[i]) { return false; }
-    }
-    return true;
-}
-
-// Compile `imports` at `level` over private copies of the module sources, so the images are this
-// test's own; then each of `modules` again over the others' images.
+// Compile `imports` at `level` over private copies of the module sources and `held_count`, so the
+// images are this test's own; then each of `modules` again over the others' images.
 function check_rebuilds(const char* level, const char* imports, const Array<const char*> modules) -> int {
     int fails = 0;
     string dir = scratch_dir(`determinism_rebuild{level}`);
@@ -51,6 +46,7 @@ function check_rebuilds(const char* level, const char* imports, const Array<cons
     for sources : s {
         if (s.is_file && ends_with(s.name, ".phorm")) { must(copy(s.path, join(dir, s.name))); }
     }
+    must(write_text(join(dir, "held_count.phorm"), HELD_COUNT));
     string program = join(scratch_dir(`determinism_rebuild_program{level}`), "program.phorm");
     must(write_text(program, `{imports}\nfunction main() -> int {{ return 0; }}\n`));
     string[] compile = [string(level), string("--norun"), string("--flag"), string("parallel-threads=4"),
@@ -82,9 +78,9 @@ function check_rebuilds(const char* level, const char* imports, const Array<cons
 
 function main() -> int {
     const Array<const char*> at_O2 = ["parsing", "std", "ui_pack", "profile"];
-    const Array<const char*> at_O0 = ["string"];
+    const Array<const char*> at_O0 = ["string", "held_count"];
     expect_checks(2 + 2 * (len(at_O2) + len(at_O0)));
     int fails = check_rebuilds("-O2", "import std;\nimport ui_pack;\nimport profile;", at_O2);
-    fails += check_rebuilds("-O0", "import string;", at_O0);
+    fails += check_rebuilds("-O0", "import string;\nimport held_count;", at_O0);
     return fails;
 }

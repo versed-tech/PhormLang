@@ -104,7 +104,7 @@ bool functionHasCall(Function* func, const char* callee) {
     ISymbol target = ISymbol::intern(callee);
     for (const auto& block : func->blocks) {
         for (const auto& instr : block->instructions) {
-            if (instr.op == OpRegistry::CALL && instr.funcName == target)
+            if (instr.op == OpRegistry::CALL && instr.funcName() == target)
                 return true;
         }
     }
@@ -755,7 +755,7 @@ bool hasCall(const IR& ir, ISymbol funcName) {
         if (!func) continue;
         for (const auto& block : func->blocks) {
             for (const auto& instr : block->instructions) {
-                if (instr.op == OpRegistry::CALL && instr.funcName == funcName) {
+                if (instr.op == OpRegistry::CALL && instr.funcName() == funcName) {
                     return true;
                 }
             }
@@ -789,8 +789,8 @@ bool mainHasCall(const IR& ir, ISymbol funcName) {
     for (const auto& block : ir.mainFunction->blocks) {
         for (const auto& instr : block->instructions) {
             if (instr.op != OpRegistry::CALL) continue;
-            if (instr.funcName == funcName) return true;
-            std::string fname(instr.funcName.c_str());
+            if (instr.funcName() == funcName) return true;
+            std::string fname(instr.funcName().c_str());
             if (fname.compare(0, prefix.size(), prefix) == 0) return true;
         }
     }
@@ -817,7 +817,7 @@ size_t countCalls(const IR& ir, ISymbol funcName) {
         if (!func) continue;
         for (const auto& block : func->blocks) {
             for (const auto& instr : block->instructions) {
-                if (instr.op == OpRegistry::CALL && instr.funcName == funcName) {
+                if (instr.op == OpRegistry::CALL && instr.funcName() == funcName) {
                     ++count;
                 }
             }
@@ -904,16 +904,8 @@ int countExecutedPattern(const std::string& trace, const std::string& pattern) {
     return static_cast<int>(std::distance(begin, end));
 }
 
-// Count executed DROP instructions in trace output. The canonical renderer
-// (renderInstr) emits DROP as the asm-comment marker `; drop type=<idx>`
-// (jit_emitter_self.cpp).
-int countExecutedDrops(const std::string& trace) {
-    // Either drop form: a DROP, or its explicit CALL -- see droppedType.
-    return countExecutedPattern(trace, R"(; drop type=|; drop-call)");
-}
-
-int executedDropCount(IR& ir) {
-    return countExecutedDrops(executeWithTrace(ir));
+int executedFreeCount(IR& ir) {
+    return countExecutedPattern(executeWithTrace(ir), R"(call __builtin__\.free@u8\*)");
 }
 
 int countExecutedDropsOf(const std::string& trace, const std::string& typeName) {
@@ -932,7 +924,7 @@ TypeInfo::ConstPointer droppedType(const Instruction& in) {
     if (!isDropSite(in)) return nullptr;
     if (in.op == OpRegistry::DROP) return in.dropType();
     {
-        const CallableInfo* dtor = in.callTarget;
+        const CallableInfo* dtor = in.callTarget();
         if (!dtor || dtor->signature.size() < 2 || !dtor->signature[1] || !dtor->signature[1]->isPointer())
             return nullptr;
         return dtor->signature[1]->base;

@@ -320,10 +320,18 @@ function build_legs() -> void {
     targeted("skip-store-to-load-on",       "", "-O2", "PHORM_SKIP_STORE_TO_LOAD", "1");
     // Load CSE off: the pinned-seat colouring case's shape survives only without it.
     targeted("skip-load-cse-on",            "", "-O2", "PHORM_SKIP_LOAD_CSE", "1");
+    // Load CSE's register answers, read from its trace.
+    add_leg(LegKind::Targeted, "load-cse-priced", "", "load_cse_priced", "", "-O2", "[load-cse-priced]",
+            "PHORM_CFG_DEBUG,PHORM_CFG_DEBUG_FN,PHORM_CFG_DEBUG_TAG", "1,priced_reuse,LoadCSE", WARM_SHARED);
     // No preemption check anywhere, the program's own actor code included.
     targeted("actor-module-charging-off",   "", "-O2", "PHORM_ACTOR_MODULE_CHARGING", "0");
     // A frame buffer's lanes keep their values with slot promotion off.
     targeted("licm-promote-slots-off",      "", "-O2", "PHORM_LICM_PROMOTE_SLOTS", "0");
+    // What LICM keeps across a hoist compared with a rebuild, over its ordinary cases too.
+    add_leg(LegKind::Targeted, "licm-updates-verified", "", "licm_updates_verified", "", "-O2",
+            "[licm-updates-verified],[licm]", "PHORM_VERIFY_LICM_UPDATES", "1", WARM_SHARED);
+    // Every liveness answer compared with the flat rows.
+    targeted("regional-verified",           "", "-O2", "PHORM_REGIONAL_VERIFY", "1");
     // A carried reduction's exit tree computes the same bits without the lane repack.
     targeted("slp-lane-repack-off",         "", "-O2", "PHORM_SLP_LANE_REPACK", "0");
     // A select's global-load arm not if-converted, so a constant's load would show.

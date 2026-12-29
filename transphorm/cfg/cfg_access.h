@@ -10,6 +10,7 @@
 // copy edges over every block, the vreg watermark, and the unroller's loop costing.
 
 #include <inphorm/vreg_map.h>
+#include <inphorm/vreg_table.h>
 
 #include <transphorm/ir_access.h>
 #include <transphorm/ir_instruction.h>   // VRegToVReg (CopyClasses)
@@ -171,7 +172,7 @@ uint32_t computeMaxVReg(const CFG& cfg);   // a register NUMBER (one past the hi
 // set, sees each instruction in the same walk, for a pass that counts something else too.
 // The def pointers stay valid while the pass only rewrites instructions in place.
 struct SsaDefUse {
-    VRegMap<Instruction*> defOf;
+    VRegTable<Instruction*> defOf;
     VRegToU32 useCount;   // count semantic: 0 = no uses; sized to the vreg watermark
     int uses(VReg r) const { return static_cast<int>(vrU32::get(useCount, r)); }
 };

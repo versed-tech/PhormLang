@@ -88,9 +88,9 @@ size_t FrameLayout::finalize(CFG& cfg, size_t localsAndSpillsBytes) {
     for (auto& blk : cfg.blocks) {
         if (!blk || !blk->reachable || !blk->irBlock) continue;
         for (const auto& instr : blk->irBlock->instructions) {
-            if (isCallOp(instr.op) && instr.numStackArgs > fn->outgoingArgsCount)
+            if (isCallOp(instr.op) && instr.numStackArgs() > fn->outgoingArgsCount)
                 throw std::logic_error(std::string("FrameLayout: '") + fn->name.c_str() + "' calls " +
-                                       instr.funcName.c_str() + " with " + std::to_string(instr.numStackArgs) +
+                                       instr.funcName().c_str() + " with " + std::to_string(instr.numStackArgs()) +
                                        " stack argument slot(s), but reserves " +
                                        std::to_string(fn->outgoingArgsCount) + " for outgoing arguments");
         }

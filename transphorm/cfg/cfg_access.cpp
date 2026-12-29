@@ -181,12 +181,13 @@ void markDefBlock(std::vector<BitVector>& defBlocks, VReg v, size_t blockId, siz
 SsaDefUse buildSsaDefUse(CFG& cfg, const std::function<void(Instruction&, CFGBlock&)>& visit) {
     SsaDefUse du;
     du.useCount.assign(static_cast<size_t>(computeMaxVReg(cfg)) + 1, 0u);
+    du.defOf.reserve(du.useCount.size());
     VRegList uses;
     for (auto& blk : cfg.blocks) {
         if (!blk->reachable || !blk->irBlock) continue;
         for (Instruction& I : blk->irBlock->instructions) {
             const VReg d = InstrAccess::getDef(I);
-            if (d != NO_REG) du.defOf[d] = &I;
+            if (d != NO_REG) du.defOf.set(d, &I);
             uses.clear();
             InstrAccess::getUses(I, uses);
             for (VReg x : uses) {
@@ -224,8 +225,8 @@ uint32_t computeMaxVReg(const CFG& cfg) {
             if (instr.rs2 != NO_REG && instr.rs2.num() > maxReg) maxReg = instr.rs2.num();
             if (instr.rs3 != NO_REG && instr.rs3.num() > maxReg) maxReg = instr.rs3.num();
             if (instr.mask != NO_REG && instr.mask.num() > maxReg) maxReg = instr.mask.num();
-            if (instr.callResult != NO_REG && instr.callResult.num() > maxReg) maxReg = instr.callResult.num();
-            if (instr.retValue != NO_REG && instr.retValue.num() > maxReg) maxReg = instr.retValue.num();
+            if (instr.callResult() != NO_REG && instr.callResult().num() > maxReg) maxReg = instr.callResult().num();
+            if (instr.retValue() != NO_REG && instr.retValue().num() > maxReg) maxReg = instr.retValue().num();
             for (VReg arg : instr.callArgs) {
                 if (arg != NO_REG && arg.num() > maxReg) maxReg = arg.num();
             }

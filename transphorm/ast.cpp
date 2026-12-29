@@ -8,7 +8,9 @@
 #include <transphorm/type_registry.h>   // exprInferredType: builtins for char/string literals
 #include <transphorm/use_tally.h>       // ~Node forgets a freed imported-AST root
 
+#include <algorithm>
 #include <atomic>
+#include <cstdint>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -109,7 +111,7 @@ bool isStatementKind(NodeKind k) {
 // a NodeKind it does not know throws there rather than silently leaking its children,
 // which is a failure no test would catch. Moving out leaves null slots behind, which the
 // node's own destruction then skips.
-void Node::takeChildren(std::vector<std::unique_ptr<Node>>& out) {
+void Node::takeChildren(NodeList& out) {
     forEachChildSlot([&out](std::unique_ptr<Node>& p) {
         if (p) out.push_back(std::move(p));
     });
@@ -140,9 +142,9 @@ Node::~Node() {
     // Each node popped here is destroyed at the end of its iteration, which
     // re-enters this destructor -- but its children were already moved out, so
     // that call's `takeChildren` finds nothing and the recursion stops at depth
-    // one. An empty `std::vector` allocates nothing, so the leaf case is free.
+    // one. An empty list allocates nothing, so the leaf case is free.
     {
-        std::vector<std::unique_ptr<Node>> work;
+        NodeList work;
         takeChildren(work);
         while (!work.empty()) {
             std::unique_ptr<Node> n = std::move(work.back());
@@ -196,10 +198,10 @@ Node::~Node() {
         lambda.~LambdaData();
         break;
     case NodeKind::CLOSURE:
-        closure.~ClosureData();
+        closure.~OwningPtr();
         break;
     case NodeKind::COROUTINE_LITERAL:
-        coroutineLiteral.~CoroutineLiteralData();
+        coroutineLiteral.~OwningPtr();
         break;
     case NodeKind::BLOCK_EXPR:
         blockExpr.~BlockExprData();
@@ -217,16 +219,16 @@ Node::~Node() {
         block.~BlockData();
         break;
     case NodeKind::FUNCTION_DECL:
-        functionDecl.~FunctionDeclData();
+        functionDecl.~OwningPtr();
         break;
     case NodeKind::EXTERN_DECL:
         externDecl.~ExternDeclData();
         break;
     case NodeKind::ENUM_DECL:
-        enumDecl.~EnumDeclData();
+        enumDecl.~OwningPtr();
         break;
     case NodeKind::STRUCT_DECL:
-        structDecl.~StructDeclData();
+        structDecl.~OwningPtr();
         break;
     case NodeKind::RETURN_STMT:
     case NodeKind::CALLER_RETURN_STMT:
@@ -260,7 +262,7 @@ Node::~Node() {
         withStmt.~WithStmtData();
         break;
     case NodeKind::FOREACH_STMT:
-        forEachStmt.~ForEachStmtData();
+        forEachStmt.~OwningPtr();
         break;
     case NodeKind::SWITCH_STMT:
         switchStmt.~SwitchStmtData();
@@ -272,7 +274,7 @@ Node::~Node() {
         castExpr.~CastExprData();
         break;
     case NodeKind::COROUTINE_FUNCTION_DECL:
-        coroutineFunctionDecl.~CoroutineFunctionDeclData();
+        coroutineFunctionDecl.~OwningPtr();
         break;
     case NodeKind::YIELD_STMT:
         yieldStmt.~YieldStmtData();
@@ -281,7 +283,7 @@ Node::~Node() {
         globalVarDecl.~GlobalVarDeclData();
         break;
     case NodeKind::ACTOR_FUNCTION_DECL:
-        actorFunctionDecl.~ActorFunctionDeclData();
+        actorFunctionDecl.~OwningPtr();
         break;
     case NodeKind::SPAWN_EXPR:
         spawnExpr.~SpawnExprData();
@@ -311,10 +313,10 @@ Node::~Node() {
         comptimeSwitch.~ComptimeSwitchData();
         break;
     case NodeKind::TYPESUFFIX_DECL:
-        typeSuffixDecl.~TypeSuffixDeclData();
+        typeSuffixDecl.~OwningPtr();
         break;
     case NodeKind::QUOTE_EXPR:
-        quoteExpr.~QuoteExprData();
+        quoteExpr.~OwningPtr();
         break;
     case NodeKind::SPLICE_EXPR:
         spliceExpr.~SpliceExprData();
@@ -338,13 +340,42 @@ Node::~Node() {
         decoratorDecl.~DecoratorDeclData();
         break;
     case NodeKind::ASM_BLOCK:
-        asmBlock.~AsmBlockData();
+        asmBlock.~OwningPtr();
         break;
     case NodeKind::ERROR_NODE:
         // No payload — the Node(NodeKind) ctor only sets `kind` and no union
         // member was placement-new'd. Nothing to destroy.
         break;
     }
+}
+
+void Node::setEnd(int eLine, int eCol) {
+    endLine = eLine;
+    endColumn = static_cast<uint16_t>(std::clamp(eCol, 0, int(UINT16_MAX)));
+}
+
+SourceLocation Node::getLocation() const {
+    // An end held as 65535 can fall short of a start that is not: then the span is its start.
+    const int end = endLine == line ? std::max<int>(endColumn, column) : endColumn;
+    return SourceLocation(line, column, endLine, end, sourceId);
+}
+
+TypeInfo::ConstPointer Node::constructedType() const {
+    return isConstructorCall ? call.constructed : nullptr;
+}
+
+const VisibleSet* Node::askedFrom() const {
+    return isConstructorCall ? nullptr : call.asked;
+}
+
+void Node::setConstructorCall(TypeInfo::ConstPointer type) {
+    isConstructorCall = true;
+    call.constructed = type;
+}
+
+void Node::setAskedFrom(const VisibleSet* from) {
+    isConstructorCall = false;
+    call.asked = from;
 }
 
 std::unique_ptr<Node> Node::clone() const {
@@ -362,6 +393,9 @@ std::unique_ptr<Node> Node::clone() const {
         result->endLine = endLine;
         result->endColumn = endColumn;
         result->sourceId = sourceId;
+        // Carried, or a CLONE of an already-checked qualified call loses which module it
+        // named, and a grafted `mod.fn()` becomes an ambiguous `fn()`.
+        result->moduleQualifier = moduleQualifier;
         result->endsComptimeBranch = endsComptimeBranch;
         if (ISymbol* label = result->loopLabel()) *label = loopLabelOf();   // a loop's `name:`
     }
@@ -379,9 +413,7 @@ static void stripTypeInfoRec(Node& n) {
     case NodeKind::CALL:
         n.call.inferredType = nullptr;
         n.call.resolvedCallable = nullptr;
-        n.call.constructedType = nullptr;
-        n.call.isConstructorCall = false;
-        n.call.askedFrom = nullptr;
+        n.setAskedFrom(nullptr);   // nor a constructor call
         if (n.call.callee) stripTypeInfoRec(*n.call.callee);
         for (auto& a : n.call.args) if (a) stripTypeInfoRec(*a);
         break;
@@ -432,7 +464,7 @@ static void stripTypeInfoRec(Node& n) {
     case NodeKind::VAR_DECL:
         // Keep typeInfo: the declared type is the parser's (see above).
         if (n.varDecl.init) stripTypeInfoRec(*n.varDecl.init);
-        if (n.varDecl.nameExpr) stripTypeInfoRec(*n.varDecl.nameExpr);
+        if (Node* splice = n.varDecl.splices.name()) stripTypeInfoRec(*splice);
         break;
     case NodeKind::RETURN_STMT:
         if (n.returnStmt.value) stripTypeInfoRec(*n.returnStmt.value);
@@ -541,10 +573,9 @@ std::unique_ptr<Node> Node::cloneImpl() const {
         return makeStructLiteral(structLiteral.typeName,
             clone_node_vec(structLiteral.fieldValues),
             structLiteral.inferredType,
-            structLiteral.module);
+            moduleQualifier);
     case NodeKind::IDENTIFIER: {
         auto cloned = makeIdentifier(identifier.name);
-        cloned->identifier.module = identifier.module;
         cloned->identifier.localScoped = identifier.localScoped;
         cloned->identifier.inferredType = identifier.inferredType;
         cloned->identifier.isFunctionRef = identifier.isFunctionRef;
@@ -560,14 +591,14 @@ std::unique_ptr<Node> Node::cloneImpl() const {
         // The POSITION travels with the clone: a macro expansion or a generic
         // instantiation that dropped it would re-resolve the operator as prefix.
         cloned->unary.postfix = unary.postfix;
-        cloned->unary.qualifier = unary.qualifier;
+        cloned->unary.qualified = unary.qualified;
         return cloned;
     }
     case NodeKind::BINARY: {
         auto cloned = makeBinary(binary.lexeme, binary.left->clone(), binary.right->clone());
         cloned->binary.inferredType = binary.inferredType;
         cloned->binary.resolvedOp = binary.resolvedOp;
-        cloned->binary.qualifier = binary.qualifier;
+        cloned->binary.qualified = binary.qualified;
         return cloned;
     }
     case NodeKind::PREFIX_INC_DEC:
@@ -582,11 +613,8 @@ std::unique_ptr<Node> Node::cloneImpl() const {
     case NodeKind::CALL: {
         auto cloned = makeCall(call.callee->clone(), clone_node_vec(call.args));
         cloned->call.inferredType = call.inferredType;
-        cloned->call.isConstructorCall = call.isConstructorCall;
-        cloned->call.constructedType = call.constructedType;
-        // Carried, or a CLONE of an already-checked qualified call loses which module it
-        // named, and a grafted `mod.fn()` becomes an ambiguous `fn()`.
-        cloned->call.moduleQualifier = call.moduleQualifier;
+        if (isConstructorCall) cloned->setConstructorCall(constructedType());
+        else                   cloned->setAskedFrom(askedFrom());
         // resolvedCallable is borrowed (CallableRegistry owns it); copy the
         // pointer so IRGen on the clone takes the constructor / direct-call
         // fast path. Without this, a cloned CALL with isConstructorCall=true
@@ -594,7 +622,6 @@ std::unique_ptr<Node> Node::cloneImpl() const {
         // calleeType — most visibly when a global initializer like
         // `string G = string("hi");` reaches generateInitFunction.
         cloned->call.resolvedCallable = call.resolvedCallable;
-        cloned->call.askedFrom = call.askedFrom;
         return cloned;
     }
     case NodeKind::INDEX: {
@@ -617,18 +644,18 @@ std::unique_ptr<Node> Node::cloneImpl() const {
     case NodeKind::LAMBDA:
         return makeLambda(lambda.names, lambda.type, lambda.body->clone());
     case NodeKind::CLOSURE: {
-        auto cloned = makeClosure(closure.paramNames, closure.type, closure.body->clone());
-        cloned->closure.capturedNames = closure.capturedNames;
-        cloned->closure.capturedTypes = closure.capturedTypes;
+        auto cloned = makeClosure(closure->paramNames, closure->type, closure->body->clone());
+        cloned->closure->capturedNames = closure->capturedNames;
+        cloned->closure->capturedTypes = closure->capturedTypes;
         return cloned;
     }
     case NodeKind::COROUTINE_LITERAL: {
         auto cloned = makeCoroutineLiteral(
-            coroutineLiteral.paramNames, coroutineLiteral.type,
-            coroutineLiteral.yieldType, coroutineLiteral.messageType,
-            coroutineLiteral.body->clone());
-        cloned->coroutineLiteral.capturedNames = coroutineLiteral.capturedNames;
-        cloned->coroutineLiteral.capturedTypes = coroutineLiteral.capturedTypes;
+            coroutineLiteral->paramNames, coroutineLiteral->type,
+            coroutineLiteral->yieldType, coroutineLiteral->messageType,
+            coroutineLiteral->body->clone());
+        cloned->coroutineLiteral->capturedNames = coroutineLiteral->capturedNames;
+        cloned->coroutineLiteral->capturedTypes = coroutineLiteral->capturedTypes;
         return cloned;
     }
     case NodeKind::BLOCK_EXPR: {
@@ -639,7 +666,7 @@ std::unique_ptr<Node> Node::cloneImpl() const {
     case NodeKind::ENUM_VARIANT_EXPR: {
         auto cloned = makeEnumVariantExpr(enumVariantExpr.enumName, enumVariantExpr.variantName,
             enumVariantExpr.payload ? enumVariantExpr.payload->clone() : nullptr,
-            enumVariantExpr.module);
+            moduleQualifier);
         cloned->enumVariantExpr.inferredType = enumVariantExpr.inferredType;
         cloned->enumVariantExpr.enumType = enumVariantExpr.enumType;
         cloned->enumVariantExpr.emptyConstruct = enumVariantExpr.emptyConstruct;
@@ -686,16 +713,10 @@ std::unique_ptr<Node> Node::cloneStmtKinds() const {
         cloned->varDecl.noInit = varDecl.noInit;   // `= noinit` opt-out survives clone/specialization
         cloned->varDecl.extendTemporaries = varDecl.extendTemporaries;
         cloned->varDecl.typeDeduced = varDecl.typeDeduced;
-        // Macro kernel -- preserve the name-splice expression through
-        // clone so collectSplices / __syn_instantiate find the same
-        // SPLICE_EXPR node in the arena's cloned template.
-        if (varDecl.nameExpr) {
-            cloned->varDecl.nameExpr = varDecl.nameExpr->clone();
-        }
-        // Same for the type-position splice carrier.
-        if (varDecl.typeExpr) {
-            cloned->varDecl.typeExpr = varDecl.typeExpr->clone();
-        }
+        // Macro kernel -- preserve the name and type splice expressions
+        // through clone so collectSplices / __syn_instantiate find the same
+        // SPLICE_EXPR nodes in the arena's cloned template.
+        cloned->varDecl.splices = varDecl.splices.clone();
         cloned->varDecl.scopeSet = varDecl.scopeSet;
         return cloned;
     }
@@ -723,7 +744,7 @@ std::unique_ptr<Node> Node::cloneStmtKinds() const {
     case NodeKind::RANGE_FOR_STMT:
         return makeRangeForStmt(rangeForStmt.start->clone(),
             rangeForStmt.end->clone(),
-            rangeForStmt.inclusive,
+            rangeInclusive,
             rangeForStmt.varName,
             rangeForStmt.body->clone());
     case NodeKind::BREAK_STMT:
@@ -734,9 +755,9 @@ std::unique_ptr<Node> Node::cloneStmtKinds() const {
     case NodeKind::WITH_STMT:
         return makeWithStmt(withStmt.object->clone(), withStmt.body->clone());
     case NodeKind::FOREACH_STMT:
-        return makeForEachStmt(forEachStmt.source->clone(), forEachStmt.elementName,
-            forEachStmt.indexName, forEachStmt.hasIndex, forEachStmt.isConst,
-            forEachStmt.body->clone());
+        return makeForEachStmt(forEachStmt->source->clone(), forEachStmt->elementName,
+            forEachStmt->indexName, forEachStmt->hasIndex, forEachStmt->isConst,
+            forEachStmt->body->clone());
     case NodeKind::SWITCH_STMT: {
         auto cloned = makeSwitchStmt(switchStmt.expr->clone());
         cloned->switchStmt.cases = cloneCaseClauses(switchStmt.cases);
@@ -755,36 +776,36 @@ std::unique_ptr<Node> Node::cloneDeclKinds() const {
     switch (kind) {
     case NodeKind::FUNCTION_DECL: {
         // body is null for a `= delete` declaration.
-        auto body = functionDecl.body ? functionDecl.body->clone() : nullptr;
-        auto cloned = functionDecl.isOperator
-            ? makeOperatorDecl(functionDecl.name, functionDecl.type, functionDecl.paramNames,
-                               std::move(body), functionDecl.fixity)
-            : makeFunctionDecl(functionDecl.name, functionDecl.type, functionDecl.paramNames,
+        auto body = functionDecl->body ? functionDecl->body->clone() : nullptr;
+        auto cloned = functionDecl->isOperator
+            ? makeOperatorDecl(functionDecl->name, functionDecl->type, functionDecl->paramNames,
+                               std::move(body), functionDecl->fixity)
+            : makeFunctionDecl(functionDecl->name, functionDecl->type, functionDecl->paramNames,
                                std::move(body));
-        cloned->functionDecl.typeParams = functionDecl.typeParams;
-        cloned->functionDecl.valueParams = functionDecl.valueParams;
-        cloned->functionDecl.isInline = functionDecl.isInline;
-        cloned->functionDecl.noInline = functionDecl.noInline;
-        cloned->functionDecl.noDiscard = functionDecl.noDiscard;
+        cloned->functionDecl->typeParams = functionDecl->typeParams;
+        cloned->functionDecl->valueParams = functionDecl->valueParams;
+        cloned->functionDecl->isInline = functionDecl->isInline;
+        cloned->functionDecl->noInline = functionDecl->noInline;
+        cloned->functionDecl->noDiscard = functionDecl->noDiscard;
         // A hook cloned through a macro expansion must still be one.
-        cloned->functionDecl.onEntry = functionDecl.onEntry;
-        cloned->functionDecl.onExit = functionDecl.onExit;
-        cloned->functionDecl.deleted = functionDecl.deleted;
-        cloned->functionDecl.mangledName = functionDecl.mangledName;
-        cloned->functionDecl.paramScopeSets = functionDecl.paramScopeSets;
+        cloned->functionDecl->onEntry = functionDecl->onEntry;
+        cloned->functionDecl->onExit = functionDecl->onExit;
+        cloned->functionDecl->deleted = functionDecl->deleted;
+        cloned->functionDecl->mangledName = functionDecl->mangledName;
+        cloned->functionDecl->paramScopeSet = functionDecl->paramScopeSet;
         // paramNameExprs: parallel splice-list. Clone the
         // contained SPLICE_EXPRs so __syn_instantiate finds the
         // SAME nodes (slot stamping) in the cloned template.
-        cloned->functionDecl.paramNameExprs.reserve(functionDecl.paramNameExprs.size());
-        for (auto& pe : functionDecl.paramNameExprs) {
-            cloned->functionDecl.paramNameExprs.push_back(pe ? pe->clone() : nullptr);
+        cloned->functionDecl->paramNameExprs.reserve(functionDecl->paramNameExprs.size());
+        for (auto& pe : functionDecl->paramNameExprs) {
+            cloned->functionDecl->paramNameExprs.push_back(pe ? pe->clone() : nullptr);
         }
-        cloned->functionDecl.paramTypeExprs.reserve(functionDecl.paramTypeExprs.size());
-        for (auto& te : functionDecl.paramTypeExprs) {
-            cloned->functionDecl.paramTypeExprs.push_back(te ? te->clone() : nullptr);
+        cloned->functionDecl->paramTypeExprs.reserve(functionDecl->paramTypeExprs.size());
+        for (auto& te : functionDecl->paramTypeExprs) {
+            cloned->functionDecl->paramTypeExprs.push_back(te ? te->clone() : nullptr);
         }
-        if (functionDecl.returnTypeExpr) cloned->functionDecl.returnTypeExpr = functionDecl.returnTypeExpr->clone();
-        if (functionDecl.nameExpr) cloned->functionDecl.nameExpr = functionDecl.nameExpr->clone();
+        if (functionDecl->returnTypeExpr) cloned->functionDecl->returnTypeExpr = functionDecl->returnTypeExpr->clone();
+        if (functionDecl->nameExpr) cloned->functionDecl->nameExpr = functionDecl->nameExpr->clone();
         return cloned;
     }
     case NodeKind::EXTERN_DECL: {
@@ -794,35 +815,35 @@ std::unique_ptr<Node> Node::cloneDeclKinds() const {
         return cloned;
     }
     case NodeKind::ENUM_DECL: {
-        auto cloned = makeEnumDecl(enumDecl.name, enumDecl.tagType, enumDecl.variants);
-        cloned->enumDecl.typeParams = enumDecl.typeParams;
+        auto cloned = makeEnumDecl(enumDecl->name, enumDecl->tagType, enumDecl->variants);
+        cloned->enumDecl->typeParams = enumDecl->typeParams;
         return cloned;
     }
     case NodeKind::STRUCT_DECL: {
-        auto cloned = makeStructDecl(structDecl.name);
-        cloned->structDecl.typeParams = structDecl.typeParams;
-        cloned->structDecl.typeAliases = structDecl.typeAliases;
-        cloned->structDecl.fieldDecls.reserve(structDecl.fieldDecls.size());
-        for (const auto& fd : structDecl.fieldDecls) {
-            cloned->structDecl.fieldDecls.push_back(fd ? fd->clone() : nullptr);
+        auto cloned = makeStructDecl(structDecl->name);
+        cloned->structDecl->typeParams = structDecl->typeParams;
+        cloned->structDecl->typeAliases = structDecl->typeAliases;
+        cloned->structDecl->fieldDecls.reserve(structDecl->fieldDecls.size());
+        for (const auto& fd : structDecl->fieldDecls) {
+            cloned->structDecl->fieldDecls.push_back(fd ? fd->clone() : nullptr);
         }
-        if (structDecl.nameExpr) cloned->structDecl.nameExpr = structDecl.nameExpr->clone();
+        if (structDecl->nameExpr) cloned->structDecl->nameExpr = structDecl->nameExpr->clone();
         return cloned;
     }
     case NodeKind::COROUTINE_FUNCTION_DECL:
         return makeCoroutineFunctionDecl(
-            coroutineFunctionDecl.name, coroutineFunctionDecl.type,
-            coroutineFunctionDecl.yieldType, coroutineFunctionDecl.messageType,
-            coroutineFunctionDecl.paramNames, coroutineFunctionDecl.body->clone());
+            coroutineFunctionDecl->name, coroutineFunctionDecl->type,
+            coroutineFunctionDecl->yieldType, coroutineFunctionDecl->messageType,
+            coroutineFunctionDecl->paramNames, coroutineFunctionDecl->body->clone());
     case NodeKind::GLOBAL_VAR_DECL:
         return makeGlobalVarDecl(globalVarDecl.typeInfo, globalVarDecl.name,
             globalVarDecl.isConst, globalVarDecl.isThreadlocal,
             globalVarDecl.init ? globalVarDecl.init->clone() : nullptr);
     case NodeKind::ACTOR_FUNCTION_DECL:
         return makeActorFunctionDecl(
-            actorFunctionDecl.name, actorFunctionDecl.type,
-            actorFunctionDecl.messageType, actorFunctionDecl.paramNames,
-            actorFunctionDecl.body->clone());
+            actorFunctionDecl->name, actorFunctionDecl->type,
+            actorFunctionDecl->messageType, actorFunctionDecl->paramNames,
+            actorFunctionDecl->body->clone());
     case NodeKind::IMPORT_DECL:
         return makeImportDecl(importDecl.modulePath, importDecl.alias);
     case NodeKind::EXPORT_DECL:
@@ -845,25 +866,25 @@ std::unique_ptr<Node> Node::cloneDeclKinds() const {
         return cloned;
     }
     case NodeKind::TYPESUFFIX_DECL: {
-        return makeTypeSuffixDecl(typeSuffixDecl.binderName,
-                                  typeSuffixDecl.suffixTokens,
-                                  typeSuffixDecl.rhsType,
-                                  typeSuffixDecl.module);
+        return makeTypeSuffixDecl(typeSuffixDecl->binderName,
+                                  typeSuffixDecl->suffixTokens,
+                                  typeSuffixDecl->rhsType,
+                                  typeSuffixDecl->module);
     }
     case NodeKind::QUOTE_EXPR: {
-        auto cloned = makeQuoteExpr(quoteExpr.body ? quoteExpr.body->clone() : nullptr);
-        cloned->quoteExpr.inferredType = quoteExpr.inferredType;
-        for (const auto& fe : quoteExpr.fillExprs) {
-            cloned->quoteExpr.fillExprs.push_back(fe ? fe->clone() : nullptr);
+        auto cloned = makeQuoteExpr(quoteExpr->body ? quoteExpr->body->clone() : nullptr);
+        cloned->quoteExpr->inferredType = quoteExpr->inferredType;
+        for (const auto& fe : quoteExpr->fillExprs) {
+            cloned->quoteExpr->fillExprs.push_back(fe ? fe->clone() : nullptr);
         }
-        cloned->quoteExpr.isListSplice = quoteExpr.isListSplice;
+        cloned->quoteExpr->isListSplice = quoteExpr->isListSplice;
         // `modes` is parallel to fillExprs and says which fills came from the
         // `#x` family rather than `$x`, so dropping it silently demotes every `#` fill in a cloned quote to Identity -- the
         // lift picks the wrong __syn_*_lit and the splice stops being parsed as
         // source. `splicesCollected` likewise has to survive, or the clone
         // re-harvests a body whose operands have already been moved out.
-        cloned->quoteExpr.modes = quoteExpr.modes;
-        cloned->quoteExpr.splicesCollected = quoteExpr.splicesCollected;
+        cloned->quoteExpr->modes = quoteExpr->modes;
+        cloned->quoteExpr->splicesCollected = quoteExpr->splicesCollected;
         return cloned;
     }
     case NodeKind::SPLICE_EXPR: {
@@ -899,8 +920,7 @@ std::unique_ptr<Node> Node::cloneDeclKinds() const {
         return makeTypeRef(typeRef.type);
     case NodeKind::FIELD_DECL: {
         auto cloned = makeFieldDecl(fieldDecl.name, fieldDecl.typeInfo);
-        if (fieldDecl.nameExpr) cloned->fieldDecl.nameExpr = fieldDecl.nameExpr->clone();
-        if (fieldDecl.typeExpr) cloned->fieldDecl.typeExpr = fieldDecl.typeExpr->clone();
+        cloned->fieldDecl.splices = fieldDecl.splices.clone();
         cloned->fieldDecl.scopeSet = fieldDecl.scopeSet;
         return cloned;
     }
@@ -924,8 +944,8 @@ std::unique_ptr<Node> Node::cloneDeclKinds() const {
         // `lock xadd` that still assembles and runs but is not atomic.
         // Whole-struct copy makes the whole class unrepresentable.
         std::vector<AsmConstraint> clonedConstraints;
-        clonedConstraints.reserve(asmBlock.constraints.size());
-        for (const auto& c : asmBlock.constraints) {
+        clonedConstraints.reserve(asmBlock->constraints.size());
+        for (const auto& c : asmBlock->constraints) {
             AsmConstraint cc;
             cc.kind      = c.kind;
             cc.physReg   = c.physReg;
@@ -936,9 +956,9 @@ std::unique_ptr<Node> Node::cloneDeclKinds() const {
         }
         // AsmInstr holds no owning pointers (operands and locals are values),
         // so a plain copy is complete by construction.
-        std::vector<AsmInstr> clonedInstrs = asmBlock.instructions;
-        std::vector<AsmLocal> clonedLocals = asmBlock.locals;   // trivial copy
-        return makeAsmBlock(asmBlock.mode, std::move(clonedConstraints),
+        std::vector<AsmInstr> clonedInstrs = asmBlock->instructions;
+        std::vector<AsmLocal> clonedLocals = asmBlock->locals;   // trivial copy
+        return makeAsmBlock(asmBlock->mode, std::move(clonedConstraints),
                             std::move(clonedInstrs), std::move(clonedLocals));
     }
     case NodeKind::ERROR_NODE:
@@ -999,7 +1019,7 @@ bool Node::writesParam(ISymbol param, bool pointerValueOnly, const TypeRegistry&
                    sub(forStmt.body);
         case NodeKind::RANGE_FOR_STMT:
             return sub(rangeForStmt.start) || sub(rangeForStmt.end) || sub(rangeForStmt.body);
-        case NodeKind::FOREACH_STMT: return sub(forEachStmt.source) || sub(forEachStmt.body);
+        case NodeKind::FOREACH_STMT: return sub(forEachStmt->source) || sub(forEachStmt->body);
         case NodeKind::SWITCH_STMT:
             if (sub(switchStmt.expr)) return true;
             for (const auto& c : switchStmt.cases) for (const auto& s : c.body) if (sub(s)) return true;
@@ -1120,12 +1140,12 @@ void Node::forEachStoredCallable(const std::function<void(CallableInfo*)>& fn) c
     else if (kind == NodeKind::IDENTIFIER) one(identifier.resolvedFunction);
     else if (kind == NodeKind::INDEX) one(index.resolvedOp);
     else if (kind == NodeKind::FOREACH_STMT) {
-        one(forEachStmt.iterBegin);
-        one(forEachStmt.iterEnd);
-        one(forEachStmt.iterAdvance);
-        one(forEachStmt.iterNeq);
-        one(forEachStmt.iterAccess);
-        one(forEachStmt.iterValue);
+        one(forEachStmt->iterBegin);
+        one(forEachStmt->iterEnd);
+        one(forEachStmt->iterAdvance);
+        one(forEachStmt->iterNeq);
+        one(forEachStmt->iterAccess);
+        one(forEachStmt->iterValue);
     }
 }
 
@@ -1144,9 +1164,12 @@ void Node::locateUnlocated(const SourceLocation& at) {
 
 void Node::forEachChildSlot(const std::function<void(std::unique_ptr<Node>&)>& fn) {
     auto one  = [&](std::unique_ptr<Node>& c) { fn(c); };
-    auto many = [&](std::vector<std::unique_ptr<Node>>& v) { for (auto& c : v) fn(c); };
+    auto many = [&](NodeList& v) { for (auto& c : v) fn(c); };
     auto cases = [&](std::vector<CaseClause>& cs) {
         for (auto& cl : cs) { many(cl.values); many(cl.body); }
+    };
+    auto splices = [&](DeclSplices& s) {
+        if (s.carriers) { one(s.carriers->name); one(s.carriers->type); }
     };
     switch (kind) {
     case NodeKind::LITERAL: case NodeKind::CHAR_LITERAL: case NodeKind::STRING_LITERAL:
@@ -1165,21 +1188,21 @@ void Node::forEachChildSlot(const std::function<void(std::unique_ptr<Node>&)>& f
     case NodeKind::INDEX: one(index.array); many(index.indices); return;
     case NodeKind::MEMBER_ACCESS: one(memberAccess.object); one(memberAccess.memberExpr); return;
     case NodeKind::LAMBDA: one(lambda.body); return;
-    case NodeKind::CLOSURE: one(closure.body); return;
-    case NodeKind::COROUTINE_LITERAL: one(coroutineLiteral.body); return;
+    case NodeKind::CLOSURE: one(closure->body); return;
+    case NodeKind::COROUTINE_LITERAL: one(coroutineLiteral->body); return;
     case NodeKind::BLOCK_EXPR: many(blockExpr.statements); return;
     case NodeKind::ENUM_VARIANT_EXPR: one(enumVariantExpr.payload); return;
     case NodeKind::CAST_EXPR: one(castExpr.operand); return;
     case NodeKind::IF_EXPR:
         one(ifExpr.condition); one(ifExpr.thenBranch); one(ifExpr.elseBranch); return;
     case NodeKind::EXPR_STMT: one(exprStmt.expr); return;
-    case NodeKind::VAR_DECL: one(varDecl.init); one(varDecl.nameExpr); one(varDecl.typeExpr); return;
+    case NodeKind::VAR_DECL: one(varDecl.init); splices(varDecl.splices); return;
     case NodeKind::BLOCK: many(block.statements); return;
     case NodeKind::FUNCTION_DECL:
-        one(functionDecl.body); many(functionDecl.paramNameExprs); one(functionDecl.nameExpr);
-        many(functionDecl.paramTypeExprs); one(functionDecl.returnTypeExpr);
+        one(functionDecl->body); many(functionDecl->paramNameExprs); one(functionDecl->nameExpr);
+        many(functionDecl->paramTypeExprs); one(functionDecl->returnTypeExpr);
         return;
-    case NodeKind::STRUCT_DECL: many(structDecl.fieldDecls); one(structDecl.nameExpr); return;
+    case NodeKind::STRUCT_DECL: many(structDecl->fieldDecls); one(structDecl->nameExpr); return;
     case NodeKind::RETURN_STMT: case NodeKind::CALLER_RETURN_STMT: one(returnStmt.value); return;
     case NodeKind::IF_STMT:
         one(ifStmt.condition); one(ifStmt.thenBranch); one(ifStmt.elseBranch); return;
@@ -1192,12 +1215,12 @@ void Node::forEachChildSlot(const std::function<void(std::unique_ptr<Node>&)>& f
         one(rangeForStmt.start); one(rangeForStmt.end); one(rangeForStmt.body); return;
     case NodeKind::BREAK_STMT: one(breakStmt.value); return;
     case NodeKind::WITH_STMT: one(withStmt.object); one(withStmt.body); return;
-    case NodeKind::FOREACH_STMT: one(forEachStmt.source); one(forEachStmt.body); return;
+    case NodeKind::FOREACH_STMT: one(forEachStmt->source); one(forEachStmt->body); return;
     case NodeKind::SWITCH_STMT: one(switchStmt.expr); cases(switchStmt.cases); return;
-    case NodeKind::COROUTINE_FUNCTION_DECL: one(coroutineFunctionDecl.body); return;
+    case NodeKind::COROUTINE_FUNCTION_DECL: one(coroutineFunctionDecl->body); return;
     case NodeKind::YIELD_STMT: one(yieldStmt.value); return;
     case NodeKind::GLOBAL_VAR_DECL: one(globalVarDecl.init); return;
-    case NodeKind::ACTOR_FUNCTION_DECL: one(actorFunctionDecl.body); return;
+    case NodeKind::ACTOR_FUNCTION_DECL: one(actorFunctionDecl->body); return;
     case NodeKind::SPAWN_EXPR: one(spawnExpr.actorExpr); many(spawnExpr.args); return;
     case NodeKind::MOVE_EXPR: one(moveExpr.value); return;
     case NodeKind::EXPORT_DECL: one(exportDecl.declaration); return;
@@ -1207,17 +1230,17 @@ void Node::forEachChildSlot(const std::function<void(std::unique_ptr<Node>&)>& f
         one(comptimeIf.condition); one(comptimeIf.thenBranch); one(comptimeIf.elseBranch);
         return;
     case NodeKind::COMPTIME_SWITCH: one(comptimeSwitch.expr); cases(comptimeSwitch.cases); return;
-    case NodeKind::QUOTE_EXPR: one(quoteExpr.body); many(quoteExpr.fillExprs); return;
+    case NodeKind::QUOTE_EXPR: one(quoteExpr->body); many(quoteExpr->fillExprs); return;
     case NodeKind::SPLICE_EXPR: one(spliceExpr.expr); return;
     case NodeKind::SPLICE_LIST_EXPR: one(spliceListExpr.expr); return;
     case NodeKind::GRAFT_DIRECTIVE:
         one(graftDirective.sourceExpr); one(graftDirective.resolvedExpr); return;
-    case NodeKind::FIELD_DECL: one(fieldDecl.nameExpr); one(fieldDecl.typeExpr); return;
+    case NodeKind::FIELD_DECL: splices(fieldDecl.splices); return;
     case NodeKind::TYPE_APPLY: many(typeApply.typeArgs); return;
     case NodeKind::DECORATOR_DECL:
         one(decoratorDecl.decoratorExpr); one(decoratorDecl.decoratedDecl); return;
     case NodeKind::ASM_BLOCK:
-        for (auto& c : asmBlock.constraints) one(c.valueExpr);
+        for (auto& c : asmBlock->constraints) one(c.valueExpr);
         return;
     }
     throw std::runtime_error("Node::forEachChildSlot: unhandled NodeKind " +
@@ -1272,8 +1295,8 @@ void Node::print(int indent, std::ostream& os) const {
     case NodeKind::IDENTIFIER:
         ast_indent(indent, os);
         os << "Identifier(";
-        if (!identifier.module.empty()) {
-            os << identifier.module << ".";
+        if (!moduleQualifier.empty()) {
+            os << moduleQualifier << ".";
         }
         os << identifier.name;
         if (!identifier.explicitTypeArgs.empty()) {
@@ -1305,8 +1328,8 @@ void Node::print(int indent, std::ostream& os) const {
         break;
     case NodeKind::CALL:
         ast_indent(indent, os);
-        if (call.isConstructorCall) {
-            os << "ConstructorCall(" << call.constructedType->name.c_str() << ")\n";
+        if (isConstructorCall) {
+            os << "ConstructorCall(" << constructedType()->name.c_str() << ")\n";
         } else {
             os << "Call\n";
         }
@@ -1340,31 +1363,31 @@ void Node::print(int indent, std::ostream& os) const {
         break;
     case NodeKind::CLOSURE:
         ast_indent(indent, os);
-        os << "Closure " << (closure.type ? closure.type->name.c_str() : "(untyped)");
-        if (!closure.capturedNames.empty()) {
+        os << "Closure " << (closure->type ? closure->type->name.c_str() : "(untyped)");
+        if (!closure->capturedNames.empty()) {
             os << " captures: [";
-            for (size_t i = 0; i < closure.capturedNames.size(); ++i) {
+            for (size_t i = 0; i < closure->capturedNames.size(); ++i) {
                 if (i > 0) os << ", ";
-                os << closure.capturedNames[i];
+                os << closure->capturedNames[i];
             }
             os << "]";
         }
         os << "\n";
-        closure.body->print(indent + 1, os);
+        closure->body->print(indent + 1, os);
         break;
     case NodeKind::COROUTINE_LITERAL:
         ast_indent(indent, os);
-        os << "CoroutineLiteral " << (coroutineLiteral.type ? coroutineLiteral.type->name.c_str() : "(untyped)");
-        if (!coroutineLiteral.capturedNames.empty()) {
+        os << "CoroutineLiteral " << (coroutineLiteral->type ? coroutineLiteral->type->name.c_str() : "(untyped)");
+        if (!coroutineLiteral->capturedNames.empty()) {
             os << " captures: [";
-            for (size_t i = 0; i < coroutineLiteral.capturedNames.size(); ++i) {
+            for (size_t i = 0; i < coroutineLiteral->capturedNames.size(); ++i) {
                 if (i > 0) os << ", ";
-                os << coroutineLiteral.capturedNames[i];
+                os << coroutineLiteral->capturedNames[i];
             }
             os << "]";
         }
         os << "\n";
-        coroutineLiteral.body->print(indent + 1, os);
+        coroutineLiteral->body->print(indent + 1, os);
         break;
     case NodeKind::BLOCK_EXPR:
         ast_indent(indent, os);
@@ -1520,7 +1543,7 @@ void Node::printStmtKinds(int indent, std::ostream& os) const {
     case NodeKind::RANGE_FOR_STMT:
         ast_indent(indent, os);
         os << "RangeFor " << rangeForStmt.varName
-            << (rangeForStmt.inclusive ? " ..= " : " .. ") << "\n";
+            << (rangeInclusive ? " ..= " : " .. ") << "\n";
         rangeForStmt.start->print(indent + 1, os);
         rangeForStmt.end->print(indent + 1, os);
         rangeForStmt.body->print(indent + 1, os);
@@ -1541,12 +1564,12 @@ void Node::printStmtKinds(int indent, std::ostream& os) const {
         break;
     case NodeKind::FOREACH_STMT:
         ast_indent(indent, os);
-        os << "ForEach: " << forEachStmt.elementName.c_str();
-        if (forEachStmt.hasIndex) os << ", " << forEachStmt.indexName.c_str();
-        if (forEachStmt.isConst) os << " (const)";
+        os << "ForEach: " << forEachStmt->elementName.c_str();
+        if (forEachStmt->hasIndex) os << ", " << forEachStmt->indexName.c_str();
+        if (forEachStmt->isConst) os << " (const)";
         os << "\n";
-        forEachStmt.source->print(indent + 1, os);
-        forEachStmt.body->print(indent + 1, os);
+        forEachStmt->source->print(indent + 1, os);
+        forEachStmt->body->print(indent + 1, os);
         break;
     case NodeKind::SWITCH_STMT:
         ast_indent(indent, os);
@@ -1635,32 +1658,32 @@ void Node::printDeclKinds(int indent, std::ostream& os) const {
         break;
     case NodeKind::FUNCTION_DECL:
         ast_indent(indent, os);
-        if (functionDecl.isOperator) {
-            os << "OperatorDecl " << functionDecl.name << " ("
-                << (functionDecl.fixity == Fixity::PREFIX ? "prefix" :
-                    functionDecl.fixity == Fixity::INFIX ? "infix" : "postfix")
-                << "), type: " << functionDecl.type->name;
-            if (!functionDecl.mangledName.empty())
-                os << ", mangled: " << functionDecl.mangledName;
+        if (functionDecl->isOperator) {
+            os << "OperatorDecl " << functionDecl->name << " ("
+                << (functionDecl->fixity == Fixity::PREFIX ? "prefix" :
+                    functionDecl->fixity == Fixity::INFIX ? "infix" : "postfix")
+                << "), type: " << functionDecl->type->name;
+            if (!functionDecl->mangledName.empty())
+                os << ", mangled: " << functionDecl->mangledName;
             os << "\n";
         }
         else {
             os << "FunctionDecl";
-            if (!functionDecl.typeParams.empty()) {
+            if (!functionDecl->typeParams.empty()) {
                 os << "<";
-                for (size_t i = 0; i < functionDecl.typeParams.size(); i++) {
+                for (size_t i = 0; i < functionDecl->typeParams.size(); i++) {
                     if (i > 0) os << ", ";
-                    os << functionDecl.typeParams[i];
+                    os << functionDecl->typeParams[i];
                 }
                 os << ">";
             }
-            os << " " << functionDecl.name << ", type: "
-                << functionDecl.type->name;
-            if (!functionDecl.mangledName.empty())
-                os << ", mangled: " << functionDecl.mangledName;
+            os << " " << functionDecl->name << ", type: "
+                << functionDecl->type->name;
+            if (!functionDecl->mangledName.empty())
+                os << ", mangled: " << functionDecl->mangledName;
             os << "\n";
         }
-        if (functionDecl.body) functionDecl.body->print(indent + 1, os);  // null when `= delete`
+        if (functionDecl->body) functionDecl->body->print(indent + 1, os);  // null when `= delete`
         break;
     case NodeKind::EXTERN_DECL:
         ast_indent(indent, os);
@@ -1670,17 +1693,17 @@ void Node::printDeclKinds(int indent, std::ostream& os) const {
     case NodeKind::ENUM_DECL:
         ast_indent(indent, os);
         os << "Enum";
-        if (!enumDecl.typeParams.empty()) {
+        if (!enumDecl->typeParams.empty()) {
             os << "<";
-            for (size_t i = 0; i < enumDecl.typeParams.size(); ++i) {
+            for (size_t i = 0; i < enumDecl->typeParams.size(); ++i) {
                 if (i > 0) os << ", ";
-                os << enumDecl.typeParams[i];
+                os << enumDecl->typeParams[i];
             }
             os << ">";
         }
-        os << " " << enumDecl.name << " : "
-            << (enumDecl.tagType ? enumDecl.tagType->name : sym::TYPE_U8) << " {\n";
-        for (const auto& v : enumDecl.variants) {
+        os << " " << enumDecl->name << " : "
+            << (enumDecl->tagType ? enumDecl->tagType->name : sym::TYPE_U8) << " {\n";
+        for (const auto& v : enumDecl->variants) {
             ast_indent(indent + 1, os);
             os << v.name;
             if (v.payloadType) {
@@ -1694,24 +1717,24 @@ void Node::printDeclKinds(int indent, std::ostream& os) const {
     case NodeKind::STRUCT_DECL:
         ast_indent(indent, os);
         os << "StructDecl";
-        if (!structDecl.typeParams.empty()) {
+        if (!structDecl->typeParams.empty()) {
             os << "<";
-            for (size_t i = 0; i < structDecl.typeParams.size(); ++i) {
+            for (size_t i = 0; i < structDecl->typeParams.size(); ++i) {
                 if (i > 0) os << ", ";
-                os << structDecl.typeParams[i];
+                os << structDecl->typeParams[i];
             }
             os << ">";
         }
-        os << " " << structDecl.name << "\n";
-        for (const auto& fd : structDecl.fieldDecls) {
+        os << " " << structDecl->name << "\n";
+        for (const auto& fd : structDecl->fieldDecls) {
             if (fd) fd->print(indent + 1, os);
         }
         break;
     case NodeKind::COROUTINE_FUNCTION_DECL:
         ast_indent(indent, os);
-        os << "CoroutineFunctionDecl " << coroutineFunctionDecl.name << " -> "
-            << (coroutineFunctionDecl.yieldType ? coroutineFunctionDecl.yieldType->name : sym::TYPE_VOID) << "\n";
-        coroutineFunctionDecl.body->print(indent + 1, os);
+        os << "CoroutineFunctionDecl " << coroutineFunctionDecl->name << " -> "
+            << (coroutineFunctionDecl->yieldType ? coroutineFunctionDecl->yieldType->name : sym::TYPE_VOID) << "\n";
+        coroutineFunctionDecl->body->print(indent + 1, os);
         break;
     case NodeKind::GLOBAL_VAR_DECL:
         ast_indent(indent, os);
@@ -1728,14 +1751,14 @@ void Node::printDeclKinds(int indent, std::ostream& os) const {
         break;
     case NodeKind::ACTOR_FUNCTION_DECL:
         ast_indent(indent, os);
-        os << "ActorFunctionDecl " << actorFunctionDecl.name << "(";
-        for (size_t i = 0; i < actorFunctionDecl.paramNames.size(); ++i) {
+        os << "ActorFunctionDecl " << actorFunctionDecl->name << "(";
+        for (size_t i = 0; i < actorFunctionDecl->paramNames.size(); ++i) {
             if (i > 0) os << ", ";
-            os << actorFunctionDecl.paramNames[i];
+            os << actorFunctionDecl->paramNames[i];
         }
         os << ")\n";
-        if (actorFunctionDecl.body) {
-            actorFunctionDecl.body->print(indent + 1, os);
+        if (actorFunctionDecl->body) {
+            actorFunctionDecl->body->print(indent + 1, os);
         }
         break;
     case NodeKind::IMPORT_DECL:
@@ -1795,7 +1818,7 @@ void Node::printDeclKinds(int indent, std::ostream& os) const {
     case NodeKind::QUOTE_EXPR:
         ast_indent(indent, os);
         os << "QuoteExpr\n";
-        if (quoteExpr.body) quoteExpr.body->print(indent + 1, os);
+        if (quoteExpr->body) quoteExpr->body->print(indent + 1, os);
         break;
     case NodeKind::SPLICE_EXPR:
         ast_indent(indent, os);
@@ -1825,8 +1848,8 @@ void Node::printDeclKinds(int indent, std::ostream& os) const {
         ast_indent(indent, os);
         os << "FieldDecl " << fieldDecl.name << ": "
            << (fieldDecl.typeInfo ? fieldDecl.typeInfo->name.c_str() : "<null>");
-        if (fieldDecl.nameExpr) os << " (nameExpr present)";
-        if (fieldDecl.typeExpr) os << " (typeExpr present)";
+        if (fieldDecl.splices.name()) os << " (nameExpr present)";
+        if (fieldDecl.splices.type()) os << " (typeExpr present)";
         os << "\n";
         break;
     case NodeKind::TYPE_APPLY:
@@ -1843,7 +1866,7 @@ void Node::printDeclKinds(int indent, std::ostream& os) const {
         if (decoratorDecl.decoratedDecl) decoratorDecl.decoratedDecl->print(indent + 1, os);
         break;
     case NodeKind::ASM_BLOCK:
-        printAsmBlock(asmBlock, indent, os);
+        printAsmBlock(*asmBlock, indent, os);
         break;
     case NodeKind::ERROR_NODE:
         ast_indent(indent, os);
@@ -1896,7 +1919,7 @@ void ppKindFallback(const Node& n, int indent, std::ostream& os) {
     os << "/* " << nodeKindName(n.kind) << " */\n";
 }
 
-void ppBlock(const std::vector<std::unique_ptr<Node>>& stmts, int indent, std::ostream& os);
+void ppBlock(const NodeList& stmts, int indent, std::ostream& os);
 bool isBlockStmt(const Node& n);
 
 // A loop's body after its header: a block on the header's line, else the statement indented below.
@@ -1911,7 +1934,7 @@ void ppLoopBody(const Node* body, int indent, std::ostream& os) {
 }
 
 void ppFunctionSignature(const Node& n, std::ostream& os) {
-    auto& fd = n.functionDecl;
+    auto& fd = *n.functionDecl;
     if (fd.isOperator) {
         os << "operator";
     } else {
@@ -1946,16 +1969,16 @@ bool isBlockStmt(const Node& n) {
 void ppFunctionDecl(const Node& n, int indent, std::ostream& os) {
     ppIndent(indent, os);
     ppFunctionSignature(n, os);
-    if (n.functionDecl.body) {
+    if (n.functionDecl->body) {
         os << " ";
-        ppNode(*n.functionDecl.body, indent, os);
+        ppNode(*n.functionDecl->body, indent, os);
     } else {
         os << ";\n";
     }
 }
 
 void ppStructDecl(const Node& n, int indent, std::ostream& os) {
-    auto& sd = n.structDecl;
+    auto& sd = *n.structDecl;
     ppIndent(indent, os);
     os << "struct";
     ppGenericParams(sd.typeParams, os);
@@ -1976,7 +1999,7 @@ void ppStructDecl(const Node& n, int indent, std::ostream& os) {
 }
 
 void ppEnumDecl(const Node& n, int indent, std::ostream& os) {
-    auto& ed = n.enumDecl;
+    auto& ed = *n.enumDecl;
     ppIndent(indent, os);
     os << "enum";
     ppGenericParams(ed.typeParams, os);
@@ -2020,7 +2043,7 @@ void ppVarDecl(const Node& n, int indent, std::ostream& os, bool isGlobal) {
     (void)isGlobal;
 }
 
-void ppBlock(const std::vector<std::unique_ptr<Node>>& stmts, int indent, std::ostream& os) {
+void ppBlock(const NodeList& stmts, int indent, std::ostream& os) {
     os << "{\n";
     for (auto& s : stmts) {
         if (!s) continue;
@@ -2030,7 +2053,7 @@ void ppBlock(const std::vector<std::unique_ptr<Node>>& stmts, int indent, std::o
     os << "}\n";
 }
 
-void ppCallArgs(const std::vector<std::unique_ptr<Node>>& args, std::ostream& os) {
+void ppCallArgs(const NodeList& args, std::ostream& os) {
     os << "(";
     for (size_t i = 0; i < args.size(); ++i) {
         if (i) os << ", ";
@@ -2054,8 +2077,8 @@ void ppExpr(const Node& n, std::ostream& os) {
         os << "null";
         break;
     case NodeKind::IDENTIFIER:
-        if (n.identifier.module != ISymbol() && n.identifier.module != sym::NO_MODULE) {
-            os << n.identifier.module.c_str() << ".";
+        if (n.moduleQualifier != ISymbol() && n.moduleQualifier != sym::NO_MODULE) {
+            os << n.moduleQualifier.c_str() << ".";
         }
         os << n.identifier.name.c_str();
         break;
@@ -2276,7 +2299,7 @@ void ppNode(const Node& n, int indent, std::ostream& os) {
         ppIndent(indent, os);
         os << "for ";
         if (n.rangeForStmt.start) ppExpr(*n.rangeForStmt.start, os);
-        os << (n.rangeForStmt.inclusive ? "..=" : "..");
+        os << (n.rangeInclusive ? "..=" : "..");
         if (n.rangeForStmt.end) ppExpr(*n.rangeForStmt.end, os);
         os << " : " << n.rangeForStmt.varName.c_str() << " ";
         ppLoopBody(n.rangeForStmt.body.get(), indent, os);
@@ -2284,11 +2307,11 @@ void ppNode(const Node& n, int indent, std::ostream& os) {
     case NodeKind::FOREACH_STMT:
         ppIndent(indent, os);
         os << "for ";
-        if (n.forEachStmt.source) ppExpr(*n.forEachStmt.source, os);
-        os << " : " << n.forEachStmt.elementName.c_str();
-        if (n.forEachStmt.hasIndex) os << ", " << n.forEachStmt.indexName.c_str();
+        if (n.forEachStmt->source) ppExpr(*n.forEachStmt->source, os);
+        os << " : " << n.forEachStmt->elementName.c_str();
+        if (n.forEachStmt->hasIndex) os << ", " << n.forEachStmt->indexName.c_str();
         os << " ";
-        ppLoopBody(n.forEachStmt.body.get(), indent, os);
+        ppLoopBody(n.forEachStmt->body.get(), indent, os);
         break;
     case NodeKind::BREAK_STMT:
         ppIndent(indent, os);
@@ -2372,8 +2395,8 @@ TypeInfo::ConstPointer exprInferredType(const Node& expr, const TypeRegistry& ty
         case NodeKind::STRING_LITERAL: return types.builtins().t_char_ptr;
         case NodeKind::NULL_LITERAL: return expr.nullLiteral.type;
         case NodeKind::LAMBDA: return expr.lambda.type;
-        case NodeKind::CLOSURE: return expr.closure.type;
-        case NodeKind::COROUTINE_LITERAL: return expr.coroutineLiteral.type;
+        case NodeKind::CLOSURE: return expr.closure->type;
+        case NodeKind::COROUTINE_LITERAL: return expr.coroutineLiteral->type;
         case NodeKind::BLOCK_EXPR: return expr.blockExpr.resultType;
         case NodeKind::IF_EXPR: return expr.ifExpr.resultType;
         case NodeKind::CAST_EXPR: return expr.castExpr.targetType;

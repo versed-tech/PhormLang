@@ -10,7 +10,7 @@
 //
 // Reference: reg_alloc.h buildIntervals() for the canonical def/use patterns.
 
-#include <inphorm/instr_table.h>   // desc: isRdUse / isNoDef inline
+#include <inphorm/instr_table.h>   // opFacts: isRdUse / isNoDef inline
 #include <inphorm/ir_ops.h>
 #include <inphorm/x64_regs.h>      // x64::isVirtualReg -- traceSsaCopyOrigin's stop
 
@@ -104,20 +104,20 @@ struct InstrAccess {
     // idiom's source, `xorps xd,xd`) is encoded but carries no value: not a use.
     template <class InstrT, class F>
     static void forEachUseSlot(InstrT& instr, F&& f) {
-        const opshape::OperandShape sh = opshape::operandShape(instr.op);
-        auto valueless = [](const opshape::Slot& sl) { return sl.role == opshape::Role::Present; };
+        const uint32_t valueless = opshape::valuelessSources(instr.op);
         // For memory stores and DROP, rd is a USE.
         if (isRdUse(instr.op) && instr.rd != NO_REG) f(instr.rd);
-        if (instr.rs1 != NO_REG && !valueless(sh.rs1)) f(instr.rs1);
-        if (instr.rs2 != NO_REG && !valueless(sh.rs2)) f(instr.rs2);
+        if (instr.rs1 != NO_REG && (valueless & opshape::kSlotRs1) == 0) f(instr.rs1);
+        if (instr.rs2 != NO_REG && (valueless & opshape::kSlotRs2) == 0) f(instr.rs2);
         // rs3: the index reg of an indexed memory-source ALU op.
-        if (instr.rs3 != NO_REG && !valueless(sh.rs3)) f(instr.rs3);
+        if (instr.rs3 != NO_REG && (valueless & opshape::kSlotRs3) == 0) f(instr.rs3);
         // The AVX-512 write mask (a merge-masked op's pass-through is rs1, already above).
         if (instr.mask != NO_REG) f(instr.mask);
         // CALL arguments or PHI's per-predecessor inputs -- both uses.
         for (auto& arg : instr.callArgs)
             if (arg != NO_REG) f(arg);
-        if (instr.op == OpRegistry::RETURN && instr.retValue != NO_REG) f(instr.retValue);
+        if (instr.op == OpRegistry::RETURN)
+            if (auto* value = instr.retValueSlot(); value && *value != NO_REG) f(*value);
         // Post-3-address, an RMW op's first source is in rs1, so rd is purely a def --
         // the invariant strict-SSA construction and chordal coloring rely on.
     }
@@ -752,14 +752,14 @@ struct InstrAccess {
     template <typename F>
     static void forEachSuccessor(const Instruction& instr, F&& f) {
         if (instr.op == OpRegistry::SWITCH_BR) {
-            if (instr.targetBlock) f(instr.targetBlock);
-            for (const auto& c : instr.switchCases) {
+            if (instr.targetBlock()) f(instr.targetBlock());
+            for (const auto& c : instr.switchCases()) {
                 if (c.target) f(c.target);
             }
             return;
         }
-        if (isJumpOp(instr.op) && instr.targetBlock) {
-            f(instr.targetBlock);
+        if (isJumpOp(instr.op) && instr.targetBlock()) {
+            f(instr.targetBlock());
         }
     }
 
@@ -1034,10 +1034,10 @@ struct InstrAccess {
     // rd as the value to drop. Public so SSA-construction primitives can
     // share the predicate instead of duplicating the case list — keep
     // this in sync with `getDef` and `getUses` in ir_access.cpp.
-    static bool isRdUse(Op op) { return desc(op).is_rd_use; }
+    static bool isRdUse(Op op) { return (opFacts(op) & kOpRdUse) != 0; }
 
     // Does this op define no register at all?
-    static bool isNoDef(Op op) { return desc(op).is_no_def; }
+    static bool isNoDef(Op op) { return (opFacts(op) & kOpNoDef) != 0; }
 
     // A COMPARE: CMP/TEST in every operand form. It writes only the flags, even in
     // the memory forms that carry their base in rd -- which is why `isMemStore`

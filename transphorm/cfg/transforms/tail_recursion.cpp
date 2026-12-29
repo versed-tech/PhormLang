@@ -245,7 +245,7 @@ static bool rotateTreLoop(CFG& cfg, AnalysisManager& am, CFGBlock* header,
         VReg e = minter.mintLike(pv[i].def);
         toExitPhi[pv[i].def] = e;
         xins.insert(xins.begin() + static_cast<long>(nExitPhi),
-                    Instr::phi(e, std::vector<VReg>{}));
+                    Instr::phi(e, {}));
         PhiFixup f; f.block = exit->irBlock; f.idx = static_cast<int>(nExitPhi);
         f.edges.push_back({entry->irBlock, pv[i].fromEntry});
         f.edges.push_back({body->irBlock,  pv[i].fromBody});
@@ -541,8 +541,8 @@ static int trailingCallIdx(const std::vector<Instruction>& ins, size_t end) {
 
 // A direct call of a Phorm function that is `fn` itself.
 static bool isDirectSelfCall(const Instruction& call, const Function* fn) {
-    return call.callTarget && call.callTarget->kind == CallableInfo::ImplKind::FUNCTION &&
-           linkedFunction(call.callTarget) == fn;
+    return call.callTarget() && call.callTarget()->kind == CallableInfo::ImplKind::FUNCTION &&
+           linkedFunction(call.callTarget()) == fn;
 }
 
 static bool isReturnSeq(const Instruction& in, VReg callResult) {
@@ -602,9 +602,9 @@ static void findSelfTailCalls(CFG& cfg, std::vector<SelfTailCall>& out,
         if (callIdx < 0) continue;   // returning block with no call at all
 
         const Instruction& call = instrs[static_cast<size_t>(callIdx)];
-        const VReg result = call.callResult;
-        if (!call.callTarget ||
-            call.callTarget->kind != CallableInfo::ImplKind::FUNCTION) {
+        const VReg result = call.callResult();
+        if (!call.callTarget() ||
+            call.callTarget()->kind != CallableInfo::ImplKind::FUNCTION) {
             note(blkPtr.get(), "not-a-direct-phorm-callee (intrinsic/extern/synthetic)");
             continue;
         }
@@ -1007,7 +1007,7 @@ void TreTransform::mintParamPhis() {
         // predecessor list below.
         header.ir->instructions.insert(
             header.ir->instructions.begin() + static_cast<long>(numPhis),
-            Instr::phi(phiReg, std::vector<VReg>{}));
+            Instr::phi(phiReg, {}));
         ++numPhis;
     }
 }
@@ -1077,7 +1077,7 @@ void TreTransform::materializeBackEdgeArgs() {
         auto& ins = c.block->irBlock->instructions;
         // Snapshot the arguments BEFORE inserting: the inserts below reallocate
         // `ins`, which would dangle a reference to the CALL.
-        const std::vector<VReg> args =
+        const VRegArgs args =
             ins[static_cast<size_t>(c.callIdx)].callArgs;
         backEdgeArg[ci].resize(nparams, NO_REG);
         // Only a parameter that got a phi needs a back-edge temp; an unchanged
@@ -1193,10 +1193,10 @@ void TreTransform::mintAccumulatorPhis() {
     if (anyMul) {
         mAccPhi = mintAcc();
         header.ir->instructions.insert(header.ir->instructions.begin(),
-                                       Instr::phi(mAccPhi, std::vector<VReg>{}));
+                                       Instr::phi(mAccPhi, {}));
     }
     header.ir->instructions.insert(header.ir->instructions.begin(),
-                                   Instr::phi(aAccPhi, std::vector<VReg>{}));
+                                   Instr::phi(aAccPhi, {}));
 }
 
 void TreTransform::emitAccumulatorUpdates() {

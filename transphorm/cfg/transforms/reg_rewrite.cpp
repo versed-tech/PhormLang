@@ -59,8 +59,8 @@ bool RegRewrite::run(CFG& cfg, AnalysisManager& am) {
             rewriteOperand(instr.rs3);
             rewriteOperand(instr.mask);
             // CALL result / RETURN value slots.
-            rewriteOperand(instr.callResult);
-            rewriteOperand(instr.retValue);
+            if (VReg* result = instr.callResultSlot()) rewriteOperand(*result);
+            if (VReg* value = instr.retValueSlot()) rewriteOperand(*value);
             // CALL argument vector. A call's XMM arguments are marked in xmmArgMask here, while
             // the class is still known: once physical, xmm10 and r10 are both 10, and CC lowering
             // (which sets the mask, after the SSA pipeline) has not run yet, so every reader in
@@ -204,7 +204,7 @@ bool RegRewrite::run(CFG& cfg, AnalysisManager& am) {
                     for (auto& b2 : cfg.blocks) {
                         if (!b2->reachable) continue;
                         for (auto& i2 : b2->irBlock->instructions)
-                            if (i2.rd == v || i2.callResult == v) { defined = true; break; }
+                            if (i2.rd == v || i2.callResult() == v) { defined = true; break; }
                     }
                     fprintf(stderr, "[REGREWRITE-DUMP] uncolored v%d (%s) defined-anywhere=%d "
                             "function=%s\n", static_cast<int>(v.num()), slot, defined ? 1 : 0,
@@ -243,7 +243,7 @@ bool RegRewrite::run(CFG& cfg, AnalysisManager& am) {
             for (auto& in : blk->irBlock->instructions) {
                 chk(in.rd, "rd", in);   chk(in.rs1, "rs1", in);
                 chk(in.rs2, "rs2", in); chk(in.rs3, "rs3", in); chk(in.mask, "mask", in);
-                chk(in.callResult, "callResult", in); chk(in.retValue, "retValue", in);
+                chk(in.callResult(), "callResult", in); chk(in.retValue(), "retValue", in);
                 for (auto a : in.callArgs) chk(a, "callArg", in);
             }
         }

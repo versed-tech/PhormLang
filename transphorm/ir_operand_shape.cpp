@@ -62,8 +62,29 @@ OperandShape operandShape(Op op) {
     return s;
 }
 
+// valuelessSources' kept answers: 0 empty, else kValuelessKnown with the kSlot bits. The whole
+// answer is the one byte, so threads that race to fill it store the same value.
+constexpr uint8_t kValuelessKnown = 0x80;
+static std::atomic<uint8_t> g_valueless[MAX_OPS];
+
+uint32_t valuelessSources(Op op) {
+    const size_t i = static_cast<size_t>(op);
+    if (i < MAX_OPS) {
+        const uint8_t kept = g_valueless[i].load(std::memory_order_relaxed);
+        if (kept != 0) return kept & ~uint32_t{kValuelessKnown};
+    }
+    const OperandShape s = operandShape(op);
+    uint32_t slots = 0;
+    if (s.rs1.role == Role::Present) slots |= kSlotRs1;
+    if (s.rs2.role == Role::Present) slots |= kSlotRs2;
+    if (s.rs3.role == Role::Present) slots |= kSlotRs3;
+    if (i < MAX_OPS) g_valueless[i].store(static_cast<uint8_t>(kValuelessKnown | slots), std::memory_order_relaxed);
+    return slots;
+}
+
 void clearOperandShapeCache() {
     for (auto& st : g_shapeState) st.store(0, std::memory_order_release);
+    for (auto& v : g_valueless) v.store(0, std::memory_order_relaxed);
 }
 
 static OperandShape computeOperandShape(Op op) {

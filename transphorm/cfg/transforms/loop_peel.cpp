@@ -47,10 +47,9 @@ static std::vector<PeelGuard> findPeelGuards(CFG& cfg, LoopInfo* L, const Affine
     std::vector<PeelGuard> out;
     const char* fname = cfg.function ? cfg.function->name.c_str() : "?";
     auto constOf = [&](VReg v, int64_t& imm) {
-        auto it = constDefs.byVreg.find(v);
-        if (it == constDefs.byVreg.end() || it->second.defs != 1 || !it->second.isConst)
-            return false;
-        imm = it->second.imm;
+        const ConstDefIndex::Entry* e = constDefs.onlyDef(v);
+        if (!e || !e->isConst) return false;
+        imm = e->imm;
         return true;
     };
     for (CFGBlock* B : L->blocks) {
@@ -58,13 +57,13 @@ static std::vector<PeelGuard> findPeelGuards(CFG& cfg, LoopInfo* L, const Affine
         const Instruction* jcc = nullptr;
         const Instruction* cmp = nullptr;
         findGuardTail(B->irBlock, jcc, cmp);
-        if (!jcc || !cmp || !jcc->targetBlock) continue;
+        if (!jcc || !cmp || !jcc->targetBlock()) continue;
         const Instruction& last = B->irBlock->instructions.back();
-        if (last.op != Op::X86_JMP || !last.targetBlock) continue;
+        if (last.op != Op::X86_JMP || !last.targetBlock()) continue;
         PeelGuard g;
         g.block = B;
-        g.taken = jcc->targetBlock;
-        g.fall = last.targetBlock;
+        g.taken = jcc->targetBlock();
+        g.fall = last.targetBlock();
         g.jcc = jcc->op;
         g.size = cmp->size;
         if (cmp->op == Op::CMP_RI && cmp->rs1 == iv.ivPhiResult) {
@@ -125,9 +124,9 @@ static bool peelOnce(CFG& cfg, AnalysisManager& am, const LoopInfo* L,
     // The preheader enters the copy, and the copy's back edge enters the loop: the copy is
     // the loop's first iteration.
     for (Instruction& in : lc.preheader->irBlock->instructions)
-        if (in.targetBlock == hdr) in.targetBlock = lc.cloneHeader;
+        if (in.targetBlock() == hdr) in.setTargetBlock(lc.cloneHeader);
     for (Instruction& in : lc.cloneLatch->instructions)
-        if (in.targetBlock == lc.cloneHeader) in.targetBlock = hdr;
+        if (in.targetBlock() == lc.cloneHeader) in.setTargetBlock(hdr);
     // So the header's ENTRY edge is now the copy's latch, carrying the copy's next values
     // where the preheader carried the initial ones.
     for (PhiFixup& f : lc.loopFix) {

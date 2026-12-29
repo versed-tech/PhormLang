@@ -337,7 +337,7 @@ struct Sources {
         // A generic body can be instantiated in the consumer.
         if (ci && ci->kind == CallableInfo::ImplKind::FUNCTION && ci->function &&
             owner.count(ci->function)) return ci->function;
-        ISymbol name = ci ? qualifiedCallName(ci) : in.funcName;
+        ISymbol name = ci ? qualifiedCallName(ci) : in.funcName();
         auto found = definitions.find(name);
         return found == definitions.end() ? nullptr : found->second;
     }
@@ -345,7 +345,7 @@ struct Sources {
     Function* callee(IR& ir, const Instruction& in) const {
         if (auto* f = resolve(ir, in)) return f;
         auto* ci = callTargetOf(in, ir.callables);
-        ISymbol name = ci ? qualifiedCallName(ci) : in.funcName;
+        ISymbol name = ci ? qualifiedCallName(ci) : in.funcName();
         if (ci && ci->kind == CallableInfo::ImplKind::EXTERN)
             throw std::runtime_error("Wasm cannot call external function " + std::string(name.c_str()));
         throw std::runtime_error("Wasm needs a source body for " + std::string(name.c_str()));
@@ -408,7 +408,7 @@ struct Control {
             if (!index.emplace(b, 0).second) continue;
             work.emplace_back(b, true);
             for (auto it = b->instructions.rbegin(); it != b->instructions.rend(); ++it)
-                if (it->op == Op::X86_JMP || comparison(it->op)) work.emplace_back(it->targetBlock, false);
+                if (it->op == Op::X86_JMP || comparison(it->op)) work.emplace_back(it->targetBlock(), false);
         }
         std::reverse(order.begin(), order.end());
         const size_t n = order.size();
@@ -419,7 +419,7 @@ struct Control {
         for (size_t i = 0; i < n; ++i) {
             for (const auto& in : order[i]->instructions) {
                 if (in.op != Op::X86_JMP && !comparison(in.op)) continue;
-                size_t target = index.at(in.targetBlock);
+                size_t target = index.at(in.targetBlock());
                 if (target <= i) loopEnd[target] = i + 1;
                 else if (target != i + 1 || in.op != Op::X86_JMP)
                     first[target] = std::min(first[target], i);
@@ -965,8 +965,8 @@ struct PanicPaths {
                 size_t cut = j + 1;
                 // A returned owner is already in caller storage. Include
                 // its layout marker, but never execute the next expression.
-                if (in.callReturnType && cut < ins.size() && ins[cut].op == OpRegistry::STACK_ALLOC &&
-                    ir.types.needsCleanup(in.callReturnType)) ++cut;
+                if (in.callReturnType() && cut < ins.size() && ins[cut].op == OpRegistry::STACK_ALLOC &&
+                    ir.types.needsCleanup(in.callReturnType())) ++cut;
                 sites.push_back({block->irBlock, cut, open, noReturnCall(ir, in)});
                 if (sites.back().terminal) break;
             }
@@ -1320,7 +1320,7 @@ struct Body {
     }
 
     void address(const Instruction& in, VReg base, int bytes) {
-        if (auto* local = std::get_if<OpndSlot>(&in.operand)) {
+        if (auto* local = in.operandIf<OpndSlot>()) {
             if (!local->slot.valid() || frameSlotKind(local->slot) != FrameSlotKind::Local ||
                 base != NO_REG || in.rs2 != NO_REG) fail("unsupported frame operand");
             // Local ids are distances in bytes below the incoming frame top.
@@ -1333,7 +1333,7 @@ struct Body {
             else { code.byte(0x42); code.literal(lowGuard); }
             return;
         }
-        auto* addr = std::get_if<OpndAddr>(&in.operand);
+        auto* addr = in.operandIf<OpndAddr>();
         if (!addr || addr->seg || addr->scale || in.rs2 != NO_REG)
             fail("unsupported memory operand");
         if (bytes) checkPointer(base);
@@ -1419,16 +1419,16 @@ struct Body {
 
     void jump(const Instruction& in, bool conditional) {
         if (structured) {
-            if (!conditional && in.targetBlock == next) return;
-            auto dest = std::find(labels.rbegin(), labels.rend(), in.targetBlock);
+            if (!conditional && in.targetBlock() == next) return;
+            auto dest = std::find(labels.rbegin(), labels.rend(), in.targetBlock());
             if (dest == labels.rend()) fail("missing structured branch label");
             code.byte(conditional ? 0x0d : 0x0c);
             code.count(size_t(dest - labels.rbegin()));
             return;
         }
-        if (!blocks.count(in.targetBlock)) fail("branch outside function");
+        if (!blocks.count(in.targetBlock())) fail("branch outside function");
         if (conditional) { code.byte(0x04); code.byte(Void); }
-        code.constant(blocks.at(in.targetBlock));
+        code.constant(blocks.at(in.targetBlock()));
         code.local(0x21, pc);
         code.byte(0x0c);
         code.byte(conditional ? 2 : 1);
@@ -1462,8 +1462,8 @@ struct Body {
     void emit(const Instruction& in) {
         const Op op = in.op;
         if (op == OpRegistry::GLOBAL_ADDR ||
-            (op == Op::MOV_RI && std::holds_alternative<OpndGlobal>(in.operand))) {
-            const auto* ref = std::get_if<OpndGlobal>(&in.operand);
+            (op == Op::MOV_RI && in.holdsOperand<OpndGlobal>())) {
+            const auto* ref = in.operandIf<OpndGlobal>();
             if (!ref) fail("missing global offset");
             code.byte(0x42);
             code.literal(storage.globalAddress(sources, *ref, callbacks.slots));
@@ -1471,8 +1471,8 @@ struct Body {
             return;
         }
         if (op == OpRegistry::RODATA_ADDR ||
-            (op == Op::MOV_RI && std::holds_alternative<OpndRodata>(in.operand))) {
-            const auto* ref = std::get_if<OpndRodata>(&in.operand);
+            (op == Op::MOV_RI && in.holdsOperand<OpndRodata>())) {
+            const auto* ref = in.operandIf<OpndRodata>();
             if (!ref) fail("missing literal offset");
             code.byte(0x42);
             code.literal(storage.address(ir.rodata, ref->offset));
@@ -1486,7 +1486,7 @@ struct Body {
                         copy ? in.rs2 : NO_REG, NO_REG, in.imm);
         }
         if (op == OpRegistry::STACK_ALLOC) {
-            if (in.callArgTypes.empty() || !in.callArgTypes[0]) fail("missing local type");
+            if (in.callArgTypes().empty() || !in.callArgTypes()[0]) fail("missing local type");
             return; // layout marker only, storage already included in stackSize
         }
         if (op == OpRegistry::SCOPE_BEGIN || op == OpRegistry::SCOPE_END ||
@@ -1506,15 +1506,15 @@ struct Body {
         if (op == OpRegistry::CALL_INDIRECT) {
             // Nullary signatures end in void. Hidden result and environment
             // arguments precede that marker and still occupy real slots.
-            size_t nargs = in.callArgTypes.size();
-            if (nargs && in.callArgTypes.back() == ir.types.builtins().t_void) --nargs;
-            if (!in.callReturnType || nargs != in.callArgs.size())
+            size_t nargs = in.callArgTypes().size();
+            if (nargs && in.callArgTypes().back() == ir.types.builtins().t_void) --nargs;
+            if (!in.callReturnType() || nargs != in.callArgs.size())
                 fail("missing indirect call signature");
             Bytes signature;
             signature.byte(0x60);
             signature.count(in.callArgs.size() + (stack ? 1 : 0));
             for (size_t i = 0; i < in.callArgs.size(); ++i) {
-                auto* arg = in.callArgTypes[i];
+                auto* arg = in.callArgTypes()[i];
                 if (!arg) fail("missing indirect parameter type");
                 auto type = parameter(ir.types, arg);
                 if (!type) fail("unsupported indirect parameter type");
@@ -1525,7 +1525,7 @@ struct Body {
                 signature.byte(I64);
                 frameAddress(-int64_t(fn.stackSize));
             }
-            const auto* ret = in.callReturnType;
+            const auto* ret = in.callReturnType();
             auto result = callResultType(ir.types, ret, ret->returnByAddress());
             if (!result) fail("unsupported indirect result type");
             signature.count(result == Void ? 0 : 1);
@@ -1536,17 +1536,17 @@ struct Body {
             get(in.rs1, false);
             code.byte(0x11); code.count(callbacks.intern(signature)); code.byte(0);
             if (result != Void) {
-                if (in.callResult == NO_REG) code.byte(0x1a);
-                else writeValue(in.callResult, result);
+                if (in.callResult() == NO_REG) code.byte(0x1a);
+                else writeValue(in.callResult(), result);
             }
             return;
         }
         if (op == OpRegistry::CALL) {
             if (const auto opcode = bitInstruction(ir, in)) {
-                if (in.callResult != NO_REG) {
+                if (in.callResult() != NO_REG) {
                     get(in.callArgs[0], true);
                     code.byte(opcode);
-                    put(in.callResult, true);
+                    put(in.callResult(), true);
                 }
                 return;
             }
@@ -1557,8 +1557,8 @@ struct Body {
                 code.byte(0x10); code.count(it->second);
                 code.constant(0); code.byte(0x24); code.count(host.busy);
                 if (entry.result != Void) {
-                    if (in.callResult == NO_REG) code.byte(0x1a);
-                    else writeValue(in.callResult, entry.result);
+                    if (in.callResult() == NO_REG) code.byte(0x1a);
+                    else writeValue(in.callResult(), entry.result);
                 }
                 return;
             }
@@ -1574,17 +1574,17 @@ struct Body {
                 if (stack && kind != ClosureOp::Create) frameAddress(-int64_t(fn.stackSize));
                 code.byte(0x10); code.count(callbacks.closures.at(kind));
                 if (kind != ClosureOp::Drop) {
-                    if (in.callResult == NO_REG) code.byte(0x1a);
-                    else put(in.callResult, true);
+                    if (in.callResult() == NO_REG) code.byte(0x1a);
+                    else put(in.callResult(), true);
                 }
                 return;
             }
             const auto heap = heapCall(ir, in);
             if (heap == HeapOp::LiveCount) {
                 if (!in.callArgs.empty()) fail("invalid alloc_live_count call");
-                if (in.callResult != NO_REG) {
+                if (in.callResult() != NO_REG) {
                     code.byte(0x23); code.count(liveCountGlobal);
-                    put(in.callResult, true);
+                    put(in.callResult(), true);
                 }
                 return;
             }
@@ -1597,8 +1597,8 @@ struct Body {
                 else get(in.callArgs[resize ? 1 : 0], true);
                 code.constant(int32_t(heap));
                 code.byte(0x10); code.count(host.entries.size() + indices.size()); // first synthetic function
-                if (heap == HeapOp::Free || in.callResult == NO_REG) code.byte(0x1a);
-                else put(in.callResult, true);
+                if (heap == HeapOp::Free || in.callResult() == NO_REG) code.byte(0x1a);
+                else put(in.callResult(), true);
                 return;
             }
             const auto operation = bulkCall(ir, in);
@@ -1607,8 +1607,8 @@ struct Body {
                 if (operation == BulkOp::Compare) {
                     for (auto arg : in.callArgs) get(arg, true);
                     code.byte(0x10); code.count(compareIndex);
-                    if (in.callResult == NO_REG) code.byte(0x1a);
-                    else put(in.callResult, false);
+                    if (in.callResult() == NO_REG) code.byte(0x1a);
+                    else put(in.callResult(), false);
                     return;
                 }
                 return bulk(operation, in.callArgs[0], in.callArgs[1], in.callArgs[2], 0);
@@ -1627,8 +1627,8 @@ struct Body {
             code.count(indices.at(target));
             uint8_t type = resultType(types, *target);
             if (type != Void) {
-                if (in.callResult == NO_REG) code.byte(0x1a);
-                else writeValue(in.callResult, type);
+                if (in.callResult() == NO_REG) code.byte(0x1a);
+                else writeValue(in.callResult(), type);
             }
             if (drop) {
                 // A destructor returning during an existing panic is fine.
@@ -1644,7 +1644,7 @@ struct Body {
             put(in.rd, true);
             return;
         case Op::MOV_RI:
-            if (!std::holds_alternative<OpndAddr>(in.operand)) fail("relocatable literal");
+            if (!in.holdsOperand<OpndAddr>()) fail("relocatable literal");
             code.byte(0x42); code.literal(in.imm);
             put(in.rd, true);
             return;
@@ -2128,13 +2128,13 @@ Bytes encode(const Sources& sources, const Runtime::ModuleCompileState& root, Op
             if (!ins.empty() && ins.back().op == OpRegistry::SWITCH_BR) {
                 auto branch = std::move(ins.back());
                 ins.pop_back();
-                for (const auto& c : branch.switchCases) {
+                for (const auto& c : branch.switchCases()) {
                     auto cmp = Instr::cmp_ri(branch.rs1, c.caseValue);
                     cmp.size = branch.size;
                     ins.push_back(cmp);
                     ins.push_back(Instr::je(c.target));
                 }
-                ins.push_back(Instr::jmp(branch.targetBlock));
+                ins.push_back(Instr::jmp(branch.targetBlock()));
             }
             for (size_t j = 0; j < ins.size(); ++j) {
                 auto& in = ins[j];
@@ -2145,7 +2145,7 @@ Bytes encode(const Sources& sources, const Runtime::ModuleCompileState& root, Op
                     const auto* t = dbl ? ir.types.builtins().t_double : ir.types.builtins().t_float;
                     try {
                         in = Instr::call(fmaHelper(dbl), {in.rs2, in.rs3, in.rs1},
-                                         {t, t, t}, in.rd, true, in.allocScopeId, t);
+                                         {t, t, t}, in.rd, true, in.allocScopeId(), t);
                     } catch (const std::runtime_error& e) {
                         throw diagnostic(i, e);
                     }
@@ -2509,7 +2509,7 @@ void finishSource(Runtime& rt, Sources& sources, bool root) {
             throw std::runtime_error(location(rt.sourcePath, decl.get()) +
                                      "unsupported Wasm declaration " + nodeKindName(decl->kind));
         if (root && stmt->kind == NodeKind::EXPORT_DECL &&
-            (!decl->functionDecl.typeParams.empty() || !decl->functionDecl.valueParams.empty()))
+            (!decl->functionDecl->typeParams.empty() || !decl->functionDecl->valueParams.empty()))
             throw std::runtime_error(location(rt.sourcePath, decl.get()) +
                                      "Wasm requires concrete exports. Wrap the generic in a typed function");
         // Check assembly during reachable call discovery. An imported

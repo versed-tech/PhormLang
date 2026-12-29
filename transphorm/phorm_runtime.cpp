@@ -989,7 +989,7 @@ void dumpIR(const IR& ir) {
                 } catch (...) {
                     std::cout << "    [" << i << "] <CORRUPT INSTRUCTION op="
                               << static_cast<int>(instr.op) << " targetBlock="
-                              << (void*)instr.targetBlock << ">\n";
+                              << (void*)instr.targetBlock() << ">\n";
                 }
             }
         }
@@ -1555,11 +1555,14 @@ bool synthesizedMember(const Function& f) {
 
 // `ir`'s functions in the order an interface lists them: the module's own in source order, then
 // the specializations it holds, by name and home. Those land in `ir.functions` in the order they
-// were served, which follows the compile's threads and what the module cache held.
+// were served, which follows the compile's threads and what the module cache held. Without the
+// bodies read for their facts: the front end publishes the interface while the IR has them, and
+// the module is written after it has let them go.
 static std::vector<const Function*> functionsInExportOrder(const IR& ir) {
     std::vector<const Function*> order;
     order.reserve(ir.functions.size());
-    for (const auto& func : ir.functions) order.push_back(func.get());
+    for (const auto& func : ir.functions)
+        if (!func->readForFacts) order.push_back(func.get());
     const auto served = std::stable_partition(order.begin(), order.end(),
                                               [](const Function* f) { return f->homeSource; });
     std::sort(served, order.end(), [](const Function* a, const Function* b) {
@@ -1800,7 +1803,7 @@ static void answerTraitQuestions(std::unique_ptr<Node>& n, CallableRegistry& cal
     if (!n) return;
     if (const ComptimeIntrinsicInfo* info = traitQuestion(*n, callables)) {
         const bool has =
-            info->eval(n->call.callee->identifier.explicitTypeArgs, n->call.args, n->call.askedFrom).i != 0;
+            info->eval(n->call.callee->identifier.explicitTypeArgs, n->call.args, n->askedFrom()).i != 0;
         auto answer = Node::makeLiteral(has ? sym::KW_TRUE : sym::KW_FALSE, callables.types().builtins().t_bool);
         answer->locateUnlocated(n->getLocation());
         n = std::move(answer);
@@ -1855,7 +1858,7 @@ void Runtime::exportConcreteInlinesToWriter(ModuleWriter& writer, TypeChecker& c
             decline("no FUNCTION_DECL ast");
             continue;
         }
-        if (!ci->declAst->functionDecl.typeParams.empty()) { decline("generic"); continue; }
+        if (!ci->declAst->functionDecl->typeParams.empty()) { decline("generic"); continue; }
         // Exclude specializations of a generic (e.g. fm_tag@int*): those are
         // kind FUNCTION + no typeParams after substitution, but the consumer
         // gets them by specializing the exported TEMPLATE, not a separate
@@ -2930,6 +2933,10 @@ bool Runtime::finishModuleBackend(ModuleCompileState& st) {
     IR& ir = *st.ir;
     OptLevel level = st.level;
 
+    // Its imports' final facts, as the parallel compiler gives them to a module it compiles: they
+    // were all compiled or loaded before its front end ran.
+    ModuleLoader::applyImportedFacts(ctx, st.moduleNameSym);
+
     // Pipeline everything at the requested opt level so the pmod is uniformly
     // post-pipeline. The output filename's opt-level prefix records which
     // level was used; the loader picks the matching pmod and skips its own
@@ -3455,7 +3462,7 @@ CallComponents assignCallSccIds(IR& ir) {
                     if (blk)
                         for (const auto& in : blk->instructions)
                             selfCall = selfCall || ((in.op == OpRegistry::CALL || in.op == OpRegistry::TAIL_JMP) &&
-                                                    in.callTarget && linkedFunction(in.callTarget) == fv);
+                                                    in.callTarget() && linkedFunction(in.callTarget()) == fv);
             for (size_t w : members)
                 if (ir.functions[w]) ir.functions[w]->callSccCyclic = members.size() > 1 || selfCall;
             ++scc;
@@ -3750,6 +3757,7 @@ void Runtime::synthesizeBackendTail(IR& ir, const PipelineConfig& config) {
     // reference. Destructors don't suspend, so running this after may-suspend is safe;
     // materialized bodies are post-pipeline (pipelined=true) so the loops below skip them.
     if (programGen_ && programIR_ == &ir) programGen_->lazyImportFinalProgram(ir);
+    else ir.releaseBodiesReadForFacts();   // a program runs them
 
     // After every body has been pipelined, drop-elab has populated
     // Function::suspendPoints on each coroutine / actor body.
@@ -3992,9 +4000,7 @@ static void reportRetainedMemory(const IR& ir) {
             instrs += bb->instructions.size();
             instrCapBytes += bb->instructions.capacity() * sizeof(Instruction);
             for (const Instruction& in : bb->instructions) {
-                vecHeapBytes += in.callArgs.capacity() * sizeof(VReg)
-                              + in.callArgTypes.capacity() * sizeof(const TypeInfo*)
-                              + in.switchCases.capacity() * sizeof(SwitchCaseEntry);
+                vecHeapBytes += in.heapBytes();
             }
         }
     }
@@ -4104,9 +4110,9 @@ static void reportRetainedMemory(const IR& ir) {
                 if (!bb) { continue; }
                 for (const Instruction& in : bb->instructions) {
                     curIn = &in;
-                    noteType(in.callReturnType, "Instr.callReturnType");
-                    for (const TypeInfo* t : in.callArgTypes) { noteType(t, "Instr.callArgTypes"); }
-                    noteCallable(in.callTarget, "Instr.callTarget");
+                    noteType(in.callReturnType(), "Instr.callReturnType");
+                    for (const TypeInfo* t : in.callArgTypes()) { noteType(t, "Instr.callArgTypes"); }
+                    noteCallable(in.callTarget(), "Instr.callTarget");
                 }
             }
         }

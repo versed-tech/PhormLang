@@ -284,7 +284,7 @@ void IRGen::genBlock(const Node& block) {
     popScope();
 }
 
-void IRGen::genStmtInList(const std::vector<std::unique_ptr<Node>>& stmts, size_t i) {
+void IRGen::genStmtInList(const NodeList& stmts, size_t i) {
     if (fieldwiseInitialized(stmts, i)) fieldwiseInitDecls_.insert(stmts[i].get());
     genStmt(*stmts[i]);
 }
@@ -306,7 +306,7 @@ static bool mentionsVar(const Node& n, ISymbol var) {
 // with an rhs that does not name v (v's address cannot have left yet, so nothing else
 // reaches it). The type needs no cleanup, so no assignment destroys an old field value
 // and no destructor sees an unwritten byte.
-bool IRGen::fieldwiseInitialized(const std::vector<std::unique_ptr<Node>>& stmts, size_t i) const {
+bool IRGen::fieldwiseInitialized(const NodeList& stmts, size_t i) const {
     const Node& decl = *stmts[i];
     if (decl.kind != NodeKind::VAR_DECL || decl.varDecl.init || decl.varDecl.noInit) return false;
     TypeInfo::ConstPointer type = decl.varDecl.typeInfo;
@@ -490,7 +490,7 @@ IRGen::Home IRGen::genStructVarDecl(const Node& decl, TypeInfo::ConstPointer typ
 }
 
 bool IRGen::constructsType(const Node& init, TypeInfo::ConstPointer type) const {
-    if (init.kind != NodeKind::CALL || !init.call.isConstructorCall || !init.call.resolvedCallable) return false;
+    if (init.kind != NodeKind::CALL || !init.isConstructorCall || !init.call.resolvedCallable) return false;
     const auto& sig = init.call.resolvedCallable->signature;
     return !sig.empty() && sig[0] && type && sig[0]->unwrap() == type->unwrap();
 }
@@ -555,7 +555,7 @@ void IRGen::genStructCtorInit(const VarDeclData& varDecl, const Home& home,
                 VReg structAddrReg = slotAddrReg(home);
                 emitInlineZero(structAddrReg, type->size);
 
-                std::vector<VReg> userArgs;
+                VRegArgs userArgs;
                 std::vector<TypeInfo::ConstPointer> userArgTypes;
 
                 if (constructsType(*varDecl.init, type)) {
@@ -1261,7 +1261,7 @@ void IRGen::collectLoopCarriedAssigns(const Node& node,
             // Each `out(reg, ident)` mutates the identifier's slot AND each
             // `in(reg, ident)` reads it. Both are simultaneous live-ins at
             // body entry alongside the loop-carried updates.
-            for (const auto& c : node.asmBlock.constraints) {
+            for (const auto& c : node.asmBlock->constraints) {
                 if (!c.valueExpr || c.valueExpr->kind != NodeKind::IDENTIFIER) continue;
                 if (!lookupVar(c.valueExpr->identifier.name)) continue;
                 out.insert(c.valueExpr->identifier.name);
@@ -1312,7 +1312,7 @@ void IRGen::collectLoopCarriedAssigns(const Node& node,
             collectLoopCarriedAssigns(*node.rangeForStmt.body, out);
             break;
         case NodeKind::FOREACH_STMT:
-            collectLoopCarriedAssigns(*node.forEachStmt.body, out);
+            collectLoopCarriedAssigns(*node.forEachStmt->body, out);
             break;
         case NodeKind::SWITCH_STMT:
             for (const auto& cc : node.switchStmt.cases)
@@ -1338,7 +1338,7 @@ static void scanColumnLoop(const Node& n, ISymbol var, bool& ok, bool& indexed) 
             return;
         case NodeKind::CALL: {
             const CallableInfo* c = n.call.resolvedCallable;
-            if (!c || !c->declAst || !c->declAst->functionDecl.isInline) {
+            if (!c || !c->declAst || !c->declAst->functionDecl->isInline) {
                 ok = false;
                 return;
             }
@@ -1506,7 +1506,7 @@ void IRGen::retargetEmptyBlock(BasicBlock* from, BasicBlock* to, BasicBlock* sea
         throw std::logic_error("retargetEmptyBlock: '" + std::string(from->label.c_str()) + "' is not empty");
     auto retarget = [&](BasicBlock* b) {
         for (Instruction& in : b->instructions)
-            if (in.targetBlock == from) in.targetBlock = to;
+            if (in.targetBlock() == from) in.setTargetBlock(to);
         for (BasicBlock*& s : b->successors)
             if (s == from) { s = to; to->predecessors.push_back(b); }
     };
@@ -1765,7 +1765,7 @@ void IRGen::genWhile(const Node& stmt) {
 void IRGen::genFor(const Node& stmt) {
     assert(stmt.kind == NodeKind::FOREACH_STMT);
 
-    const auto& forEach = stmt.forEachStmt;
+    const auto& forEach = *stmt.forEachStmt;
 
     // (Container-for over heap pointer iterators is desugared to a plain BLOCK in the type checker,
     // so this emitter runs only for buffers, struct iterators, and generators.)
@@ -1908,7 +1908,7 @@ TypeInfo::ConstPointer IRGen::foreachCursorType(TypeInfo::ConstPointer elemType,
 
 void IRGen::genBufferForEach(const Node& stmt) {
     // Desugar: { elem=&buf[0]; end=&buf[N]; while(elem!=@end){body; elem+=@elemSize;} }
-    const auto& forEach = stmt.forEachStmt;
+    const auto& forEach = *stmt.forEachStmt;
 
     // Get types
     TypeInfo::ConstPointer sourceType = getExprType(*forEach.source);
@@ -2029,7 +2029,7 @@ VReg IRGen::emitIterAccessor(const CallableInfo* accessor, int32_t iterOffset,
 }
 
 void IRGen::genContainerFor(const Node& stmt) {
-    const auto& forEach = stmt.forEachStmt;
+    const auto& forEach = *stmt.forEachStmt;
     TypeInfo::ConstPointer sourceType = getExprType(*forEach.source);
     auto iterType = forEach.iteratorType;
 
@@ -2260,7 +2260,7 @@ void IRGen::genCoroutineForEach(const Node& stmt) {
     //     <body>
     //     goto loop
 
-    const auto& forEach = stmt.forEachStmt;
+    const auto& forEach = *stmt.forEachStmt;
 
     // Get generator type and yield type
     TypeInfo::ConstPointer genType = getExprType(*forEach.source);
@@ -2323,7 +2323,7 @@ void IRGen::genCoroutineForEach(const Node& stmt) {
         emit(Instr::mov_ri(offsetReg, static_cast<int64_t>(payloadOffset)));
         emit(Instr::mov_ri(sizeReg, static_cast<int64_t>(payloadSize)));
 
-        std::vector<VReg> resumeArgs = {genReg, resultSlot, offsetReg, sizeReg};
+        VRegArgs resumeArgs = {genReg, resultSlot, offsetReg, sizeReg};
         std::vector<TypeInfo::ConstPointer> resumeArgTypes = {
             types_.builtins().t_i64, types_.builtins().t_byte_ptr,
             types_.builtins().t_i64, types_.builtins().t_i64
@@ -2407,7 +2407,7 @@ void IRGen::genCoroutineForEach(const Node& stmt) {
     BasicBlock* nextBlock = forEach.hasIndex ? createBlock(ISYM("genforeach.next")) : condBlock;
 
     // Generate loop body
-    pushLoop(endBlock, nextBlock, loopScopeDepth, stmt.forEachStmt.label);
+    pushLoop(endBlock, nextBlock, loopScopeDepth, stmt.forEachStmt->label);
     genStmt(*forEach.body);
     popLoop();
     popScope();   // the iteration's
@@ -2550,7 +2550,7 @@ void IRGen::genRangeFor(const Node& stmt) {
     plan.loopName = rangeFor.label;
     plan.body = rangeFor.body.get();
     plan.rotate = shouldRotateLoop(*rangeFor.body, isColumnLoop(*rangeFor.body, rangeFor.varName));
-    if (!rangeFor.inclusive) {
+    if (!stmt.rangeInclusive) {
         // a..b: a top test, `i < end` (`i > end` decreasing), and i++ (i--). The index never
         // passes `end`, so it cannot overflow.
         plan.emitExitTest = [&](BasicBlock* exit) {
@@ -2802,12 +2802,12 @@ void IRGen::genSwitchStmt(const Node& stmt) {
         if (cmpWidth == 0 || cmpWidth > 8) cmpWidth = 8;
         br.size = cmpWidth;
     }
-    br.targetBlock = defaultBlock;
-    br.switchCases = std::move(switchTable);
+    br.setTargetBlock(defaultBlock);
+    br.setSwitchCases(std::move(switchTable));
     // Register CFG successors before emit() ; the addSuccessor calls
     // dedupe internally, so a default-also-as-case doesn't double-list.
     addSuccessor(currentBlock_, defaultBlock);
-    for (const auto& c : br.switchCases) addSuccessor(currentBlock_, c.target);
+    for (const auto& c : br.switchCases()) addSuccessor(currentBlock_, c.target);
     emit(std::move(br));
 
     // Free comparison registers
@@ -3439,15 +3439,15 @@ void IRGen::checkNoFallOffEnd(const Function& func) {
         work.pop_back();
         bool ended = false;         // an exit or an unconditional jump: nothing falls through
         for (const Instruction& in : b->instructions) {
-            if (in.op == OpRegistry::CALL && in.callTarget && in.callTarget->noReturn) {
+            if (in.op == OpRegistry::CALL && in.callTarget() && in.callTarget()->noReturn) {
                 ended = true;
                 break;
             }
-            if (isCondJumpOp(in.op)) { reach(b, in.targetBlock); continue; }
+            if (isCondJumpOp(in.op)) { reach(b, in.targetBlock()); continue; }
             if (endsBlockUnconditionally(in.op)) {
                 if (in.op == Op::X86_JMP || in.op == OpRegistry::SWITCH_BR) {
-                    reach(b, in.targetBlock);
-                    for (const auto& c : in.switchCases) reach(b, c.target);
+                    reach(b, in.targetBlock());
+                    for (const auto& c : in.switchCases()) reach(b, c.target);
                 }
                 ended = true;
                 break;
@@ -3620,7 +3620,7 @@ struct AsmPendingOutStore {
 
 void IRGen::genAsmBlock(const Node& stmt) {
     assert(stmt.kind == NodeKind::ASM_BLOCK);
-    const auto& data = stmt.asmBlock;
+    const auto& data = *stmt.asmBlock;
 
     // The type-checker (`checkAsmBlock`) already rejected `pin` mode +
     // any block whose first operand writes RBP/RSP. We trust that here
@@ -4413,7 +4413,7 @@ void IRGen::emitAsmBlockMarshal(int payloadIdx,
 
     Instruction asmInstr;
     asmInstr.op = Op::ASM_BLOCK;
-    asmInstr.asmBlockPayloadIdx = payloadIdx;
+    asmInstr.setAsmBlockPayloadIdx(payloadIdx);
     // Surface named INPUT physregs as uses of the ASM_BLOCK. The input
     // marshal-COPY ("COPY rcx, x_color" above) writes rcx ; the asm
     // body's actual read of rcx lives in payload.instructions[*].rs1/rs2,

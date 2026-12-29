@@ -1,0 +1,11 @@
+// Helper module for actor_rebuild_selftest: a generic function whose body expands an inline
+// function that names an imported constant.
+import actor_rebuild_consts_mod;
+
+#inline function stepped(int n) -> int { return n + STEP; }
+
+export #noinline function<T> climb(T from, T top) -> T {
+    T at = from;
+    while (at < top) { at = T(stepped(int(at))); }
+    return at;
+}

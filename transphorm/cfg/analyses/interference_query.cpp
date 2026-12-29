@@ -65,14 +65,10 @@ bool InterferenceQuery::interferes(VReg u, VReg v) const {
     // instruction that births rd, and a dead phi is live nowhere, so neither
     // co-exists with its partner under ordinary liveness -- the interference is
     // forced anyway). Indexed BY VREG with both directions stored, so this reads
-    // only u's partner list. See the CSR note in the header for why a linear
-    // scan of a flat list would dominate the colouring pass.
-    if (!forcedPartners_.empty()) {
-        for (uint32_t fi = forcedOffset_[ui], fend = forcedOffset_[ui + 1];
-             fi < fend; ++fi) {
-            if (forcedPartners_[fi] == v) return true;
-        }
-    }
+    // only u's partner list. See the note on forcedPartners_ in the header for why a
+    // linear scan of a flat list would dominate the colouring pass.
+    for (VReg partner : forcedPartners_[ui])
+        if (partner == v) return true;
 
     const auto& dus = defSites_[ui];
     const auto& dvs = defSites_[vi];
@@ -205,7 +201,7 @@ InterferenceQuery InterferenceQuery::build(CFG& cfg, AnalysisManager& am,
     q.cls_ = cls;
     q.cfg_ = &cfg;
 
-    // Forced edges are collected here and compacted into q's per-vreg CSR at the
+    // Forced edges are collected here and grouped into q's per-vreg lists at the
     // end of the build, rather than pushed straight onto the query: the index
     // needs both endpoint counts before it can lay out offsets.
     std::vector<std::pair<VReg, VReg>> forcedPairs;
@@ -348,33 +344,20 @@ InterferenceQuery InterferenceQuery::build(CFG& cfg, AnalysisManager& am,
         }
     }
 
-    // Compact the forced edges into the per-vreg CSR index `interferes()` reads.
-    // Counting sort over both endpoints: one pass to size each vreg's bucket, a
-    // prefix sum for the offsets, then one pass to place. Both directions are
-    // stored so a query reads one list rather than testing membership both ways.
+    // Group the forced edges into the per-vreg lists `interferes()` reads. Both directions
+    // are stored so a query reads one list rather than testing membership both ways.
     // Left empty when there are no forced edges, which lets `interferes()` skip
     // the whole check with a single emptiness test.
     if (!forcedPairs.empty()) {
-        q.forcedOffset_.assign(q.numVars_ + 1, 0u);
-        for (const auto& fp : forcedPairs) {
-            size_t ai = fp.first.num();
-            size_t bi = fp.second.num();
-            if (ai >= q.numVars_ || bi >= q.numVars_) continue;
-            ++q.forcedOffset_[ai + 1];
-            ++q.forcedOffset_[bi + 1];
-        }
-        for (size_t i = 0; i < q.numVars_; ++i)
-            q.forcedOffset_[i + 1] += q.forcedOffset_[i];
-        q.forcedPartners_.assign(q.forcedOffset_[q.numVars_], NO_REG);
-        std::vector<uint32_t> fill(q.forcedOffset_.begin(),
-                                   q.forcedOffset_.end() - 1);
-        for (const auto& fp : forcedPairs) {
-            size_t ai = fp.first.num();
-            size_t bi = fp.second.num();
-            if (ai >= q.numVars_ || bi >= q.numVars_) continue;
-            q.forcedPartners_[fill[ai]++] = fp.second;
-            q.forcedPartners_[fill[bi]++] = fp.first;
-        }
+        q.forcedPartners_.build(q.numVars_, [&](auto&& add) {
+            for (const auto& fp : forcedPairs) {
+                const size_t ai = fp.first.num();
+                const size_t bi = fp.second.num();
+                if (ai >= q.numVars_ || bi >= q.numVars_) continue;
+                add(ai, fp.second);
+                add(bi, fp.first);
+            }
+        });
     }
 
     return q;

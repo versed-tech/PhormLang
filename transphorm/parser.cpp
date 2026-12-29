@@ -199,7 +199,7 @@ std::unique_ptr<Node> Parser::parseAddTraitToValue() {
          !currentStartsType());
     if (!holdsType) return nullptr;
     const Token tok = current;
-    std::vector<std::unique_ptr<Node>> args;
+    NodeList args;
     args.push_back(Node::makeIdentifier(current.lexeme));
     setLoc(args.back(), tok);
     advance();
@@ -267,6 +267,18 @@ HygieneScopeGuard::HygieneScopeGuard(Parser& p) : parser(p) {
 }
 HygieneScopeGuard::~HygieneScopeGuard() {
     parser.hygieneExitScope();
+}
+
+void Parser::hygieneEnterScope() {
+    scopeSets_.push_back(currentScopeSet().with(nextScopeId_++));
+}
+
+void Parser::hygieneExitScope() {
+    if (!scopeSets_.empty()) scopeSets_.pop_back();
+}
+
+ScopeSet Parser::currentScopeSet() const {
+    return scopeSets_.empty() ? ScopeSet() : scopeSets_.back();
 }
 
 Parser::Parser(std::string_view source, CompileContext& ctx,
@@ -356,7 +368,7 @@ bool Parser::matchOperator(std::string_view op) {
     return false;
 }
 
-bool Parser::peekQualifiedOperator(Token& opTok, OperatorQualifier& qualifier, int& tokenCount) {
+bool Parser::peekQualifiedOperator(Token& opTok, ISymbol& module, int& tokenCount) {
     auto isOperatorToken = [](const Token& t) {
         return t.type == Token::Type::OPERATOR || sym::isAssignmentOp(t.lexeme);
     };
@@ -370,7 +382,7 @@ bool Parser::peekQualifiedOperator(Token& opTok, OperatorQualifier& qualifier, i
             Token t = lexer.nextToken();
             if (isOperatorToken(t)) {
                 opTok = t;
-                qualifier = {true, current.lexeme};
+                module = current.lexeme;
                 tokenCount = 3;
                 found = true;
             }
@@ -380,7 +392,7 @@ bool Parser::peekQualifiedOperator(Token& opTok, OperatorQualifier& qualifier, i
         if (isOperatorToken(t)) {
             opTok = t;
             // Inside a module the leading dot names that module, as `.name` does.
-            qualifier = {true, moduleName_};
+            module = moduleName_;
             tokenCount = 2;
             found = true;
         }
@@ -918,7 +930,7 @@ TypeInfo::ConstPointer Parser::resolveNamedType() {
         }
 
         std::vector<TypeInfo::ConstPointer> aliasArgs;
-        std::vector<std::unique_ptr<Node>> aliasSplices;
+        NodeList aliasSplices;
         if (!parseTypeArgList(firstName, genericAlias->typeParams.size(), aliasArgs, aliasSplices)) {
             return nullptr;
         }
@@ -1053,7 +1065,7 @@ TypeInfo::ConstPointer Parser::parseFunctionPointerType() {
 }
 
 bool Parser::parseTypeArgList(ISymbol name, size_t arity, std::vector<TypeInfo::ConstPointer>& typeArgs,
-                              std::vector<std::unique_ptr<Node>>& argSplices) {
+                              NodeList& argSplices) {
     do {
         pendingTypeExpr_.reset();
         auto argType = parseTypeArgument();
@@ -1082,7 +1094,7 @@ bool Parser::parseTypeArgList(ISymbol name, size_t arity, std::vector<TypeInfo::
 
 TypeInfo::ConstPointer Parser::parseGenericTypeArgs(ISymbol name, ISymbol module, size_t arity) {
     std::vector<TypeInfo::ConstPointer> typeArgs;
-    std::vector<std::unique_ptr<Node>> argSplices;
+    NodeList argSplices;
     if (!parseTypeArgList(name, arity, typeArgs, argSplices)) return nullptr;
 
     // A splice-bearing argument (SPLICE_EXPR / nested TYPE_APPLY) defers specialization to
@@ -1400,7 +1412,7 @@ std::unique_ptr<Node> Parser::lowerSigilLiteral(const Token& tok) {
     auto callee = Node::makeIdentifier(reg->handlerName);
     setLoc(callee, tok);
 
-    std::vector<std::unique_ptr<Node>> args;
+    NodeList args;
     args.push_back(std::move(bodyLit));
     args.push_back(std::move(suffixLit));
     auto call = Node::makeCall(std::move(callee), std::move(args));
@@ -1444,7 +1456,7 @@ std::unique_ptr<Node> Parser::parseBracketLiteral() {
     // separator is ',' / ']'; the first foreign separator (a comprehension's
     // `for`, etc.) flips it and we route to the handler. The decision is purely
     // structural -- no `for` peek.
-    std::vector<std::unique_ptr<Node>> elements;
+    NodeList elements;
     bool isBuffer = true;
     elements.push_back(parseExpression(0));
     while (true) {
@@ -1546,7 +1558,7 @@ std::unique_ptr<Node> Parser::desugarTryGet(std::unique_ptr<Node> call) {
 
     // Build: bool __try_get_result_N = __enum_tag_check(__try_get_enum_N, variantName);
     {
-        std::vector<std::unique_ptr<Node>> checkArgs;
+        NodeList checkArgs;
         checkArgs.push_back(Node::makeIdentifier(enumName));
         checkArgs.push_back(Node::makeStringLiteral(variantName));
         auto checkCall = Node::makeCall(
@@ -1588,7 +1600,7 @@ std::unique_ptr<Node> Parser::parseStructLiteral(ISymbol typeName, ISymbol modul
     Token startTok = current;
     if (!expectPunct("{")) return makeErrorAt(startTok);
 
-    std::vector<std::unique_ptr<Node>> fieldValues;
+    NodeList fieldValues;
 
     // Allow empty struct: TypeName{}
     if (matchPunct("}")) {
@@ -1667,7 +1679,7 @@ std::unique_ptr<Node> Parser::parsePostfix(std::unique_ptr<Node> left) {
             Token callTok = previous;
             int callLine = callTok.line;
             int callCol = callTok.column;
-            std::vector<std::unique_ptr<Node>> args;
+            NodeList args;
             if (!parseCallArgs(args)) return makeErrorAt(callTok);
             auto call = Node::makeCall(std::move(left), std::move(args));
             setLoc(call, callLine, callCol);
@@ -1693,7 +1705,7 @@ std::unique_ptr<Node> Parser::parsePostfix(std::unique_ptr<Node> left) {
             Token openSqTok = previous;
             int indexLine = openSqTok.line;
             int indexCol = openSqTok.column;
-            std::vector<std::unique_ptr<Node>> indices;
+            NodeList indices;
             do {
                 indices.push_back(parseExpression(0));
             } while (matchPunct(","));
@@ -1739,7 +1751,7 @@ std::unique_ptr<Node> Parser::parsePostfix(std::unique_ptr<Node> left) {
         // the expression loop parses -- not a member access.
         if (current.type == Token::Type::DOT) {
             Token qOp;
-            OperatorQualifier qualifier;
+            ISymbol qualifier;
             int qTokens = 0;
             if (peekQualifiedOperator(qOp, qualifier, qTokens)) return left;
         }
@@ -1751,7 +1763,7 @@ std::unique_ptr<Node> Parser::parsePostfix(std::unique_ptr<Node> left) {
             int dotCol = dotTok.column;
 
             // `obj.$ident` / `obj.#ident` at member-RHS position inside a
-            // quote body — splice carrier parallel to VAR_DECL.nameExpr.
+            // quote body -- splice carrier parallel to a VAR_DECL's name splice.
             // The parsed MEMBER_ACCESS holds member=SPLICE_NAME and a
             // memberExpr SPLICE_EXPR that fillHolesInPlace resolves to
             // the real ISymbol at __syn_instantiate time.
@@ -1970,14 +1982,15 @@ std::unique_ptr<Node> Parser::parsePrimary() {
     // form; `mod.` before anything else is the ordinary member / qualified-name path.
     {
         Token qOp;
-        OperatorQualifier qualifier;
+        ISymbol qualifier;
         int qTokens = 0;
         if (peekQualifiedOperator(qOp, qualifier, qTokens) &&
             lexer.callables().isValidFixity(qOp.lexeme, Fixity::PREFIX)) {
             for (int i = 0; i < qTokens; ++i) advance();
             auto operand = parseExpression(getPrecedence(lexer.callables(), qOp, true));
             auto expr = Node::makeUnary(qOp.lexeme, std::move(operand));
-            expr->unary.qualifier = qualifier;
+            expr->unary.qualified = true;
+            expr->moduleQualifier = qualifier;
             setLoc(expr, qOp);
             return expr;
         }
@@ -2024,7 +2037,7 @@ std::unique_ptr<Node> Parser::parsePrimary() {
             if (moduleName_.empty()) {
                 id->identifier.localScoped = true;
             } else {
-                id->identifier.module = moduleName_;
+                id->moduleQualifier = moduleName_;
             }
             setLoc(id, dotTok);
             return parsePostfix(std::move(id));  // apply (args) / [idx] / .member
@@ -2198,7 +2211,7 @@ std::unique_ptr<Node> Parser::parsePrimaryIdentifier() {
                         // Emit identifier with separate module qualifier
                         advance(); // consume global name
                         auto node = Node::makeIdentifier(typeName);
-                        node->identifier.module = qualifiedModule;
+                        node->moduleQualifier = qualifiedModule;
                         setLoc(node, tok);
                         return parsePostfix(std::move(node));
                     }
@@ -2347,7 +2360,7 @@ std::unique_ptr<Node> Parser::parsePrimaryIdentifier() {
                 // unqualified call to `State`, ambiguous the moment a second
                 // imported module exports a same-named type with a same-signature
                 // constructor. The qualifier is the only thing that can answer that.
-                expr->identifier.module = moduleQualifier;
+                expr->moduleQualifier = moduleQualifier;
                 expr->identifier.scopeSet = currentScopeSet();   // hygiene
                 setLoc(expr, tok);
             }
@@ -2412,7 +2425,7 @@ std::unique_ptr<Node> Parser::tryParseQualifiedGenericFn(const Token& tok, ISymb
         if (std::any_of(generics.begin(), generics.end(),
                         [&](const CallableInfo* g) { return g->module == module; })) {
             if (auto generic = tryParseGenericFnCall(tok, name)) {
-                generic->identifier.module = module;
+                generic->moduleQualifier = module;
                 return generic;
             }
         }
@@ -2490,7 +2503,7 @@ std::unique_ptr<Node> Parser::tryParseGenericFnCall(const Token& tok, ISymbol id
                     rewind(saved);
                 } else {
                     expr = Node::makeIdentifier(identName);
-                    expr->identifier.explicitTypeArgs = std::move(typeArgs);
+                    expr->identifier.explicitTypeArgs.assign(typeArgs.begin(), typeArgs.end());
                     expr->identifier.scopeSet = currentScopeSet();   // hygiene
                     setLoc(expr, tok);
                 }
@@ -2762,7 +2775,7 @@ std::unique_ptr<Node> Parser::parsePrimaryLiteralOrKeyword() {
         }
         if (!expectPunct("(")) return makeErrorAt(tok);
         auto actorExpr = parseExpression(0);
-        std::vector<std::unique_ptr<Node>> args;
+        NodeList args;
         while (matchPunct(",")) {
             args.push_back(parseExpression(0));
         }
@@ -2872,7 +2885,7 @@ std::unique_ptr<Node> Parser::parsePrimaryLiteralOrKeyword() {
         if (!expectPunct(")")) return makeErrorAt(tok);
         auto callee = Node::makeIdentifier(ISYM("#defined"));
         setLoc(callee, tok);
-        std::vector<std::unique_ptr<Node>> args;
+        NodeList args;
         args.push_back(std::move(arg));
         expr = Node::makeCall(std::move(callee), std::move(args));
         setLoc(expr, tok);
@@ -3028,9 +3041,9 @@ bool Parser::parseMarkedDecl(const char* prefix, std::unique_ptr<Node>& decl) {
         return false;
     }
     if (decl) {
-        decl->functionDecl.isInline = isInline;
-        decl->functionDecl.noInline = noInline;
-        decl->functionDecl.noDiscard = noDiscard;
+        decl->functionDecl->isInline = isInline;
+        decl->functionDecl->noInline = noInline;
+        decl->functionDecl->noDiscard = noDiscard;
     }
     return true;
 }
@@ -3092,7 +3105,7 @@ void Parser::traceRejectedTypeArgs(ISymbol name, const Token& tok, const std::st
 }
 
 // After a call's `(`: comma-separated arguments through the `)`. False on a missing `)`.
-bool Parser::parseCallArgs(std::vector<std::unique_ptr<Node>>& args) {
+bool Parser::parseCallArgs(NodeList& args) {
     if (matchPunct(")")) return true;
     do {
         args.push_back(parseExpression(0));
@@ -3102,16 +3115,15 @@ bool Parser::parseCallArgs(std::vector<std::unique_ptr<Node>>& args) {
 
 // `Type(args...)` with `current` at the `(`: a CALL targeting the type's base name (the
 // constructor is `function T(args...) -> T`, looked up by that name), then its postfix.
-// isConstructorCall + constructedType tell downstream to resolve it via findConstructor.
+// isConstructorCall + constructedType() tell downstream to resolve it via findConstructor.
 std::unique_ptr<Node> Parser::parseConstructorCall(TypeInfo::ConstPointer type, const Token& tok) {
     advance(); // consume '('
-    std::vector<std::unique_ptr<Node>> args;
+    NodeList args;
     if (!parseCallArgs(args)) return makeErrorAt(tok);
     auto callee = Node::makeIdentifier(CallableRegistry::extractBaseTypeName(type));
     setLoc(callee, tok);
     auto callNode = Node::makeCall(std::move(callee), std::move(args));
-    callNode->call.isConstructorCall = true;
-    callNode->call.constructedType = type;
+    callNode->setConstructorCall(type);
     setLoc(callNode, tok);
     return parsePostfix(std::move(callNode));
 }
@@ -3235,7 +3247,7 @@ std::unique_ptr<Node> Parser::parseExpression(int minPrecedence) {
         // otherwise continue a complete operand.
         {
             Token qOp;
-            OperatorQualifier qualifier;
+            ISymbol qualifier;
             int qTokens = 0;
             if (peekQualifiedOperator(qOp, qualifier, qTokens)) {
                 const bool infix = sym::isAssignmentOp(qOp.lexeme) ||
@@ -3252,7 +3264,8 @@ std::unique_ptr<Node> Parser::parseExpression(int minPrecedence) {
                 if (!infix) {
                     auto unaryExpr = Node::makeUnary(qOp.lexeme, std::move(left));
                     unaryExpr->unary.postfix = true;
-                    unaryExpr->unary.qualifier = qualifier;
+                    unaryExpr->unary.qualified = true;
+                    unaryExpr->moduleQualifier = qualifier;
                     setLoc(unaryExpr, qOp);
                     left = std::move(unaryExpr);
                     continue;
@@ -3260,7 +3273,8 @@ std::unique_ptr<Node> Parser::parseExpression(int minPrecedence) {
                 Assoc assoc = lexer.callables().getAssociativity(qOp.lexeme);
                 auto right = parseExpression((assoc == Assoc::LEFT) ? prec + 1 : prec);
                 auto binaryExpr = Node::makeBinary(qOp.lexeme, std::move(left), std::move(right));
-                binaryExpr->binary.qualifier = qualifier;
+                binaryExpr->binary.qualified = true;
+                binaryExpr->moduleQualifier = qualifier;
                 setLoc(binaryExpr, qOp);
                 left = std::move(binaryExpr);
                 continue;
@@ -3361,7 +3375,7 @@ std::unique_ptr<Node> Parser::parseVarDecl(TypeInfo::ConstPointer preType, const
     // `int a = 1, b = 2;`: the names after the first are their own declarations of the same type,
     // in order. One node comes back; the rest wait in pendingSiblingDecls_ for the statement list
     // that takes this one (appendStatement), so each is declared in the same scope, in sequence.
-    std::vector<std::unique_ptr<Node>> siblings;
+    NodeList siblings;
     Token firstSiblingTok = current;
     while (matchPunct(",")) {
         const Token nameTok = current;
@@ -3381,7 +3395,7 @@ std::unique_ptr<Node> Parser::parseVarDecl(TypeInfo::ConstPointer preType, const
     return vd;
 }
 
-void Parser::appendStatement(std::vector<std::unique_ptr<Node>>& list, std::unique_ptr<Node> stmt) {
+void Parser::appendStatement(NodeList& list, std::unique_ptr<Node> stmt) {
     const Node* taken = stmt.get();
     list.push_back(std::move(stmt));
     if (pendingSiblingDecls_.decls.empty()) return;
@@ -3424,12 +3438,12 @@ std::unique_ptr<Node> Parser::parseVarDeclAfterType(TypeInfo::ConstPointer type)
 }
 
 // A var decl whose name is a splice: parsed under the SPLICE_NAME placeholder, the splice
-// attached as its nameExpr for apply-time to fill.
+// attached to it for apply-time to fill.
 std::unique_ptr<Node> Parser::parseVarDeclNamedBy(TypeInfo::ConstPointer type, std::unique_ptr<Node> nameSplice) {
     ISymbol placeholder = sym::SPLICE_NAME;
     auto vd = parseVarDecl(type, &placeholder, false);
     if (vd && vd->kind == NodeKind::VAR_DECL) {
-        vd->varDecl.nameExpr = std::move(nameSplice);
+        vd->varDecl.splices.setName(std::move(nameSplice));
     }
     return vd;
 }
@@ -3537,7 +3551,7 @@ std::unique_ptr<Node> Parser::parseGlobalVarDecl() {
 
     auto decl = declarator();
     if (!decl) return makeErrorAt(startTok);
-    std::vector<std::unique_ptr<Node>> siblings;
+    NodeList siblings;
     Token firstSiblingTok = current;
     while (matchPunct(",")) {
         if (siblings.empty()) firstSiblingTok = current;
@@ -3804,25 +3818,22 @@ std::unique_ptr<Node> Parser::parseFunctionDecl() {
     // At its `function` keyword, before any copy of it is kept: a caller that wraps the
     // declaration (`export`, `#inline`) stamps only the wrapper.
     setLoc(node, startTok);
-    node->functionDecl.deleted = isDeleted;
-    node->functionDecl.typeParams = std::move(typeParams);
-    node->functionDecl.valueParams = std::move(valueParamsOrdered);
+    node->functionDecl->deleted = isDeleted;
+    node->functionDecl->typeParams = std::move(typeParams);
+    node->functionDecl->valueParams = std::move(valueParamsOrdered);
     // Hygiene -- parameters are all bound in the function's own
     // scope (the `fnScope` HygieneScopeGuard at function entry). All
-    // params share that scope set; reading it once at construction.
-    {
-        ScopeSet paramSet = currentScopeSet();
-        node->functionDecl.paramScopeSets.assign(node->functionDecl.paramNames.size(), paramSet);
-    }
+    // params share that scope set.
+    node->functionDecl->paramScopeSet = currentScopeSet();
     if (preamble.nameExpr) {
-        node->functionDecl.nameExpr = std::move(preamble.nameExpr);
+        node->functionDecl->nameExpr = std::move(preamble.nameExpr);
     }
     // Transfer the per-param-name splice carrier from the preamble.
     if (!preamble.paramNameExprs.empty()) {
-        node->functionDecl.paramNameExprs = std::move(preamble.paramNameExprs);
+        node->functionDecl->paramNameExprs = std::move(preamble.paramNameExprs);
     }
-    node->functionDecl.paramTypeExprs = std::move(preamble.paramTypeExprs);
-    node->functionDecl.returnTypeExpr = std::move(preamble.returnTypeExpr);
+    node->functionDecl->paramTypeExprs = std::move(preamble.paramTypeExprs);
+    node->functionDecl->returnTypeExpr = std::move(preamble.returnTypeExpr);
 
     // Generic-template constructor registration. If this is a
     // `function<T,…> BaseName(…) -> BaseName<…>` declaration whose return
@@ -3830,7 +3841,7 @@ std::unique_ptr<Node> Parser::parseFunctionDecl() {
     // template ctor on the generic so monomorphization can replay it for
     // each specialization (mirrors parseDestructorDecl's dtor template
     // hook).
-    if (!node->functionDecl.typeParams.empty() && function_type
+    if (!node->functionDecl->typeParams.empty() && function_type
         && !function_type->fields.types.empty()) {
         auto retType = function_type->fields.types[0];
         auto& types = lexer.callables().types();
@@ -3902,7 +3913,7 @@ std::unique_ptr<Node> Parser::parseDestructorDecl() {
     auto node = Node::makeFunctionDecl(ISymbol::intern("destructor"), function_type,
                                        paramNames, std::move(body));
     setLoc(node, startTok);   // as parseFunctionDecl: before the generic copy is kept
-    node->functionDecl.typeParams = std::move(typeParams);
+    node->functionDecl->typeParams = std::move(typeParams);
     // Carry the value params onto the node the way the `function<...>` path
     // does: specialization realises each as an injected `const size_t N = <v>;`
     // at the top of the body, and without this list the body cannot name N.
@@ -3910,7 +3921,7 @@ std::unique_ptr<Node> Parser::parseDestructorDecl() {
     {
         std::vector<ISymbol> vpOrdered(dtorValueParamCount);
         for (const auto& [vpName, vpIdx] : valueParamScope_) vpOrdered[vpIdx] = vpName;
-        node->functionDecl.valueParams = std::move(vpOrdered);
+        node->functionDecl->valueParams = std::move(vpOrdered);
     }
     valueParamScope_.clear();
 
@@ -4119,17 +4130,17 @@ std::unique_ptr<Node> Parser::parseOperatorDecl() {
 
     auto node = Node::makeOperatorDecl(lexeme, function_type, paramNames, std::move(body), fixity);
     setLoc(node, startTok);   // as parseFunctionDecl
-    node->functionDecl.typeParams = std::move(typeParams);
+    node->functionDecl->typeParams = std::move(typeParams);
     {
         std::vector<ISymbol> vpOrdered(opValueParamCount);
         for (const auto& [vpName, vpIdx] : valueParamScope_) vpOrdered[vpIdx] = vpName;
-        node->functionDecl.valueParams = std::move(vpOrdered);
+        node->functionDecl->valueParams = std::move(vpOrdered);
     }
     valueParamScope_.clear();
     // A value-param-only generic (`operator<size_t N>`) is still generic, so the
     // name has to be registered as such or overload resolution never tries to
     // specialize it.
-    if (!node->functionDecl.typeParams.empty() || !node->functionDecl.valueParams.empty())
+    if (!node->functionDecl->typeParams.empty() || !node->functionDecl->valueParams.empty())
         genericFuncNames_.insert(lexeme);
     return node;
 }
@@ -4313,7 +4324,7 @@ std::unique_ptr<Node> Parser::parseFromBlock() {
     if (!expectPunct("{")) return makeErrorAt(startTok);
 
     // Parse all extern declarations inside the block
-    std::vector<std::unique_ptr<Node>> statements;
+    NodeList statements;
     while (!matchPunct("}")) {
         if (current.type == Token::Type::END_OF_FILE) {
             reportError("Unclosed `#from` block at end of file");
@@ -4747,7 +4758,7 @@ std::unique_ptr<Node> Parser::parseCStyleFor() {
     std::unique_ptr<Node> init;
     // `for (int i = 0, n = len(a); ...)`: a declaration of several names goes in a block around
     // the loop, which is their scope; the loop then has no init of its own.
-    std::vector<std::unique_ptr<Node>> declared;
+    NodeList declared;
     const Token initTok = current;
     if (matchPunct(";")) {
         // no init
@@ -6084,7 +6095,7 @@ bool Parser::parseAsmMemOperand(AsmOperand& op, uint8_t memWidthPrefix, uint8_t 
 // (a user-defined trait) or `#addTrait Type "NAME"` / `#addTrait<T> Type<T> "NAME"` (a type
 // marked): the directives a statement list and the top level take alike. False, with nothing
 // consumed, for any other token.
-bool Parser::parseAssertOrTraitDirective(std::vector<std::unique_ptr<Node>>& out, bool inBody) {
+bool Parser::parseAssertOrTraitDirective(NodeList& out, bool inBody) {
     if (current.type != Token::Type::DIRECTIVE) return false;
     if (current.lexeme == ISYM("assert")) {
         auto node = parseAssertDirective();
@@ -6115,7 +6126,7 @@ bool Parser::parseAssertOrTraitDirective(std::vector<std::unique_ptr<Node>>& out
 // with nothing consumed, when the current token is none of these. Every statement list takes
 // them -- a block's, a switch case's, a block expression's: a case body that went straight to
 // parseStatement parsed an `#if`'s untaken branch as code.
-bool Parser::parseStatementDirective(std::vector<std::unique_ptr<Node>>& out) {
+bool Parser::parseStatementDirective(NodeList& out) {
     if (current.type != Token::Type::DIRECTIVE) return false;
     // #asm out(reg) lv, in(reg) e, clobber(...) { instrs } — post-allocation
     // inline assembly directive.
@@ -6248,7 +6259,7 @@ std::unique_ptr<Node> Parser::parseBlockExprBody() {
 static void drainConcreteComptimeFields(
         Node& cif,
         TypeInfo::Fields& fields,
-        std::vector<std::unique_ptr<Node>>& fieldDecls,
+        NodeList& fieldDecls,
         std::vector<std::pair<ISymbol, TypeInfo::ConstPointer>>& typeAliases) {
     Node* arms[2] = { cif.comptimeIf.thenBranch.get(), cif.comptimeIf.elseBranch.get() };
     for (Node* arm : arms) {
@@ -6603,7 +6614,7 @@ bool Parser::parseDeclTypeParams(const char* what, std::vector<ISymbol>& typePar
 }
 
 // `$T name;`, `#T name;` or `#T #name;` inside a quote body: a var decl whose type
-// position is a splice, its carrier attached as the VAR_DECL's typeExpr.
+// position is a splice, its carrier attached to the VAR_DECL.
 std::unique_ptr<Node> Parser::parseSpliceTypedVarDecl() {
     Token spliceTok = current;
     pendingTypeExpr_.reset();
@@ -6617,8 +6628,8 @@ std::unique_ptr<Node> Parser::parseSpliceTypedVarDecl() {
 
 void Parser::attachTypeSplice(Node& decl, std::unique_ptr<Node> typeSplice) {
     if (!typeSplice || decl.kind != NodeKind::VAR_DECL) return;
-    for (auto& sibling : pendingSiblingDecls_.decls) sibling->varDecl.typeExpr = typeSplice->clone();
-    decl.varDecl.typeExpr = std::move(typeSplice);
+    for (auto& sibling : pendingSiblingDecls_.decls) sibling->varDecl.splices.setType(typeSplice->clone());
+    decl.varDecl.splices.setType(std::move(typeSplice));
 }
 
 // Bare `#x;` / `#@xs;` at statement position: ParseStmt mode, the fill (each element of a
@@ -7078,7 +7089,7 @@ std::unique_ptr<Node> Parser::parseEnumDecl() {
         } else {
             // Generic: store as template, do NOT register concrete type
             auto tmpl = Node::makeEnumDecl(enumName, tagType, variants);
-            tmpl->enumDecl.typeParams = typeParams;
+            tmpl->enumDecl->typeParams = typeParams;
             types.registerGenericType(
                 enumName, typeParams, std::move(tmpl), TypeInfo::Kind::ENUM, moduleName_);
         }
@@ -7091,7 +7102,7 @@ std::unique_ptr<Node> Parser::parseEnumDecl() {
 
         // Create AST node (reuse ENUM_DECL — tagType==nullptr signals union)
         auto enumDecl = Node::makeEnumDecl(enumName, tagType, std::move(variants));
-        enumDecl->enumDecl.typeParams = std::move(typeParams);
+        enumDecl->enumDecl->typeParams = std::move(typeParams);
 
         return enumDecl;
 }
@@ -7194,7 +7205,7 @@ std::unique_ptr<Node> Parser::parseStructDecl() {
 
         TypeInfo::Fields fields;
         std::vector<std::pair<ISymbol, TypeInfo::ConstPointer>> typeAliases;
-        std::vector<std::unique_ptr<Node>> fieldDecls;
+        NodeList fieldDecls;
         if (auto err = parseStructBody(structTok, fields, typeAliases, fieldDecls)) return err;
 
         // Trailing `;` after struct body is optional -- historical C holdover,
@@ -7218,11 +7229,11 @@ std::unique_ptr<Node> Parser::parseStructDecl() {
             // that clone the template AST see the per-field nodes; clone
             // each FIELD_DECL so the returned node can still own its set.
             auto tmpl = Node::makeStructDecl(structName);
-            tmpl->structDecl.typeParams = typeParams;
-            tmpl->structDecl.typeAliases = typeAliases;
-            tmpl->structDecl.fieldDecls.reserve(fieldDecls.size());
+            tmpl->structDecl->typeParams = typeParams;
+            tmpl->structDecl->typeAliases = typeAliases;
+            tmpl->structDecl->fieldDecls.reserve(fieldDecls.size());
             for (const auto& fd : fieldDecls) {
-                tmpl->structDecl.fieldDecls.push_back(fd ? fd->clone() : nullptr);
+                tmpl->structDecl->fieldDecls.push_back(fd ? fd->clone() : nullptr);
             }
             types.registerGenericType(
                 structName, typeParams, std::move(tmpl), TypeInfo::Kind::STRUCT, moduleName_);
@@ -7235,17 +7246,17 @@ std::unique_ptr<Node> Parser::parseStructDecl() {
         valueParamScope_.clear();
 
         auto node = Node::makeStructDecl(structName);
-        node->structDecl.typeParams = std::move(typeParams);
-        node->structDecl.typeAliases = std::move(typeAliases);
-        node->structDecl.fieldDecls = std::move(fieldDecls);
-        if (structNameSplice) node->structDecl.nameExpr = std::move(structNameSplice);
+        node->structDecl->typeParams = std::move(typeParams);
+        node->structDecl->typeAliases = std::move(typeAliases);
+        node->structDecl->fieldDecls = std::move(fieldDecls);
+        if (structNameSplice) node->structDecl->nameExpr = std::move(structNameSplice);
         return node;
 }
 
 std::unique_ptr<Node> Parser::parseStructBody(
     const Token& structTok, TypeInfo::Fields& fields,
     std::vector<std::pair<ISymbol, TypeInfo::ConstPointer>>& typeAliases,
-    std::vector<std::unique_ptr<Node>>& fieldDecls) {
+    NodeList& fieldDecls) {
         while (!matchPunct("}")) {
             if (current.type == Token::Type::END_OF_FILE) {
                 reportError("Unclosed 'struct' body at end of file");
@@ -7293,7 +7304,7 @@ std::unique_ptr<Node> Parser::parseStructBody(
                 // A GENERIC template keeps the node instead -- it cannot be resolved
                 // until `N` has a value -- and that is safe for the same walks
                 // because they return early on a template
-                // (`if (!structDecl.typeParams.empty()) return;`). The only reader of
+                // (`if (!structDecl->typeParams.empty()) return;`). The only reader of
                 // a template's field list is specialization, which flattens it.
                 const bool concreteCtx = typeParamScope_.empty() && valueParamScope_.empty();
                 if (concreteCtx) {
@@ -7375,9 +7386,9 @@ std::unique_ptr<Node> Parser::parseStructBody(
             }
 
             // Struct-field-name splice -- `$ident` at the field-name
-            // position. Same pattern as VAR_DECL.nameExpr: the parser
+            // position. Same pattern as a VAR_DECL's: the parser
             // emits a FIELD_DECL whose `name` is `sym::SPLICE_NAME` and
-            // whose `nameExpr` owns the SPLICE_EXPR(IDENT-fill). At
+            // whose `splices` own the SPLICE_EXPR(IDENT-fill). At
             // `__syn_instantiate` time `fillHolesInPlace` reads the
             // fill, looks up the resolved IDENTIFIER, and stamps the
             // real ISymbol into `name`. Only legal inside a quote body;
@@ -7407,8 +7418,8 @@ std::unique_ptr<Node> Parser::parseStructBody(
 
                 auto fieldDecl = Node::makeFieldDecl(fieldName, fieldType);
                 setLoc(fieldDecl, fieldNameTok);
-                if (nameSplice) fieldDecl->fieldDecl.nameExpr = std::move(nameSplice);
-                if (typeSplice) fieldDecl->fieldDecl.typeExpr = typeSplice->clone();
+                fieldDecl->fieldDecl.splices.setName(std::move(nameSplice));
+                if (typeSplice) fieldDecl->fieldDecl.splices.setType(typeSplice->clone());
                 fieldDecl->fieldDecl.scopeSet = currentScopeSet();   // hygiene
                 fieldDecls.push_back(std::move(fieldDecl));
             } while (matchPunct(","));
@@ -7614,7 +7625,7 @@ bool Parser::parseImportPreamble(Program* program) {
         // Just the import AST nodes: the parallel-first driver (not the parser) owns dependency
         // resolution/compilation/loading, so the parser records nothing but the nodes themselves
         // (no per-import path resolution or filesystem stat here).
-        std::vector<std::unique_ptr<Node>> pendingImports;
+        NodeList pendingImports;
 
         // No implicit import: a top-level script needs an explicit `import std;` -- or a la
         // carte imports -- like every other Phorm program. `phorm -e` synthesizes
@@ -7820,13 +7831,13 @@ void Parser::bindNamedConstants(std::unique_ptr<Node>& expr) {
         // name: left to specialization, which binds it.
         if (valueParamScope_.count(expr->identifier.name)) return;
         // A const buffer keeps its name and gains its type: what folds is its `len`.
-        if (TypeInfo::ConstPointer buf = namedBufferHere(expr->identifier.module, expr->identifier.name)) {
+        if (TypeInfo::ConstPointer buf = namedBufferHere(expr->moduleQualifier, expr->identifier.name)) {
             expr->identifier.inferredType = buf;
             return;
         }
         int64_t v = 0;
         TypeInfo::ConstPointer t = nullptr;
-        if (!namedConstantHere(expr->identifier.module, expr->identifier.name, v, t)) return;
+        if (!namedConstantHere(expr->moduleQualifier, expr->identifier.name, v, t)) return;
         auto lit = Node::makeLiteral(ISymbol::intern(std::to_string(v)), t ? t->unwrap() : nullptr);
         lit->setLocation(expr->line, expr->column, expr->endLine, expr->endColumn);
         lit->sourceId = expr->sourceId;
@@ -7950,7 +7961,7 @@ std::unique_ptr<Program> Parser::parse() {
         // decl. Build nested DECORATOR_DECLs innermost-first so
         // composition is `@a @b decl` -> a(b(decl)) at expansion.
         if (current.type == Token::Type::AT) {
-            std::vector<std::unique_ptr<Node>> decoratorExprs;
+            NodeList decoratorExprs;
             Token firstAtTok = current;
             while (current.type == Token::Type::AT) {
                 advance();  // consume `@`
@@ -8548,9 +8559,9 @@ void Parser::parseOnRegisterDirective(Program* program) {
         n->forEachChildSlot(fillReturns);
     };
     fillReturns(body);
-    std::vector<std::unique_ptr<Node>> statements;
+    NodeList statements;
     for (size_t i = 0; i < typeParams.size(); ++i) {
-        std::vector<std::unique_ptr<Node>> index;
+        NodeList index;
         index.push_back(Node::makeLiteral(ISymbol::intern(std::to_string(i).c_str()), types.builtins().t_i64));
         setLoc(index.back(), tok);
         auto bound = Node::makeCall(Node::makeIdentifier(ISYM("_on_register_type")), std::move(index));
@@ -8829,12 +8840,12 @@ std::unique_ptr<Node> Parser::parseHookDecl() {
     advance();  // consume "function"
     auto decl = parseFunctionDecl();
     if (!decl) return nullptr;
-    if (!decl->functionDecl.typeParams.empty() || !decl->functionDecl.valueParams.empty()) {
+    if (!decl->functionDecl->typeParams.empty() || !decl->functionDecl->valueParams.empty()) {
         reportError(std::string(directive) + ": cannot annotate a generic function");
         return nullptr;
     }
-    if (isEntry) decl->functionDecl.onEntry = true;
-    else         decl->functionDecl.onExit = true;
+    if (isEntry) decl->functionDecl->onEntry = true;
+    else         decl->functionDecl->onExit = true;
     setLoc(decl, tok);
     return decl;
 }

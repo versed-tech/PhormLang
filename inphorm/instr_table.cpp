@@ -208,13 +208,15 @@ constexpr PhysRegSet kRetImplicitUses = {physGpr(x64::RAX), physGpr(x64::RDX)};
 #define ROW_SHIFT_RR_FW_FASM(OP, FASM_MN) \
     { ROW_HEAD(OP, false, true), .rs2_hint_physreg = x64::RCX, \
       .rd_forbidden = kRcxMask, .rs1_forbidden = kRcxMask, \
-      ROW_ASM(FASM_MN, SHIFT_BY_SIZE), .opcode_flag_defs = rflag::ALL }
+      ROW_ASM(FASM_MN, SHIFT_BY_SIZE), .opcode_flag_defs = rflag::ALL, \
+      .clobbers_by_operand = true }
 // Shift-by-CL with an EXPLICIT flag def mask -- rol/ror touch only CF+OF
 // (ZF/SF/PF preserved), unlike shl/shr/sar which clobber all.
 #define ROW_SHIFT_RR_FW_MASK_FASM(OP, FASM_MN, FD) \
     { ROW_HEAD(OP, false, true), .rs2_hint_physreg = x64::RCX, \
       .rd_forbidden = kRcxMask, .rs1_forbidden = kRcxMask, \
-      ROW_ASM(FASM_MN, SHIFT_BY_SIZE), .opcode_flag_defs = (FD) }
+      ROW_ASM(FASM_MN, SHIFT_BY_SIZE), .opcode_flag_defs = (FD), \
+      .clobbers_by_operand = true }
 // DIV / MOD : SelfEmitKind::DIVMOD handles the RAX/RDX shuffle. RD_HINT is the
 // result's register (RAX for the quotient, RDX for the remainder / high half).
 #define ROW_DIVMOD_FW(OP, RD_HINT) \
@@ -366,6 +368,11 @@ constexpr PhysRegSet kRetImplicitUses = {physGpr(x64::RAX), physGpr(x64::RDX)};
     ROW_X_FASM_RM_MEM(OP, SFX, PURE, FASM_MN, FASM_K, DISPATCH)
 #define ROW_X3_FASM_RM_MEM_EVEX(OP, SFX, PURE, FASM_MN, EVEX_MN, FASM_K) \
     ROW_X_FASM_RM_MEM_A(OP, SFX, PURE, ROW_ASM_EVEX(FASM_MN, EVEX_MN, FASM_K), DISPATCH)
+// ROW_GATHER : ROW_X3_FASM_RM_MEM for a gather, which zeroes its mask register.
+#define ROW_GATHER(OP, FASM_MN, FASM_K) \
+    { ROW_HEAD(OP, true, false), ROW_ASM(FASM_MN, FASM_K), .xmm_use_slots = 0b01, \
+      .mem_base_pos = MemBasePos::Rs2, .self_emit_kind = SelfEmitKind::DISPATCH, \
+      .clobbers_by_operand = true }
 
 // ---- Multi-kind macros need an SE parameter -------------------------
 // These macros are used across rows that map to different SE kinds
@@ -402,7 +409,8 @@ constexpr PhysRegSet kRetImplicitUses = {physGpr(x64::RAX), physGpr(x64::RDX)};
 #define ROW_FASM_SE(OP, SFX, PURE, FASM_MN, FASM_K, SE_KIND) \
     { ROW_HEAD(OP, SFX, PURE), ROW_ASM(FASM_MN, FASM_K), .self_emit_kind = SelfEmitKind::SE_KIND }
 
-const InstrDesc kInstrTable[] = {
+// constexpr (its header declaration keeps it external): builtinOpFacts reads it at compile time.
+constexpr InstrDesc kInstrTable[] = {
     // Index 0 sentinel : Op::UNINIT. The default-constructed Instruction has
     // op=UNINIT ; any path that reaches the encoder/interpreter with this
     // value is an upstream bug. INVARIANT_VIOLATION makes the byte emitter
@@ -1043,13 +1051,13 @@ const InstrDesc kInstrTable[] = {
     ROW_FASM_LD_EVEX(VMOVDQU_RM, false, false, "vmovdqu", "vmovdqu64", AVX_MEM_LOAD),   // a load, as MOV_RM
     ROW_X1_FASM_ST_EVEX(VMOVDQU_MR, true, false, "vmovdqu", "vmovdqu64", AVX_MEM_STORE),
 
-    // VPGATHER family. Reuses ROW_X3_FASM_RM_MEM which sets the
+    // VPGATHER family. ROW_GATHER has ROW_X3_FASM_RM_MEM's
     // 3-op VEX vvvv-from-rs1 wiring, MemBasePos::Rs2, and a memory
     // operand ; the AVX_GATHER_RM_MEM EncKind's infer probes the VSIB
     // form and pulls the SIB index/scale bits per that layout.
-    ROW_X3_FASM_RM_MEM(VGATHERDPS_RM, true, false, "vgatherdps", AVX_GATHER_RM_MEM),
-    ROW_X3_FASM_RM_MEM(VGATHERDPD_RM, true, false, "vgatherdpd", AVX_GATHER_RM_MEM),
-    ROW_X3_FASM_RM_MEM(VGATHERQPD_RM, true, false, "vgatherqpd", AVX_GATHER_RM_MEM),
+    ROW_GATHER(VGATHERDPS_RM, "vgatherdps", AVX_GATHER_RM_MEM),
+    ROW_GATHER(VGATHERDPD_RM, "vgatherdpd", AVX_GATHER_RM_MEM),
+    ROW_GATHER(VGATHERQPD_RM, "vgatherqpd", AVX_GATHER_RM_MEM),
 
     // VEX 3-op scalar SSE with memory source (companion to the RRR forms
     // above). Same shape as VFMADD213SD_RM_MEM : rd = XMM def, rs1 =
@@ -1341,7 +1349,7 @@ const InstrDesc kInstrTable[] = {
     ROW_X3_FASM(VPMINUQ_RR,   false, true, "vpminuq",   EVEX_3OP_RR),
     ROW_X1_FASM(VPABSD_RR,    false, true, "vpabsd",    AVX_2OP_RR),
     ROW_X_PSEUDO(VPMULQ_RR, 0b11),   // lowered before allocation (Ssa::LowerVecMulQ)
-    ROW_X3_FASM_RM_MEM(VPGATHERDD_RM, true, false, "vpgatherdd", AVX_GATHER_RM_MEM),
+    ROW_GATHER(VPGATHERDD_RM, "vpgatherdd", AVX_GATHER_RM_MEM),
     ROW_X3_FASM(VPBLENDD_RRRI, false, true, "vpblendd", AVX_3OP_RRI),
     // A GPR swap. Codegen emits it only where a copy cycle has neither a free register
     // nor a memory break (CopyEliminationSsa's post-pipeline run): as a general cycle
@@ -1429,10 +1437,10 @@ const InstrDesc kInstrTable[] = {
     ROW_FASM(VPMOVM2D_RK, false, true, "vpmovm2d", EVEX_VEC_FROM_K),
     ROW_FASM_LD_EVEX(VMOVDQU8_RM, false, false, "vmovdqu", "vmovdqu8", AVX_MEM_LOAD),
     ROW_X1_FASM_ST_EVEX(VMOVDQU8_MR, true, false, "vmovdqu", "vmovdqu8", AVX_MEM_STORE),
-    ROW_X3_FASM_RM_MEM(VGATHERDPS_K, true, false, "vgatherdps", EVEX_GATHER),
-    ROW_X3_FASM_RM_MEM(VGATHERDPD_K, true, false, "vgatherdpd", EVEX_GATHER_HALF_INDEX),
-    ROW_X3_FASM_RM_MEM(VGATHERQPD_K, true, false, "vgatherqpd", EVEX_GATHER),
-    ROW_X3_FASM_RM_MEM(VPGATHERDD_K, true, false, "vpgatherdd", EVEX_GATHER),
+    ROW_GATHER(VGATHERDPS_K, "vgatherdps", EVEX_GATHER),
+    ROW_GATHER(VGATHERDPD_K, "vgatherdpd", EVEX_GATHER_HALF_INDEX),
+    ROW_GATHER(VGATHERQPD_K, "vgatherqpd", EVEX_GATHER),
+    ROW_GATHER(VPGATHERDD_K, "vpgatherdd", EVEX_GATHER),
     ROW_X1_FASM(VPSHUFD_RI,       false, true,  "vpshufd",      AVX_2OP_RRI),
     ROW_FASM_LD(VCVTTSD2SI_RM,    false, false, "vcvttsd2si",   AVX_CVT_FROM_FP_MEM),   // a load
     ROW_X3_FASM(VUNPCKLPS_RR,     false, true,  "vunpcklps",    AVX_3OP_RR),
@@ -1721,6 +1729,28 @@ static PositionInvariantCheck _pos_check;
 InstrDesc g_runtimeInstrs[MAX_OPS - MAX_BUILTIN_OPS];
 size_t g_runtimeInstrCount = 0;
 
+// The OpFact bits of one row.
+static constexpr uint16_t factsOf(const InstrDesc& d) {
+    uint32_t f = kOpKnown;
+    if (d.is_rd_use) f |= kOpRdUse;
+    if (d.is_no_def) f |= kOpNoDef;
+    if (d.is_pure) f |= kOpPure;
+    if (d.has_side_effects || d.may_trap) f |= kOpSideEffects;
+    if (d.is_full_clobber_call) f |= kOpFullClobber;
+    if (!d.clobbers.empty() || d.clobbers_by_operand) f |= kOpImplicitDefs;
+    if (!d.implicit_uses.empty()) f |= kOpImplicitUses;
+    f |= static_cast<uint32_t>(d.mem_base_pos) << kOpMemBaseShift;
+    return static_cast<uint16_t>(f);
+}
+
+static constexpr OpFactTable builtinOpFacts() {
+    OpFactTable t{};
+    for (size_t i = 0; i < MAX_BUILTIN_OPS; ++i) t.of[i] = factsOf(kInstrTable[i]);
+    return t;
+}
+
+constinit OpFactTable g_opFacts = builtinOpFacts();
+
 Op registerInstr(InstrDesc d) {
     // Runtime-registered Ops must declare a self_emit_kind the byte emitter
     // knows how to handle without consulting inphorm's static byte tables.
@@ -1759,12 +1789,16 @@ Op registerInstr(InstrDesc d) {
         static_cast<size_t>(RUNTIME_OPS_BEGIN) + g_runtimeInstrCount);
     d.op = assigned;
     g_runtimeInstrs[g_runtimeInstrCount] = d;
+    g_opFacts.of[static_cast<size_t>(assigned)] = factsOf(d);
     ++g_runtimeInstrCount;
     return assigned;
 }
 
 void resetRuntimeInstrs() {
-    for (size_t i = 0; i < g_runtimeInstrCount; ++i) g_runtimeInstrs[i] = InstrDesc{};
+    for (size_t i = 0; i < g_runtimeInstrCount; ++i) {
+        g_runtimeInstrs[i] = InstrDesc{};
+        g_opFacts.of[MAX_BUILTIN_OPS + i] = 0;
+    }
     g_runtimeInstrCount = 0;
 }
 

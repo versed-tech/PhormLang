@@ -15,6 +15,7 @@
 // Definitions in loop_invariance.cpp.
 
 #include <inphorm/vreg_map.h>
+#include <inphorm/vreg_table.h>
 
 #include <platphorm/flat_map.h>
 
@@ -26,13 +27,13 @@
 // vreg -> the block defining it. In SSA a vreg has one def; a physreg pin may have
 // several, and the last one wins, which is why callers gate on `isVirtualReg` where the
 // distinction matters.
-using DefBlockMap = VRegMap<CFGBlock*>;
+using DefBlockMap = VRegTable<CFGBlock*>;
 
 // vreg -> the instruction defining it. The sibling of DefBlockMap, for callers that need
 // the DEF itself rather than just where it lives -- a decline trace naming what actually
 // varies, or a check on the def's opcode. Same walk shape, so the two cannot disagree
 // about what counts as a def.
-using DefInstrMap = VRegMap<const Instruction*>;
+using DefInstrMap = VRegTable<const Instruction*>;
 
 DefBlockMap buildDefBlockMap(CFG& cfg);
 DefInstrMap buildDefInstrMap(CFG& cfg);

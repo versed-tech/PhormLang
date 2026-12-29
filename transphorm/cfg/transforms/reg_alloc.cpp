@@ -185,8 +185,8 @@ void RegisterAllocator::clearUnallocatedCallResults(CFG& cfg) {
     for (auto& blk : cfg.blocks) {
         if (!blk || !blk->irBlock) continue;
         for (auto& instr : blk->irBlock->instructions) {
-            if (x64::isVirtualReg(instr.callResult)) {
-                instr.callResult = NO_REG;
+            if (x64::isVirtualReg(instr.callResult())) {
+                instr.setCallResult(NO_REG);
                 modified_ = true;
             }
         }
@@ -335,8 +335,8 @@ void RegisterAllocator::buildIntervals(CFG& cfg) {
         }
 
         // IRGen: check retValue for RETURN instructions
-        if (instr.op == OpRegistry::RETURN && x64::isVirtualReg(instr.retValue) && !InstrAccess::isXmmVirtual(instr.retValue, func_)) {
-            updateInterval(instr.retValue, globalIdx, false);
+        if (instr.op == OpRegistry::RETURN && x64::isVirtualReg(instr.retValue()) && !InstrAccess::isXmmVirtual(instr.retValue(), func_)) {
+            updateInterval(instr.retValue(), globalIdx, false);
         }
 
         // Record explicit GPR *parameter*-register defs — the
@@ -1880,11 +1880,11 @@ void RegisterAllocator::rewriteBlock(CFGBlock* block) {
 
         // IRGen: Rewrite retValue (only GPR virtual registers need mapping)
         // XMM virtuals stay virtual
-        rewriteIfAllocated(instr.retValue);
+        if (VReg* value = instr.retValueSlot()) rewriteIfAllocated(*value);
 
         // IRGen: Rewrite callResult (only GPR virtual registers need mapping)
         // XMM virtuals stay virtual
-        rewriteIfAllocated(instr.callResult);
+        if (VReg* result = instr.callResultSlot()) rewriteIfAllocated(*result);
 
         // A spilled rd takes R11, which is also where a second source reload lands. For an
         // ordinary op that is harmless -- every source is read before rd is written -- but an

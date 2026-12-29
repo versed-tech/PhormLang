@@ -438,13 +438,13 @@ Function* Interpreter::ensureProgramBody(Function* func,
                                  instr.op == OpRegistry::TAIL_JMP);
             const bool isFuncAddr = (instr.op == OpRegistry::FUNC_ADDR);
             if (!isCall && !isFuncAddr) continue;
-            if (isCall) instr.returnPoint = nullptr;
-            if (CallableInfo* resolved = program.callables.resolveCallName(instr.funcName)) {
-                instr.callTarget = resolved;
+            if (isCall) instr.setReturnPoint(nullptr);
+            if (CallableInfo* resolved = program.callables.resolveCallName(instr.funcName())) {
+                instr.setCallTarget(resolved);
                 // Only a call has a return type to recover; FUNC_ADDR wants the
                 // callable purely for its funcId.
-                if (isCall && !instr.callReturnType)
-                    instr.callReturnType = resolved->returnType();
+                if (isCall && !instr.callReturnType())
+                    instr.setCallReturnType(resolved->returnType());
             }
         }
     }
@@ -911,7 +911,7 @@ void Interpreter::runFini() {
             for (const auto& in : blockPtr->instructions) {
                 // A drop is a CALL of its destructor by now (expandDropsToCalls).
                 if (in.op != OpRegistry::CALL || !in.hasFlag(FLAG_DROP_CALL)) continue;
-                const CallableInfo* dtor = in.callTarget;
+                const CallableInfo* dtor = in.callTarget();
                 if (!dtor || !needsBody(dtor)) continue;
                 std::fprintf(stderr,
                     "[fini-probe] '%s' will call destructor '%s', which is UNLINKED: "
@@ -962,7 +962,7 @@ void buildFunctionReturnPoints(Function& func) {
             int32_t cleanup = instr.hasFlag(FLAG_CALL_MANAGES_SHADOW)
                 ? static_cast<int32_t>(x64::SHADOW_SPACE_SIZE + instr.overflowBytes()) : 0;
             func.returnPoints.push_back(ReturnPoint{&func, block, i + 1, cleanup});
-            instr.returnPoint = &func.returnPoints.back();   // deque back-ref is stable across later push_backs
+            instr.setReturnPoint(&func.returnPoints.back());   // deque back-ref is stable across later push_backs
         }
     }
     // RELEASE: publishes every returnPoint store above to any thread that later

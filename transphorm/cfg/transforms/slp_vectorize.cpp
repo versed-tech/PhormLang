@@ -310,7 +310,7 @@ VReg wholeVectorOf(const Function& fn, const std::vector<VReg>& vals, SlpElem e,
 
 // A phi of W-byte vectors: the vector phi a bundle of scalar phis becomes.
 Instruction vectorPhi(VReg rd, const std::vector<VReg>& in, uint8_t W) {
-    Instruction p = Instr::phi(rd, in);
+    Instruction p = Instr::phi(rd, VRegArgs(in.begin(), in.end()));
     p.size = W;
     return p;
 }
@@ -2600,9 +2600,9 @@ struct SlpBlock {
 
 // The field tag of one access made of these: their common field at the vector's width, or 0.
 static uint32_t commonFieldTag(const std::vector<const Instruction*>& lanes, uint8_t width) {
-    const uint32_t tag = lanes.front()->fieldTag;
+    const uint32_t tag = lanes.front()->fieldTag();
     for (const Instruction* in : lanes)
-        if (in->fieldTag != tag) return 0;
+        if (in->fieldTag() != tag) return 0;
     return fieldTagOfWidth(tag, width);
 }
 
@@ -2814,7 +2814,7 @@ void emitNodes(const SlpTree& t, VRegMinter& minter, InstrVec& out, std::vector<
                 out.push_back(slpLoadFrom(*n.lanes.front(),
                                           e.fp ? (e.bytes == 8 ? Op::VMOVUPD_RM : Op::VMOVUPS_RM) : Op::VMOVDQU_RM,
                                           rd, W));
-                out.back().fieldTag = commonFieldTag(n.lanes, W);
+                out.back().setFieldTag(commonFieldTag(n.lanes, W));
                 break;
             case SlpNodeKind::SplatLoad: {   // broadcast, or the element into lane 0, then everywhere
                 if (isPlainFpMove(n.lanes.front()->op) && (W >= kYmmBytes || e.bytes == 4)) {
@@ -2952,7 +2952,7 @@ void emitTree(CFG& cfg, BasicBlock* blk, const CFGBlock* where, const SlpTree& t
     st.op = e.fp ? packedMoveOf(st.op) : Op::VMOVDQU_MR;
     st.rs1 = vec[static_cast<size_t>(t.root)];
     st.size = W;
-    st.fieldTag = commonFieldTag(t.stores, W);
+    st.setFieldTag(commonFieldTag(t.stores, W));
     out.push_back(st);
     VRegMap<VReg> rename;
     for (const SlpTree::Live& lv : t.live) {
@@ -3183,7 +3183,7 @@ void emitCarried(CFG& cfg, CFGBlock* H, CFGBlock* treeC, CFGBlock* pre, CFGBlock
         st.op = r.elem.fp ? packedMoveOf(st.op) : Op::VMOVDQU_MR;
         st.rs1 = vec[static_cast<size_t>(r.root)];
         st.size = W;
-        st.fieldTag = commonFieldTag(r.stores, W);
+        st.setFieldTag(commonFieldTag(r.stores, W));
         body.push_back(st);
     }
     // A bundle's initial values: one gather node, or a splat when they are one constant, emitted as
@@ -3925,7 +3925,7 @@ std::vector<BasicBlock*> versionLoop(CFG& cfg, AnalysisManager& am, LoopInfo* L,
     t.size = 1;
     chk.push_back(t);
     Instruction je{Op::X86_JE};
-    je.targetBlock = D.origPh;
+    je.setTargetBlock(D.origPh);
     chk.push_back(je);
     chk.push_back(Instr::jmp(D.clonePh));
     D.dispatch->instructions = std::move(chk);

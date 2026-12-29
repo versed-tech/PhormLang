@@ -30,6 +30,7 @@
 #include <transphorm/ISymbol.h>
 #include <transphorm/macro_debug.h>   // MACRO_LOG
 #include <transphorm/module_loader.h>
+#include <transphorm/node_list.h>
 #include <transphorm/parser.h>
 #include <transphorm/Strng.h>
 #include <transphorm/type_registry.h>
@@ -115,19 +116,19 @@ static TypeInfo::ConstPointer reflectTypeFromHandle(int64_t rawHandle,
 }
 
 static const FunctionDeclData* asFunctionDecl(Node* n, const char* what) {
-    if (n && n->kind == NodeKind::FUNCTION_DECL) return &n->functionDecl;
+    if (n && n->kind == NodeKind::FUNCTION_DECL) return &*n->functionDecl;
     macroError(Strng(what) + ": expected a FUNCTION_DECL Syntax handle", {});
     return nullptr;
 }
 
 static const StructDeclData* asStructDecl(Node* n, const char* what) {
-    if (n && n->kind == NodeKind::STRUCT_DECL) return &n->structDecl;
+    if (n && n->kind == NodeKind::STRUCT_DECL) return &*n->structDecl;
     macroError(Strng(what) + ": expected a STRUCT_DECL Syntax handle", {});
     return nullptr;
 }
 
 static const EnumDeclData* asEnumDecl(Node* n, const char* what) {
-    if (n && n->kind == NodeKind::ENUM_DECL) return &n->enumDecl;
+    if (n && n->kind == NodeKind::ENUM_DECL) return &*n->enumDecl;
     macroError(Strng(what) + ": expected an ENUM_DECL Syntax handle", {});
     return nullptr;
 }
@@ -135,9 +136,9 @@ static const EnumDeclData* asEnumDecl(Node* n, const char* what) {
 static const std::vector<ISymbol>* getTypeParams(Node* n) {
     if (!n) return nullptr;
     switch (n->kind) {
-    case NodeKind::FUNCTION_DECL: return &n->functionDecl.typeParams;
-    case NodeKind::STRUCT_DECL:   return &n->structDecl.typeParams;
-    case NodeKind::ENUM_DECL:     return &n->enumDecl.typeParams;
+    case NodeKind::FUNCTION_DECL: return &n->functionDecl->typeParams;
+    case NodeKind::STRUCT_DECL:   return &n->structDecl->typeParams;
+    case NodeKind::ENUM_DECL:     return &n->enumDecl->typeParams;
     default: return nullptr;
     }
 }
@@ -159,9 +160,9 @@ extern "C" int64_t phorm_decl_name(int64_t rawHandle) {
     const char* s = "";
     if (n) {
         switch (n->kind) {
-        case NodeKind::FUNCTION_DECL: s = n->functionDecl.name.c_str(); break;
-        case NodeKind::STRUCT_DECL:   s = n->structDecl.name.c_str();   break;
-        case NodeKind::ENUM_DECL:     s = n->enumDecl.name.c_str();     break;
+        case NodeKind::FUNCTION_DECL: s = n->functionDecl->name.c_str(); break;
+        case NodeKind::STRUCT_DECL:   s = n->structDecl->name.c_str();   break;
+        case NodeKind::ENUM_DECL:     s = n->enumDecl->name.c_str();     break;
         case NodeKind::VAR_DECL:      s = n->varDecl.name.c_str();      break;
         case NodeKind::FIELD_DECL:    s = n->fieldDecl.name.c_str();    break;
         default:
@@ -180,7 +181,7 @@ extern "C" int64_t phorm_decl_rename(int64_t rawHandle, const char* newName) {
         return -1;
     }
     if (n->kind == NodeKind::FUNCTION_DECL && g_comptimeCtx) {
-        ISymbol origName = n->functionDecl.name;
+        ISymbol origName = n->functionDecl->name;
         auto& types = g_comptimeCtx->types;
         // A same-named type visible where the declaration lives (the unit comptime runs in);
         // several visible definitions still mean one exists.
@@ -201,9 +202,9 @@ extern "C" int64_t phorm_decl_rename(int64_t rawHandle, const char* newName) {
     auto cloned = n->clone();
     ISymbol nm = ISymbol::intern(newName, std::strlen(newName));
     switch (cloned->kind) {
-    case NodeKind::FUNCTION_DECL: cloned->functionDecl.name = nm; break;
-    case NodeKind::STRUCT_DECL:   cloned->structDecl.name   = nm; break;
-    case NodeKind::ENUM_DECL:     cloned->enumDecl.name     = nm; break;
+    case NodeKind::FUNCTION_DECL: cloned->functionDecl->name = nm; break;
+    case NodeKind::STRUCT_DECL:   cloned->structDecl->name   = nm; break;
+    case NodeKind::ENUM_DECL:     cloned->enumDecl->name     = nm; break;
     case NodeKind::VAR_DECL:      cloned->varDecl.name      = nm; break;
     case NodeKind::FIELD_DECL:    cloned->fieldDecl.name    = nm; break;
     default:
@@ -657,7 +658,7 @@ extern "C" int64_t phorm_syntax_is_valid(int64_t rawHandle) {
 // shaped position).
 struct InstFill {
     std::unique_ptr<Node> single;
-    std::vector<std::unique_ptr<Node>> list;
+    NodeList list;
     bool isList = false;
 };
 
@@ -679,7 +680,7 @@ static std::unique_ptr<Node> parseSplicedStatement(Parser& p);
 // possibly splice-bearing args) to a concrete TypeInfo*. Returns
 // nullptr on failure (unresolved splice, wrong-shape fill, no
 // comptime callables available, generic-specialization failure).
-// Used by FIELD_DECL.typeExpr / VAR_DECL.typeExpr resolution.
+// Used to resolve the type splice of a FIELD_DECL or a VAR_DECL.
 static TypeInfo::ConstPointer resolveTypeExpr(Node* node,
                                                const std::vector<InstFill>& fills) {
     if (!node) return nullptr;
@@ -721,10 +722,10 @@ static TypeInfo::ConstPointer resolveTypeExpr(Node* node,
 // block-expr) and false for an expression sequence (call args). At a
 // statement position, BLOCK_EXPR list elements get unwrapped into their
 // inner statements ; at an expression position the BLOCK_EXPR stays as-is.
-static void expandChildList(std::vector<std::unique_ptr<Node>>& children,
+static void expandChildList(NodeList& children,
                             const std::vector<InstFill>& fills,
                             bool stmtPosition) {
-    std::vector<std::unique_ptr<Node>> out;
+    NodeList out;
     out.reserve(children.size());
     for (auto& c : children) {
         if (!c) { out.push_back(nullptr); continue; }
@@ -810,6 +811,27 @@ static void expandChildList(std::vector<std::unique_ptr<Node>>& children,
     children = std::move(out);
 }
 
+// Stamps into `name` the identifier a name-position splice's fill holds. False, `name` left as it
+// was, for no splice, one of an outer quote's (slot < 0), or a fill that is no identifier.
+static bool fillNameSplice(const Node* splice, ISymbol& name, const std::vector<InstFill>& fills) {
+    if (!splice || splice->kind != NodeKind::SPLICE_EXPR || splice->spliceExpr.slot < 0) return false;
+    auto resolved = resolveSpliceFill(splice->spliceExpr, fills);
+    if (!resolved || resolved->kind != NodeKind::IDENTIFIER) return false;
+    name = resolved->identifier.name;
+    return true;
+}
+
+// A declaration's name and type from the splices it was written with; each that has its fill goes.
+static void fillDeclSplices(DeclSplices& splices, ISymbol& name, TypeInfo::ConstPointer& type,
+                            const std::vector<InstFill>& fills) {
+    if (fillNameSplice(splices.name(), name, fills)) splices.setName(nullptr);
+    if (!splices.type()) return;
+    if (const TypeInfo::ConstPointer resolved = resolveTypeExpr(splices.type(), fills)) {
+        type = resolved;
+        splices.setType(nullptr);
+    }
+}
+
 // Recursive walker that replaces SPLICE_EXPR nodes (slot >= 0) inside a
 // cloned template with the corresponding single-fill from `fills[slot]`.
 // SPLICE_LIST_EXPR placeholders are handled by expandChildList (the
@@ -877,8 +899,7 @@ static void fillHolesInPlace(std::unique_ptr<Node>& node,
             callee->line = node->call.callee->line;
             callee->column = node->call.callee->column;
             node->call.callee = std::move(callee);
-            node->call.isConstructorCall = true;
-            node->call.constructedType = type;
+            node->setConstructorCall(type);
         }
         expandChildList(node->call.args, fills, /*stmtPosition*/ false);
         break;
@@ -925,49 +946,23 @@ static void fillHolesInPlace(std::unique_ptr<Node>& node,
         fillHolesInPlace(node->exprStmt.expr, fills);
         break;
     case NodeKind::VAR_DECL:
-        if (node->varDecl.nameExpr
-            && node->varDecl.nameExpr->kind == NodeKind::SPLICE_EXPR
-            && node->varDecl.nameExpr->spliceExpr.slot >= 0) {
-            auto resolved = resolveSpliceFill(node->varDecl.nameExpr->spliceExpr, fills);
-            if (resolved && resolved->kind == NodeKind::IDENTIFIER) {
-                node->varDecl.name = resolved->identifier.name;
-                node->varDecl.nameExpr.reset();
-            }
-        }
-        if (node->varDecl.typeExpr) {
-            auto resolved = resolveTypeExpr(node->varDecl.typeExpr.get(), fills);
-            if (resolved) {
-                node->varDecl.typeInfo = resolved;
-                node->varDecl.typeExpr.reset();
-            }
-        }
+        fillDeclSplices(node->varDecl.splices, node->varDecl.name, node->varDecl.typeInfo, fills);
         fillHolesInPlace(node->varDecl.init, fills);
         break;
     case NodeKind::FUNCTION_DECL:
-        if (node->functionDecl.nameExpr
-            && node->functionDecl.nameExpr->kind == NodeKind::SPLICE_EXPR
-            && node->functionDecl.nameExpr->spliceExpr.slot >= 0) {
-            auto resolved = resolveSpliceFill(node->functionDecl.nameExpr->spliceExpr, fills);
-            if (resolved && resolved->kind == NodeKind::IDENTIFIER) {
-                node->functionDecl.name = resolved->identifier.name;
-                node->functionDecl.nameExpr.reset();
-            }
-        }
-        for (size_t i = 0; i < node->functionDecl.paramNameExprs.size(); ++i) {
-            auto& pe = node->functionDecl.paramNameExprs[i];
-            if (!pe || pe->kind != NodeKind::SPLICE_EXPR) continue;
-            if (i >= node->functionDecl.paramNames.size()) continue;
-            auto resolved = resolveSpliceFill(pe->spliceExpr, fills);
-            if (!resolved || resolved->kind != NodeKind::IDENTIFIER) continue;
-            node->functionDecl.paramNames[i] = resolved->identifier.name;
-            pe.reset();
+        if (fillNameSplice(node->functionDecl->nameExpr.get(), node->functionDecl->name, fills))
+            node->functionDecl->nameExpr.reset();
+        for (size_t i = 0; i < node->functionDecl->paramNameExprs.size(); ++i) {
+            auto& pe = node->functionDecl->paramNameExprs[i];
+            if (i >= node->functionDecl->paramNames.size()) continue;
+            if (fillNameSplice(pe.get(), node->functionDecl->paramNames[i], fills)) pe.reset();
         }
         // Type splices in the signature: each resolved carrier replaces its placeholder, and the
         // function's type is the signature registered again. Slot 0 is the return type, slot
         // i + 1 parameter i.
-        if ((node->functionDecl.returnTypeExpr || !node->functionDecl.paramTypeExprs.empty()) &&
-            node->functionDecl.type && g_comptimeCtx) {
-            TypeInfo::Signature sig = node->functionDecl.type->fields.types;
+        if ((node->functionDecl->returnTypeExpr || !node->functionDecl->paramTypeExprs.empty()) &&
+            node->functionDecl->type && g_comptimeCtx) {
+            TypeInfo::Signature sig = node->functionDecl->type->fields.types;
             bool changed = false;
             auto fillSlot = [&](std::unique_ptr<Node>& carrier, size_t slot) {
                 if (!carrier || slot >= sig.size()) return;
@@ -977,54 +972,32 @@ static void fillHolesInPlace(std::unique_ptr<Node>& node,
                 carrier.reset();
                 changed = true;
             };
-            fillSlot(node->functionDecl.returnTypeExpr, 0);
-            for (size_t i = 0; i < node->functionDecl.paramTypeExprs.size(); ++i)
-                fillSlot(node->functionDecl.paramTypeExprs[i], i + 1);
-            if (changed) node->functionDecl.type = g_comptimeCtx->types.registerFunctionPointer(sig);
+            fillSlot(node->functionDecl->returnTypeExpr, 0);
+            for (size_t i = 0; i < node->functionDecl->paramTypeExprs.size(); ++i)
+                fillSlot(node->functionDecl->paramTypeExprs[i], i + 1);
+            if (changed) node->functionDecl->type = g_comptimeCtx->types.registerFunctionPointer(sig);
             bool anyLeft = false;
-            for (const auto& te : node->functionDecl.paramTypeExprs) anyLeft = anyLeft || te;
-            if (!anyLeft) node->functionDecl.paramTypeExprs.clear();
+            for (const auto& te : node->functionDecl->paramTypeExprs) anyLeft = anyLeft || te;
+            if (!anyLeft) node->functionDecl->paramTypeExprs.clear();
         }
-        fillHolesInPlace(node->functionDecl.body, fills);
+        fillHolesInPlace(node->functionDecl->body, fills);
         break;
     case NodeKind::STRUCT_DECL:
-        if (node->structDecl.nameExpr
-            && node->structDecl.nameExpr->kind == NodeKind::SPLICE_EXPR
-            && node->structDecl.nameExpr->spliceExpr.slot >= 0) {
-            auto resolved = resolveSpliceFill(node->structDecl.nameExpr->spliceExpr, fills);
-            if (resolved && resolved->kind == NodeKind::IDENTIFIER) {
-                node->structDecl.name = resolved->identifier.name;
-                node->structDecl.nameExpr.reset();
-            }
-        }
-        expandChildList(node->structDecl.fieldDecls, fills, /*stmtPosition*/ true);
-        for (auto& fd : node->structDecl.fieldDecls) {
+        if (fillNameSplice(node->structDecl->nameExpr.get(), node->structDecl->name, fills))
+            node->structDecl->nameExpr.reset();
+        expandChildList(node->structDecl->fieldDecls, fills, /*stmtPosition*/ true);
+        for (auto& fd : node->structDecl->fieldDecls) {
             if (!fd) continue;
             if (fd->kind == NodeKind::VAR_DECL) {
                 fd = Node::makeFieldDeclFromVarDecl(*fd);
             }
         }
-        for (auto& fd : node->structDecl.fieldDecls) {
+        for (auto& fd : node->structDecl->fieldDecls) {
             if (fd) fillHolesInPlace(fd, fills);
         }
         break;
     case NodeKind::FIELD_DECL:
-        if (node->fieldDecl.nameExpr
-            && node->fieldDecl.nameExpr->kind == NodeKind::SPLICE_EXPR
-            && node->fieldDecl.nameExpr->spliceExpr.slot >= 0) {
-            auto resolved = resolveSpliceFill(node->fieldDecl.nameExpr->spliceExpr, fills);
-            if (resolved && resolved->kind == NodeKind::IDENTIFIER) {
-                node->fieldDecl.name = resolved->identifier.name;
-                node->fieldDecl.nameExpr.reset();
-            }
-        }
-        if (node->fieldDecl.typeExpr) {
-            auto resolved = resolveTypeExpr(node->fieldDecl.typeExpr.get(), fills);
-            if (resolved) {
-                node->fieldDecl.typeInfo = resolved;
-                node->fieldDecl.typeExpr.reset();
-            }
-        }
+        fillDeclSplices(node->fieldDecl.splices, node->fieldDecl.name, node->fieldDecl.typeInfo, fills);
         break;
     case NodeKind::RETURN_STMT:
         fillHolesInPlace(node->returnStmt.value, fills);

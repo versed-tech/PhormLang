@@ -3096,9 +3096,9 @@ TEST_CASE_METHOD(SerializationFixture,"IR Serialization - Control flow roundtrip
         REQUIRE(entryBlk->instructions[1].rs1 == v16);
         REQUIRE(entryBlk->instructions[1].imm == 0);
         REQUIRE(entryBlk->instructions[2].op == Op::X86_JG);
-        REQUIRE(entryBlk->instructions[2].targetBlock == thenBlk);
+        REQUIRE(entryBlk->instructions[2].targetBlock() == thenBlk);
         REQUIRE(entryBlk->instructions[3].op == Op::X86_JMP);
-        REQUIRE(entryBlk->instructions[3].targetBlock == elseBlk);
+        REQUIRE(entryBlk->instructions[3].targetBlock() == elseBlk);
 
         // Check successor/predecessor edges
         REQUIRE(entryBlk->successors.size() == 2);
@@ -3165,15 +3165,15 @@ TEST_CASE_METHOD(SerializationFixture,"IR Serialization - CALL instruction round
         ISymbol addMangle = CallableRegistry::mangleName(
             ISYM("add"), {intType, intType, intType});
         std::string qualified = std::string("test_ir_simple.") + addMangle.c_str();
-        REQUIRE(call.funcName == ISymbol::intern(qualified.c_str()));
+        REQUIRE(call.funcName() == ISymbol::intern(qualified.c_str()));
         REQUIRE(call.callArgs.size() == 2);
         REQUIRE(call.callArgs[0] == v16);
         REQUIRE(call.callArgs[1] == v17);
-        REQUIRE(call.callArgTypes.size() == 2);
-        REQUIRE(call.callArgTypes[0] == intType);
-        REQUIRE(call.callArgTypes[1] == intType);
-        REQUIRE(call.callResult == v18);
-        REQUIRE(call.allocScopeId == 42);
+        REQUIRE(call.callArgTypes().size() == 2);
+        REQUIRE(call.callArgTypes()[0] == intType);
+        REQUIRE(call.callArgTypes()[1] == intType);
+        REQUIRE(call.callResult() == v18);
+        REQUIRE(call.allocScopeId() == 42);
     }
 }
 
@@ -3224,7 +3224,7 @@ TEST_CASE_METHOD(SerializationFixture,"IR Serialization - Memory ops roundtrip",
         REQUIRE(instrs[1].op == Op::MOV_RM);
         REQUIRE(instrs[1].rd == v16);
         REQUIRE(instrs[1].rs1 == v17);
-        REQUIRE(instrs[1].operand == InstrOperand{OpndAddr{24}});
+        REQUIRE(instrs[1].operand() == InstrOperand{OpndAddr{24}});
         REQUIRE(instrs[1].size == 8);
 
         // MOV_MR size=4 (4-byte store)
@@ -3232,18 +3232,18 @@ TEST_CASE_METHOD(SerializationFixture,"IR Serialization - Memory ops roundtrip",
         REQUIRE(instrs[2].size == 4);
         REQUIRE(instrs[2].rd == v17);
         REQUIRE(instrs[2].rs1 == v16);
-        REQUIRE(instrs[2].operand == InstrOperand{OpndAddr{32}});
+        REQUIRE(instrs[2].operand() == InstrOperand{OpndAddr{32}});
 
         // LEA
         REQUIRE(instrs[3].op == Op::LEA_R);
         REQUIRE(instrs[3].rd == v18);
         REQUIRE(instrs[3].rs1 == v17);
-        REQUIRE(instrs[3].operand == InstrOperand{OpndAddr{64}});
+        REQUIRE(instrs[3].operand() == InstrOperand{OpndAddr{64}});
 
         // GLOBAL_ADDR
         REQUIRE(instrs[4].op == OpRegistry::GLOBAL_ADDR);
         REQUIRE(instrs[4].rd == v19);
-        REQUIRE(instrs[4].operand == InstrOperand{OpndGlobal{ISYM("mod"), 128}});
+        REQUIRE(instrs[4].operand() == InstrOperand{OpndGlobal{ISYM("mod"), 128}});
     }
 }
 
@@ -4985,11 +4985,11 @@ TEST_CASE("Modules: a call's void and f64 types survive the pmod round trip",
     const Instruction* call = nullptr;
     for (const auto& block : run->blocks)
         for (const auto& instr : block->instructions)
-            if (instr.op == OpRegistry::CALL && instr.funcName == ISYM("vvmod.vv_side@int*"))
+            if (instr.op == OpRegistry::CALL && instr.funcName() == ISYM("vvmod.vv_side@int*"))
                 call = &instr;
     REQUIRE(call);
-    REQUIRE(call->callReturnType);
-    CHECK(call->callReturnType->name == sym::TYPE_VOID);
+    REQUIRE(call->callReturnType());
+    CHECK(call->callReturnType()->name == sym::TYPE_VOID);
 
     // `f64` must not come back as `double`.
     Function* g = findFunctionByName(ir.get(), "vvmod.vv_g");
@@ -4997,14 +4997,14 @@ TEST_CASE("Modules: a call's void and f64 types survive the pmod round trip",
     const Instruction* fcall = nullptr;
     for (const auto& block : g->blocks)
         for (const auto& instr : block->instructions)
-            if (instr.op == OpRegistry::CALL && instr.funcName == ISYM("vvmod.vv_f@f64"))
+            if (instr.op == OpRegistry::CALL && instr.funcName() == ISYM("vvmod.vv_f@f64"))
                 fcall = &instr;
     REQUIRE(fcall);
-    REQUIRE(fcall->callReturnType);
-    CHECK(fcall->callReturnType->name == sym::TYPE_F64);
-    REQUIRE(!fcall->callArgTypes.empty());
-    REQUIRE(fcall->callArgTypes[0]);
-    CHECK(fcall->callArgTypes[0]->name == sym::TYPE_F64);
+    REQUIRE(fcall->callReturnType());
+    CHECK(fcall->callReturnType()->name == sym::TYPE_F64);
+    REQUIRE(!fcall->callArgTypes().empty());
+    REQUIRE(fcall->callArgTypes()[0]);
+    CHECK(fcall->callArgTypes()[0]->name == sym::TYPE_F64);
     std::filesystem::remove_all(dir);
 }
 
@@ -5082,6 +5082,40 @@ TEST_CASE("Modules: an image decode registers only the served function's types",
     CHECK(rt.types.get(ISYM("TbBig"), ISYM("tbmod")) == nullptr);
     REQUIRE(reader.loadIRFunction(ISYM("tbmod.tb_make@void")));
     CHECK(rt.types.get(ISYM("TbBig"), ISYM("tbmod")) != nullptr);
+    std::filesystem::remove_all(dir);
+}
+
+// A module carries the buffer glue its bodies reach and no other member of the buffer's type. The
+// array literal's constructor drops the `const string<5>` it takes, so gluemod needs that type's
+// destructor alone. Which module builds such glue first depends on the job order, so a copy and
+// move built along with it would follow that order from one pmod to another.
+TEST_CASE("Module Export - buffer glue is built member by member", "[modules][lifecycle][regression]") {
+    const auto dir = testTempDir() / "phorm_buffer_glue_test";
+    std::filesystem::remove_all(dir);
+    std::filesystem::create_directories(dir);
+    {
+        std::ofstream m(dir / "gluemod.phorm");
+        m << "import array;\n"
+             "import string;\n"
+             "export function glue_count(string s) -> int { string[] v = [s, s, s, s, s]; return int(len(v)); }\n";
+    }
+    {
+        Runtime rt;
+        searchModuleDir(rt, dir);
+        auto result = rt.run(Strng("import string;\n"
+                                   "import gluemod;\n"
+                                   "function main() -> int { return glue_count(\"a\"); }\n"),
+                             g_testOptLevel);   // builds gluemod's pmod
+        REQUIRE(result.has_value());
+        CHECK(*result == 5);
+    }
+    Runtime rt;
+    ModuleReader reader(rt.ctx);
+    reader.resolveTypesOnDemand();
+    REQUIRE(reader.open((dir / getModuleFilename("gluemod", static_cast<int>(g_testOptLevel))).string()));
+    CHECK(reader.loadIRFunction(ISYM("string.__dtor_const string<5>")));
+    CHECK_FALSE(reader.loadIRFunction(ISYM("string.__copy_const string<5>")));
+    CHECK_FALSE(reader.loadIRFunction(ISYM("string.__move_const string<5>")));
     std::filesystem::remove_all(dir);
 }
 

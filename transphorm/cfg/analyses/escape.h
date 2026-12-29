@@ -16,6 +16,7 @@
 // CC Lowering handles the physical register mapping.
 
 #include <inphorm/vreg_map.h>
+#include <inphorm/vreg_table.h>
 
 #include <platphorm/flat_map.h>
 
@@ -44,11 +45,13 @@ struct VarEscapeInfo {
     bool passedToCall = false;
     bool returnedFromFunction = false;
     bool capturedByClosure = false;
+
+    explicit operator bool() const { return virtReg != NO_REG; }   // false: no def here (VRegTable)
 };
 
 // Result of escape analysis
 struct EscapeInfo {
-    VRegMap<VarEscapeInfo> varInfo;
+    VRegTable<VarEscapeInfo> varInfo;   // of the registers an instruction here defines
 
     // FRAME SLOTS WHOSE ADDRESS LEFT THE FUNCTION. The map above answers escape for
     // VALUES; this answers it for stack OBJECTS, which is a different question and
@@ -149,8 +152,7 @@ struct EscapeInfo {
     }
 
     const VarEscapeInfo* getVarInfo(VReg virtReg) const {
-        auto it = varInfo.find(virtReg);
-        return it != varInfo.end() ? &it->second : nullptr;
+        return varInfo.get(virtReg);
     }
 };
 
@@ -167,11 +169,11 @@ public:
 
 private:
     EscapeInfo info_;
-    VRegSet localRegs_;  // Virtual registers defined in this function
 
     void collectRegisters(CFG& cfg);
     void analyzeBlock(CFGBlock* block);
     void analyzeInstruction(const Instruction& instr);
-    void markEscape(VReg virtReg, EscapeState newState);
+    // `virtReg`'s record when an instruction here defines it, else null.
+    VarEscapeInfo* localRecord(VReg virtReg);
 };
 

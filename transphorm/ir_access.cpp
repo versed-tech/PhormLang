@@ -32,26 +32,18 @@
 // =========================================================================
 
 VReg InstrAccess::getDef(const Instruction& instr) {
-    // Ops where rd is actually a USE (base address or value to drop)
-    if (isRdUse(instr.op))
-        return NO_REG;
-
-    // Ops that don't define any register
-    if (isNoDef(instr.op))
+    // Ops where rd is actually a USE (base address or value to drop), and
+    // ops that don't define any register
+    if ((opFacts(instr.op) & (kOpRdUse | kOpNoDef)) != 0)
         return NO_REG;
 
     // CALL/CALL_INDIRECT/CLOSURE_CALL define callResult, not rd
     if (isCallOp(instr.op)) {
-        return instr.callResult;
+        return instr.callResult();
     }
 
-    // POP_R defines rd
-    if (instr.op == Op::POP_R) return instr.rd;
-
-    // PHI defines rd (the per-predecessor inputs in callArgs are uses,
-    // handled in getUses below).
-    if (instr.op == OpRegistry::PHI) return instr.rd;
-
+    // Everything else defines rd: POP_R does, and PHI (the per-predecessor
+    // inputs in callArgs are uses, handled in getUses below).
     return instr.rd;
 }
 
@@ -69,7 +61,7 @@ size_t InstrAccess::firstTerminatorPos(const std::vector<Instruction>& ins) {
 
 TypeInfo::ConstPointer InstrAccess::stackAllocType(const Instruction& in) {
     if (in.op != OpRegistry::STACK_ALLOC) return nullptr;
-    return in.callArgTypes.empty() ? nullptr : in.callArgTypes[0];
+    return in.callArgTypes().empty() ? nullptr : in.callArgTypes()[0];
 }
 
 VReg InstrAccess::copySource(const Instruction& instr) {
@@ -155,7 +147,7 @@ VReg InstrAccess::getXmmDef(const Instruction& instr) {
     // and a physical liveness built on these two saw the register survive the call: under
     // ipa-clobber, where a callee's mask may spare it, the verifier reported a value as read
     // across a call that had just redefined it.
-    if (isCallOp(instr.op)) return instr.isResultFP() ? instr.callResult : NO_REG;
+    if (isCallOp(instr.op)) return instr.isResultFP() ? instr.callResult() : NO_REG;
     if (!instr.isRdFP()) return NO_REG;
     if (isRdUse(instr.op)) return NO_REG;   // FP store: rd is the GPR base
     if (isNoDef(instr.op)) return NO_REG;
@@ -230,7 +222,7 @@ void InstrAccess::getXmmUses(const Instruction& instr, VRegList& uses) {
         if (instr.isRsFP()) push(instr.rs1);
         return;
     }
-    const uint8_t mask = inphorm::implicitOperands(instr.op).xmmUseSlots;
+    const uint8_t mask = desc(instr.op).xmm_use_slots;
     if (mask & 0b001) push(instr.rs1);
     if (mask & 0b010) push(instr.rs2);
     if (mask & 0b100) push(instr.rs3);
@@ -261,7 +253,7 @@ void InstrAccess::getXmmUses(const Instruction& instr, VRegList& uses) {
 static const Function* maskedCallee(const Instruction& in) {
     static const bool ipaClobber = kIpaClobber.asBool();
     if (!ipaClobber || in.op != OpRegistry::CALL) return nullptr;
-    return InstrAccess::clobberMaskCallee(in.callTarget);
+    return InstrAccess::clobberMaskCallee(in.callTarget());
 }
 
 bool InstrAccess::callClobbersGprReg(const Instruction& in, VReg P) {
@@ -381,7 +373,7 @@ VReg InstrAccess::firstVirtualReg(const Function& fn, const Instruction*& outIns
 // =========================================================================
 
 bool InstrAccess::isFullClobberCall(Op op) {
-    return desc(op).is_full_clobber_call;
+    return (opFacts(op) & kOpFullClobber) != 0;
 }
 
 bool InstrAccess::clobbersMaskFile(Op op) {
@@ -452,11 +444,11 @@ bool InstrAccess::isFrameManagement(const Instruction& in) {
 // =========================================================================
 
 bool InstrAccess::hasSideEffects(Op op) {
-    return desc(op).has_side_effects || desc(op).may_trap;
+    return (opFacts(op) & kOpSideEffects) != 0;
 }
 
 bool InstrAccess::isPure(Op op) {
-    return desc(op).is_pure;
+    return (opFacts(op) & kOpPure) != 0;
 }
 
 bool InstrAccess::isCompareOnly(Op op) {
@@ -674,13 +666,13 @@ bool InstrAccess::isPreemptCheck(const Instruction& in) {
     // Either form: the CALL the compiler places and costs, or the PREEMPT_CHECK op it becomes
     // just before register allocation under actor-inline-charge.
     return in.op == OpRegistry::PREEMPT_CHECK ||
-           (in.op == OpRegistry::CALL && in.callTarget && in.callTarget->name == ISYM("__check_preempt"));
+           (in.op == OpRegistry::CALL && in.callTarget() && in.callTarget()->name == ISYM("__check_preempt"));
 }
 
 bool InstrAccess::isSuspendBookkeeping(const Instruction& in) {
-    return in.op == OpRegistry::CALL && in.callTarget &&
-           (in.callTarget->name == ISYM("__actor_set_suspend") ||
-            in.callTarget->name == ISYM("__coro_set_suspend"));
+    return in.op == OpRegistry::CALL && in.callTarget() &&
+           (in.callTarget()->name == ISYM("__actor_set_suspend") ||
+            in.callTarget()->name == ISYM("__coro_set_suspend"));
 }
 
 bool InstrAccess::isGprAluRegReg(Op op) {
@@ -817,7 +809,7 @@ static void requirePayloadOp(const Instruction& in, bool allowJump) {
 // The fields, with no precondition: payloadOf checks it, the Instruction overload of
 // payloadEqual checks its own (jumps allowed).
 static InstrAccess::Payload payloadFields(const Instruction& in) {
-    return InstrAccess::Payload{in.core(), in.operand};
+    return InstrAccess::Payload{in.core(), in.operand()};
 }
 
 // Every payload field but `imm`, which a jump replaces with its target: the one list both
@@ -857,7 +849,7 @@ bool InstrAccess::payloadEqual(const Instruction& a, const Instruction& b) {
     requirePayloadOp(b, true);
     if (!samePayloadButImm(payloadFields(a), payloadFields(b))) return false;
     // A jump: the target in place of `imm`.
-    return isJumpOp(a.op) ? a.targetBlock == b.targetBlock : a.imm == b.imm;
+    return isJumpOp(a.op) ? a.targetBlock() == b.targetBlock() : a.imm == b.imm;
 }
 
 size_t InstrAccess::payloadHash(const Instruction& in) {
@@ -866,7 +858,7 @@ size_t InstrAccess::payloadHash(const Instruction& in) {
     if (!isJumpOp(in.op)) return payloadHash(p);
     p.core.imm = 0;   // a jump compares its target instead
     size_t h = payloadHash(p);
-    h ^= reinterpret_cast<uintptr_t>(in.targetBlock) + 0x9e3779b97f4a7c15ull + (h << 6) + (h >> 2);
+    h ^= reinterpret_cast<uintptr_t>(in.targetBlock()) + 0x9e3779b97f4a7c15ull + (h << 6) + (h >> 2);
     return h;
 }
 

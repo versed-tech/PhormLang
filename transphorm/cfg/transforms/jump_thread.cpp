@@ -204,17 +204,25 @@ struct CorrelatedMergeScan {
     struct GuardOf { CFGBlock* G = nullptr; const Scev* a = nullptr; const Scev* b = nullptr; };
 
     CFG& cfg;
-    std::shared_ptr<ScalarEvolution> sev{};
+    AnalysisManager& am;
+    std::shared_ptr<ScalarEvolution> sev{};   // requested at the first merge a thread could skip
     std::optional<MentionIndex> mentions{};
     std::map<std::pair<const Scev*, const Scev*>, std::vector<GuardOf>> guardsByPair{};
     bool guardsIndexed = false;
+    size_t walkSteps = 0;
     std::vector<EdgeThread> threads{};
     bool JTDBG = false;
 
     // Would bypassing merge `B` toward `to` leave a value B defines read past `to`?
     bool bypassLosesDef(CFGBlock* B, CFGBlock* to, const VRegSet& defsInB);
+    // The guard block G ends in; no G in it when there is none.
+    GuardOf guardEnding(CFGBlock* G);
     // Build guardsByPair from every block ending in a guard.
     void indexGuards();
+    // The target successor of Bmerge that guard `g`, which compares sci and scC, proves for the
+    // P->Bmerge edge, or nullptr.
+    CFGBlock* resolveByGuard(const GuardOf& g, CFGBlock* P, CFGBlock* Bmerge, const Scev* sci,
+                             const Scev* scC, ScevPred takenP, CFGBlock* Ttaken, CFGBlock* Tfall);
     // The target successor of Bmerge proven for the P->Bmerge edge by a dominating guard, or nullptr.
     CFGBlock* resolveViaDominators(CFGBlock* P, CFGBlock* Bmerge, const Scev* sci, const Scev* scC,
                                    ScevPred takenP, CFGBlock* Ttaken, CFGBlock* Tfall);
@@ -268,47 +276,49 @@ bool CorrelatedMergeScan::bypassLosesDef(CFGBlock* B, CFGBlock* to, const VRegSe
     return false;
 }
 
-// Every guard `CMP a,b ; Jcc ; JMP` by the SCEVs it compares (unordered), built at the
-// first question. A question asks for the nearest of P's dominators comparing a given
-// pair, and only that pair's guards can be it: they are tried nearest first (a deeper
-// dominator has a later preorder number), which is the order the idom-chain walk met
-// them in. That walk per (merge, predecessor) made the pass blocks x dominator depth on a
-// long straight-line function. The scan edits nothing until it applies its threads.
+CorrelatedMergeScan::GuardOf CorrelatedMergeScan::guardEnding(CFGBlock* G) {
+    const GuardOf none;
+    if (!G->reachable || !G->irBlock) return none;
+    auto& gins = G->irBlock->instructions;
+    if (gins.size() < 3) return none;
+    Instruction& gjmp = gins[gins.size() - 1];
+    Instruction& gjcc = gins[gins.size() - 2];
+    Instruction& gcmp = gins[gins.size() - 3];
+    if (gjmp.op != Op::X86_JMP) return none;
+    ScevPred gTaken;
+    if (!jtTakenPred(gjcc.op, gTaken)) return none;
+    // A guard against ZERO is emitted as `test r,r`, not `cmp r,0` -- that
+    // is the canonical x86 lowering of `if (x == 0)`, so restricting this
+    // scan to CMP_* discards the single most common guard shape there is.
+    // (null_check.h treats CMP_RR / TEST_RR / TEST_RI as one family for the
+    // same reason.) Only the self-compare form `test r,r` is a compare
+    // against 0; `test r,imm` is a bit-test and says nothing about equality.
+    const Scev* ga = nullptr;
+    const Scev* gb = nullptr;
+    if (gcmp.op == Op::CMP_RR) {
+        ga = sev->getSCEV(gcmp.rs1);
+        gb = sev->getSCEV(gcmp.rs2);
+    } else if (gcmp.op == Op::CMP_RI) {
+        ga = sev->getSCEV(gcmp.rs1);
+        gb = sev->constantExpr(gcmp.imm);
+    } else if (gcmp.op == Op::TEST_RR && gcmp.rs1 == gcmp.rs2) {
+        ga = sev->getSCEV(gcmp.rs1);
+        gb = sev->constantExpr(0);
+    }
+    if (!ga || !gb) return none;
+    return GuardOf{G, ga, gb};
+}
+
+// Every guard `CMP a,b ; Jcc ; JMP` by the SCEVs it compares (unordered). A question asks
+// for the nearest of P's dominators comparing a given pair, and only that pair's guards can
+// be it: they are tried nearest first (a deeper dominator has a later preorder number),
+// which is the order the idom-chain walk meets them in. The scan edits nothing until it
+// applies its threads.
 void CorrelatedMergeScan::indexGuards() {
     guardsIndexed = true;
     for (auto& bp : cfg.blocks) {
-        CFGBlock* G = bp.get();
-        if (!G->reachable || !G->irBlock) continue;
-        auto& gins = G->irBlock->instructions;
-        if (gins.size() < 3) continue;
-        Instruction& gjmp = gins[gins.size() - 1];
-        Instruction& gjcc = gins[gins.size() - 2];
-        Instruction& gcmp = gins[gins.size() - 3];
-        if (gjmp.op != Op::X86_JMP) continue;
-        ScevPred gTaken;
-        if (!jtTakenPred(gjcc.op, gTaken)) continue;
-        // A guard against ZERO is emitted as `test r,r`, not `cmp r,0` -- that
-        // is the canonical x86 lowering of `if (x == 0)`, so restricting this
-        // scan to CMP_* discards the single most common guard shape there is.
-        // (null_check.h treats CMP_RR / TEST_RR / TEST_RI as one family for the
-        // same reason.) Only the self-compare form `test r,r` is a compare
-        // against 0; `test r,imm` is a bit-test and says nothing about equality.
-        const Scev* ga = nullptr;
-        const Scev* gb = nullptr;
-        if (gcmp.op == Op::CMP_RR) {
-            ga = sev->getSCEV(gcmp.rs1);
-            gb = sev->getSCEV(gcmp.rs2);
-        } else if (gcmp.op == Op::CMP_RI) {
-            ga = sev->getSCEV(gcmp.rs1);
-            gb = sev->constantExpr(gcmp.imm);
-        } else if (gcmp.op == Op::TEST_RR && gcmp.rs1 == gcmp.rs2) {
-            ga = sev->getSCEV(gcmp.rs1);
-            gb = sev->constantExpr(0);
-        } else {
-            continue;
-        }
-        if (!ga || !gb) continue;
-        guardsByPair[{std::min(ga, gb), std::max(ga, gb)}].push_back(GuardOf{G, ga, gb});
+        const GuardOf g = guardEnding(bp.get());
+        if (g.G) guardsByPair[{std::min(g.a, g.b), std::max(g.a, g.b)}].push_back(g);
     }
 }
 
@@ -319,10 +329,24 @@ void CorrelatedMergeScan::indexGuards() {
 // on the SAME value+constant as B's test (SCEV identity), see which side of that
 // guard dominates P, and combine its predicate with B's. Returns the proven
 // target successor of B for the P->B edge, or nullptr.
+//
+// Two ways to the nearest such guard, as KnownPathScan has: the walk up P's idom chain, until
+// this scan has spent as many steps as the function has blocks, then the index. The walk alone
+// is blocks x dominator depth on a long straight-line function; the index asks for the scalar
+// evolution of every guard's operands, most of them no dominator of any merge asked about.
 CFGBlock* CorrelatedMergeScan::resolveViaDominators(CFGBlock* P, CFGBlock* Bmerge,
                                                     const Scev* sci, const Scev* scC,
                                                     ScevPred takenP, CFGBlock* Ttaken, CFGBlock* Tfall) {
     if (!sci || !scC || !P->reachable) return nullptr;   // dominance numbers only exist for reached blocks
+    if (P->idom && !guardsIndexed && walkSteps < cfg.blocks.size()) {
+        for (CFGBlock* G = P; G; G = G->idom) {
+            ++walkSteps;
+            const GuardOf g = guardEnding(G);
+            if (!g.G || std::minmax(g.a, g.b) != std::minmax(sci, scC)) continue;
+            if (CFGBlock* to = resolveByGuard(g, P, Bmerge, sci, scC, takenP, Ttaken, Tfall)) return to;
+        }
+        return nullptr;
+    }
     if (!guardsIndexed) indexGuards();
     auto found = guardsByPair.find({std::min(sci, scC), std::max(sci, scC)});
     if (found == guardsByPair.end()) return nullptr;
@@ -331,59 +355,63 @@ CFGBlock* CorrelatedMergeScan::resolveViaDominators(CFGBlock* P, CFGBlock* Bmerg
         if (DominanceAnalysis::dominates(g.G, P)) onChain.push_back(g);
     std::sort(onChain.begin(), onChain.end(),
               [](const GuardOf& x, const GuardOf& y) { return x.G->domPre > y.G->domPre; });
-    for (const GuardOf& g : onChain) {
-        CFGBlock* G = g.G;
-        auto& gins = G->irBlock->instructions;
-        Instruction& gjmp = gins[gins.size() - 1];
-        Instruction& gjcc = gins[gins.size() - 2];
-        Instruction& gcmp = gins[gins.size() - 3];
-        ScevPred gTaken;
-        if (!jtTakenPred(gjcc.op, gTaken))
-            throw std::logic_error("jump_thread: an indexed guard ends in a jump that compares nothing");
-        const Scev* ga = g.a;
-        const Scev* gb = g.b;
-        // Match either operand order (interned SCEV -> pointer identity == same
-        // value), transposing the predicate for the swapped form.
-        ScevPred gTakenO;
-        if (ga == sci && gb == scC)      gTakenO = gTaken;
-        else if (ga == scC && gb == sci) gTakenO = jtSwapPred(gTaken);
-        else continue;
-        gTaken = gTakenO;
-        CFGBlock* gTakenTgt = G->successorFor(gjcc.targetBlock);
-        CFGBlock* gFallTgt  = G->successorFor(gjmp.targetBlock);
-        ScevPred edgePred;
-        if (G == P) {
-            // P's OWN terminator. The fact that holds on the edge we are
-            // threading is decided by WHICH SUCCESSOR OF P THE MERGE IS, not by
-            // dominance -- a block's terminator says where control is going, not
-            // how it arrived. Using dominance here is actively WRONG inside a
-            // loop: P is the latch, the guard's fall-through target is the loop
-            // HEADER, and the header dominates the latch for purely structural
-            // reasons, so the walk adopts the negated predicate (the condition
-            // that held on the PREVIOUS iteration). On strfind that would invert
-            // the completion edge `j+1 >= nlen` into `j+1 < nlen`, refute the
-            // merge's `== nlen` test, and thread the MATCH edge to the
-            // continue-path, deleting `return i` as unreachable.
-            if (gTakenTgt == Bmerge)     edgePred = gTaken;
-            else if (gFallTgt == Bmerge) edgePred = jtNegatePred(gTaken);
-            else continue;
-        }
-        else if (jtEdgeDominates(G, gTakenTgt, gFallTgt, P)) edgePred = gTaken;
-        else if (jtEdgeDominates(G, gFallTgt, gTakenTgt, P)) edgePred = jtNegatePred(gTaken);
-        else continue;   // neither EDGE dominates P -> can't attribute a fact to this edge
-        const bool toTaken = jtPredImplies(edgePred, takenP);
-        if (toTaken || jtPredImplies(edgePred, jtNegatePred(takenP))) {
-            if (cfgDebugActive())
-                CFG_DEBUG_PRINT("JumpThread", "      domcond guard %s: %s ; %s (edge pred %d, merge pred %d) taken-target preds=%zu fall-target preds=%zu\n",
-                                blockId(G).c_str(), renderInstr(gcmp).c_str(),
-                                renderInstr(gjcc).c_str(), static_cast<int>(edgePred),
-                                static_cast<int>(takenP),
-                                gTakenTgt ? gTakenTgt->predecessors.size() : 0,
-                                gFallTgt ? gFallTgt->predecessors.size() : 0);
-            return toTaken ? Ttaken : Tfall;
-        }
-    }
+    for (const GuardOf& g : onChain)
+        if (CFGBlock* to = resolveByGuard(g, P, Bmerge, sci, scC, takenP, Ttaken, Tfall)) return to;
     return nullptr;
+}
+
+CFGBlock* CorrelatedMergeScan::resolveByGuard(const GuardOf& g, CFGBlock* P, CFGBlock* Bmerge,
+                                              const Scev* sci, const Scev* scC, ScevPred takenP,
+                                              CFGBlock* Ttaken, CFGBlock* Tfall) {
+    CFGBlock* G = g.G;
+    auto& gins = G->irBlock->instructions;
+    Instruction& gjmp = gins[gins.size() - 1];
+    Instruction& gjcc = gins[gins.size() - 2];
+    Instruction& gcmp = gins[gins.size() - 3];
+    ScevPred gTaken;
+    if (!jtTakenPred(gjcc.op, gTaken))
+        throw std::logic_error("jump_thread: a guard ends in a jump that compares nothing");
+    const Scev* ga = g.a;
+    const Scev* gb = g.b;
+    // Match either operand order (interned SCEV -> pointer identity == same
+    // value), transposing the predicate for the swapped form.
+    ScevPred gTakenO;
+    if (ga == sci && gb == scC)      gTakenO = gTaken;
+    else if (ga == scC && gb == sci) gTakenO = jtSwapPred(gTaken);
+    else return nullptr;
+    gTaken = gTakenO;
+    CFGBlock* gTakenTgt = G->successorFor(gjcc.targetBlock());
+    CFGBlock* gFallTgt  = G->successorFor(gjmp.targetBlock());
+    ScevPred edgePred;
+    if (G == P) {
+        // P's OWN terminator. The fact that holds on the edge we are
+        // threading is decided by WHICH SUCCESSOR OF P THE MERGE IS, not by
+        // dominance -- a block's terminator says where control is going, not
+        // how it arrived. Using dominance here is actively WRONG inside a
+        // loop: P is the latch, the guard's fall-through target is the loop
+        // HEADER, and the header dominates the latch for purely structural
+        // reasons, so the walk adopts the negated predicate (the condition
+        // that held on the PREVIOUS iteration). On strfind that would invert
+        // the completion edge `j+1 >= nlen` into `j+1 < nlen`, refute the
+        // merge's `== nlen` test, and thread the MATCH edge to the
+        // continue-path, deleting `return i` as unreachable.
+        if (gTakenTgt == Bmerge)     edgePred = gTaken;
+        else if (gFallTgt == Bmerge) edgePred = jtNegatePred(gTaken);
+        else return nullptr;
+    }
+    else if (jtEdgeDominates(G, gTakenTgt, gFallTgt, P)) edgePred = gTaken;
+    else if (jtEdgeDominates(G, gFallTgt, gTakenTgt, P)) edgePred = jtNegatePred(gTaken);
+    else return nullptr;   // neither EDGE dominates P -> can't attribute a fact to this edge
+    const bool toTaken = jtPredImplies(edgePred, takenP);
+    if (!toTaken && !jtPredImplies(edgePred, jtNegatePred(takenP))) return nullptr;
+    if (cfgDebugActive())
+        CFG_DEBUG_PRINT("JumpThread", "      domcond guard %s: %s ; %s (edge pred %d, merge pred %d) taken-target preds=%zu fall-target preds=%zu\n",
+                        blockId(G).c_str(), renderInstr(gcmp).c_str(),
+                        renderInstr(gjcc).c_str(), static_cast<int>(edgePred),
+                        static_cast<int>(takenP),
+                        gTakenTgt ? gTakenTgt->predecessors.size() : 0,
+                        gFallTgt ? gFallTgt->predecessors.size() : 0);
+    return toTaken ? Ttaken : Tfall;
 }
 
 void CorrelatedMergeScan::scanMerge(CFGBlock* B) {
@@ -435,9 +463,10 @@ void CorrelatedMergeScan::scanMerge(CFGBlock* B) {
     for (auto& in : ins)
         if (in.rd != NO_REG) defsInB.insert(in.rd);
 
-    CFGBlock* Ttaken = B->successorFor(jcc.targetBlock);
-    CFGBlock* Tfall  = B->successorFor(jmp.targetBlock);
+    CFGBlock* Ttaken = B->successorFor(jcc.targetBlock());
+    CFGBlock* Tfall  = B->successorFor(jmp.targetBlock());
     if (!Ttaken || !Tfall) return;
+    if (!sev) sev = am.getResult<ScalarEvolutionAnalysis>(cfg);
 
     for (size_t p = 0; p < B->predecessors.size(); ++p) {
         VReg vi = (p < ins[phiIdx].callArgs.size()) ? ins[phiIdx].callArgs[p] : NO_REG;
@@ -487,7 +516,7 @@ size_t threadCorrelatedMerges(CFG& cfg, AnalysisManager& am) {
     if (!fn) return 0;
     am.getResult<LoopAnalysis>(cfg);
     am.getResult<DominanceAnalysis>(cfg);   // populates idom/dominators for the walk below
-    CorrelatedMergeScan run{cfg, am.getResult<ScalarEvolutionAnalysis>(cfg)};
+    CorrelatedMergeScan run{cfg, am};
 
     run.JTDBG = cfgDebugActive();
     if (run.JTDBG) CFG_DEBUG_PRINT("JumpThread", "%s: scanning %zu blocks\n",
@@ -558,6 +587,10 @@ struct ScanStats {
     uint64_t bypassNs = 0;
 };
 thread_local ScanStats g_scanStats;
+
+// The clock behind the two times above, read only when something collects them: they are taken
+// per question, and a question can cost less than the reading.
+uint64_t scanClock() { return cfg_pass_timer::g_accum ? cfg_pass_timer::now_ns() : 0; }
 
 // An edit for when no thread exists: the bypass keeps SSA only when nothing past
 // the target reads a value the path defined, and a merge that defines one blocks
@@ -895,7 +928,11 @@ struct KnownPathScan {
     VRegMap<std::vector<GuardShape>> guardsOf{};
     bool guardsIndexed{};
     size_t walkSteps{};
+    // Per block id, what blockerOf found: 1 past the index of the instruction, 0 for none.
+    std::vector<std::optional<size_t>> blockers{};
 
+    // The first instruction of `b` a path must not skip, or nullptr.
+    const Instruction* blockerOf(const CFGBlock* b);
     VReg copyRoot(VReg v) { return facts.copyRoot(v); }
     bool constOf(VReg v, int64_t& k);
     bool nonZeroAt(VReg v, CFGBlock* P);
@@ -908,6 +945,17 @@ struct KnownPathScan {
                                 std::string& why);
     bool bypassKeepsDefs(const std::vector<CFGBlock*>& chain, CFGBlock* target, std::string& why);
 };
+
+const Instruction* KnownPathScan::blockerOf(const CFGBlock* b) {
+    if (blockers.empty()) blockers.resize(cfg.blocks.size());
+    const auto& ins = b->irBlock->instructions;
+    std::optional<size_t>& found = blockers[b->id];
+    if (!found) {
+        const auto at = std::find_if_not(ins.begin(), ins.end(), bypassable);
+        found = at == ins.end() ? 0 : static_cast<size_t>(at - ins.begin()) + 1;
+    }
+    return *found ? &ins[*found - 1] : nullptr;
+}
 
 bool KnownPathScan::constOf(VReg v, int64_t& k) {
     const Instruction* d = facts.def(copyRoot(v)).in;
@@ -945,8 +993,8 @@ GuardShape KnownPathScan::shapeOf(CFGBlock* G) {
         else if (constOf(gcmp.rs1, k)) x = gcmp.rs2;
     }
     if (x == NO_REG) return s;
-    CFGBlock* taken = G->successorFor(gjcc.targetBlock);
-    CFGBlock* fall = G->successorFor(gjmp.targetBlock);
+    CFGBlock* taken = G->successorFor(gjcc.targetBlock());
+    CFGBlock* fall = G->successorFor(gjmp.targetBlock());
     if (!taken || !fall || taken == fall) return s;
     return GuardShape{G, copyRoot(x), k, taken, fall, gjcc.op == Op::X86_JE};
 }
@@ -1029,8 +1077,8 @@ bool KnownPathScan::sameCompareFact(const Instruction& cmp, CFGBlock* P, CFGBloc
         if (gcmp.op != cmp.op || gcmp.rs1 != cmp.rs1 || gcmp.rs2 != cmp.rs2 || gcmp.imm != cmp.imm ||
             gcmp.size != cmp.size)
             continue;
-        CFGBlock* tk = G->successorFor(gjcc.targetBlock);
-        CFGBlock* fall = G->successorFor(gjmp.targetBlock);
+        CFGBlock* tk = G->successorFor(gjcc.targetBlock());
+        CFGBlock* fall = G->successorFor(gjmp.targetBlock());
         if (!tk || !fall || tk == fall) return false;
         CFGBlock* side = nullptr;
         if (G == P) side = (B == tk || B == fall) ? B : nullptr;
@@ -1153,15 +1201,16 @@ bool KnownPathScan::bypassKeepsDefs(const std::vector<CFGBlock*>& chain, CFGBloc
 }
 
 // The forward walk from one edge P->B: the values the path defines and where it stops.
+// One of these serves a whole scan, an edge at a time (`start`), so its tables keep their memory.
 struct KnownPathEdge {
     KnownPathScan& s;
-    CFGBlock* const P;
-    CFGBlock* const B;
+    CFGBlock* P{};
+    CFGBlock* B{};
     static constexpr size_t kMaxPathBlocks = 12;
     VRegMap<PathVal> env{};           // values the path defines
+    VRegMap<PathVal> local{};         // the ones the block being walked defines
     std::vector<CFGBlock*> path{};
     std::vector<char> decidedIn{};                     // per path block: decided a branch
-    FlatSet<CFGBlock*> onPath{};
     CFGBlock* from{};
     CFGBlock* cur{};
     CFGBlock* T{};
@@ -1170,6 +1219,7 @@ struct KnownPathEdge {
     CFGBlock* forced{};
     VRegMap<Known> edgeFacts{};                // facts of outside values on P->B, for every walk of the edge
 
+    void start(CFGBlock* pred, CFGBlock* block);
     PathVal valOf(VReg v);
     Known factOf(const PathVal& pv);
     void ended(const char* why, const Instruction* at);
@@ -1179,12 +1229,19 @@ struct KnownPathEdge {
     bool everyPredDecides();
 };
 
+void KnownPathEdge::start(CFGBlock* pred, CFGBlock* block) {
+    P = pred;
+    B = block;
+    edgeFacts.clear();
+}
+
 // Whether each of B's predecessors' values decide B's own branch (each walk's first block).
 bool KnownPathEdge::everyPredDecides() {
+    KnownPathEdge q{s};
     for (CFGBlock* Q : B->predecessors) {
         if (Q == P) { if (decidedIn.empty() || !decidedIn[0]) return false; continue; }
         if (!Q->reachable || !Q->irBlock) return false;
-        KnownPathEdge q{s, Q, B};
+        q.start(Q, B);
         q.walk(nullptr);
         if (q.decidedIn.empty() || !q.decidedIn[0]) return false;
     }
@@ -1207,12 +1264,12 @@ Known KnownPathEdge::factOf(const PathVal& pv) {
     auto memo = edgeFacts.find(pv.ask);
     if (memo != edgeFacts.end()) return memo->second;
     ++g_scanStats.factLookups;
-    const uint64_t t0 = cfg_pass_timer::now_ns();
+    const uint64_t t0 = scanClock();
     Known fact;
     int64_t k = 0;
     if (s.constOf(pv.ask, k)) { fact.kind = Known::Const; fact.k = k; }
     else if (!s.guardFactAt(pv.ask, P, B, fact) && s.nonZeroAt(pv.ask, P)) fact.kind = Known::NonZero;
-    g_scanStats.factNs += cfg_pass_timer::now_ns() - t0;
+    g_scanStats.factNs += scanClock() - t0;
     edgeFacts.emplace(pv.ask, fact);
     return fact;
 }
@@ -1231,16 +1288,17 @@ void KnownPathEdge::ended(const char* why, const Instruction* at) {
 // the walk a copy of B made for P alone would take.
 void KnownPathEdge::walk(CFGBlock* arm) {
     ++g_scanStats.walks;
-    env.clear(); path.clear(); decidedIn.clear(); onPath.clear();
+    env.clear(); path.clear(); decidedIn.clear();
     from = P; cur = B; T = nullptr; decided = 0; stalledAtB = false; forced = arm;
     while (true) {
-        if (onPath.count(cur)) { ended("cycle back onto the path", nullptr); break; }
+        if (std::find(path.begin(), path.end(), cur) != path.end()) {
+            ended("cycle back onto the path", nullptr);
+            break;
+        }
         if (path.size() >= kMaxPathBlocks) { ended("path length limit", nullptr); T = cur; break; }
         const auto& ins = cur->irBlock->instructions;
         if (cur->loop && cur->loop->header == cur) { ended("loop header", nullptr); T = cur; break; }
-        const Instruction* blocker = nullptr;
-        for (const Instruction& in : ins)
-            if (!bypassable(in)) { blocker = &in; break; }
+        const Instruction* blocker = s.blockerOf(cur);
         if (blocker) { ended("not bypassable: ", blocker); T = cur; break; }
         size_t fromIdx = cur->predecessors.size();
         for (size_t i = 0; i < cur->predecessors.size(); ++i)
@@ -1249,7 +1307,7 @@ void KnownPathEdge::walk(CFGBlock* arm) {
 
         // Evaluate into `local` and commit only if the block is crossed, so a
         // block that becomes T leaves no trace in `env`.
-        VRegMap<PathVal> local;
+        local.clear();
         for (const Instruction& in : ins) {
             if (in.op != OpRegistry::PHI) continue;
             const VReg inc = (fromIdx < in.callArgs.size()) ? in.callArgs[fromIdx] : NO_REG;
@@ -1287,7 +1345,7 @@ void KnownPathEdge::walk(CFGBlock* arm) {
         CFGBlock* next = nullptr;
         for (const Instruction& in : ins) {
             if (in.op == OpRegistry::PHI || in.op == OpRegistry::NOP) continue;
-            if (in.op == Op::X86_JMP) { next = cur->successorFor(in.targetBlock); break; }
+            if (in.op == Op::X86_JMP) { next = cur->successorFor(in.targetBlock()); break; }
             if (InstrAccess::isCompareOnly(in.op) || InstrAccess::isFpCompareOnly(in.op)) {
                 // Only operands from above P: a path value is not the guard's.
                 sameJcc = OpRegistry::NOP;
@@ -1317,7 +1375,7 @@ void KnownPathEdge::walk(CFGBlock* arm) {
                     break;
                 }
                 decidedHere = true;
-                if (tk) { next = cur->successorFor(in.targetBlock); break; }
+                if (tk) { next = cur->successorFor(in.targetBlock()); break; }
                 continue;                              // not taken: on to the JMP
             }
             if (in.op == Op::MOV_RI) {
@@ -1380,7 +1438,6 @@ void KnownPathEdge::walk(CFGBlock* arm) {
         for (auto& kv : local) env[kv.first] = kv.second;
         path.push_back(cur);
         decidedIn.push_back(decidedHere ? 1 : 0);
-        onPath.insert(cur);
         if (decidedHere) ++decided;
         from = cur;
         cur = next;
@@ -1407,9 +1464,9 @@ bool KnownPathEdge::tryThread(size_t n, CFGBlock* tgt, EdgeThread& out) {
     for (CFGBlock* sc : P->successors)
         if (sc == tgt) return decline("pred already reaches the target");
     std::string lost;
-    const uint64_t t0 = cfg_pass_timer::now_ns();
+    const uint64_t t0 = scanClock();
     const bool keeps = s.bypassKeepsDefs(chain, tgt, lost);
-    g_scanStats.bypassNs += cfg_pass_timer::now_ns() - t0;
+    g_scanStats.bypassNs += scanClock() - t0;
     if (!keeps) return decline(lost.c_str());
 
     CFGBlock* L = chain.back();
@@ -1579,6 +1636,7 @@ bool findKnownPathThread(CFG& cfg, AnalysisManager& am, const MentionIndex& ment
     KnownPathScan scan{cfg, dbg, dupMax, splitMerges ? splitBound : 0, facts};
 
     setupTimer.reset();
+    KnownPathEdge e{scan};
     for (size_t bi = cursor; bi < cfg.blocks.size(); ++bi) {
         cursor = bi;   // where a found edit was, so the sweep resumes there
         CFGBlock* P = cfg.blocks[bi].get();
@@ -1586,7 +1644,7 @@ bool findKnownPathThread(CFG& cfg, AnalysisManager& am, const MentionIndex& ment
         for (CFGBlock* B : P->successors) {
             if (!B->reachable || !B->irBlock) continue;
             if (B->loop && B->loop->header == B) continue;   // never around a header
-            KnownPathEdge e{scan, P, B};
+            e.start(P, B);
             if (e.decide(out, edit)) return true;
         }
     }
@@ -1695,18 +1753,20 @@ size_t threadKnownPaths(CFG& cfg, AnalysisManager& am, bool splitMerges) {
     CFG_PASS_COUNT("JT::Scan.CompareSteps(1ms=1)", g_scanStats.compareSteps);
     if (dbg)
         CFG_DEBUG_PRINT("JumpThread", "%s: %zu block copies, %zu folds, %zu threads, %zu blocks%s; "
-                        "%zu scans, %zu re-sweeps, %zu bypass checks, %zu DFS visits, bypass %.2f ms\n",
+                        "%zu scans, %zu re-sweeps, %zu bypass checks, %zu DFS visits\n",
                         cfg.function->name.c_str(), copies, folds, total - copies - folds,
                         cfg.blocks.size(), total >= kMaxThreadsPerFunction ? ", AT THE CAP" : "",
-                        g_scanStats.scans, g_scanStats.sweeps, g_scanStats.bypassCalls, g_scanStats.dfsVisits,
-                        g_scanStats.bypassNs / 1e6);
+                        g_scanStats.scans, g_scanStats.sweeps, g_scanStats.bypassCalls, g_scanStats.dfsVisits);
     return total;
 }
 
 size_t threadJumps(CFG& cfg, AnalysisManager& am, bool splitMerges) {
     size_t n = 0;
-    { CFG_PASS_TIME("JT::Correlated"); n = threadCorrelatedMerges(cfg, am); }
-    if (n) am.invalidate(ChangeKind::Cfg);
-    n += threadKnownPaths(cfg, am, splitMerges);
+    am.runStep(splitMerges ? "JumpThread, splitting merges" : "JumpThread", cfg, [&] {
+        { CFG_PASS_TIME("JT::Correlated"); n = threadCorrelatedMerges(cfg, am); }
+        if (n) am.invalidate(ChangeKind::Cfg);
+        n += threadKnownPaths(cfg, am, splitMerges);
+        return n != 0;
+    });
     return n;
 }

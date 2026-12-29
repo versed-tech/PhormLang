@@ -2996,7 +2996,7 @@ TEST_CASE("Actor - actor code's copies charge, plain code's do not look for an a
         int n = 0;
         for (const auto& blk : f->blocks)
             for (const Instruction& in : blk->instructions)
-                if (in.op == OpRegistry::CALL && in.callTarget == target) ++n;
+                if (in.op == OpRegistry::CALL && in.callTarget() == target) ++n;
         return n;
     };
     CHECK(calls("plain_copy", b.mem_copy) == 1);

@@ -300,7 +300,7 @@ void LoopCarriedLoadRun::promote(LoopInfo* Lp, LoopIV& iv, CFGBlock* H, CFGBlock
     pre.insert(pre.begin() + static_cast<long>(at), { pl });
 
     // Header phi carrying the stored value around the back edge.
-    std::vector<VReg> args;
+    VRegArgs args;
     args.reserve(H->predecessors.size());
     for (CFGBlock* p : H->predecessors)
         args.push_back(Lp->contains(p) ? stored : preVal);

@@ -247,7 +247,7 @@ static void applySplit(CFG& cfg, const ScanSplitPlan& p, VRegMinter& minter) {
             continue;
         }
         Instruction c = cfgCloneRemap(in, M);
-        if (c.targetBlock == hdr) c.targetBlock = HO.ir;
+        if (c.targetBlock() == hdr) c.setTargetBlock(HO.ir);
         OL.ir->instructions.push_back(c);
     }
 
@@ -286,10 +286,10 @@ static void applySplit(CFG& cfg, const ScanSplitPlan& p, VRegMinter& minter) {
     // Retarget: the preheader enters the outer header; the candidate path's returns enter
     // the copied latch.
     for (Instruction& in : pre->instructions)
-        if (in.targetBlock == hdr) in.targetBlock = HO.ir;
+        if (in.targetBlock() == hdr) in.setTargetBlock(HO.ir);
     for (CFGBlock* q : p.candidateReturns)
         for (Instruction& in : q->irBlock->instructions)
-            if (in.targetBlock == lat) in.targetBlock = OL.ir;
+            if (in.targetBlock() == lat) in.setTargetBlock(OL.ir);
 
     cfg.rebuildEdges();
     applyPhiFixups(fixups);
@@ -320,7 +320,7 @@ static void applySplit(CFG& cfg, const ScanSplitPlan& p, VRegMinter& minter) {
         lat->instructions.insert(lat->instructions.begin(), code.begin(), code.end());
         st->instructions.clear();
         for (Instruction& in : p.test->irBlock->instructions)
-            if (in.targetBlock == st) in.targetBlock = lat;
+            if (in.targetBlock() == st) in.setTargetBlock(lat);
         cfgTerminateCleared(cfg, cfgPruneUnreachable(cfg));
     }
 }

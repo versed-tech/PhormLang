@@ -188,7 +188,7 @@ bool leavesFunction(const Node& stmt) {
     }
 }
 
-bool leavesFunction(const std::vector<std::unique_ptr<Node>>& stmts) {
+bool leavesFunction(const NodeList& stmts) {
     for (const auto& s : stmts) {
         if (!s) continue;
         if (jumpsOutOf(*s)) return false;

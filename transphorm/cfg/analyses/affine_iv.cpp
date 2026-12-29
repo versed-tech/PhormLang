@@ -21,6 +21,7 @@
 #include <cstdio>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 
@@ -49,7 +50,7 @@ bool evalConstJcc(Op op, int64_t a, int64_t b, bool& taken) {
 Op latchContinueJcc(const BasicBlock* latch, const BasicBlock* header) {
     for (const Instruction& in : latch->instructions) {
         if (!isCondJumpOp(in.op)) continue;
-        return (in.targetBlock == header) ? in.op : invertJccOp(in.op);
+        return (in.targetBlock() == header) ? in.op : invertJccOp(in.op);
     }
     return OpRegistry::NOP;
 }
@@ -251,21 +252,35 @@ static void recordDefFacts(const CFG& cfg, const Instruction& in, ConstDefIndex:
 }
 
 ConstDefIndex::ConstDefIndex(CFG& cfg) {
-    VRegList uses;
+    if (cfg.function) namesAtBuild = cfg.function->vregWatermark();
+    defKind.resize(namesAtBuild, kNoDef);
     for (auto& blk : cfg.blocks) {
         if (!blk->reachable || !blk->irBlock) continue;
         for (auto& in : blk->irBlock->instructions) {
             const VReg d = InstrAccess::getDef(in);
-            if (d != NO_REG) {
-                if (d.num() > maxAtBuild.num()) maxAtBuild = d;
-                Entry& e = byVreg[d];
-                if (e.defs++ == 0) recordDefFacts(cfg, in, e);
-            }
-            uses.clear();
-            InstrAccess::getAllUses(in, uses);
-            for (VReg u : uses) if (u != NO_REG && u.num() > maxAtBuild.num()) maxAtBuild = u;
+            if (d == NO_REG) continue;
+            if (d.num() >= defKind.size()) defKind.resize(static_cast<size_t>(d.num()) + 1, kNoDef);
+            uint32_t& kind = defKind[d.num()];
+            if (kind != kNoDef) { kind = kSeveralDefs; continue; }
+            Entry e;
+            recordDefFacts(cfg, in, e);
+            if (!e.isConst && !e.isPhi && e.copySrc == NO_REG) { kind = kPlainDef; continue; }
+            e.defs = 1;
+            kind = kFirstFact + static_cast<uint32_t>(facts.size());
+            facts.push_back(std::move(e));
         }
     }
+}
+
+const ConstDefIndex::Entry* ConstDefIndex::onlyDef(VReg v) const {
+    static const Entry plain = [] { Entry e; e.defs = 1; return e; }();
+    const uint32_t kind = v.num() < defKind.size() ? defKind[v.num()] : kNoDef;
+    if (kind == kNoDef || kind == kSeveralDefs) return nullptr;
+    return kind == kPlainDef ? &plain : &facts[kind - kFirstFact];
+}
+
+bool ConstDefIndex::undefinedAtBuild(VReg v) const {
+    return v.num() < namesAtBuild && defKind[v.num()] == kNoDef;
 }
 
 namespace {
@@ -286,19 +301,17 @@ static ConstDefIndex::Entry defFactsByScan(CFG& cfg, VReg v) {
     return e;
 }
 
-// defFactsByScan's answer, from the index where it is exact: a vreg with one def, or one no
-// instruction named when the index was built.
+// defFactsByScan's answer, from the index where it is exact: a vreg with one def, or one the
+// function had, undefined, when the index was built.
 static ConstDefIndex::Entry defFactsOf(CFG& cfg, const ConstDefIndex& idx, VReg v) {
-    auto it = idx.byVreg.find(v);
     ConstDefIndex::Entry known;
     if (idx.mentions) {
         // The scan's answer exactly: defs() is the walk's order, over a superset of the
         // blocks that name `v`.
         const std::vector<MentionIndex::Def> ds = idx.mentions->defs(v);
         if (!ds.empty()) { known.defs = 1; recordDefFacts(cfg, *ds.front().in, known); }
-    } else if (it != idx.byVreg.end() && it->second.defs == 1) known = it->second;
-    else if (it == idx.byVreg.end() && v != NO_REG && v.num() <= idx.maxAtBuild.num()) known = ConstDefIndex::Entry();
-    else return defFactsByScan(cfg, v);
+    } else if (const ConstDefIndex::Entry* e = idx.onlyDef(v)) known = *e;
+    else if (!idx.undefinedAtBuild(v)) return defFactsByScan(cfg, v);
     static const bool verify = kVerify.asBool();
     if (verify) {
         CFG_PASS_TIME("Verify::DefFactsScan");
@@ -555,12 +568,12 @@ bool AffineIVRun::findLatchJcc() {
     // Inversion is `invertJccOp` (op_registry.h), the one table -- never a local
     // copy; see its comment for what two copies cost.
     bool invertedLatch = false;
-    if (lat[jccIdx].targetBlock != header->irBlock) {
+    if (lat[jccIdx].targetBlock() != header->irBlock) {
         CFGBlock* jccSucc = nullptr;
         CFGBlock* other   = nullptr;
         for (CFGBlock* s : latch->successors) {
             if (!s) continue;
-            if (s->irBlock == lat[jccIdx].targetBlock) jccSucc = s;
+            if (s->irBlock == lat[jccIdx].targetBlock()) jccSucc = s;
             else                                        other = s;
         }
         const bool jccLeavesLoop = jccSucc && !L->contains(jccSucc);
@@ -574,7 +587,7 @@ bool AffineIVRun::findLatchJcc() {
             char why[160];
             std::snprintf(why, sizeof(why),
                           "latch Jcc target is %s, not the header %s",
-                          lat[jccIdx].targetBlock ? lat[jccIdx].targetBlock->label.c_str() : "<none>",
+                          lat[jccIdx].targetBlock() ? lat[jccIdx].targetBlock()->label.c_str() : "<none>",
                           blockId(header).c_str());
             return reject(why);
         }
@@ -915,16 +928,16 @@ void findIVBound(LoopInfo* L, LoopIV& iv) {
         const auto& ins = B->irBlock->instructions;
         for (size_t k = 1; k < ins.size(); ++k) {
             if (!isRecognizedOrderedJump(ins[k].op)) continue;           // ordered Jcc
-            if (!ins[k].targetBlock) continue;
+            if (!ins[k].targetBlock()) continue;
             // Which way out? Taken-exits is the common shape; taken-continues
             // means the exit is the FALL-THROUGH successor, and the recorded
             // kind must then be inverted so it still reads as the EXIT test.
-            bool continueWhenTaken = inLoop.count(ins[k].targetBlock) != 0;
+            bool continueWhenTaken = inLoop.count(ins[k].targetBlock()) != 0;
             if (continueWhenTaken) {
                 CFGBlock* fallthrough = nullptr;
                 bool ambiguous = false;
                 for (CFGBlock* s : B->successors) {
-                    if (s->irBlock == ins[k].targetBlock) continue;
+                    if (s->irBlock == ins[k].targetBlock()) continue;
                     if (fallthrough) { ambiguous = true; break; }
                     fallthrough = s;
                 }
@@ -1012,13 +1025,13 @@ bool findEqualityBranch(CFGBlock* B, EqualityBranch& out) {
     for (size_t k = 1; k < ins.size(); ++k) {
         const Op jop = ins[k].op;
         if (jop != Op::X86_JE && jop != Op::X86_JNE) continue;
-        if (!ins[k].targetBlock) return false;
+        if (!ins[k].targetBlock()) return false;
         const Instruction& cmp = ins[k - 1];
         if (cmp.op != Op::CMP_RR && cmp.op != Op::CMP_RI) return false;
         CFGBlock* taken = nullptr;
         CFGBlock* other = nullptr;
         for (CFGBlock* s : B->successors) {
-            if (!taken && s->irBlock == ins[k].targetBlock) taken = s;
+            if (!taken && s->irBlock == ins[k].targetBlock()) taken = s;
             else other = s;
         }
         if (!taken || !other) return false;     // the Jcc target is not a successor

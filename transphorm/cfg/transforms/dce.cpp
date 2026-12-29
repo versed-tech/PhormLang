@@ -301,9 +301,9 @@ bool DeadCodeElimination::canEliminate(const Instruction& instr, const DceLiveSe
     if (!removableWhenDead(instr)) return false;
     if (instr.op == OpRegistry::CALL && cfgDebugActive())
         CFG_DEBUG_PRINT("DCE", "  drop unused %s call '%s'\n",
-                        instr.callTarget->purity == CallableInfo::Purity::CONSTANT
+                        instr.callTarget()->purity == CallableInfo::Purity::CONSTANT
                             ? "CONST" : "PURE",
-                        instr.callTarget->mangledName.c_str());
+                        instr.callTarget()->mangledName.c_str());
     return true;
 }
 
@@ -334,9 +334,9 @@ bool DeadCodeElimination::removableWhenDead(const Instruction& instr) const {
     // non-termination is observable. Reusing such a call's RESULT stays legal, which is why the
     // lattice carries the two facts separately instead of one removable bit.
     static const bool dcePureCalls = kDcePureCalls.asBool();
-    if (dcePureCalls && instr.op == OpRegistry::CALL && instr.callTarget &&
-        instr.callTarget->purity != CallableInfo::Purity::NEITHER &&
-        instr.callTarget->alwaysTerminates) {
+    if (dcePureCalls && instr.op == OpRegistry::CALL && instr.callTarget() &&
+        instr.callTarget()->purity != CallableInfo::Purity::NEITHER &&
+        instr.callTarget()->alwaysTerminates) {
         return true;
     }
 

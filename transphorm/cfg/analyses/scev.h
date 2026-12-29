@@ -21,6 +21,7 @@
 
 #include <inphorm/encoder_instruction.h>   // VReg, NO_REG
 #include <inphorm/vreg_map.h>
+#include <inphorm/vreg_table.h>
 
 #include <platphorm/flat_map.h>
 
@@ -107,7 +108,8 @@ enum class ScevSign : uint8_t {
     NonNegativeInt,   // in [0, INT32_MAX], at whatever width it is held
 };
 
-// An interned, immutable SCEV node. Never constructed directly by consumers —
+// An interned SCEV node. Its value never changes; the facts proven of an AddRec (noWrap, sign)
+// only grow. Never constructed directly by consumers --
 // obtained from ScalarEvolution's getSCEV / getConstant / ... factories.
 struct Scev {
     ScevKind kind;
@@ -610,15 +612,19 @@ public:
     const Scev* getLoad(const Scev* addr, uint32_t slot, int64_t offset, int width);
 
 private:
-    struct DefSite { CFGBlock* blk = nullptr; int idx = -1; };
+    struct DefSite {
+        CFGBlock* blk = nullptr;
+        int idx = -1;
+        explicit operator bool() const { return blk != nullptr; }
+    };
 
     CFG& cfg_;
     std::vector<NarrowParam> narrowParams_;             // for buildGuardMaps; see the constructor
     std::deque<Scev> pool_;                             // stable node storage
     uint32_t nextScevId_ = 0;                           // Scev::id source (see there)
-    std::unordered_map<std::string, const Scev*> interned_;
+    std::unordered_map<std::string, Scev*> interned_;
     VRegMap<const Scev*> memo_;        // vreg -> Scev
-    VRegMap<DefSite> defSite_;         // vreg -> single SSA def
+    VRegTable<DefSite> defSite_;       // vreg -> single SSA def
     VRegSet visiting_;                 // cycle guard
     // Per-loop counted-IV recognition (latch-centric analyzeAffineIV: gives the
     // CONTINUE-polarity exit bound the no-wrap proof needs, const-resolved).
@@ -631,6 +637,8 @@ private:
     // analyzeAffineIV misses (strfind's inner `j`). Used by the non-negative
     // symbolic-int-bound no-wrap path.
     FlatMap<LoopInfo*, std::vector<LoopIV>> collectCache_;
+    FlatSet<LoopInfo*> countersBuilt_;           // the loops buildProvenCounters has done
+    void buildProvenCounters(LoopInfo* L);       // see the definition
 
     // getRange's AddRec bound refinement -- see the definition. Re-entrancy is
     // guarded because it reaches back into getRange through the loop's backedge
@@ -660,8 +668,8 @@ private:
     // own inserts reallocated those vectors. Reserved to its final size before it is filled,
     // so the copies never move.
     std::vector<Instruction> guardDefCopies_;
-    VRegMap<const Instruction*> guardDefIns_;
-    VRegMap<CFGBlock*> guardDefBlk_;
+    VRegTable<const Instruction*> guardDefIns_;
+    VRegTable<CFGBlock*> guardDefBlk_;
     std::unique_ptr<SignedGuardIndex> guardIndex_;   // with the maps: the guards each value has
     bool guardMapsBuilt_ = false;
     bool translationCheck_ = false;
@@ -708,6 +716,8 @@ private:
     // Body executions the counted (latch) exit allows, or Unknown. Blind to any
     // other exit; the two public trip queries decide what that makes it.
     ScevTripCount countedExitTrip(LoopInfo* L);
+    // collectAffineIVs' list for L, computed once; it stays valid while others are added.
+    const std::vector<LoopIV>& loopIVs(LoopInfo* L);
     const LoopIV* loopIVFor(LoopInfo* L, VReg phiResult);
     // Sound (conservative) proof that an int-width IV of `step` with the given
     // constant CONTINUE-test bound never wraps its type within the loop.

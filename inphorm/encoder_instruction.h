@@ -23,9 +23,8 @@
 //
 // What does NOT belong here :
 //   - `callTarget` / `callArgs` / `callArgTypes` / `funcName` / etc.
-//   - `targetBlock` / `funcPtr` (jump/call destinations for compiler
-//     IR ; these ride on transphorm's Instruction because they carry
-//     compiler-only pointer state)
+//   - `targetBlock` (jump destinations for compiler IR ; it rides on
+//     transphorm's Instruction because it is compiler-only pointer state)
 //   - source-location, allocScopeId, returnPoint, the rest
 //   These live on transphorm's `Instruction` proper.
 //
@@ -109,6 +108,13 @@ constexpr uint8_t kEvexZeroing = 1;
 struct InstrCore {
     Op       op  = Op::UNINIT;      // opcode (default sentinel ; never executes)
 
+    // The compiler Instruction's tags for the two unions it adds to these fields: which
+    // operand it holds, and which detail (transphorm/ir_instruction.h). They live here because
+    // these are the only bytes of the core that would otherwise be padding; the encoder never
+    // reads them.
+    uint8_t  operandKind = 0;
+    uint8_t  detailKind  = 0;
+
     // Register operands (NO_REG = unused), each carrying its register file (vreg.h).
     VReg     rd  = NO_REG;
     VReg     rs1 = NO_REG;
@@ -123,12 +129,13 @@ struct InstrCore {
     InstrFlagBits flags = 0;        // bitset, see InstrFlags in transphorm
     uint8_t  size  = 8;             // operand size (1/2/4/8)
     uint8_t  evexBits = 0;          // the EVEX operand bits a masked op carries (kEvexZeroing)
-    int64_t  imm   = 0;             // ALU immediate (arith / cmp / mov)
 
     // Variadic-call XMM mirror mask. Bit i set = arg i is float/double
     // and gets mirrored into XMMi by the marshal stub. Set by CC
     // lowering ; encoder-side because the marshal stub reads it.
     uint16_t xmmArgMask = 0;
+
+    int64_t  imm   = 0;             // ALU immediate (arith / cmp / mov)
 
     bool hasFlag(InstrFlagBits f) const { return (flags & f) != 0; }
     void setFlag(InstrFlagBits f) { flags |= f; }
@@ -172,17 +179,19 @@ struct EncoderInstruction : public InstrCore {
 // old string, and the MSVC linker refuses to link it beside the new ones (LNK2038) instead of
 // building an image that disagrees with itself. GCC's make dependencies record whole include
 // lists, so the Linux build has no record to lose; it keeps the asserts.
-static_assert(sizeof(InstrCore) == 48 && offsetof(InstrCore, rd) == 4 && offsetof(InstrCore, rs1) == 8 &&
+static_assert(sizeof(InstrCore) == 40 && offsetof(InstrCore, operandKind) == 2 &&
+                  offsetof(InstrCore, detailKind) == 3 &&
+                  offsetof(InstrCore, rd) == 4 && offsetof(InstrCore, rs1) == 8 &&
                   offsetof(InstrCore, rs2) == 12 && offsetof(InstrCore, rs3) == 16 &&
                   offsetof(InstrCore, mask) == 20 && offsetof(InstrCore, flags) == 24 &&
                   offsetof(InstrCore, size) == 28 && offsetof(InstrCore, evexBits) == 29 &&
-                  offsetof(InstrCore, imm) == 32 && offsetof(InstrCore, xmmArgMask) == 40,
+                  offsetof(InstrCore, xmmArgMask) == 30 && offsetof(InstrCore, imm) == 32,
               "InstrCore's layout changed: update these offsets AND its detect_mismatch string below");
-static_assert(sizeof(EncoderInstruction) == 56,
+static_assert(sizeof(EncoderInstruction) == 48,
               "EncoderInstruction's layout changed: update its size AND its detect_mismatch string below");
 #if defined(_MSC_VER)
-#pragma detect_mismatch("phorm_layout_InstrCore", "48: op0 rd4 rs1_8 rs2_12 rs3_16 mask20 flags24 size28 evexBits29 imm32 xmmArgMask40")
-#pragma detect_mismatch("phorm_layout_EncoderInstruction", "56: InstrCore scale segOverride ripRelative rel8 disp")
+#pragma detect_mismatch("phorm_layout_InstrCore", "40: op0 operandKind2 detailKind3 rd4 rs1_8 rs2_12 rs3_16 mask20 flags24 size28 evexBits29 xmmArgMask30 imm32")
+#pragma detect_mismatch("phorm_layout_EncoderInstruction", "48: InstrCore scale segOverride ripRelative rel8 disp")
 #endif
 
 // ============================================================================

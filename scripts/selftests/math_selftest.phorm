@@ -351,6 +351,34 @@ const double<12> TANH_SPECIAL = [0.0, 0.0, -0.0, -0.0, S_INF, 1.0, -S_INF, -1.0,
 #noinline function pow_acc_n(i64 n, const float* x, const float* y, float* r) -> void { pow_acc(n, x, y, r); }
 #noinline function pow_exact_1(float x, float y) -> float { return pow_exact(x, y); }
 #noinline function pow_exact_n(i64 n, const float* x, const float* y, float* r) -> void { pow_exact(n, x, y, r); }
+// Powers that are exactly a float or halfway between two, which no working precision can round:
+// they are computed exactly. The square of an odd 13-bit integer has 25 bits or fewer; its scales
+// reach a subnormal result and an infinite one. Then every power of two a float holds, by both signs
+// of the base, whose largest and smallest are past the fast pass's range.
+function check_pow_exact_cases() -> int {
+    int squares = 0, roots = 0, powers = 0;
+    for -81..=60 : s {
+        const float scale = bit_cast<float>(u32(s + 127) << 23);
+        for (int odd = 4097; odd < 5792; odd += 2) {
+            const float x = float(odd) * scale;
+            const double square = double(x) * double(x);
+            if (pow_exact_1(x, 2.0f) != float(square)) { ++squares; }
+        }
+    }
+    for (int r = 3; r < 322; r += 2) {   // (r^2)^1.5 = r^3, below 2^25
+        if (pow_exact_1(float(r * r), 1.5f) != float(double(r * r * r))) { ++roots; }
+    }
+    for -149..=127 : e {
+        const float want = float(bit_cast<double>(u64(e + 1023) << 52));
+        if (pow_exact_1(2.0f, float(e)) != want || pow_exact_1(0.5f, float(-e)) != want) { ++powers; }
+        if (pow_exact_1(4.0f, float(e) * 0.5f) != want) { ++powers; }
+        if (pow_exact_1(-2.0f, float(e)) != (e % 2 == 0 ? want : -want)) { ++powers; }
+    }
+    int f = ok("pow of floats: squares halfway between two floats round to even", squares == 0);
+    f += ok("pow of floats: cubes through an exact square root", roots == 0);
+    f += ok("pow of floats: every power of two", powers == 0);
+    return f;
+}
 // pow at C's special values: (x, y, result) rows.
 // The last four: |y log x| past 1e17 on the main path (|y| < 2^63), where y log x's low part is
 // itself hundreds: an edge that clamps y log x must drop it (or +0 becomes -1.9e-317 and an even
@@ -684,6 +712,7 @@ function main() -> int {
     fails += special2("pow", pow_1, &POW_SPECIAL[0], 29);
     fails += f32_tiers2("pow", &POW_REF_F[0], POW_REF_F_ROWS, &POW_SPECIAL[0], 29, F32Form2(powf_1, powf_n),
                         F32Form2(pow_fast_1, pow_fast_n), F32Form2(pow_acc_1, pow_acc_n), F32Form2(pow_exact_1, pow_exact_n));
+    fails += check_pow_exact_cases();
     fails += check2<double, u64>(&FMOD_REF_D[0], FMOD_REF_D_ROWS, "fmod f64", 0, fmod_1, fmod_n);
     fails += check2<float, u32>(&FMOD_REF_F[0], FMOD_REF_F_ROWS, "fmod f32", 0, fmodf_1, fmodf_n);
     fails += special1("fmod(x, inf)", fmod_inf, &FMOD_INF_SPECIAL[0], 5);

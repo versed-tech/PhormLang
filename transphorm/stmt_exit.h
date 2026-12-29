@@ -1,10 +1,9 @@
 #pragma once
 
 #include <transphorm/ISymbol.h>
+#include <transphorm/node_list.h>
 
 #include <functional>
-#include <memory>
-#include <vector>
 
 // How control leaves a statement, read from the AST alone. Each question errs to its own safe
 // side for a shape it does not recognize, stated with it.
@@ -35,7 +34,7 @@ bool jumpsOutOf(const Node& stmt);
 bool leavesFunction(const Node& stmt);
 // The same for a statement list, a block's or a switch case's: it leaves at the first
 // statement that does, provided nothing before it could `break` or `continue`.
-bool leavesFunction(const std::vector<std::unique_ptr<Node>>& stmts);
+bool leavesFunction(const NodeList& stmts);
 
 // Where a jump lands, as a count of the loops around the code there.
 struct JumpDepths {

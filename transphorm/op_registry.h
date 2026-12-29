@@ -186,6 +186,13 @@ InterpreterHandler getRuntimeInterpreterHandler(Op op);
 // uncommon path.
 bool isRuntimeOp(Op op);
 
+// True iff `op` is one there is: a builtin, or a runtime op that has been registered.
+bool isKnownOp(Op op);
+
+// How many of the body's instructions have an op that does not exist, as one written over or
+// decoded wrong does. The corruption probes' count; 0 for no function.
+size_t countUnknownOps(const Function* fn);
+
 // Classification helpers for the fused jumps, in place of `case Op::X:`
 // arms. Keep these as inline-friendly free
 // functions (defined in the .cpp) so the per-Op comparisons go through a

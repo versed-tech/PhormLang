@@ -99,7 +99,7 @@ bool lowerTailCalls(CFG& cfg) {
             endsWithSoleTerminator(blkPtr->irBlock)) {
             CFGBlock* join = blkPtr->successors[0];
             if (join != blkPtr.get() && join->irBlock &&
-                join->irBlock == instrs.back().targetBlock &&
+                join->irBlock == instrs.back().targetBlock() &&
                 join->predecessors.size() >= 2 && isReturnOnlyBlock(join->irBlock)) {
                 instrs.pop_back();                      // drop `jmp join`
                 instrs.insert(instrs.end(), join->irBlock->instructions.begin(),
@@ -137,7 +137,7 @@ bool lowerTailCalls(CFG& cfg) {
             for (size_t i = instrs.size(); i-- > 0; ) {
                 if (instrs[i].op == OpRegistry::CALL) {
                     ++dbgRejected;
-                    note(instrs[i].funcName, "not-in-tail-position (compute follows the call)");
+                    note(instrs[i].funcName(), "not-in-tail-position (compute follows the call)");
                     break;
                 }
             }
@@ -167,7 +167,7 @@ bool lowerTailCalls(CFG& cfg) {
                                !cfg.function->frameBuilder.gprCsr.empty());
         if (!sawTeardown && hasFrame) {
             ++dbgRejected;
-            note(instrs[static_cast<size_t>(callIdx)].funcName,
+            note(instrs[static_cast<size_t>(callIdx)].funcName(),
                  "no frame teardown on this path (would jump with the frame still down)");
             continue;
         }
@@ -180,23 +180,23 @@ bool lowerTailCalls(CFG& cfg) {
         bool converts = false;
         for (size_t i = static_cast<size_t>(callIdx) + 1; i + 1 < instrs.size(); ++i) {
             if (isResultExtension(instrs[i]) && cfg.function &&
-                TypeRegistry::withoutConst(call.callReturnType) != TypeRegistry::withoutConst(cfg.function->returnType)) {
+                TypeRegistry::withoutConst(call.callReturnType()) != TypeRegistry::withoutConst(cfg.function->returnType)) {
                 converts = true;
             }
         }
         if (converts) {
             ++dbgRejected;
-            note(call.funcName, "result-converted-after-the-call (returned as another type)");
+            note(call.funcName(), "result-converted-after-the-call (returned as another type)");
             continue;
         }
         // Need a direct Phorm callee (the transfer resolves callTarget->function).
         // Intrinsics / native externs / synthetic builtins (e.g. __syn_instantiate)
         // are NOT interpretable as a frame-reusing transfer -- skip them so they
         // stay ordinary CALLs.
-        if (!call.callTarget ||
-            call.callTarget->kind != CallableInfo::ImplKind::FUNCTION) {
+        if (!call.callTarget() ||
+            call.callTarget()->kind != CallableInfo::ImplKind::FUNCTION) {
             ++dbgRejected;
-            note(call.funcName, "not-a-direct-phorm-callee (intrinsic/extern/synthetic)");
+            note(call.funcName(), "not-a-direct-phorm-callee (intrinsic/extern/synthetic)");
             continue;
         }
         // A void result is NOT a disqualifier: frame reuse corrupting
@@ -213,13 +213,13 @@ bool lowerTailCalls(CFG& cfg) {
         // `return f(a,b,c,d,e)` tail call would zero the 5th arg.)
         if (call.hasFlag(FLAG_CALL_OVERFLOW_LOWERED) || call.callArgs.size() > 4) {
             ++dbgRejected;
-            note(call.funcName, "stack-passed-overflow-args (>4)");
+            note(call.funcName(), "stack-passed-overflow-args (>4)");
             continue;
         }
         // By-address (frame-slot) args the callee dereferences after teardown.
         if (TailCallOptimization::hasStackArgs(cfg, instrs, static_cast<size_t>(callIdx))) {
             ++dbgRejected;
-            note(call.funcName, "frame-slot-address-arg");
+            note(call.funcName(), "frame-slot-address-arg");
             continue;
         }
 
@@ -238,17 +238,17 @@ bool lowerTailCalls(CFG& cfg) {
         }
 
         Instruction tj{OpRegistry::TAIL_JMP};
-        tj.callTarget   = call.callTarget;
-        tj.funcName     = call.funcName;
+        tj.setCallTarget(call.callTarget());
+        tj.setFuncName(call.funcName());
         tj.callArgs     = call.callArgs;
-        tj.callArgTypes = call.callArgTypes;
-        tj.callReturnType = call.callReturnType;   // a clone's relink would fill it from the callee
+        tj.setCallArgTypes(call.callArgTypes());
+        tj.setCallReturnType(call.callReturnType());   // a clone's relink would fill it from the callee
         tj.xmmArgMask   = call.xmmArgMask;
-        tj.callResult   = NO_REG;          // defines nothing
+        tj.setCallResult(NO_REG);          // defines nothing
         instrs.back() = tj;
         changed = true;
         ++dbgLowered;
-        note(call.funcName, "LOWERED -> TAIL_JMP");
+        note(call.funcName(), "LOWERED -> TAIL_JMP");
     }
     // The fold above removed a jump, so the folding block's successor edge is gone.
     // No block is orphaned (the join keeps another predecessor) and PHIs are long

@@ -7,13 +7,17 @@
 #include <transphorm/callable_registry.h>   // InlinePrice (held by value)
 #include <transphorm/comptime_arena.h>
 #include <transphorm/comptime_cond.h>   // VisibleModulesFn
+#include <transphorm/decl_splices.h>
 #include <transphorm/diagnostic.h>
 #include <transphorm/ISymbol.h>
+#include <transphorm/node_list.h>
 #include <transphorm/phorm_attrs.h>   // PHORM_NOINLINE (the outlined checkExpr* members below)
+#include <transphorm/scope_set.h>
 #include <transphorm/type_info.h>
 
 #include <cstdint>
 #include <memory>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <unordered_set>
@@ -106,11 +110,11 @@ public:
         // Names that are the defining module's GLOBALS, handed to a transported body beside its
         // parameters (enterTransportedScope): bound here, but no local (isGlobalBinding).
         FlatSet<ISymbol> moduleGlobals;
-        // The local declarations (`T x ...;`) checked in this scope, by name: which node, and
-        // its hygienic scope set. A second declaration of a name in one scope is refused
-        // (checkVarDecl) -- unless its scope set differs (a macro's expansion is its own) or it
-        // is the same node checked again.
-        FlatMap<ISymbol, std::vector<std::pair<const Node*, ScopeSet>>> localDecls;
+        // The variable declarations (`T x ...;`) checked in this scope, a file's globals in the
+        // outermost, by name: which node, and its hygienic scope set. A second declaration of a
+        // name in one scope is refused (rejectRedeclaration) -- unless its scope set differs (a
+        // macro's expansion is its own) or it is the same node checked again.
+        FlatMap<ISymbol, std::vector<std::pair<const Node*, ScopeSet>>> varDecls;
         // A LOOKUP BARRIER: `lookup` stops here instead of walking on to the
         // scopes outside. Set for the scope a GENERIC or INLINE body is
         // re-checked in, because that body is being checked at its
@@ -363,7 +367,7 @@ public:
     // Declare into the hygienic store with the
     // parser-tagged scope set. Caller is responsible for reading the
     // scope set off the AST node (VAR_DECL.scopeSet,
-    // FIELD_DECL.scopeSet, paramScopeSets[i]). For sites without a
+    // FIELD_DECL.scopeSet, paramScopeSet). For sites without a
     // parser-tagged scope set (synthetic bindings, etc.) skip — empty
     // scope set bindings would match every reference, which is wrong.
     void declareHygienic(ISymbol name, const ScopeSet& scopeSet,
@@ -500,7 +504,7 @@ public:
     // reference to an outer entry survives a nested push, and shared with a `hasTrait` call
     // that outlives the check (askingScope).
     std::vector<std::shared_ptr<const VisibleSet>> transportedVisible_;
-    // visibleHere, good for as long as the CompileContext is: CallData::askedFrom.
+    // visibleHere, good for as long as the CompileContext is: Node::askedFrom.
     const VisibleSet* askingScope();
     // Beside it, each transported body's type parameters by the names its source uses (empty
     // for an inline): what a macro's text inside that body may name (g_comptimeTypeScope).
@@ -651,7 +655,7 @@ public:
     // Top-level statements an expansion spliced in and already checked (checkTopLevelSplice):
     // the top-level walk passes over them rather than checking each twice.
     FlatSet<const Node*> checkedSplices_;
-    void spliceIntoProgram(Program& program, size_t i, std::vector<std::unique_ptr<Node>>& spliced);
+    void spliceIntoProgram(Program& program, size_t i, NodeList& spliced);
     void noteExpansionSite(const Node& sourceExpr, const SourceLocation& useSite);
     void warn(const Strng& msg, const SourceLocation& loc, const Strng& suggestion);
 
@@ -668,7 +672,7 @@ public:
     bool inlineFactsPending(const CallableInfo* callee) const;
     // Every declaration under `roots` dropped from deferredInlineFacts_ and inlineFactsPending_:
     // the fragment is about to be freed (a splice that failed to check).
-    void forgetInlineFactsUnder(const std::vector<std::unique_ptr<Node>>& roots);
+    void forgetInlineFactsUnder(const NodeList& roots);
     void measurePendingCallees(const Node& body);
     // The call-graph cycle being measured, each member with whether it is keyword `#inline`. A
     // call to another member is recursion: priced as a call and counted as surviving, whichever
@@ -860,6 +864,8 @@ public:
     // Module system helpers
     bool loadModule(ISymbol modulePath, ISymbol alias);
     void registerImportedSymbols(const ModuleInterface& iface, ISymbol prefix);
+    // The interface's globals into importedGlobals_, under `prefix`.
+    void recordImportedGlobals(const ModuleInterface& iface, ISymbol prefix);
     void checkImportDecl(const Node& import);
     void checkExportDecl(Node& exportNode);
     // Adds the declaration's name to exports_; false for a kind that cannot be exported.
@@ -919,16 +925,14 @@ public:
                                             bool skipIrOps,
                                             const VisibleSet& scope,
                                             std::vector<CallableInfo*>* ambiguousOut);
-    // The modules an operator written with `q` resolves in: visibleHere() when unqualified,
-    // else `storage` holding that one module. Null (diagnosed at `at`) when the qualifier
-    // names no module visible here. An import alias is replaced in `q` by the module it
-    // names, so a re-check elsewhere (an inlined body) needs no alias map.
-    const VisibleSet* operatorScope(OperatorQualifier& q, const Node& at, VisibleSet& storage);
+    // The one module a module-qualified operator resolves in. None (diagnosed) when the
+    // qualifier names no module visible here. An import alias is replaced in the node by the
+    // module it names, so a re-check elsewhere (an inlined body) needs no alias map.
+    std::optional<VisibleSet> qualifiedOperatorScope(Node& expr);
     // A module-qualified operator (`x mod.+ y`, `mod.-x`): resolved among that module's
     // overloads ONLY, with no built-in fallback -- the qualifier says where it comes from.
     // Sets `resolvedOp` and the node's type; null (diagnosed) when that module has none.
     TypeInfo::ConstPointer checkQualifiedOperator(Node& expr, ISymbol lexeme, Fixity fixity,
-                                                  OperatorQualifier& q,
                                                   const std::vector<TypeInfo::ConstPointer>& argTypes,
                                                   bool skipIrOps, CallableInfo*& resolvedOp);
 
@@ -1006,7 +1010,7 @@ public:
     // Validate that auto-ref arguments are lvalues. Returns false and emits error if not.
     // sigOffset is 1 for normal functions, 2 for constructors (skip return + self ptr).
     bool validateAutoRefArgs(const TypeInfo::Signature& sig,
-                             const std::vector<std::unique_ptr<Node>>& args,
+                             const NodeList& args,
                              const std::vector<TypeInfo::ConstPointer>& argTypes,
                              size_t sigOffset);
     // The VAR_DECLs a container-for desugar synthesized as its binding; checking one records
@@ -1066,7 +1070,7 @@ public:
 
     // Statements
     void checkVarDecl(Node& decl);
-    bool rejectRedeclaration(const Node& decl);
+    bool rejectRedeclaration(const Node& decl, ISymbol name, const ScopeSet& declScopes);
 
     void checkGlobalVarDecl(Node& decl);
 
@@ -1079,9 +1083,12 @@ public:
     // SPLICE_EXPR (`$`). Both are passed in by reference and grow in
     // lockstep so the caller can pair them up by slot.
     void collectSplices(Node& node,
-                        std::vector<std::unique_ptr<Node>>& fills,
+                        NodeList& fills,
                         std::vector<bool>& isList,
                         std::vector<SpliceMode>& modes);
+    // The same for the ones a declaration's name and type are written with, in that order.
+    void collectDeclSplices(DeclSplices& splices, NodeList& fills, std::vector<bool>& isList,
+                            std::vector<SpliceMode>& modes);
 
     // Expand a single top-level GRAFT_DIRECTIVE at program.statements[i].
     // Comptime-evaluates the operand, clones the SyntaxArena entry, and
@@ -1095,11 +1102,11 @@ public:
     // the spliced fragment so handler-emitted `parse_stmt("T name;")`
     // results land as globals. Called from both #graft and decorator
     // expansion before registerDeclarations / checkStmt.
-    void promoteVarDeclsToGlobals(std::vector<std::unique_ptr<Node>>& stmts);
+    void promoteVarDeclsToGlobals(NodeList& stmts);
 
     // Unwrap a handler's output (BLOCK / BLOCK_EXPR -> inner statements,
     // anything else -> a single node) into the list to splice in its place.
-    std::vector<std::unique_ptr<Node>> unwrapSplicedStatements(std::unique_ptr<Node> cloned);
+    NodeList unwrapSplicedStatements(std::unique_ptr<Node> cloned);
 
     // promote -> register -> DRAIN -> check a handler-produced top-level
     // fragment; true iff it checked clean (callers own the failure path, which
@@ -1107,7 +1114,7 @@ public:
     // forgetInlineFactsUnder).
     // The drain sits between register and check on purpose -- see the
     // definition; getting that order wrong silently mis-lowers aggregates.
-    bool checkTopLevelSplice(std::vector<std::unique_ptr<Node>>& spliced);
+    bool checkTopLevelSplice(NodeList& spliced);
 
     // `@<expr> <decl>` expansion. Synthesizes a CALL that
     // invokes the decorator handler with the decorated decl as the
@@ -1204,10 +1211,10 @@ public:
     // Same as above but also populates the hygienic store with each
     // parameter's parser-tagged scope set. FUNCTION_DECL callers use this
     // overload; coroutine/generator/actor callers use the form above.
-    // Pass an empty scopeSets vector to skip hygienic tagging entirely
+    // Pass an empty scope set to skip hygienic tagging entirely
     // (the same as the form above).
     void checkCallableBody(const std::vector<ISymbol>& paramNames,
-                           const std::vector<ScopeSet>& paramScopeSets,
+                           const ScopeSet& paramScopeSet,
                            TypeInfo::ConstPointer funcType,
                            Node& body, bool paramsOwned);
 
@@ -1580,7 +1587,7 @@ public:
                                        TypeInfo::ConstPointer expectedReturnType,
                                        const VisibleSet& scope,
                                        std::optional<Fixity> operatorSide,
-                                       const std::vector<TypeInfo::ConstPointer>& leadingTypeArgs);
+                                       std::span<const TypeInfo::ConstPointer> leadingTypeArgs);
 
     // Find a single-arg converting constructor `targetType(argType)`,
     // specializing a value-param/generic ctor on demand if needed (so it
@@ -1602,13 +1609,13 @@ public:
     // Explicit instantiation `f<T1, T2>(args)`. Resolves the (single) generic
     // overload of `name`, builds bindings from explicitTypes, and forwards to
     // the shared finalizer.
-    OverloadMatch specializeGenericExplicit(ISymbol name, const std::vector<TypeInfo::ConstPointer>& explicitTypes,
+    OverloadMatch specializeGenericExplicit(ISymbol name, std::span<const TypeInfo::ConstPointer> explicitTypes,
                                             const VisibleSet& scope);
-    bool explicitArgsChooseByArguments(ISymbol name, const std::vector<TypeInfo::ConstPointer>& explicitTypes,
+    bool explicitArgsChooseByArguments(ISymbol name, std::span<const TypeInfo::ConstPointer> explicitTypes,
                                        const VisibleSet& scope);
     // The modules a written name is looked up in: visibleHere(), or the one its qualifier names
     // (`mod.name`: a call's recorded qualifier, or the identifier's own; `.name`: the script's).
-    VisibleSet scopeOfName(const IdentifierData& id, ISymbol callQualifier) const;
+    VisibleSet scopeOfName(const Node& id, ISymbol callQualifier) const;
     // The error for a call with explicit type arguments that several modules' generics answer.
     void reportAmbiguousGeneric(ISymbol name, const std::vector<CallableInfo*>& generics);
     // trySpecializeGeneric's choice among `name`'s generics in `scope` for these arguments (and the
@@ -1645,7 +1652,7 @@ public:
     ChosenGeneric chooseGeneric(ISymbol name, const std::vector<TypeInfo::ConstPointer>& argTypes,
                                 TypeInfo::ConstPointer expectedReturnType, const VisibleSet& scope,
                                 std::optional<Fixity> operatorSide,
-                                const std::vector<TypeInfo::ConstPointer>& leadingTypeArgs);
+                                std::span<const TypeInfo::ConstPointer> leadingTypeArgs);
     // A generic's specialization under `bindings`: its concrete signature, function type and
     // type-substituted AST (not yet checked).
     struct BuiltSpecialization {
@@ -1690,11 +1697,10 @@ public:
                               TypeInfo::ConstPointer funcType,
                               const FlatMap<ISymbol, TypeInfo::ConstPointer>& bindings,
                               Node* specializedAst);
-    // finalizeSpecialization phase: decide whether the specialization inlines and stamp its size facts.
-    void chooseSpecializationInline(CallableInfo* generic, CallableInfo* specializedCallable,
-                                    bool servedExpandable, bool servedVerdictInline,
-                                    Node* specializedAst);
-    // finalizeSpecialization phase: queue the body for IRGen, or keep the AST alive for inline expansion.
+    // Decide whether a checked specialization inlines and stamp its size facts: for
+    // finalizeSpecialization and processPendingCtorDtorSpecializations alike.
+    void chooseSpecializationInline(CallableInfo* specializedCallable, Node* specializedAst);
+    // Then queue the body for IRGen, or keep the AST alive for inline expansion.
     void queueSpecialization(CallableInfo* specializedCallable, ISymbol genericModule,
                              std::unique_ptr<Node> specializedAst);
     bool inferTypeParams(const TypeInfo::Signature& genericSig,
@@ -1741,27 +1747,27 @@ public:
     // the taken branch's statements (spliced into the enclosing list, not nested as a block:
     // a comptime #if is a transparent conditional, so its declarations stay visible to the
     // statements after it). False, nothing changed, when it does not resolve.
-    bool spliceResolvedComptimeIf(std::vector<std::unique_ptr<Node>>& stmts, size_t i,
+    bool spliceResolvedComptimeIf(NodeList& stmts, size_t i,
                                   const FlatMap<ISymbol, TypeInfo::ConstPointer>& bindings);
     // The `#if` or `#assert` at stmts[i] of any statement list (a block's, a switch case's, a
     // block expression's) resolved in place; false, nothing changed, when it is neither or
     // does not resolve.
-    bool resolveStatementDirective(std::vector<std::unique_ptr<Node>>& stmts, size_t i);
+    bool resolveStatementDirective(NodeList& stmts, size_t i);
     // substituteTypesInNode for a statement list (a block's, a switch case's, a block
     // expression's): substitute each statement, then splice/prune the comptime #if / #switch /
     // #assert statements that now resolve.
-    void substituteTypesInStatements(std::vector<std::unique_ptr<Node>>& stmts,
+    void substituteTypesInStatements(NodeList& stmts,
                                      const FlatMap<ISymbol, TypeInfo::ConstPointer>& bindings,
                                      ISymbol module);
     // A statement-list `#switch (TYPE)` at stmts[i] whose scrutinee resolves here: replaced by
     // the matching case's (or the default's) statements as a block, or removed when no case
     // matches. False, nothing changed, when the scrutinee does not resolve.
-    bool resolveComptimeSwitchStmt(std::vector<std::unique_ptr<Node>>& stmts, size_t i,
+    bool resolveComptimeSwitchStmt(NodeList& stmts, size_t i,
                                    const FlatMap<ISymbol, TypeInfo::ConstPointer>& bindings);
     // A statement-list `#assert` at stmts[i] whose condition evaluates here: reported when it
     // fails, and removed (it is compile-time only). False, nothing changed, when it does not
     // evaluate.
-    bool resolveComptimeAssert(std::vector<std::unique_ptr<Node>>& stmts, size_t i,
+    bool resolveComptimeAssert(NodeList& stmts, size_t i,
                                const FlatMap<ISymbol, TypeInfo::ConstPointer>& bindings);
 
     // The STRICT sibling of ComptimeCondEval::evalExpr, for a context that needs a real

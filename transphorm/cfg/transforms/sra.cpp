@@ -1,5 +1,6 @@
 #include <transphorm/cfg/transforms/sra.h>
 
+#include <inphorm/vreg_lists.h>
 #include <inphorm/vreg_map.h>
 #include <inphorm/x64_regs.h>   // isVirtualReg: the qword split follows SSA copies only
 
@@ -797,18 +798,25 @@ static size_t splitQwordCopies(CFG& cfg, const SraAccessIndex& idx, const Memory
     // Each vreg's readers, one entry a use: a split value's readers may be in other blocks (the
     // load dominates them, SSA), and each is rewritten where it is.
     struct Site { CFGBlock* block; int index; };
-    VRegMap<std::vector<Site>> readers;
-    VRegList us;
-    for (auto& bp : cfg.blocks) {
-        if (!bp->reachable || !bp->irBlock) continue;
-        const auto& ins = bp->irBlock->instructions;
-        for (int i = 0; i < static_cast<int>(ins.size()); ++i) {
-            us.clear();
-            if (ins[i].op == OpRegistry::PHI) us.assign(ins[i].callArgs.begin(), ins[i].callArgs.end());
-            else InstrAccess::getUses(ins[i], us);
-            for (VReg u : us) readers[u].push_back({bp.get(), i});
+    // Collected at the first load that could split; most functions have none.
+    VRegLists<Site> readers;
+    bool collected = false;
+    auto collectReaders = [&] {
+        if (collected) return;
+        collected = true;
+        VRegList us;
+        for (auto& bp : cfg.blocks) {
+            if (!bp->reachable || !bp->irBlock) continue;
+            const auto& ins = bp->irBlock->instructions;
+            for (int i = 0; i < static_cast<int>(ins.size()); ++i) {
+                us.clear();
+                if (ins[i].op == OpRegistry::PHI) us.assign(ins[i].callArgs.begin(), ins[i].callArgs.end());
+                else InstrAccess::getUses(ins[i], us);
+                for (VReg u : us)
+                    if (u != NO_REG) readers.push(u, {bp.get(), i});
+            }
         }
-    }
+    };
     struct Split { CFGBlock* lb; int load; std::vector<Site> stores, copies; std::vector<SraPart> parts; };
     std::vector<Split> splits;
     for (const MemoryAccess* la : accs) {
@@ -829,12 +837,13 @@ static size_t splitQwordCopies(CFG& cfg, const SraAccessIndex& idx, const Memory
         // The partitions are the first end's that tiles in narrower exact partitions, and every
         // other end that tiles must tile the same; an end that does not keeps its qword accesses
         // beside the partition stores.
+        collectReaders();
         std::vector<Site> rs, copies;
         std::vector<VReg> work{ld.rd};
         while (!work.empty()) {
             const VReg v = work.back();
             work.pop_back();
-            for (const Site& s : readers[v]) {
+            for (const Site& s : readers.of(v)) {
                 const Instruction& r = s.block->irBlock->instructions[static_cast<size_t>(s.index)];
                 if ((r.op == Op::COPY || r.op == Op::MOV_RR) && r.rs1 == v && r.operandBytes() == 8 && !r.isRdFP() &&
                     !r.isRsFP() && x64::isVirtualReg(r.rd)) {

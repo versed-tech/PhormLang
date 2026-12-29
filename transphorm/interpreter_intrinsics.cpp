@@ -1031,7 +1031,7 @@ void Interpreter::intrinsic_destroy_closure(ExecutionContext& ctx, Instruction& 
 // An intrinsic only an emitter expansion calls (__preempt_slow, __preserve_thunk): the
 // interpreter runs the op the expansion came from, so reaching one here is a broken invariant.
 void Interpreter::intrinsic_lowered_only(ExecutionContext& /*ctx*/, Instruction& instr) {
-    throw std::logic_error(std::string("interpreter: '") + instr.funcName.c_str() +
+    throw std::logic_error(std::string("interpreter: '") + instr.funcName().c_str() +
                            "' is called only from an emitter expansion, never from IR");
 }
 
@@ -1419,7 +1419,7 @@ void Interpreter::intrinsic_decl_rename(ExecutionContext& ctx, Instruction& inst
         ctx.cpu.gpr[hwIndex(instr.callArgs[0])].val,
         reinterpret_cast<const char*>(ctx.cpu.gpr[hwIndex(instr.callArgs[1])].val));
 }
-// Param/return types are read off `functionDecl.type` (a function-
+// Param/return types are read off `functionDecl->type` (a function-
 // pointer TypeInfo whose `fields.types` carries [returnType, param0,
 // â€¦, paramN-1]). Pre-type-check, the parser already populated this
 // for explicitly-typed function decls.
@@ -1475,7 +1475,7 @@ void Interpreter::intrinsic_decl_return_type(ExecutionContext& ctx, Instruction&
 }
 
 // Struct-shaped accessors. The wrapped node must be STRUCT_DECL.
-// Reads `structDecl.fieldDecls` directly (each FIELD_DECL carries
+// Reads `structDecl->fieldDecls` directly (each FIELD_DECL carries
 // name + typeInfo).
 
 void Interpreter::intrinsic_decl_field_count(ExecutionContext& ctx, Instruction& instr) {
@@ -1493,8 +1493,8 @@ void Interpreter::intrinsic_decl_field_type(ExecutionContext& ctx, Instruction& 
 }
 
 // Enum-shaped accessors. The wrapped node must be ENUM_DECL. Reads
-// `enumDecl.variants` (each Variant holds name + payloadType which
-// is null for payloadless variants) and `enumDecl.tagType`.
+// `enumDecl->variants` (each Variant holds name + payloadType which
+// is null for payloadless variants) and `enumDecl->tagType`.
 
 void Interpreter::intrinsic_decl_variant_count(ExecutionContext& ctx, Instruction& instr) {
     ctx.cpu.gpr[x64::RAX] = phorm_decl_variant_count(ctx.cpu.gpr[hwIndex(instr.callArgs[0])].val);

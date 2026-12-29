@@ -49,12 +49,9 @@ thread_local std::function<Function*(CallableInfo*)> g_materializeImportedFn;
 // torn/corrupt serve. Also flags a poisoned (0xCC) Function pointer.
 static void serveDbgProbe(const char* where, const CallableInfo* callable, const Function* fn) {
     if (!kMacroDebug) return;
-    size_t bad = 0;
     uintptr_t fu = reinterpret_cast<uintptr_t>(fn);
     bool poison = fn && (fu < 0x10000 || (fu >> 47) != 0);
-    if (fn && !poison) for (const auto& b : fn->blocks)
-        if (b) for (const auto& in : b->instructions)
-            if (static_cast<uint32_t>(in.op) > 100000u) ++bad;
+    const size_t bad = poison ? 0 : countUnknownOps(fn);
     MACRO_LOG("serve %s '%s' fn=%p garbage=%zu%s", where,
               callable ? callable->mangledName.c_str() : "?", (const void*)fn, bad,
               poison ? " POISONED-FNPTR" : "");
@@ -198,14 +195,14 @@ void handle_leave_frame(ExecutionContext& ctx, Instruction& /*instr*/, Interpret
 static void fusedCmpJump(ExecutionContext& ctx, const Instruction& instr, Op jcc) {
     setCmpFlags(ctx.cpu, ctx.cpu.gpr[hwIndex(instr.rs1)], instr.fusedCmpImm(), instr.size);
     if (!evalCond(ctx.cpu.flags, jcc)) return;
-    ctx.pc = instr.targetBlock;
+    ctx.pc = instr.targetBlock();
     ctx.instrIndex = 0;
 }
 
 static void fusedTestJump(ExecutionContext& ctx, const Instruction& instr, Op jcc) {
     setLogicFlags(ctx.cpu, ctx.cpu.gpr[hwIndex(instr.rs1)] & ctx.cpu.gpr[hwIndex(instr.rs2)], instr.size);
     if (!evalCond(ctx.cpu.flags, jcc)) return;
-    ctx.pc = instr.targetBlock;
+    ctx.pc = instr.targetBlock();
     ctx.instrIndex = 0;
 }
 
@@ -276,8 +273,8 @@ void handle_switch_br(ExecutionContext& ctx, Instruction& instr, Interpreter& /*
         return static_cast<int64_t>(static_cast<uint64_t>(v) & mask);
     };
     int64_t tag = atWidth(ctx.cpu.gpr[hwIndex(instr.rs1)], instr.size);
-    BasicBlock* target = instr.targetBlock;  // default
-    for (const auto& c : instr.switchCases) {
+    BasicBlock* target = instr.targetBlock();  // default
+    for (const auto& c : instr.switchCases()) {
         if (tag == atWidth(c.caseValue, instr.size)) { target = c.target; break; }
     }
     ctx.pc = target;
@@ -294,8 +291,8 @@ static void requireCallTargetIntact(const Instruction& instr, const CallableInfo
                                     const char* site) {
     if (!callableLivenessOn()) return;
     requireLiveCallable(target, site);
-    if (instr.funcName != qualifiedCallName(target) && instr.funcName != target->mangledName) {
-        throw std::runtime_error(std::string(site) + ": CALL emitted for '" + instr.funcName.c_str()
+    if (instr.funcName() != qualifiedCallName(target) && instr.funcName() != target->mangledName) {
+        throw std::runtime_error(std::string(site) + ": CALL emitted for '" + instr.funcName().c_str()
             + "' now targets '" + qualifiedCallName(target).c_str()
             + "' -- its CallableInfo was freed and the memory reused");
     }
@@ -395,15 +392,15 @@ void handle_tail_jmp(ExecutionContext& ctx, Instruction& instr, Interpreter& int
     // point or shadow: the callee reuses this frame and its RETURN unwinds
     // straight to OUR caller, so the stack stays O(1) under tail recursion.
     // Args are already homed in the param registers by the preceding MOVs.
-    const CallableInfo* callableInfo = instr.callTarget;
+    const CallableInfo* callableInfo = instr.callTarget();
     if (!callableInfo) {
         throw std::runtime_error("TAIL_JMP : no callTarget for '" +
-                                 std::string(instr.funcName.c_str()) + "'");
+                                 std::string(instr.funcName().c_str()) + "'");
     }
     requireCallTargetIntact(instr, callableInfo, "TAIL_JMP");
     if (callableInfo->kind != CallableInfo::ImplKind::FUNCTION) {
         throw std::runtime_error("TAIL_JMP : callee '" +
-                                 std::string(instr.funcName.c_str()) +
+                                 std::string(instr.funcName().c_str()) +
                                  "' is not a direct Phorm function (TCO only marks those)");
     }
     // Resolve and adopt exactly as CALL does: the target may be a body FOREIGN to
@@ -641,7 +638,7 @@ void handle_func_addr(ExecutionContext& ctx, Instruction& instr, Interpreter& in
     // carries only the name: callTarget is deliberately not serialized.
     const CallableInfo* target = callTargetOf(instr, interp.getProgram().callables);
     if (!target || target->funcId == UINT32_MAX)
-        throw std::runtime_error(std::string("Function not found: ") + instr.funcName.c_str());
+        throw std::runtime_error(std::string("Function not found: ") + instr.funcName().c_str());
     ctx.cpu.gpr[hwIndex(instr.rd)] = static_cast<int64_t>(target->funcId);
 }
 
@@ -806,8 +803,8 @@ static void dispatchCallable(ExecutionContext& ctx, Instruction& instr,
         // XMM6`, callResult is 6, which < NUM_GPRS would otherwise
         // smash gpr[6] (== RSI) with stale RAX -- silently corrupting
         // a callee-saved register the caller is relying on.
-        if (!instr.isResultFP() && x64::isPhysicalIndex(instr.callResult)) {
-            ctx.cpu.gpr[hwIndex(instr.callResult)] =ctx.cpu.gpr[x64::RAX];
+        if (!instr.isResultFP() && x64::isPhysicalIndex(instr.callResult())) {
+            ctx.cpu.gpr[hwIndex(instr.callResult())] =ctx.cpu.gpr[x64::RAX];
         }
         // Same narrow-int return canonicalization callJitCode applies. An
         // intrinsic handler writes RAX through GPReg::set32 (or a raw
@@ -921,7 +918,7 @@ static void dispatchCallable(ExecutionContext& ctx, Instruction& instr,
         // would land every FP arg in the wrong XMM register. A hidden sret
         // pointer, when present, is already callArgs[0] (a leading GPR arg), so
         // classifying with hasSret=false places it correctly on both ABIs.
-        if (instr.callArgs.size() > instr.callArgTypes.size()) {
+        if (instr.callArgs.size() > instr.callArgTypes().size()) {
             throw std::runtime_error("CALL: callArgs.size() > callArgTypes.size()");
         }
         {
@@ -956,7 +953,7 @@ static void dispatchCallable(ExecutionContext& ctx, Instruction& instr,
         // here means a body was entered without it. Never the synthetic-call
         // sentinel (that is pushed directly, not via a CALL instr); pushing it
         // would mis-return (the RET reads it as the sentinel and returns early).
-        if (instr.returnPoint == nullptr) {
+        if (instr.returnPoint() == nullptr) {
             throw std::runtime_error(
                 std::string("CALL: unstamped return point for '")
                 + (ctx.currentFunction ? ctx.currentFunction->name.c_str() : "?")
@@ -969,20 +966,20 @@ static void dispatchCallable(ExecutionContext& ctx, Instruction& instr,
         // immutable during execution.
         ctx.cpu.gpr[x64::RSP] -= 8;
         if (kMacroDebug) {
-            uintptr_t rpu = reinterpret_cast<uintptr_t>(instr.returnPoint);
-            bool bad = instr.returnPoint != nullptr && (rpu < 0x10000 || (rpu >> 47) != 0);
+            uintptr_t rpu = reinterpret_cast<uintptr_t>(instr.returnPoint());
+            bool bad = instr.returnPoint() != nullptr && (rpu < 0x10000 || (rpu >> 47) != 0);
             // Flag a null RP too: an unstamped CALL mis-returns (adoptForDispatch is the guard).
-            const char* rpNote = instr.returnPoint == nullptr ? "  <<< NULL RP (UNSTAMPED)"
+            const char* rpNote = instr.returnPoint() == nullptr ? "  <<< NULL RP (UNSTAMPED)"
                                : bad ? "  <<< POISONED RP AT PUSH" : "";
             MACRO_LOG("CALL-push caller='%s' callee='%s' instr.returnPoint=%p rsp=%llx%s",
                       ctx.currentFunction ? ctx.currentFunction->name.c_str() : "?",
-                      callee->name.c_str(), (void*)instr.returnPoint,
+                      callee->name.c_str(), (void*)instr.returnPoint(),
                       (unsigned long long)ctx.cpu.gpr[x64::RSP].val, rpNote);
         }
         // Before the store: an exhausted stack would take it 8 bytes below the buffer.
         ctx.callStack.requireInBounds(ctx.cpu.gpr[x64::RSP], "CALL");
-        *reinterpret_cast<ReturnPoint**>(ctx.cpu.gpr[x64::RSP].val) = instr.returnPoint;
-        ctx.callChain.push_back(instr.returnPoint);
+        *reinterpret_cast<ReturnPoint**>(ctx.cpu.gpr[x64::RSP].val) = instr.returnPoint();
+        ctx.callChain.push_back(instr.returnPoint());
 
         DEEP_LOG("CALL " << callee->name.c_str()
                  << " RSP=" << std::hex << ctx.cpu.gpr[x64::RSP] << std::dec);
@@ -1004,10 +1001,10 @@ static void dispatchCallable(ExecutionContext& ctx, Instruction& instr,
 }
 
 void handle_call(ExecutionContext& ctx, Instruction& instr, Interpreter& interp) {
-    const CallableInfo* callableInfo = instr.callTarget;
+    const CallableInfo* callableInfo = instr.callTarget();
     if (!callableInfo) {
         throw std::runtime_error("CALL: no callTarget for '"
-                                 + std::string(instr.funcName.c_str()) + "' in '"
+                                 + std::string(instr.funcName().c_str()) + "' in '"
                                  + std::string(ctx.currentFunction
                                                    ? ctx.currentFunction->name.c_str() : "?")
                                  + "' (module '"
@@ -1016,7 +1013,7 @@ void handle_call(ExecutionContext& ctx, Instruction& instr, Interpreter& interp)
                                  + "')");
     }
     requireCallTargetIntact(instr, callableInfo, "CALL");
-    dispatchCallable(ctx, instr, interp, callableInfo, instr.funcName, false);
+    dispatchCallable(ctx, instr, interp, callableInfo, instr.funcName(), false);
 }
 
 void handle_call_indirect(ExecutionContext& ctx, Instruction& instr, Interpreter& interp) {
@@ -1475,7 +1472,7 @@ RuntimeOpRenderer getRuntimeOpRenderer(Op op) {
 // before FrameFinalize legitimately, anything else is the bug being reported).
 static EncoderInstruction listingForm(const Instruction& in) {
     EncoderInstruction e = opAndWidthOf(in.core());
-    if (const OpndAddr* a = std::get_if<OpndAddr>(&in.operand)) {
+    if (const OpndAddr* a = in.operandIf<OpndAddr>()) {
         e.disp        = a->disp;
         e.scale       = a->scale;
         e.segOverride = a->seg;
@@ -1573,7 +1570,7 @@ std::string renderInstr(const Instruction& instr) {
         if (o == OpRegistry::SPILL || o == OpRegistry::RELOAD) {
             out.append(" slot=");
             // Read without the throwing accessor: its diagnostic renders through here.
-            if (const OpndSpillSlot* s = std::get_if<OpndSpillSlot>(&instr.operand))
+            if (const OpndSpillSlot* s = instr.operandIf<OpndSpillSlot>())
                 out.append(std::to_string(s->slot));
             else
                 out.append("<" + operandText(instr) + ">");
@@ -1592,8 +1589,8 @@ std::string renderInstr(const Instruction& instr) {
         // at the first dump-time call site instead of hiding it behind a
         // "; unsupported" marker in the output.
         out = inphorm::formatInstr(listingAsEmitted(instr), inphorm::InstrView::Ir);
-        if (!std::holds_alternative<OpndAddr>(instr.operand) &&
-            !std::holds_alternative<OpndSlot>(instr.operand)) {
+        if (!instr.holdsOperand<OpndAddr>() &&
+            !instr.holdsOperand<OpndSlot>()) {
             out.append(" ; ");
             out.append(operandText(instr));
         }
@@ -1604,7 +1601,7 @@ std::string renderInstr(const Instruction& instr) {
     // which an address rendering never looks at, so `[slot +0]`, `[slot +8]` and
     // `[slot +336]` would all print as the SAME `[rip + N]`. Name the slot and the
     // offset so two accesses to different fields of one stack object never render alike.
-    if (std::holds_alternative<OpndSlot>(instr.operand)) {
+    if (instr.holdsOperand<OpndSlot>()) {
         out.append(" ; ");
         out.append(operandText(instr));
     }
@@ -1614,28 +1611,21 @@ std::string renderInstr(const Instruction& instr) {
     if (instr.hasFlag(FLAG_TBAA_FP)) out.append(" ; tbaa=fp");
     // Inside one element of a fixed buffer: alias analysis bounds it to the object's buffers.
     if (instr.hasFlag(FLAG_IN_BUFFER)) out.append(" ; in-buffer");
-    if (instr.fieldTag != 0) {
+    if (instr.fieldTag() != 0) {
         out.append(" ; field=");
-        out.append(describeFieldTag(instr.fieldTag));
+        out.append(describeFieldTag(instr.fieldTag()));
     }
     // A GLOBAL_ADDR's owning module is compiler-side state formatInstr cannot
     // see -- append it so a dump shows the base[gmod]+disp resolution, not a bare disp.
-    if (const OpndGlobal* g = std::get_if<OpndGlobal>(&instr.operand)) {
+    if (const OpndGlobal* g = instr.operandIf<OpndGlobal>()) {
         out.append(" @");
         out.append(g->module == sym::NO_MODULE ? "(no-module)" : g->module.c_str());
     }
-    // Append the resolved jump / branch target label -- ONLY for ops that
-    // genuinely carry a target. `targetBlock` lives in a UNION with
-    // `funcName` (ISymbol, for CALL) and `funcPtr` (Function*, for inline
-    // closures). Blindly checking `if (instr.targetBlock)` false-matches
-    // any CALL whose funcName index looks non-null when reinterpreted as
-    // a pointer -- then dereferencing hits a small integer address and
-    // AVs. Guard by op
-    // class : the base X86 jumps (isBranch) and the fused
+    // Append the resolved jump / branch target label: the base X86 jumps and the fused
     // CMP_RI_J* / TEST_RR_J* super-instructions.
-    if (isJumpOp(o) && instr.targetBlock) {
+    if (isJumpOp(o) && instr.targetBlock()) {
         out.append(" -> ");
-        out.append(instr.targetBlock->label.c_str());
+        out.append(instr.targetBlock()->label.c_str());
     }
     return out;
 }
@@ -1668,6 +1658,19 @@ void registerRuntimeOp(Op op, RuntimeOpLowering lowering, RuntimeOpRenderer rend
 
 bool isRuntimeOp(Op op) {
     return static_cast<size_t>(op) >= static_cast<size_t>(RUNTIME_OPS_BEGIN);
+}
+
+bool isKnownOp(Op op) {
+    return !isRuntimeOp(op) || runtimeIndexOf(op) < numRuntimeInstrs();
+}
+
+size_t countUnknownOps(const Function* fn) {
+    if (!fn) return 0;
+    size_t unknown = 0;
+    for (const auto& b : fn->blocks)
+        if (b) for (const auto& in : b->instructions)
+            if (!isKnownOp(in.op)) ++unknown;
+    return unknown;
 }
 
 bool isFusedCmpRiJcc(Op op) {
@@ -1813,10 +1816,10 @@ Op invertJccOp(Op op) {
 bool invertJccInPlace(Instruction& jcc, Instruction& jmp) {
     const Op inv = invertJccOp(jcc.op);
     if (inv == OpRegistry::NOP) return false;
-    BasicBlock* t1 = jcc.targetBlock;
+    BasicBlock* t1 = jcc.targetBlock();
     jcc.op = inv;
-    jcc.targetBlock = jmp.targetBlock;
-    jmp.targetBlock = t1;
+    jcc.setTargetBlock(jmp.targetBlock());
+    jmp.setTargetBlock(t1);
     const bool likely = jcc.hasFlag(FLAG_BRANCH_LIKELY);
     const bool unlikely = jcc.hasFlag(FLAG_BRANCH_UNLIKELY);
     jcc.clearFlag(FLAG_BRANCH_LIKELY);

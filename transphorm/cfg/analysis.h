@@ -7,9 +7,11 @@
 // Simplified analysis framework for the register-based IR pipeline.
 // Analyses compute information; transforms modify the CFG.
 
+#include <platphorm/flat_map.h>
+
 #include <transphorm/bump_arena.h>
 
-#include <transphorm/cfg/analysis_id.h>        // AnalysisId + AnalysisIdOf<T> map
+#include <transphorm/cfg/analysis_id.h>       // AnalysisId + AnalysisIdOf<T> map
 #include <transphorm/cfg/analysis_registry.h>  // AnalysisDesc + analysisDesc(AnalysisId) (data-keyed compute)
 #include <transphorm/cfg/change_kind.h>        // ChangeKind::Cfg / Instrs / Values / All (leaf header)
 
@@ -184,6 +186,19 @@ public:
         return modified;
     }
 
+    // runTransform's skip for work that is no TransformT: one rule of a pass, or a pass with
+    // arguments. `step` names it by its address, so every call passes the same pointer. `body`
+    // says whether it changed anything, and whoever runs a step that did must invalidate.
+    template<typename Body>
+    bool runStep(const char* step, CFG& cfg, Body&& body) {
+        const bool settled = isSettled(step);
+        if (settled && !verifiesSettled()) return false;
+        const bool modified = body();
+        if (!modified) stepSettledAt_[step] = irVersion_;
+        else if (settled) throwUnsettled(step, cfg);
+        return modified;
+    }
+
     // Invalidate cached results affected by the given change categories. A
     // cached analysis is dropped iff its affectedBy mask intersects `changed`.
     void invalidate(uint32_t changed) { invalidateKeeping(changed, nullptr); }
@@ -201,8 +216,9 @@ private:
     // Drop every cached result `changed` affects, except `keep`'s. Defined in analysis.cpp.
     void invalidateKeeping(uint32_t changed, const AnalysisId* keep);
 
-    // Whether `transform` last ran on the IR as it is now, and changed nothing.
+    // Whether `transform`, or the step, last ran on the IR as it is now, and changed nothing.
     bool isSettled(const std::type_info& transform) const;
+    bool isSettled(const char* step) const;
     static bool verifiesSettled();
     [[noreturn]] static void throwUnsettled(const char* transform, const CFG& cfg);
 
@@ -242,6 +258,7 @@ private:
     uint64_t irVersion_ = 0;
     // Per transform, the version it last ran on and left alone.
     std::unordered_map<std::type_index, uint64_t> settledAt_;
+    FlatMap<const char*, uint64_t> stepSettledAt_;   // the same for runStep's
     CallableRegistry& callables_;
     TypeRegistry& types_;
     // Per-function regalloc scratch. Right-sized initial slab (16 KB, not

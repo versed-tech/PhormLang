@@ -19,8 +19,8 @@ static BodyCalls readBodyCalls(const Function& f, const CallableRegistry& callab
         if (!blk) continue;
         for (const Instruction& in : blk->instructions) {
             if (in.op == OpRegistry::CALL) {
-                if (in.callTarget && called.insert(in.callTarget).second) out.calls.push_back(in.callTarget);
-                else if (!in.callTarget) complete = false;
+                if (in.callTarget() && called.insert(in.callTarget()).second) out.calls.push_back(in.callTarget());
+                else if (!in.callTarget()) complete = false;
             } else if (in.op == OpRegistry::FUNC_ADDR) {
                 const CallableInfo* target = callTargetOf(in, callables);
                 if (!target) complete = false;

@@ -198,7 +198,7 @@ struct LoweringWalk {
     static std::optional<RegAddr> regAddrOf(const Instruction& in) {
         // A load from a TLS slot or through a fixup has a memory operand that is no register
         // address (memOperand refuses it).
-        if (!hasMemOperand(in.op) || !std::holds_alternative<OpndAddr>(in.operand)) return std::nullopt;
+        if (!hasMemOperand(in.op) || !in.holdsOperand<OpndAddr>()) return std::nullopt;
         const MemOperand m = memOperand(in);
         const RegAddr* a = std::get_if<RegAddr>(&m);
         if (!a || a->index != NO_REG || a->seg != 0) return std::nullopt;
@@ -213,10 +213,10 @@ struct LoweringWalk {
     // An address the lowering materializes: a dispatch-table entry, the TLS entry, or a
     // plain constant.
     static SymVal addressOf(const Instruction& in, bool isMovImm) {
-        if (const auto* t = std::get_if<OpndTableEntry>(&in.operand))
+        if (const auto* t = in.operandIf<OpndTableEntry>())
             return {SymVal::Kind::TableSlot, 0, static_cast<int64_t>(t->funcId)};
-        if (std::holds_alternative<OpndTlsBlockFn>(in.operand)) return {SymVal::Kind::TlsEntry, 0, 0};
-        if (isMovImm && std::holds_alternative<OpndAddr>(in.operand)) return SymVal::constant(in.imm);
+        if (in.holdsOperand<OpndTlsBlockFn>()) return {SymVal::Kind::TlsEntry, 0, 0};
+        if (isMovImm && in.holdsOperand<OpndAddr>()) return SymVal::constant(in.imm);
         return {};
     }
 
@@ -267,7 +267,7 @@ struct LoweringWalk {
             }
             break;
         case Op::LEA_R:
-            if (!std::holds_alternative<OpndAddr>(in.operand)) {
+            if (!in.holdsOperand<OpndAddr>()) {
                 set(st, in.rd, addressOf(in, false));
                 return;
             }
@@ -360,11 +360,11 @@ struct LoweringWalk {
         for (size_t i = sp.begin; i < sp.end; ++i) {
             const Instruction& ins = sp.blk->instructions[i];
             if (isCondJumpOp(ins.op)) {
-                edge(ins.targetBlock, st);
+                edge(ins.targetBlock(), st);
                 continue;
             }
             if (ins.op == Op::X86_JMP) {
-                edge(ins.targetBlock, st);
+                edge(ins.targetBlock(), st);
                 return;
             }
             if (ins.op == OpRegistry::SWITCH_BR) {

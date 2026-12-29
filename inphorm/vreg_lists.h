@@ -45,6 +45,17 @@ struct VRegLists {
         const List l = listOf(v);
         return l.last == kEnd ? nullptr : &nodes[l.last].value;
     }
+    // The entry of a list of exactly one, null for any other. Good until the next push.
+    const T* single(VReg v) const {
+        const List l = listOf(v);
+        return l.first == l.last ? last(v) : nullptr;
+    }
+
+    // Every list emptied, the storage kept.
+    void clear() {
+        nodes.clear();
+        lists.clear();
+    }
 
     void push(VReg v, T value) {
         const uint32_t n = v.num();

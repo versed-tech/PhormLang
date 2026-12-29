@@ -387,7 +387,7 @@ void ClobberRun::checkUses(const ClobberVState& st, CFGBlock* blk, bool report, 
         for (size_t i = 0; i < in.callArgs.size(); ++i)
             checkUse(st, blk, report, in.callArgs[i], ((in.xmmArgMask >> i) & 1u) != 0 ? RegCls::Vec : RegCls::Gpr, idx, "callArg");
         if (in.op == OpRegistry::RETURN)
-            checkUse(st, blk, report, in.retValue, in.hasFlag(FLAG_RESULT_FP) ? RegCls::Vec : RegCls::Gpr, idx, "retValue");
+            checkUse(st, blk, report, in.retValue(), in.hasFlag(FLAG_RESULT_FP) ? RegCls::Vec : RegCls::Gpr, idx, "retValue");
     }
 }
 
@@ -406,7 +406,7 @@ void ClobberRun::applyCallEffects(ClobberVState& st, const Instruction& in) {
     });
     // A CALL leaves its result live in RAX/XMM0; a DROP yields
     // no value, so RAX stays clobbered.
-    if (x64::isPhysicalIndex(in.callResult)) (resFP ? st.xmm : st.gpr)[hwIndex(in.callResult)] = true;
+    if (x64::isPhysicalIndex(in.callResult())) (resFP ? st.xmm : st.gpr)[hwIndex(in.callResult())] = true;
     if (resFP) st.xmm[0] = true; else st.gpr[x64::RAX] = true;
     // A SysV aggregate of 9..16 bytes comes back in a PAIR, so
     // the SECOND return register is defined by the call too.
@@ -420,7 +420,7 @@ void ClobberRun::applyCallEffects(ClobberVState& st, const Instruction& in) {
     // not matter -- marking both candidates valid is correct
     // either way, since whichever the call did not use is dead
     // rather than wrongly live.
-    if (in.callReturnType && in.callReturnType->isPairSizedAggregate()) {
+    if (in.callReturnType() && in.callReturnType()->isPairSizedAggregate()) {
         st.gpr[x64::RDX] = true;
         // XMM0 as well as XMM1. FLAG_RESULT_FP is never set for
         // an aggregate return -- the result is not a scalar
@@ -879,7 +879,7 @@ static void verifyParamMarshal(CFG& cfg) {
         if (InstrAccess::isRdUse(in.op)) readSlot(in.rd, sh.rd, in.isRdFP());  // stores
         for (size_t i = 0; i < in.callArgs.size(); ++i)
             markRead(in.callArgs[i], ((in.xmmArgMask >> i) & 1u) != 0);
-        if (in.op == OpRegistry::RETURN) markRead(in.retValue, in.hasFlag(FLAG_RESULT_FP));
+        if (in.op == OpRegistry::RETURN) markRead(in.retValue(), in.hasFlag(FLAG_RESULT_FP));
 
         // Effects: a reg→reg move carries the source token; any other write
         // installs a non-arrival value. (Stores define no register.)
@@ -1079,7 +1079,7 @@ void phorm_verify::captureAsmEqualInputs(CFG& cfg) {
     };
     forEachAsmBlock(cfg, [&](CFGBlock& blk, size_t idx, const AsmBlockPayload&) {
         const auto& ins = blk.irBlock->instructions;
-        AsmBlockPayload& pl = fn->asmBlockPayloads[static_cast<size_t>(ins[idx].asmBlockPayloadIdx)];
+        AsmBlockPayload& pl = fn->asmBlockPayloads[static_cast<size_t>(ins[idx].asmBlockPayloadIdx())];
         pl.equalInputPinPairs.clear();
         std::map<std::pair<int, bool>, VReg> originOf;   // (pin, isXmm) -> marshalled value's origin
         for (size_t k = idx; k > 0; --k) {
@@ -1313,7 +1313,7 @@ static void forEachClassedOperand(const Instruction& in, bool callArgs, F&& f) {
     if (callArgs && in.op != OpRegistry::PHI)
         for (size_t i = 0; i < in.callArgs.size(); ++i)
             f(in.callArgs[i], ((in.xmmArgMask >> i) & 1u) != 0 ? RegCls::Vec : RegCls::Gpr, "callArg");
-    if (in.op == OpRegistry::RETURN) f(in.retValue, in.hasFlag(FLAG_RESULT_FP) ? RegCls::Vec : RegCls::Gpr, "retValue");
+    if (in.op == OpRegistry::RETURN) f(in.retValue(), in.hasFlag(FLAG_RESULT_FP) ? RegCls::Vec : RegCls::Gpr, "retValue");
 }
 
 // A register file's name in a verifier report.
@@ -1582,12 +1582,12 @@ void phorm_verify::checkStrictSsa(CFG& cfg, AnalysisManager& am, const char* sta
         if (!blk->reachable || !blk->irBlock || blk->irBlock->instructions.empty()) continue;
         const auto& ins = blk->irBlock->instructions;
         const Instruction& last = ins.back();
-        if (last.op != Op::X86_JMP || !last.targetBlock) continue;
+        if (last.op != Op::X86_JMP || !last.targetBlock()) continue;
         for (size_t i = 0; i + 1 < ins.size(); ++i)
-            if (isCondJumpOp(ins[i].op) && ins[i].targetBlock == last.targetBlock)
+            if (isCondJumpOp(ins[i].op) && ins[i].targetBlock() == last.targetBlock())
                 report(blk.get(), i, "parallel-edge",
                        "the conditional jump and the block's last jump both go to " +
-                           std::string(last.targetBlock->label.c_str()) + " | instr: " + rend(ins[i]));
+                           std::string(last.targetBlock()->label.c_str()) + " | instr: " + rend(ins[i]));
     }
     // An op that leaves an operand's register file to the instruction (a COPY, MEM_COPY /
     // MEM_ZERO's scratch: opshape Dynamic) takes it from the register there, which must be the
@@ -2940,17 +2940,15 @@ static bool zeroMergeDestinations(CFG& cfg) {
     for (auto& blk : cfg.blocks) {
         if (!blk->reachable || !blk->irBlock) continue;
         auto& instrs = blk->irBlock->instructions;
-        InstrVec out;
-        out.reserve(instrs.size());
-        for (Instruction& in : instrs) {
+        InstrInsertions zeros;
+        for (size_t i = 0; i < instrs.size(); ++i) {
+            const Instruction& in = instrs[i];
             if (isIntToFpConvert(in.op) && isVexUpperMerge(in.op) && in.rs1 == in.rd &&
-                !(!out.empty() && out.back().op == Op::VXORPS_ZERO_RR && out.back().rd == in.rd)) {
-                out.push_back(Instr::vxorps_zero(in.rd));
-                changed = true;
-            }
-            out.push_back(in);
+                !(i > 0 && instrs[i - 1].op == Op::VXORPS_ZERO_RR && instrs[i - 1].rd == in.rd))
+                zeros.emplace_back(i, Instr::vxorps_zero(in.rd));
         }
-        instrs = std::move(out);
+        changed = changed || !zeros.empty();
+        insertAtPositions(instrs, zeros);
     }
     return changed;
 }
@@ -3105,21 +3103,20 @@ size_t cleanBeforeLegacyInYmm(CFG& cfg) {
         if (!blk->reachable || !blk->irBlock) continue;
         bool dirty = entryDirty[blk.get()];
         auto& ins = blk->irBlock->instructions;
-        InstrVec out;
-        out.reserve(ins.size() + 1);
-        for (Instruction& in : ins) {
+        InstrInsertions cleans;
+        for (size_t i = 0; i < ins.size(); ++i) {
+            const Instruction& in = ins[i];
             if (dirty && legacy(in)) {
-                out.push_back(Instruction{Op::VZEROUPPER});
+                cleans.emplace_back(i, Instruction{Op::VZEROUPPER});
                 ++inserted;
                 dirty = false;
                 CFG_DEBUG_PRINT("YmmClean", "%s %s: VZEROUPPER before %s\n", fn->name.c_str(),
                                 blockId(blk.get()).c_str(), renderInstr(in).c_str());
             }
-            out.push_back(in);
             if (cleansYmm(*fn, in)) dirty = false;
             else if (dirties(in)) dirty = true;
         }
-        ins.swap(out);
+        insertAtPositions(ins, cleans);
     }
     return inserted;
 }
@@ -3315,11 +3312,11 @@ static bool cleanYmmAtBoundaries(CFG& cfg) {
         // a predecessor's.
         std::string dirtiedBy = dirty ? "a predecessor" : "";
         auto& ins = blk->irBlock->instructions;
-        InstrVec out;
-        out.reserve(ins.size() + 2);
-        for (Instruction& in : ins) {
+        InstrInsertions cleans;
+        for (size_t i = 0; i < ins.size(); ++i) {
+            Instruction& in = ins[i];
             if (isYmmBoundary(in) && dirty) {
-                out.push_back(Instruction{Op::VZEROUPPER});
+                cleans.emplace_back(i, Instruction{Op::VZEROUPPER});
                 changed = true;
                 dirty = false;
             }
@@ -3336,14 +3333,13 @@ static bool cleanYmmAtBoundaries(CFG& cfg) {
                                     dirtiedBy.c_str());
                 }
             }
-            out.push_back(in);
             if (cleansYmm(*fn, in)) dirty = false;
             else if (dirties(in)) {
                 dirty = true;
                 if (cfgDebugActive()) dirtiedBy = renderInstr(in);
             }
         }
-        ins.swap(out);
+        insertAtPositions(ins, cleans);
     }
     return changed;
 }
@@ -3615,8 +3611,8 @@ void OptimizationPipeline::lowerHighLevel(CFG& cfg, PipelineResult& result) {
             size_t pp = 0;
             for (auto& instr : blk->irBlock->instructions) {
                 std::string args;
-                if (instr.callResult != NO_REG) {
-                    args = " cres=" + std::to_string((int)instr.callResult.num());
+                if (instr.callResult() != NO_REG) {
+                    args = " cres=" + std::to_string((int)instr.callResult().num());
                 }
                 if (!instr.callArgs.empty()) {
                     args += " args=[";
@@ -3732,7 +3728,7 @@ static void chargeRuntimeCopies(CFG& cfg, const CallableRegistry& callables) {
         for (Instruction& in : blk->irBlock->instructions) {
             if (in.op != OpRegistry::CALL) continue;
             for (const auto& [plain, charged] : charging) {
-                if (in.callTarget != plain) continue;
+                if (in.callTarget() != plain) continue;
                 retargetCall(in, charged);
                 break;
             }
@@ -4203,20 +4199,19 @@ void OptimizationPipeline::finishFinalIr(CFG& cfg, PipelineResult& result) {
         for (auto& blk : cfg.blocks) {
             if (!blk || !blk->irBlock) continue;
             auto& instrs = blk->irBlock->instructions;
-            InstrVec out;
-            out.reserve(instrs.size());
-            for (Instruction& in : instrs) {
+            InstrInsertions zeros;
+            for (size_t i = 0; i < instrs.size(); ++i) {
+                const Instruction& in = instrs[i];
                 // A VEX twin (YmmFinalize's) is born with a defined merge source and no false
                 // dependency (vexMerge, zeroMergeDestinations, at every level): only the legacy
                 // forms are left here.
                 if (hasUndefUpperMerge(in.op) && !isVexUpperMerge(in.op) &&
                     (isIntToFpConvert(in.op) || in.rd != in.rs1)) {
-                    out.push_back(Instr::xorps_rr(in.rd, in.rd));
+                    zeros.emplace_back(i, Instr::xorps_rr(in.rd, in.rd));
                     result.hadChanges = true;
                 }
-                out.push_back(in);
             }
-            instrs = std::move(out);
+            insertAtPositions(instrs, zeros);
         } }
       result.passesRun++;
     }
@@ -4275,8 +4270,8 @@ void OptimizationPipeline::finishFinalIr(CFG& cfg, PipelineResult& result) {
                 // a slot as a slot, so it cannot pass for a concrete displacement.
                 Instruction& in = blk->irBlock->instructions[i];
                 std::string tgt;
-                if (in.targetBlock && isJumpOp(in.op)) {
-                    auto it = blockIds.find(in.targetBlock);
+                if (in.targetBlock() && isJumpOp(in.op)) {
+                    auto it = blockIds.find(in.targetBlock());
                     tgt = " => " + (it == blockIds.end() ? std::string("<not-in-cfg>")
                                                          : it->second);
                 }
@@ -4378,7 +4373,7 @@ void computeClobberMasks(Function& fn, CallableRegistry& callables, int depth) {
             // this function itself, is the ABI worst case. Never compute the callee's mask
             // from here: under the parallel backend another worker may still be building
             // its body. Only the mask its own pipeline published is read.
-            const Function* callee = InstrAccess::clobberMaskCallee(in.callTarget);
+            const Function* callee = InstrAccess::clobberMaskCallee(in.callTarget());
             written |= (callee && callee != &fn) ? callee->clobberMask : x64::kCallerSavedRegs;
         }
     }
@@ -4443,10 +4438,10 @@ std::vector<Function*> directCallees(const Function& fn) {
             // TAIL_JMP too: its target's mask feeds this function's summary mask (see the
             // note in computeClobberMasks), so it has to be driven to completion alongside
             // the ordinary callees or the summary silently widens to the conservative set.
-            if (in.op == OpRegistry::CALL || in.op == OpRegistry::TAIL_JMP) add(out, in.callTarget);
-            if (in.op == OpRegistry::FUNC_ADDR && in.callTarget) {
-                add(addressed, in.callTarget);
-                add(addressed, in.callTarget->actorCharging);
+            if (in.op == OpRegistry::CALL || in.op == OpRegistry::TAIL_JMP) add(out, in.callTarget());
+            if (in.op == OpRegistry::FUNC_ADDR && in.callTarget()) {
+                add(addressed, in.callTarget());
+                add(addressed, in.callTarget()->actorCharging);
             }
         }
     }
@@ -4494,7 +4489,7 @@ void forEachDropImpliedCallee(const Function& fn, TypeRegistry& types,
             } else if (TypeInfo::ConstPointer r = droppedCallResultType(in, types)) {
                 addDestructorOf(r);
             } else if (in.op == OpRegistry::DROP) {
-                addDestructorOf(in.callReturnType);
+                addDestructorOf(in.callReturnType());
             }
         }
     }
@@ -4503,10 +4498,10 @@ void forEachDropImpliedCallee(const Function& fn, TypeRegistry& types,
         for (const auto& blk : tpl.blocks) {
             if (!blk) continue;
             for (const auto& in : blk->instructions) {
-                if ((in.op == OpRegistry::CALL || in.op == OpRegistry::TAIL_JMP) && in.callTarget)
-                    visit(mapped(in.callTarget));
+                if ((in.op == OpRegistry::CALL || in.op == OpRegistry::TAIL_JMP) && in.callTarget())
+                    visit(mapped(in.callTarget()));
                 else if (in.op == OpRegistry::DROP)
-                    addDestructorOf(in.callReturnType);
+                    addDestructorOf(in.callReturnType());
             }
         }
     }

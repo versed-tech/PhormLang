@@ -23,6 +23,7 @@
 #include <transphorm/callable_registry.h>   // CallableInfo::signature
 #include <transphorm/const_fold.h>          // foldConstInt
 #include <transphorm/diagnostic.h>
+#include <transphorm/node_list.h>
 #include <transphorm/symbols.h>
 #include <transphorm/type_checker.h>
 #include <transphorm/type_registry.h>
@@ -219,14 +220,15 @@ private:
         });
     }
     // Whether a range loop's body runs at least once: both bounds constant, the range not empty.
-    bool runsOnce(const RangeForStmtData& r) const {
+    bool runsOnce(const Node& loop) const {
+        const RangeForStmtData& r = loop.rangeForStmt;
         if (!r.start || !r.end) return false;
         const std::optional<int64_t> lo = foldHere(*r.start), hi = foldHere(*r.end);
         if (!lo || !hi) return false;
         const bool isSigned = !r.loopVarType || types_.isSigned(r.loopVarType);
-        if (isSigned) return r.inclusive ? *lo <= *hi : *lo < *hi;
+        if (isSigned) return loop.rangeInclusive ? *lo <= *hi : *lo < *hi;
         const uint64_t ulo = static_cast<uint64_t>(*lo), uhi = static_cast<uint64_t>(*hi);
-        return r.inclusive ? ulo <= uhi : ulo < uhi;
+        return loop.rangeInclusive ? ulo <= uhi : ulo < uhi;
     }
     // The local `decl` declares, its state reset. A bool with an initializer is followed for its
     // guard only.
@@ -503,7 +505,7 @@ private:
 
     // The first `count` statements of a list, in the current scope; the first unreachable one is
     // reported for the rest.
-    void walkList(const std::vector<std::unique_ptr<Node>>& list, size_t count) {
+    void walkList(const NodeList& list, size_t count) {
         const Node* before = nullptr;
         bool reported = false;
         for (size_t i = 0; i < count; ++i) {
@@ -519,7 +521,7 @@ private:
             before = s;
         }
     }
-    void statements(const std::vector<std::unique_ptr<Node>>& list) {
+    void statements(const NodeList& list) {
         scopes_.emplace_back();
         walkList(list, list.size());
         scopes_.pop_back();
@@ -654,15 +656,15 @@ private:
             declareUntracked(s.rangeForStmt.varName);
             // A constant non-empty range is tested after its body, as a `do` loop is: no path
             // leaves it before one iteration.
-            loop(s, nullptr, *s.rangeForStmt.body, nullptr, runsOnce(s.rangeForStmt), true);
+            loop(s, nullptr, *s.rangeForStmt.body, nullptr, runsOnce(s), true);
             scopes_.pop_back();
             break;
         case NodeKind::FOREACH_STMT:
-            if (s.forEachStmt.source) expr(*s.forEachStmt.source);
+            if (s.forEachStmt->source) expr(*s.forEachStmt->source);
             scopes_.emplace_back();
-            declareUntracked(s.forEachStmt.elementName);
-            if (s.forEachStmt.hasIndex) declareUntracked(s.forEachStmt.indexName);
-            loop(s, nullptr, *s.forEachStmt.body, nullptr, false, true);
+            declareUntracked(s.forEachStmt->elementName);
+            if (s.forEachStmt->hasIndex) declareUntracked(s.forEachStmt->indexName);
+            loop(s, nullptr, *s.forEachStmt->body, nullptr, false, true);
             scopes_.pop_back();
             break;
         case NodeKind::BREAK_STMT:
@@ -704,7 +706,7 @@ private:
             if (s.yieldStmt.value) expr(*s.yieldStmt.value);
             break;
         case NodeKind::ASM_BLOCK:
-            for (const AsmConstraint& c : s.asmBlock.constraints) {
+            for (const AsmConstraint& c : s.asmBlock->constraints) {
                 if (!c.valueExpr) continue;
                 if (c.kind == AsmConstraintKind::Out) target(*c.valueExpr, Store::Value);
                 else if (c.kind == AsmConstraintKind::In) expr(*c.valueExpr);
@@ -825,10 +827,10 @@ private:
             if (e.lambda.body) nestedBody(*e.lambda.body);
             return;
         case NodeKind::CLOSURE:
-            if (e.closure.body) nestedBody(*e.closure.body);
+            if (e.closure->body) nestedBody(*e.closure->body);
             return;
         case NodeKind::COROUTINE_LITERAL:
-            if (e.coroutineLiteral.body) nestedBody(*e.coroutineLiteral.body);
+            if (e.coroutineLiteral->body) nestedBody(*e.coroutineLiteral->body);
             return;
         // Compile time: the body runs in the interpreter, a quote is a template.
         case NodeKind::RUN_EXPR:

@@ -11,6 +11,9 @@
 //   * placement: the same A at another offset gives the same bits;
 //   * Procrustes: B = A R0 recovers R0; R is orthogonal with noise added;
 //   * cosine similarity against the definition, both layouts, a zero row.
+//
+// COMPILED ONLY: the decompositions up to 64 x 64 take the interpreter most of a minute.
+// selftest-configs: jit-O0 jit-O2
 import std;
 import rng;
 import blas;

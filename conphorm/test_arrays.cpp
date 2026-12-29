@@ -232,8 +232,8 @@ TEST_CASE("Arrays - memcpy / memset with a sizeof<T>() size lower inline", "[arr
     for (const auto& block : specialized->blocks) {
         for (const auto& instr : block->instructions) {
             if (instr.op == OpRegistry::CALL &&
-                (instr.callTarget == rt.callables.builtins().mem_copy ||
-                 instr.callTarget == rt.callables.builtins().mem_set)) ++calls;
+                (instr.callTarget() == rt.callables.builtins().mem_copy ||
+                 instr.callTarget() == rt.callables.builtins().mem_set)) ++calls;
             if (instr.op == OpRegistry::MEM_COPY) ++inlineCopies;
             if (instr.op == OpRegistry::MEM_ZERO) ++inlineZeros;
         }

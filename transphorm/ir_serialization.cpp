@@ -132,15 +132,15 @@ static bool encodingCarriesSize(InstrEncoding enc) {
 }
 
 static int32_t operandWord(const Instruction& in) {
-    if (const OpndAddr* a = std::get_if<OpndAddr>(&in.operand)) {
+    if (const OpndAddr* a = in.operandIf<OpndAddr>()) {
         if (a->seg != 0) throwOperandWire(in, "a segment override has no wire form");
         return a->disp;
     }
-    if (const OpndGlobal* g = std::get_if<OpndGlobal>(&in.operand)) return g->offset;
-    if (const OpndTls* t = std::get_if<OpndTls>(&in.operand))       return t->offset;
-    if (const OpndRodata* r = std::get_if<OpndRodata>(&in.operand)) return r->offset;
-    if (const OpndMarker* m = std::get_if<OpndMarker>(&in.operand)) return m->offset;
-    if (const OpndFusedCmp* f = std::get_if<OpndFusedCmp>(&in.operand)) return f->imm;
+    if (const OpndGlobal* g = in.operandIf<OpndGlobal>()) return g->offset;
+    if (const OpndTls* t = in.operandIf<OpndTls>())       return t->offset;
+    if (const OpndRodata* r = in.operandIf<OpndRodata>()) return r->offset;
+    if (const OpndMarker* m = in.operandIf<OpndMarker>()) return m->offset;
+    if (const OpndFusedCmp* f = in.operandIf<OpndFusedCmp>()) return f->imm;
     // A slot is resolved by FrameFinalize, a spill slot by spill-slot lowering, a reloc id by the
     // emit lowering -- all before a module is written. A DROP never reaches a module.
     throwOperandWire(in, "an operand with no wire form reached the serializer");
@@ -153,7 +153,7 @@ static int8_t operandScale(const Instruction& in) {
 // The segment ops' owning module, written right after their word: the one other half
 // of an operand the wire carries.
 static ISymbol segmentModule(const Instruction& in) {
-    if (const OpndGlobal* g = std::get_if<OpndGlobal>(&in.operand)) return g->module;
+    if (const OpndGlobal* g = in.operandIf<OpndGlobal>()) return g->module;
     return operandAs<OpndTls>(in, "a TLS address").module;
 }
 
@@ -166,16 +166,17 @@ static ISymbol segmentModule(const Instruction& in) {
 static void writeCallArgTypes(const Instruction& in, std::vector<uint8_t>& buffer,
     const std::function<uint32_t(TypeInfo::ConstPointer)>& getTypeId)
 {
-    writeVal(buffer, static_cast<uint16_t>(in.callArgTypes.size()));
-    for (TypeInfo::ConstPointer t : in.callArgTypes)
+    writeVal(buffer, static_cast<uint16_t>(in.callArgTypes().size()));
+    for (TypeInfo::ConstPointer t : in.callArgTypes())
         writeVal(buffer, getTypeId(t));
 }
 
 static void readCallArgTypes(Instruction& in, const uint8_t* data, size_t& offset, size_t dataSize,
     const std::function<TypeInfo::ConstPointer(uint32_t)>& resolveTypeId)
 {
-    in.callArgTypes.resize(readVal<uint16_t>(data, offset, dataSize));
-    for (TypeInfo::ConstPointer& t : in.callArgTypes)
+    CallArgTypes& types = in.needCallData().argTypes;
+    types.resize(readVal<uint16_t>(data, offset, dataSize));
+    for (TypeInfo::ConstPointer& t : types)
         t = resolveTypeId(readVal<uint32_t>(data, offset, dataSize));
 }
 
@@ -359,7 +360,7 @@ size_t serializeInstruction(const Instruction& instr, std::vector<uint8_t>& buff
             break;
 
         case InstrEncoding::ENC_BLOCK:
-            writeVal(buffer, getBlockIndex(instr.targetBlock));
+            writeVal(buffer, getBlockIndex(instr.targetBlock()));
             break;
 
         case InstrEncoding::ENC_IMM:
@@ -379,9 +380,9 @@ size_t serializeInstruction(const Instruction& instr, std::vector<uint8_t>& buff
             // script-compiled call keeps working -- see the io_select
             // Message/Timeout sentinels.
             writeVal(buffer, instr.size);
-            if (direct) writeVal(buffer, getStringId(instr.funcName));
+            if (direct) writeVal(buffer, getStringId(instr.funcName()));
             else writeVReg(buffer, instr.rs1);
-            writeVReg(buffer, instr.callResult);
+            writeVReg(buffer, instr.callResult());
             uint16_t argCount = static_cast<uint16_t>(instr.callArgs.size());
             writeVal(buffer, argCount);
             for (uint16_t i = 0; i < argCount; i++) {
@@ -389,9 +390,9 @@ size_t serializeInstruction(const Instruction& instr, std::vector<uint8_t>& buff
             }
             writeCallArgTypes(instr, buffer, getTypeId);
             writeVal(buffer, instr.xmmArgMask);
-            writeVal(buffer, instr.allocScopeId);
-            writeVal(buffer, getTypeId(instr.callReturnType));   // null too: see writeCallArgTypes
-            writeVal(buffer, instr.numStackArgs);
+            writeVal(buffer, instr.allocScopeId());
+            writeVal(buffer, getTypeId(instr.callReturnType()));   // null too: see writeCallArgTypes
+            writeVal(buffer, instr.numStackArgs());
             break;
         }
 
@@ -406,7 +407,7 @@ size_t serializeInstruction(const Instruction& instr, std::vector<uint8_t>& buff
             // NO_REG / 0 for the common base+disp form.
             writeVReg(buffer, instr.rs2);
             writeVal(buffer, operandScale(instr));
-            writeFieldTag(buffer, instr.fieldTag);
+            writeFieldTag(buffer, instr.fieldTag());
             break;
 
         case InstrEncoding::ENC_ARITH_RM:
@@ -422,7 +423,7 @@ size_t serializeInstruction(const Instruction& instr, std::vector<uint8_t>& buff
             writeVal(buffer, operandScale(instr));
             writeVal(buffer, operandWord(instr));
             if (enc == InstrEncoding::ENC_ARITH_RM_IMM) writeVal(buffer, instr.imm);
-            writeFieldTag(buffer, instr.fieldTag);
+            writeFieldTag(buffer, instr.fieldTag());
             break;
 
         case InstrEncoding::ENC_RS1_RS2_RS3_SIZED:
@@ -472,11 +473,11 @@ size_t serializeInstruction(const Instruction& instr, std::vector<uint8_t>& buff
 
         case InstrEncoding::ENC_RETURN:
             writeVal(buffer, instr.flags);
-            writeVReg(buffer, instr.retValue);
+            writeVReg(buffer, instr.retValue());
             break;
 
         case InstrEncoding::ENC_FUNC_NAME_RD:
-            writeVal(buffer, getStringId(instr.funcName));
+            writeVal(buffer, getStringId(instr.funcName()));
             writeVReg(buffer, instr.rd);
             break;
 
@@ -488,7 +489,7 @@ size_t serializeInstruction(const Instruction& instr, std::vector<uint8_t>& buff
         case InstrEncoding::ENC_RS1_DISP_BLOCK:
             writeVReg(buffer, instr.rs1);
             writeVal(buffer, operandWord(instr));
-            writeVal(buffer, getBlockIndex(instr.targetBlock));
+            writeVal(buffer, getBlockIndex(instr.targetBlock()));
             writeVal(buffer, instr.size);
             writeVal(buffer, instr.flags);
             break;
@@ -496,7 +497,7 @@ size_t serializeInstruction(const Instruction& instr, std::vector<uint8_t>& buff
         case InstrEncoding::ENC_RS1_RS2_BLOCK:
             writeVReg(buffer, instr.rs1);
             writeVReg(buffer, instr.rs2);
-            writeVal(buffer, getBlockIndex(instr.targetBlock));
+            writeVal(buffer, getBlockIndex(instr.targetBlock()));
             writeVal(buffer, instr.size);
             writeVal(buffer, instr.flags);
             break;
@@ -513,9 +514,9 @@ size_t serializeInstruction(const Instruction& instr, std::vector<uint8_t>& buff
             // a negative case read back at 8 would compare a sign-extended imm against a
             // zero-extended scrutinee and miss the case.
             writeVal(buffer, instr.size);
-            writeVal(buffer, getBlockIndex(instr.targetBlock));
-            writeVal(buffer, static_cast<uint32_t>(instr.switchCases.size()));
-            for (const auto& c : instr.switchCases) {
+            writeVal(buffer, getBlockIndex(instr.targetBlock()));
+            writeVal(buffer, static_cast<uint32_t>(instr.switchCases().size()));
+            for (const auto& c : instr.switchCases()) {
                 writeVal(buffer, c.caseValue);
                 writeVal(buffer, getBlockIndex(c.target));
             }
@@ -526,7 +527,7 @@ size_t serializeInstruction(const Instruction& instr, std::vector<uint8_t>& buff
             // Payload itself is a function-level section (see
             // serializeAsmBlockPayload / deserializeAsmBlockPayload
             // called from module_writer::writeIR / module_reader).
-            writeVal(buffer, static_cast<uint32_t>(instr.asmBlockPayloadIdx));
+            writeVal(buffer, static_cast<uint32_t>(instr.asmBlockPayloadIdx()));
             writeVal(buffer, instr.size);
             break;
     }
@@ -569,7 +570,7 @@ Instruction deserializeInstruction(const uint8_t* data, size_t& offset, size_t d
     // A call's arguments onward, after its target: result, args, arg types, XMM mask, alloc
     // scope; then the return type; then the stack-arg count.
     auto readCallTail = [&]() {
-        instr.callResult = readVReg(data, offset, dataSize);
+        instr.setCallResult(readVReg(data, offset, dataSize));
         uint16_t argCount = readVal<uint16_t>(data, offset, dataSize);
         instr.callArgs.resize(argCount);
         for (uint16_t i = 0; i < argCount; i++) {
@@ -577,9 +578,9 @@ Instruction deserializeInstruction(const uint8_t* data, size_t& offset, size_t d
         }
         readCallArgTypes(instr, data, offset, dataSize, resolveTypeId);
         instr.xmmArgMask = readVal<uint16_t>(data, offset, dataSize);
-        instr.allocScopeId = readVal<int64_t>(data, offset, dataSize);
-        instr.callReturnType = resolveTypeId(readVal<uint32_t>(data, offset, dataSize));
-        instr.numStackArgs = readVal<uint32_t>(data, offset, dataSize);
+        instr.setAllocScopeId(readVal<int64_t>(data, offset, dataSize));
+        instr.setCallReturnType(resolveTypeId(readVal<uint32_t>(data, offset, dataSize)));
+        instr.setNumStackArgs(readVal<uint32_t>(data, offset, dataSize));
     };
 
     switch (enc) {
@@ -668,7 +669,7 @@ Instruction deserializeInstruction(const uint8_t* data, size_t& offset, size_t d
         case InstrEncoding::ENC_RD_RS1_DISP:
             instr.rd = readVReg(data, offset, dataSize);
             instr.rs1 = readVReg(data, offset, dataSize);
-            instr.operand = operandFromWire(instr, readVal<int32_t>(data, offset, dataSize), 0, ISymbol());
+            instr.setOperand(operandFromWire(instr, readVal<int32_t>(data, offset, dataSize), 0, ISymbol()));
             break;
 
         case InstrEncoding::ENC_RD_DISP:
@@ -680,12 +681,12 @@ Instruction deserializeInstruction(const uint8_t* data, size_t& offset, size_t d
                 ISymbol module;
                 if (instr.op == OpRegistry::GLOBAL_ADDR || instr.op == OpRegistry::TLS_ADDR)
                     module = getString(readVal<uint32_t>(data, offset, dataSize));
-                instr.operand = operandFromWire(instr, word, 0, module);
+                instr.setOperand(operandFromWire(instr, word, 0, module));
             }
             break;
 
         case InstrEncoding::ENC_BLOCK:
-            instr.targetBlock = blockAt(readVal<uint32_t>(data, offset, dataSize));
+            instr.setTargetBlock(blockAt(readVal<uint32_t>(data, offset, dataSize)));
             break;
 
         case InstrEncoding::ENC_IMM:
@@ -696,7 +697,7 @@ Instruction deserializeInstruction(const uint8_t* data, size_t& offset, size_t d
             instr.flags = readVal<InstrFlagBits>(data, offset, dataSize);
             instr.size = readVal<uint8_t>(data, offset, dataSize);
             uint32_t nameId = readVal<uint32_t>(data, offset, dataSize);
-            instr.funcName = getString(nameId);
+            instr.setFuncName(getString(nameId));
             // callTarget is resolved later, by the consumer that links the body
             // (not here, because cached module IR must not hold pointers into
             // one Runtime's registry)
@@ -719,9 +720,9 @@ Instruction deserializeInstruction(const uint8_t* data, size_t& offset, size_t d
             {
                 const int32_t word = readVal<int32_t>(data, offset, dataSize);
                 instr.rs2 = readVReg(data, offset, dataSize);
-                instr.operand = operandFromWire(instr, word, readVal<int8_t>(data, offset, dataSize), ISymbol());
+                instr.setOperand(operandFromWire(instr, word, readVal<int8_t>(data, offset, dataSize), ISymbol()));
             }
-            instr.fieldTag = readFieldTag(data, offset, dataSize);
+            instr.setFieldTag(readFieldTag(data, offset, dataSize));
             break;
 
         case InstrEncoding::ENC_ARITH_RM:
@@ -734,10 +735,10 @@ Instruction deserializeInstruction(const uint8_t* data, size_t& offset, size_t d
             instr.rs3 = readVReg(data, offset, dataSize);
             {
                 const int8_t scale = readVal<int8_t>(data, offset, dataSize);
-                instr.operand = operandFromWire(instr, readVal<int32_t>(data, offset, dataSize), scale, ISymbol());
+                instr.setOperand(operandFromWire(instr, readVal<int32_t>(data, offset, dataSize), scale, ISymbol()));
             }
             if (enc == InstrEncoding::ENC_ARITH_RM_IMM) instr.imm = readVal<int64_t>(data, offset, dataSize);
-            instr.fieldTag = readFieldTag(data, offset, dataSize);
+            instr.setFieldTag(readFieldTag(data, offset, dataSize));
             break;
 
         case InstrEncoding::ENC_RS1_RS2_RS3_SIZED:
@@ -787,20 +788,20 @@ Instruction deserializeInstruction(const uint8_t* data, size_t& offset, size_t d
 
         case InstrEncoding::ENC_RETURN:
             instr.flags = readVal<InstrFlagBits>(data, offset, dataSize);
-            instr.retValue = readVReg(data, offset, dataSize);
+            instr.setRetValue(readVReg(data, offset, dataSize));
             break;
 
         case InstrEncoding::ENC_FUNC_NAME_RD: {
             uint32_t nameId = readVal<uint32_t>(data, offset, dataSize);
-            instr.funcName = getString(nameId);
+            instr.setFuncName(getString(nameId));
             instr.rd = readVReg(data, offset, dataSize);
             break;
         }
 
         case InstrEncoding::ENC_RS1_DISP_BLOCK: {
             instr.rs1 = readVReg(data, offset, dataSize);
-            instr.operand = operandFromWire(instr, readVal<int32_t>(data, offset, dataSize), 0, ISymbol());
-            instr.targetBlock = blockAt(readVal<uint32_t>(data, offset, dataSize));
+            instr.setOperand(operandFromWire(instr, readVal<int32_t>(data, offset, dataSize), 0, ISymbol()));
+            instr.setTargetBlock(blockAt(readVal<uint32_t>(data, offset, dataSize)));
             instr.size = readVal<uint8_t>(data, offset, dataSize);
             instr.flags = readVal<InstrFlagBits>(data, offset, dataSize);
             break;
@@ -809,7 +810,7 @@ Instruction deserializeInstruction(const uint8_t* data, size_t& offset, size_t d
         case InstrEncoding::ENC_RS1_RS2_BLOCK: {
             instr.rs1 = readVReg(data, offset, dataSize);
             instr.rs2 = readVReg(data, offset, dataSize);
-            instr.targetBlock = blockAt(readVal<uint32_t>(data, offset, dataSize));
+            instr.setTargetBlock(blockAt(readVal<uint32_t>(data, offset, dataSize)));
             instr.size = readVal<uint8_t>(data, offset, dataSize);
             instr.flags = readVal<InstrFlagBits>(data, offset, dataSize);
             break;
@@ -822,19 +823,21 @@ Instruction deserializeInstruction(const uint8_t* data, size_t& offset, size_t d
         case InstrEncoding::ENC_SWITCH_BR: {
             instr.rs1 = readVReg(data, offset, dataSize);
             instr.size = readVal<uint8_t>(data, offset, dataSize);
-            instr.targetBlock = blockAt(readVal<uint32_t>(data, offset, dataSize));
+            instr.setTargetBlock(blockAt(readVal<uint32_t>(data, offset, dataSize)));
             uint32_t caseCount = readVal<uint32_t>(data, offset, dataSize);
-            instr.switchCases.reserve(caseCount);
+            SwitchCaseVec cases;
+            cases.reserve(caseCount);
             for (uint32_t i = 0; i < caseCount; ++i) {
                 int64_t caseValue = readVal<int64_t>(data, offset, dataSize);
-                instr.switchCases.push_back({caseValue, blockAt(readVal<uint32_t>(data, offset, dataSize))});
+                cases.push_back({caseValue, blockAt(readVal<uint32_t>(data, offset, dataSize))});
             }
+            instr.setSwitchCases(std::move(cases));
             break;
         }
 
         case InstrEncoding::ENC_ASM_BLOCK: {
             uint32_t idx = readVal<uint32_t>(data, offset, dataSize);
-            instr.asmBlockPayloadIdx = static_cast<int>(idx);
+            instr.setAsmBlockPayloadIdx(static_cast<int>(idx));
             instr.size = readVal<uint8_t>(data, offset, dataSize);
             break;
         }

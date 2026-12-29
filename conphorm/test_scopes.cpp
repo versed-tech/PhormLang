@@ -1,4 +1,4 @@
-// Local declarations and their scopes -- compile-artifact cases only.
+// Variable declarations and their scopes, a file's globals included -- compile-artifact cases only.
 //
 // A name is declared once in a scope: a second declaration in the same scope is refused
 // (the user's, 2026-11-09: there is no use for it, and it hides a slip, two copies of one
@@ -32,6 +32,41 @@ TEST_CASE("Scopes: twice in one scope is refused whatever the second one's type"
         }
     )");
     REQUIRE(rt.diag.hasError("'a' is already declared in this scope"));
+}
+
+// A file's globals are one scope. Accepted, the last value reached every reader, those between
+// the two declarations included.
+TEST_CASE("Scopes: a global declared twice is refused", "[scopes][typecheck]") {
+    Runtime rt;
+    typeCheckProgram(rt, R"(
+        const double LOW = 0.7;
+        function between() -> double { return LOW; }
+        const double LOW = 0.3;
+        function main() -> int { return between() > 0.5 ? 0 : 1; }
+    )");
+    REQUIRE(rt.diag.hasError("'LOW' is already declared in this scope (line 2)"));
+}
+
+TEST_CASE("Scopes: a global declared twice is refused in every form of declaration", "[scopes][typecheck]") {
+    const auto refused = [](const char* source) {
+        Runtime rt;
+        typeCheckProgram(rt, source);
+        return rt.diag.hasError("'g' is already declared in this scope");
+    };
+    REQUIRE(refused("int g = 1; double g = 2.0; function main() -> int { return 0; }"));
+    REQUIRE(refused("int f = 1, g = 2, g = 3; function main() -> int { return 0; }"));
+    REQUIRE(refused("const auto g = [1, 2]; const auto g = [3]; function main() -> int { return 0; }"));
+    REQUIRE(refused("export const int g = 1; const int g = 2; function main() -> int { return 0; }"));
+}
+
+TEST_CASE("Scopes: a local may have a global's name", "[scopes][typecheck]") {
+    Runtime rt;
+    typeCheckProgram(rt, R"(
+        int g = 1;
+        function other() -> int { int g = 2; return g; }
+        function main() -> int { return g + other() - 3; }
+    )");
+    REQUIRE(!rt.diag.hasErrors());
 }
 
 // The negative controls: shadowing in a nested scope, the same name in sibling scopes, and

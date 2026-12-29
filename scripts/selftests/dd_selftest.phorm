@@ -42,6 +42,38 @@ function worst_abs(function_ptr(dd) -> dd f, const u64* ref, i64 rows) -> double
     return w;
 }
 
+#noinline function f_cbrt(dd x) -> dd { return cbrt(x); }
+
+// cbrt over a power of 8 a step from 2^-1074 to 2^1021. In [1, 8) its error is (c^3 - a) / 3a; a
+// power of 8 times that value has the same root times the power of two.
+function check_cbrt() -> int {
+    double near = 0.0, scaled = 0.0;
+    for 0..64 : i {
+        const dd a = dd(1.0) + dd(double(7 * i)) / 64.0 + dd(double(i)) * 1.0e-20;
+        const dd c = f_cbrt(a);
+        near = fmax(near, fabs(to_double((c * c * c - a) / (a * 3.0))));
+    }
+    for 1..8 : x {   // few enough bits for the smallest subnormals too
+        const dd whole = double(x);
+        const dd root = f_cbrt(whole);
+        for -358..=340 : k {
+            const dd got = f_cbrt(ldexp(whole, 3 * k));
+            scaled = fmax(scaled, fabs(to_double((ldexp(got, -k) - root) / root)));
+        }
+    }
+    const double bound = 1.232595164407831e-32;   // 2^-106, the format's last bit
+    print(`  dd cbrt {near} (max relative error in [1, 8)), {scaled} (against the root in [1, 8), all magnitudes)`);
+    int f = ok("dd cbrt within 2^-104 in [1, 8)", near <= 4.0 * bound);
+    f += ok("dd cbrt is as close at every magnitude", scaled <= 4.0 * bound);
+    f += ok("dd cbrt of an exact cube", f_cbrt(27.0) == dd(3.0) && f_cbrt(1.0) == dd(1.0));
+    f += ok("dd cbrt of a negative", f_cbrt(-5.0) == -f_cbrt(5.0));
+    const double inf = 1.0 / 0.0;
+    f += ok("dd cbrt of 0 and of the infinities", f_cbrt(0.0) == dd(0.0) && f_cbrt(inf).hi == inf && f_cbrt(-inf).hi == -inf);
+    const double nan = f_cbrt(inf - inf).hi;
+    f += ok("dd cbrt of a NaN", nan != nan);
+    return f;
+}
+
 function main() -> int {
     int f = 0;
     const double bound = 4.930380657631324e-32;   // 2^-104
@@ -68,5 +100,6 @@ function main() -> int {
     const double wc = worst_abs(f_cos, &DD_COS_REF[0], DD_COS_REF_ROWS);
     print(`  dd cos {wc} (max absolute error over [-2 pi, 2 pi]; bound {bound})`);
     f += ok("dd cos within 2^-104 absolutely", wc <= bound);
+    f += check_cbrt();
     return f;
 }

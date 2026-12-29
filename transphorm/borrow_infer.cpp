@@ -8,6 +8,7 @@
 #include <transphorm/borrow_frame_audit.h>
 #include <transphorm/callable_registry.h>
 #include <transphorm/compile_timing.h>
+#include <transphorm/node_list.h>
 #include <transphorm/phorm_flags.h>   // kDumpBorrowFacts
 #include <transphorm/symbols.h>
 #include <transphorm/type_info.h>
@@ -449,7 +450,7 @@ struct BorrowInference {
     void stmtForEach(const Node& s);
     void stmtSwitch(const Node& s);
     void stmtAsm(const Node& s);
-    void stmts(const std::vector<std::unique_ptr<Node>>& list);
+    void stmts(const NodeList& list);
 
     // Field reads RELEASED from their owner: `x = o.f` (a declaration or a `=@`) of an owning
     // object's pointer field, followed in the same block by `o.f =@ ...` with nothing between
@@ -458,7 +459,7 @@ struct BorrowInference {
     // the rebind, and after it `o` frees it no more, so the read does not point into `o`
     // (valueMemberAccess). Only a named object (`o` a local or parameter), compared by name.
     FlatSet<const Node*> releasedReads_;
-    void noteReleasedReads(const std::vector<std::unique_ptr<Node>>& list);
+    void noteReleasedReads(const NodeList& list);
 };
 
 // How a type kind answers "does a value of it hold a pointer": never, always, as its base
@@ -2084,9 +2085,9 @@ BorrowOriginSet BorrowInference::valueOf(const Node& e) {
         case NodeKind::MEMBER_ACCESS:
             return valueMemberAccess(e);
         case NodeKind::CLOSURE:
-            return capturedContents(e.closure.capturedNames);
+            return capturedContents(e.closure->capturedNames);
         case NodeKind::COROUTINE_LITERAL:
-            return capturedContents(e.coroutineLiteral.capturedNames);
+            return capturedContents(e.coroutineLiteral->capturedNames);
         case NodeKind::BLOCK_EXPR:
             return valueBlockExpr(e);
         case NodeKind::ENUM_VARIANT_EXPR: {
@@ -2168,7 +2169,7 @@ static bool namesOrLeaves(const Node& n, ISymbol object) {
     return found;
 }
 
-void BorrowInference::noteReleasedReads(const std::vector<std::unique_ptr<Node>>& list) {
+void BorrowInference::noteReleasedReads(const NodeList& list) {
     for (size_t i = 0; i < list.size(); ++i) {
         const Node* read = list[i] ? namedFieldRead(*list[i]) : nullptr;
         if (!read) continue;
@@ -2185,7 +2186,7 @@ void BorrowInference::noteReleasedReads(const std::vector<std::unique_ptr<Node>>
     }
 }
 
-void BorrowInference::stmts(const std::vector<std::unique_ptr<Node>>& list) {
+void BorrowInference::stmts(const NodeList& list) {
     noteReleasedReads(list);
     for (const auto& s : list)
         if (s) stmt(*s);
@@ -2308,16 +2309,16 @@ void BorrowInference::stmtForEach(const Node& s) {
     // Only a coroutine's for-each is still one here (the checker desugars every other
     // into ordinary declarations). The element is the yielded value, a local of the
     // loop: it points at what the coroutine reaches, and a view of it dies with it.
-    BorrowOriginSet src = closure(objectsOf(place(*s.forEachStmt.source)));
-    src.addAll(closure(value(*s.forEachStmt.source)), nullptr);
+    BorrowOriginSet src = closure(objectsOf(place(*s.forEachStmt->source)));
+    src.addAll(closure(value(*s.forEachStmt->source)), nullptr);
     pushScope();
-    addContents(declare(&s.forEachStmt, s.forEachStmt.elementName, nullptr, s.getLocation()),
+    addContents(declare(&*s.forEachStmt, s.forEachStmt->elementName, nullptr, s.getLocation()),
                 kWholeField, src);
-    if (s.forEachStmt.hasIndex)
-        declare(&s.forEachStmt.indexName, s.forEachStmt.indexName, types_.builtins().t_size_t,
+    if (s.forEachStmt->hasIndex)
+        declare(&s.forEachStmt->indexName, s.forEachStmt->indexName, types_.builtins().t_size_t,
                 s.getLocation());
-    if (checking_) walkLoop(nullptr, *s.forEachStmt.body, nullptr, s.forEachStmt.label, false);
-    else stmt(*s.forEachStmt.body);
+    if (checking_) walkLoop(nullptr, *s.forEachStmt->body, nullptr, s.forEachStmt->label, false);
+    else stmt(*s.forEachStmt->body);
     popScope();
     popFrame();
 }
@@ -2369,9 +2370,9 @@ void BorrowInference::stmtSwitch(const Node& s) {
 
 void BorrowInference::stmtAsm(const Node& s) {
     BorrowOriginSet in;
-    for (const AsmConstraint& c : s.asmBlock.constraints)
+    for (const AsmConstraint& c : s.asmBlock->constraints)
         if (c.kind == AsmConstraintKind::In && c.valueExpr) in.addAll(value(*c.valueExpr), nullptr);
-    for (const AsmConstraint& c : s.asmBlock.constraints) {
+    for (const AsmConstraint& c : s.asmBlock->constraints) {
         if (!c.valueExpr) continue;
         if (trace_) traceSite_ = std::string("line ") + std::to_string(s.line) + " asm";
         if (c.kind == AsmConstraintKind::Out) store(place(*c.valueExpr), in);
@@ -2627,7 +2628,7 @@ uint32_t BorrowInference::makeTemp(const Node& e) {
 std::string BorrowInference::describeTemp(const Node& e) const {
     const TypeInfo* t = typeOf(e);
     const std::string type = t ? t->name.c_str() : "value";
-    if (e.kind == NodeKind::CALL && e.call.resolvedCallable && !e.call.isConstructorCall)
+    if (e.kind == NodeKind::CALL && e.call.resolvedCallable && !e.isConstructorCall)
         return "the `" + type + "` returned by `" + e.call.resolvedCallable->name.c_str() + "`";
     return "a temporary `" + type + "`";
 }
@@ -2790,7 +2791,7 @@ void BorrowInference::walkLoop(const Node* cond, const Node& body, const Node* i
 std::vector<BorrowFinding> BorrowInference::check(const Node& decl) {
     if (decl.kind != NodeKind::FUNCTION_DECL)
         throw std::logic_error("borrow check: a body that is not a FUNCTION_DECL");
-    const FunctionDeclData& fd = decl.functionDecl;
+    const FunctionDeclData& fd = *decl.functionDecl;
     beginFunction(fd);
     fnDecl_ = &decl;
     checking_ = true;
@@ -2809,7 +2810,7 @@ std::vector<BorrowFinding> BorrowInference::check(const Node& decl) {
 BorrowFacts BorrowInference::infer(const Node& decl, std::vector<const CallableInfo*>& callees) {
     if (decl.kind != NodeKind::FUNCTION_DECL)
         throw std::logic_error("borrow inference: a body that is not a FUNCTION_DECL");
-    const FunctionDeclData& fd = decl.functionDecl;
+    const FunctionDeclData& fd = *decl.functionDecl;
     beginFunction(fd);
     fnDecl_ = &decl;
     callees_ = &callees;

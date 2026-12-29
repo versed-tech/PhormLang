@@ -40,7 +40,7 @@ std::optional<RelocTarget> fixupTargetOf(const Instruction& in) {
             return std::nullopt;
         }
         else static_assert(kUnhandledAlternative<T>, "fixupTargetOf: an InstrOperand alternative with no arm");
-    }, in.operand);
+    }, in.operand());
 }
 
 FixupField fixupFieldOf(const Instruction& in, const RelocTarget& t) {

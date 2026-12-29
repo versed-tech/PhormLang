@@ -63,10 +63,10 @@ ImplicitOperands implicitOperands(Op op);
 ImplicitOperands implicitOperands(const InstrCore& instr);
 
 // The registers alone.
-inline PhysRegSet implicitDefs(Op op) { return implicitOperands(op).defs; }
-inline PhysRegSet implicitUses(Op op) { return implicitOperands(op).uses; }
-inline PhysRegSet implicitDefs(const InstrCore& instr) { return implicitOperands(instr).defs; }
-inline PhysRegSet implicitUses(const InstrCore& instr) { return implicitOperands(instr).uses; }
+PhysRegSet implicitDefs(Op op);
+PhysRegSet implicitUses(Op op);
+PhysRegSet implicitDefs(const InstrCore& instr);
+PhysRegSet implicitUses(const InstrCore& instr);
 
 // Every physical register an encoded instruction writes: `rd` when the op defines it (not a
 // use-only rd, not a no-def op) and it is physical, plus the implicit defs. A CALL's are its

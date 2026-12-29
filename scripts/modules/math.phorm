@@ -2944,7 +2944,7 @@ export #inline function pow_exact(float x, float y) -> float {
 // test settles it, an exact case exactly, else in dd -- whose ~2^-100 is far past what any float
 // x^y not exactly a rounding boundary needs. The rare path is a vector loop's per-lane call, which
 // must write no memory: every value here is a scalar (a struct returned through a slot is a write),
-// and dd's exp and log are inline.
+// dd's log is inline, and its exp is in a function of its own that takes and returns scalars.
 #inline function powf_cr(float x, float y) -> float {
     const u32 ix = bit_cast<u32>(x);
     if (ix >= u32(0x00800000)) {
@@ -2953,8 +2953,11 @@ export #inline function pow_exact(float x, float y) -> float {
     }
     const float e = powf_exact_case(x, y);
     if (e >= 0.0f) return e;
-    return to_float(exp(dd(double(y)) * log(dd(double(x)))));
+    const dd t = dd(double(y)) * log(dd(double(x)));
+    return powf_exp(t.hi, t.lo);
 }
+// e^(hi + lo) as a float. Apart from powf_rare so that the two compile side by side.
+#noinline function powf_exp(double hi, double lo) -> float { return to_float(exp(dd(hi, lo))); }
 
 // A positive finite double as d = odd_mant(d) 2^odd_exp(d), the integer odd.
 #inline function sig_bits(double d) -> u64 {
@@ -3031,7 +3034,7 @@ function pow_small(u64 m, i64 n) -> u64 {
     }
     const i64 e2 = neg ? -ey : ey;
     if (e2 < -1000 || e2 > 1000) return no;   // far outside the float range: dd's 0 or inf
-    return float(double(p) * to_double(exp2(double(e2))));
+    return float(double(p) * power_of_two(e2));
 }
 
 // pow of floats by the MATH_F32 define.

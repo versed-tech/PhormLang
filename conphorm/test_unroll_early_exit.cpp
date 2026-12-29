@@ -111,7 +111,7 @@ TEST_CASE("early-exit unroll: the fall-out is wired through ee.rem",
     const BasicBlock* jumpedFrom = nullptr;
     for (auto& b : fn.blocks)
         for (const Instruction& in : b->instructions)
-            if (in.targetBlock == rem) jumpedFrom = b.get();
+            if (in.targetBlock() == rem) jumpedFrom = b.get();
     CHECK(jumpedFrom != nullptr);
 
     // And it must actually TEST something: a compare, then two ways out (carry
@@ -121,7 +121,7 @@ TEST_CASE("early-exit unroll: the fall-out is wired through ee.rem",
     CHECK(isFlagSettingCompare(rem->instructions.front().op));
     int targets = 0;
     for (const Instruction& in : rem->instructions)
-        if (in.targetBlock) ++targets;
+        if (in.targetBlock()) ++targets;
     CHECK(targets == 2);
 }
 

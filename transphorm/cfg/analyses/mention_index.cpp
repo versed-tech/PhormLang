@@ -22,7 +22,7 @@ void MentionIndex::add(CFGBlock* b, VReg v) {
 
 void MentionIndex::note(CFGBlock* b, const Instruction& in) {
     add(b, in.rd); add(b, in.rs1); add(b, in.rs2); add(b, in.rs3); add(b, in.mask);
-    add(b, in.callResult); add(b, in.retValue);
+    add(b, in.callResult()); add(b, in.retValue());
     for (VReg a : in.callArgs) add(b, a);
 }
 

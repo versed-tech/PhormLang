@@ -85,7 +85,7 @@ public:
     // SIZE_MAX rather than a throw, because "not in a region" is a state this
     // structure already represents and every consumer already handles --
     // setupRegionLayout skips such a block (`rid >= numRegions`), it then carries
-    // rowBaseByBlock == SIZE_MAX, and isVRegLiveAt returns false for it. The
+    // rowCountByBlock == 0, and isVRegLiveAt returns false for it. The
     // conservative answer for an unknown block is exactly right: a block the map
     // never saw cannot be the one whose regional liveness is being asked about.
     size_t regionOf(const CFGBlock* block) const {

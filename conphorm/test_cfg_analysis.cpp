@@ -121,15 +121,19 @@ struct BusyTestTransform : TransformBase {
     }
 };
 
+// A small function and a manager for it, and whether a skipped step runs all the same.
+struct SkippedStepFixture {
+    Runtime rt;
+    std::unique_ptr<CFG> cfg = buildCFGForMain(rt, kReturn42Main);
+    AnalysisManager am{rt.callables};
+    const bool verifying = kVerify.asBool();
+    SkippedStepFixture() { REQUIRE(cfg); }
+};
+
 // A transform that left the function alone has nothing to do until something changes it, so the
 // next call is skipped. Under PHORM_VERIFY it runs all the same, and a change is an error.
-TEST_CASE("CFG: a transform that changed nothing is skipped until the function changes",
-          "[cfg][analysis]") {
-    Runtime rt;
-    auto cfg = buildCFGForMain(rt, kReturn42Main);
-    REQUIRE(cfg);
-    AnalysisManager am(rt.callables);
-    const bool verifying = kVerify.asBool();
+TEST_CASE_METHOD(SkippedStepFixture, "CFG: a transform that changed nothing is skipped until the function changes",
+                 "[cfg][analysis]") {
     IdleTestTransform::runs = BusyTestTransform::runs = 0;
     BusyTestTransform::left = 1;
 
@@ -160,6 +164,35 @@ TEST_CASE("CFG: a transform that changed nothing is skipped until the function c
         CHECK_FALSE(am.runTransform<BusyTestTransform>(*cfg));
         BusyTestTransform::left = 1;
         CHECK_THROWS_AS(am.runTransform<BusyTestTransform>(*cfg), std::logic_error);
+    }
+}
+
+// runStep skips by the same rule, a step at a time: one that changed nothing waits for an edit,
+// one that changed something is due again, and another step's call settles neither.
+TEST_CASE_METHOD(SkippedStepFixture, "CFG: a step that changed nothing is skipped until the function changes",
+                 "[cfg][analysis]") {
+    const char* const idle = "IdleStep";
+    const char* const busy = "BusyStep";
+    int idleRuns = 0, busyRuns = 0, left = 1;
+    auto runIdle = [&] { return am.runStep(idle, *cfg, [&] { ++idleRuns; return false; }); };
+    auto runBusy = [&] { return am.runStep(busy, *cfg, [&] { ++busyRuns; return left-- > 0; }); };
+
+    CHECK_FALSE(runIdle());
+    CHECK_FALSE(runIdle());
+    CHECK(idleRuns == (verifying ? 2 : 1));
+
+    CHECK(runBusy());
+    am.invalidate(ChangeKind::Instrs);
+    CHECK_FALSE(runBusy());
+    CHECK(busyRuns == 2);
+    idleRuns = 0;
+    CHECK_FALSE(runIdle());
+    CHECK(idleRuns == 1);
+
+    // A change with nothing edited since the step left the function alone.
+    if (verifying) {
+        left = 1;
+        CHECK_THROWS_AS(runBusy(), std::logic_error);
     }
 }
 

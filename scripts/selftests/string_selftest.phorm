@@ -484,6 +484,39 @@ function main() -> int {
     fails += eq_s("backtick \\u{...}", `\u{430}\u{1F600}`, "\u{430}\u{1F600}");
     fails += eq_s("backtick \\{ \\} and {{ }}", `\{x\} {{y}}`, "{x} {y}");
     fails += eq_s("and interpolation beside them", `\x41{two}\u{42}`, "A2B");
+    // Where the text runs and the expressions of a backtick string start and end.
+    fails += eq_s("an empty backtick string", ``, "");
+    fails += eq_s("an expression alone", `{two}`, "2");
+    fails += eq_s("expressions side by side", `{two}{two + 1}`, "23");
+    fails += eq_s("a brace pair before and after an expression", `{{{two}}}`, "{2}");
+    fails += eq_s("a closing brace alone is text", `a}b{two}c}`, "a}b2c}");
+    fails += eq_s("a string with braces in an expression", `<{len("}{}")}>`, "<3>");
+    fails += eq_s("an escaped quote in an expression's string", `<{len("\"}")}>`, "<2>");
+    fails += eq_s("a backslash before the closing quote", `<{len("}\\")}>`, "<2>");
+    fails += eq_s("braces nested in an expression", `<{two + { int one = 1; one }}>`, "<3>");
+    fails += eq_s("a text run past the inline size", `0123456789{{0123456789}}0123456789{two}`,
+                  "0123456789{0123456789}01234567892");
+    fails += eq_z("a zero byte in a text run", len(`a\0b{two}`), 4);
+    fails += eq_z("a zero scalar in a text run", len(`\u{0}{two}\x00`), 3);
+    fails += eq_s("one-letter escapes", `\n\t\r\\\"{two}`, "\n\t\r\\\"2");
+    fails += eq_s("an unknown escape is kept as written", `\q{two}\``, "\\q2`");
+    fails += eq_s("braces by their codes are text", `\x7B{two}\u{7d}`, "{2}");
+    fails += eq_s("the highest byte and scalar", `\xff\u{10FFFF}`, "\xff\u{10FFFF}");
+
+    // A code point of each length, onto strings that fit inline, grow past that, and are on the heap.
+    int wrong = 0;
+    for 0..40 : n {
+        string ascii, two_bytes, three, four;
+        for 0..n : _ { ascii += 'a'; two_bytes += 'a'; three += 'a'; four += 'a'; }
+        const string before = ascii;
+        append_codepoint(&ascii, 0x41);
+        append_codepoint(&two_bytes, 0x430);
+        append_codepoint(&three, 0x20AC);
+        append_codepoint(&four, 0x1F600);
+        if (ascii != before + "A" || two_bytes != before + "\u{430}" || three != before + "\u{20AC}" ||
+            four != before + "\u{1F600}") { ++wrong; }
+    }
+    fails += eq_i("append_codepoint at every length around the inline size", wrong, 0);
 
     return fails;
 }

@@ -127,7 +127,7 @@ void TypeChecker::checkOwnHookHandlers(Program& program) {
     for (size_t i = 0; i < program.statements.size(); ++i) {
         const Node* decl = declarationOf(program.statements[i].get());
         if (!decl) continue;
-        if (decl->kind == NodeKind::FUNCTION_DECL) byName.emplace(decl->functionDecl.name, i);
+        if (decl->kind == NodeKind::FUNCTION_DECL) byName.emplace(decl->functionDecl->name, i);
         else if (decl->kind == NodeKind::GLOBAL_VAR_DECL) byName.emplace(decl->globalVarDecl.name, i);
     }
 
@@ -155,7 +155,7 @@ void TypeChecker::checkOwnHookHandlers(Program& program) {
             const Node* decl = declarationOf(&statement);
             // A template is checked per specialization; only what it names is needed here.
             const bool isTemplate = decl->kind == NodeKind::FUNCTION_DECL &&
-                (!decl->functionDecl.typeParams.empty() || !decl->functionDecl.valueParams.empty());
+                (!decl->functionDecl->typeParams.empty() || !decl->functionDecl->valueParams.empty());
             if (!isTemplate) {
                 checkStmt(statement);
                 checkedSplices_.insert(&statement);

@@ -257,9 +257,9 @@ void writeNodeJson(std::ostream& os, const Node& n) {
         case NodeKind::STRUCT_LITERAL:
             os << ",\"typeName\":";
             writeJsonString(os, n.structLiteral.typeName);
-            if (!n.structLiteral.module.empty()) {
+            if (!n.moduleQualifier.empty()) {
                 os << ",\"module\":";
-                writeJsonString(os, n.structLiteral.module);
+                writeJsonString(os, n.moduleQualifier);
             }
             writeChildArray(os, "fieldValues", n.structLiteral.fieldValues,
                             childrenOpen, firstRole);
@@ -268,9 +268,9 @@ void writeNodeJson(std::ostream& os, const Node& n) {
         case NodeKind::IDENTIFIER:
             os << ",\"name\":";
             writeJsonString(os, n.identifier.name);
-            if (!n.identifier.module.empty()) {
+            if (!n.moduleQualifier.empty()) {
                 os << ",\"module\":";
-                writeJsonString(os, n.identifier.module);
+                writeJsonString(os, n.moduleQualifier);
             }
             if (!n.identifier.explicitTypeArgs.empty()) {
                 os << ",\"typeArgs\":[";
@@ -309,11 +309,11 @@ void writeNodeJson(std::ostream& os, const Node& n) {
             break;
 
         case NodeKind::CALL:
-            if (n.call.isConstructorCall) {
+            if (n.isConstructorCall) {
                 os << ",\"isConstructorCall\":true";
-                if (n.call.constructedType) {
+                if (n.constructedType()) {
                     os << ",\"constructedType\":";
-                    writeTypeRef(os, n.call.constructedType);
+                    writeTypeRef(os, n.constructedType());
                 }
             }
             writeChildSingle(os, "callee", n.call.callee.get(),
@@ -346,27 +346,27 @@ void writeNodeJson(std::ostream& os, const Node& n) {
             break;
 
         case NodeKind::CLOSURE:
-            if (n.closure.type) {
+            if (n.closure->type) {
                 os << ",\"type\":";
-                writeTypeRef(os, n.closure.type);
+                writeTypeRef(os, n.closure->type);
             }
-            writeNameList(os, "params", n.closure.paramNames);
-            writeNameList(os, "captures", n.closure.capturedNames);
-            writeChildSingle(os, "body", n.closure.body.get(),
+            writeNameList(os, "params", n.closure->paramNames);
+            writeNameList(os, "captures", n.closure->capturedNames);
+            writeChildSingle(os, "body", n.closure->body.get(),
                              childrenOpen, firstRole);
             break;
 
         case NodeKind::COROUTINE_LITERAL:
-            if (n.coroutineLiteral.type) {
+            if (n.coroutineLiteral->type) {
                 os << ",\"type\":";
-                writeTypeRef(os, n.coroutineLiteral.type);
+                writeTypeRef(os, n.coroutineLiteral->type);
             }
-            if (n.coroutineLiteral.yieldType) {
+            if (n.coroutineLiteral->yieldType) {
                 os << ",\"yieldType\":";
-                writeTypeRef(os, n.coroutineLiteral.yieldType);
+                writeTypeRef(os, n.coroutineLiteral->yieldType);
             }
-            writeNameList(os, "params", n.coroutineLiteral.paramNames);
-            writeChildSingle(os, "body", n.coroutineLiteral.body.get(),
+            writeNameList(os, "params", n.coroutineLiteral->paramNames);
+            writeChildSingle(os, "body", n.coroutineLiteral->body.get(),
                              childrenOpen, firstRole);
             break;
 
@@ -380,9 +380,9 @@ void writeNodeJson(std::ostream& os, const Node& n) {
             writeJsonString(os, n.enumVariantExpr.enumName);
             os << ",\"variantName\":";
             writeJsonString(os, n.enumVariantExpr.variantName);
-            if (!n.enumVariantExpr.module.empty()) {
+            if (!n.moduleQualifier.empty()) {
                 os << ",\"module\":";
-                writeJsonString(os, n.enumVariantExpr.module);
+                writeJsonString(os, n.moduleQualifier);
             }
             if (n.enumVariantExpr.emptyConstruct)
                 os << ",\"emptyConstruct\":true";
@@ -496,7 +496,7 @@ void writeStmtJson(std::ostream& os, const Node& n, bool& childrenOpen, bool& fi
         case NodeKind::RANGE_FOR_STMT:
             os << ",\"varName\":";
             writeJsonString(os, n.rangeForStmt.varName);
-            os << ",\"inclusive\":" << (n.rangeForStmt.inclusive ? "true" : "false");
+            os << ",\"inclusive\":" << (n.rangeInclusive ? "true" : "false");
             writeChildSingle(os, "start", n.rangeForStmt.start.get(),
                              childrenOpen, firstRole);
             writeChildSingle(os, "end",   n.rangeForStmt.end.get(),
@@ -530,15 +530,15 @@ void writeStmtJson(std::ostream& os, const Node& n, bool& childrenOpen, bool& fi
 
         case NodeKind::FOREACH_STMT:
             os << ",\"elementName\":";
-            writeJsonString(os, n.forEachStmt.elementName);
-            if (n.forEachStmt.hasIndex) {
+            writeJsonString(os, n.forEachStmt->elementName);
+            if (n.forEachStmt->hasIndex) {
                 os << ",\"indexName\":";
-                writeJsonString(os, n.forEachStmt.indexName);
+                writeJsonString(os, n.forEachStmt->indexName);
             }
-            os << ",\"isConst\":" << (n.forEachStmt.isConst ? "true" : "false");
-            writeChildSingle(os, "source", n.forEachStmt.source.get(),
+            os << ",\"isConst\":" << (n.forEachStmt->isConst ? "true" : "false");
+            writeChildSingle(os, "source", n.forEachStmt->source.get(),
                              childrenOpen, firstRole);
-            writeChildSingle(os, "body",   n.forEachStmt.body.get(),
+            writeChildSingle(os, "body",   n.forEachStmt->body.get(),
                              childrenOpen, firstRole);
             break;
 
@@ -626,7 +626,7 @@ void writeDeclOrDirectiveJson(std::ostream& os, const Node& n, bool& childrenOpe
                               bool& firstRole) {
     switch (n.kind) {
         case NodeKind::FUNCTION_DECL: {
-            const auto& fd = n.functionDecl;
+            const auto& fd = *n.functionDecl;
             os << ",\"name\":";
             writeJsonString(os, fd.name);
             os << ",\"isOperator\":" << (fd.isOperator ? "true" : "false");
@@ -652,7 +652,7 @@ void writeDeclOrDirectiveJson(std::ostream& os, const Node& n, bool& childrenOpe
         }
 
         case NodeKind::ENUM_DECL: {
-            const auto& ed = n.enumDecl;
+            const auto& ed = *n.enumDecl;
             os << ",\"name\":";
             writeJsonString(os, ed.name);
             if (ed.tagType) {
@@ -678,7 +678,7 @@ void writeDeclOrDirectiveJson(std::ostream& os, const Node& n, bool& childrenOpe
         }
 
         case NodeKind::STRUCT_DECL: {
-            const auto& sd = n.structDecl;
+            const auto& sd = *n.structDecl;
             os << ",\"name\":";
             writeJsonString(os, sd.name);
             writeNameList(os, "typeParams", sd.typeParams);
@@ -733,7 +733,7 @@ void writeDeclOrDirectiveJson(std::ostream& os, const Node& n, bool& childrenOpe
         }
 
         case NodeKind::COROUTINE_FUNCTION_DECL: {
-            const auto& fd = n.coroutineFunctionDecl;
+            const auto& fd = *n.coroutineFunctionDecl;
             os << ",\"name\":";
             writeJsonString(os, fd.name);
             if (fd.type) {
@@ -767,7 +767,7 @@ void writeDeclOrDirectiveJson(std::ostream& os, const Node& n, bool& childrenOpe
             break;
 
         case NodeKind::ACTOR_FUNCTION_DECL: {
-            const auto& ad = n.actorFunctionDecl;
+            const auto& ad = *n.actorFunctionDecl;
             os << ",\"name\":";
             writeJsonString(os, ad.name);
             if (ad.type) {
@@ -826,10 +826,10 @@ void writeDeclOrDirectiveJson(std::ostream& os, const Node& n, bool& childrenOpe
             break;
         case NodeKind::ASM_BLOCK: {
             os << ",\"mode\":\""
-               << (n.asmBlock.mode == AsmMode::PIN ? "pin" : "shim") << '"';
-            os << ",\"instrCount\":" << n.asmBlock.instructions.size();
-            os << ",\"localCount\":" << n.asmBlock.locals.size();
-            os << ",\"constraintCount\":" << n.asmBlock.constraints.size();
+               << (n.asmBlock->mode == AsmMode::PIN ? "pin" : "shim") << '"';
+            os << ",\"instrCount\":" << n.asmBlock->instructions.size();
+            os << ",\"localCount\":" << n.asmBlock->locals.size();
+            os << ",\"constraintCount\":" << n.asmBlock->constraints.size();
             // Constraint operands are ordinary expressions, and they are the ONLY
             // place an `#asm` block references Phorm variables -- so they must
             // appear under `children` or a consumer walking the tree for
@@ -837,7 +837,7 @@ void writeDeclOrDirectiveJson(std::ostream& os, const Node& n, bool& childrenOpe
             // operands name machine registers and block-local `local` slots,
             // neither of which is a Node.
             std::vector<const Node*> operands;
-            for (const auto& c : n.asmBlock.constraints)
+            for (const auto& c : n.asmBlock->constraints)
                 if (c.valueExpr) operands.push_back(c.valueExpr.get());
             writeChildArray(os, "constraintOperands", operands,
                             childrenOpen, firstRole);

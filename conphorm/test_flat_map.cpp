@@ -1,6 +1,7 @@
 #include <inphorm/vreg_lists.h>
 
 #include <platphorm/flat_map.h>
+#include <platphorm/grouped_lists.h>
 #include <platphorm/phorm_asan.h>
 
 #include <conphorm/catch.hpp>
@@ -8,6 +9,7 @@
 #include <cstdint>
 #include <memory>
 #include <random>
+#include <stdexcept>
 #include <string>
 #include <unordered_map>
 #include <utility>
@@ -18,7 +20,7 @@ TEST_CASE("FlatMap: the same answers as unordered_map under random operations", 
     for (uint32_t keys : {6u, 12u, 300u, 20000u}) {
         std::mt19937 rng(keys);
         FlatMap<uint32_t, std::string> flat;
-        FlatMap<uint32_t, std::string> model;
+        std::unordered_map<uint32_t, std::string> model;
         for (int step = 0; step < 60000; ++step) {
             const uint32_t k = rng() % keys * 64;   // multiples: the low bits alone do not tell keys apart
             const uint32_t op = rng() % 100;
@@ -127,6 +129,38 @@ TEST_CASE("FlatMap: values are built and destroyed once each", "[flat_map]") {
     REQUIRE(counted.use_count() == 1);
 }
 
+TEST_CASE("GroupedLists: each group's entries in the order given", "[flat_map]") {
+    std::mt19937 rng(7);
+    for (uint32_t groups : {1u, 5u, 400u}) {
+        std::vector<GroupedLists<int>::Entry> entries;
+        std::vector<std::vector<int>> want(groups);
+        for (int i = 0; i < 900; ++i) {
+            const uint32_t g = rng() % groups;
+            if (g % 3 == 1) continue;   // groups left empty, the last of the five among them
+            entries.push_back({g, i});
+            want[g].push_back(i);
+        }
+        GroupedLists<int> lists;
+        // Twice: a second build replaces the first.
+        for (int round = 0; round < 2; ++round) {
+            lists.build(groups, entries);
+            REQUIRE(lists.size() == groups);
+            REQUIRE(lists.values.size() == entries.size());
+            for (uint32_t g = 0; g < groups; ++g)
+                REQUIRE(std::vector<int>(lists[g].begin(), lists[g].end()) == want[g]);
+            REQUIRE(lists[groups].empty());
+        }
+    }
+
+    GroupedLists<int> none;
+    REQUIRE(none.size() == 0);
+    REQUIRE(none[0].empty());
+    none.build(0, std::vector<GroupedLists<int>::Entry>{});
+    REQUIRE(none.size() == 0);
+    REQUIRE(none[0].empty());
+    REQUIRE_THROWS_AS(none.build(2, std::vector<GroupedLists<int>::Entry>{{2, 1}}), std::logic_error);
+}
+
 TEST_CASE("VRegLists: each register's entries in the order appended", "[flat_map]") {
     const VReg a = VReg::virt(200, RegCls::Gpr, 8, false), b = VReg::virt(130, RegCls::Vec, 8, false);
     const VReg never = VReg::virt(5000, RegCls::Gpr, 8, false);
@@ -145,6 +179,10 @@ TEST_CASE("VRegLists: each register's entries in the order appended", "[flat_map
     REQUIRE(entries(lists, b) == std::vector<int>{2});
     REQUIRE(*lists.last(a) == 3);
     REQUIRE(entries(lists, never).empty());
+    REQUIRE(lists.single(a) == nullptr);
+    REQUIRE(lists.single(never) == nullptr);
+    REQUIRE(lists.single(b) != nullptr);
+    REQUIRE(*lists.single(b) == 2);
 
     // One list appended to while another is walked, the buffer growing under the walk.
     for (int x = 4; x < 100; ++x) lists.push(a, x);
@@ -154,4 +192,9 @@ TEST_CASE("VRegLists: each register's entries in the order appended", "[flat_map
 
     REQUIRE_THROWS(lists.push(NO_REG, 1));
     REQUIRE(lists.empty(NO_REG));
+
+    lists.clear();
+    REQUIRE(lists.empty(a));
+    lists.push(b, 5);
+    REQUIRE(entries(lists, b) == std::vector<int>{5});
 }

@@ -33,7 +33,7 @@ constexpr double kSoftHot = 0.75, kSoftCold = 0.25;
 // side where x lies at that edge.
 constexpr int64_t kTypeEdge = 64;
 bool typeEdgeGuard(const Instruction* jcc, const Instruction* cmp, bool& takenIsEdge) {
-    if (!jcc || !cmp || !jcc->targetBlock || cmp->op != Op::CMP_RI) return false;
+    if (!jcc || !cmp || !jcc->targetBlock() || cmp->op != Op::CMP_RI) return false;
     const int w = (cmp->size >= 1 && cmp->size <= 4) ? cmp->size : 8;
     const int64_t hi = w >= 8 ? INT64_MAX : (int64_t(1) << (8 * w - 1)) - 1;
     const int64_t lo = -hi - 1;
@@ -151,7 +151,7 @@ bool BranchProbRun::applyBranchHint(CFGBlock* B, size_t n) {
         if (jcc && (rare || jcc->hasFlag(FLAG_BRANCH_LIKELY))) {
             std::vector<bool> hot(2);
             for (size_t s = 0; s < 2; ++s)
-                hot[s] = (B->successors[s]->irBlock == jcc->targetBlock) != rare;
+                hot[s] = (B->successors[s]->irBlock == jcc->targetBlock()) != rare;
             if (hot[0] != hot[1]) {
                 assignTwoGroupProb(B, hot, kLoopHot, kLoopCold);
                 return true;
@@ -210,7 +210,7 @@ bool BranchProbRun::applyTypeExtreme(CFGBlock* B, size_t n) {
         if (typeEdgeGuard(jcc, cmp, takenIsEdge)) {
             std::vector<bool> hot(2);
             for (size_t s = 0; s < 2; ++s) {
-                const bool isTaken = B->successors[s]->irBlock == jcc->targetBlock;
+                const bool isTaken = B->successors[s]->irBlock == jcc->targetBlock();
                 hot[s] = isTaken != takenIsEdge;
             }
             assignTwoGroupProb(B, hot, kLoopHot, kLoopCold);
@@ -389,7 +389,7 @@ bool BranchProbRun::applyOpcode(CFGBlock* B, size_t n) {
             cmp && (cmp->op == Op::CMP_RI || cmp->op == Op::TEST_RI ||
                     ((cmp->op == Op::CMP_RR || cmp->op == Op::TEST_RR) &&
                      (isUniqueConstDef(cmp->rs2) || isUniqueConstDef(cmp->rs1))));
-        if (jcc && jcc->targetBlock && cmpAgainstConst) {
+        if (jcc && jcc->targetBlock() && cmpAgainstConst) {
             // JE branches when EQUAL, so its target is the cold side; JNE is
             // the mirror.
             const bool takenIsEqual = (jcc->op == Op::X86_JE);
@@ -398,7 +398,7 @@ bool BranchProbRun::applyOpcode(CFGBlock* B, size_t n) {
                 // successors are CFGBlock*, the branch target is the IR
                 // BasicBlock* -- match through the CFG node's irBlock.
                 const bool isTaken =
-                    (B->successors[s]->irBlock == jcc->targetBlock);
+                    (B->successors[s]->irBlock == jcc->targetBlock());
                 hot[s] = isTaken ? !takenIsEqual : takenIsEqual;
             }
             assignTwoGroupProb(B, hot, kSoftHot, kSoftCold);

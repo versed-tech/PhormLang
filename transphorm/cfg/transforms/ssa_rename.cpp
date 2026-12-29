@@ -35,7 +35,7 @@ size_t insertPointForEdge(const BasicBlock& pred, const BasicBlock* succ) {
     const auto& instrs = pred.instructions;
     for (size_t i = instrs.size(); i-- > 0; ) {
         const Instruction& in = instrs[i];
-        if (isJumpOp(in.op) && in.targetBlock == succ) return i;
+        if (isJumpOp(in.op) && in.targetBlock() == succ) return i;
     }
     return instrs.empty() ? 0 : instrs.size() - 1;
 }
@@ -82,7 +82,7 @@ void renameUsesVia(Instruction& instr, CurrentName&& currentName)
     }
 
     if (op == OpRegistry::RETURN) {
-        renameField(instr.retValue);
+        if (VReg* value = instr.retValueSlot()) renameField(*value);
     }
 }
 
@@ -155,7 +155,7 @@ VReg defToRewrite(const Instruction& instr) {
     }
 
     if (isCallOp(op)) {
-        return x64::isVirtualReg(instr.callResult) ? instr.callResult : NO_REG;
+        return x64::isVirtualReg(instr.callResult()) ? instr.callResult() : NO_REG;
     }
 
     // RMW arithmetic / bitwise / shift / unary: rd is a pure def post-
@@ -172,7 +172,7 @@ VReg rewriteDef(Instruction& instr, VReg fresh) {
     if (orig == NO_REG) return NO_REG;
 
     if (isCallOp(instr.op))
-        instr.callResult = fresh;
+        instr.setCallResult(fresh);
     else
         instr.rd = fresh;
     return orig;
@@ -272,7 +272,7 @@ static void placePhisForVar(
             }
             // Initial phi inputs: same vreg from every predecessor.
             // Replaced during the rename pass's successor-input fill.
-            std::vector<VReg> inputs(blk->predecessors.size(), v);
+            VRegArgs inputs(blk->predecessors.size(), v);
             blk->irBlock->instructions.insert(
                 blk->irBlock->instructions.begin(),
                 Instr::phi(v, std::move(inputs)));

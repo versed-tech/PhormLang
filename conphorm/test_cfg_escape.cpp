@@ -109,7 +109,9 @@ TEST_CASE("Escape: Query methods", "[cfg][escape]") {
         }
     )", nullptr, [](const EscapeInfo& info) {
         // Test escape queries work without crash
-        for (const auto& [varId, varInfo] : info.varInfo) {
+        for (const VarEscapeInfo& varInfo : info.varInfo.entries) {
+            if (!varInfo) continue;
+            const VReg varId = varInfo.virtReg;
             EscapeState state = info.getState(varId);
             bool escapes = info.escapes(varId);
             bool addrTaken = info.isAddressTaken(varId);

@@ -1,0 +1,21 @@
+// Regression: a module whose actor calls a specialization another module built generates its actor
+// version from the template again, and the bodies it checks for that name globals of modules this
+// one does not import. The rebuild saw no module's globals, so the compile stopped with
+// "specializing 'climb_all@int' again for its actor version: Undefined variable 'STEP'".
+//
+// The failure is the import's: this program did not compile.
+import string;
+import testkit;
+import actor_rebuild_job_mod;
+import actor_rebuild_outer_mod;
+
+function main() -> int {
+    expect_checks(2);
+    actor<climber>* worker = spawn(climber, 0, 100);
+    while (alive(worker)) { }
+    // Each start climbs by 5 to the first of its steps at or past 100: 20 rounds of
+    // 100 + 101 + 102 + 103 + 104.
+    int fails = eq_i("the actor's sum", g_ar_sum, 10200);
+    fails += eq_i("the same sum outside an actor", climb_ints(0, 100), 10200);
+    return fails;
+}

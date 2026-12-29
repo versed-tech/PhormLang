@@ -86,8 +86,8 @@ int64_t comparisonOffset(const MemoryLocation& L) {
 
 // See the declaration in memory_location.h for the contract.
 const TypeInfo* ownedRegisterResultType(const Instruction& call, TypeRegistry& types) {
-    if (call.callResult == NO_REG) return nullptr;
-    TypeInfo::ConstPointer t = call.callReturnType;
+    if (call.callResult() == NO_REG) return nullptr;
+    TypeInfo::ConstPointer t = call.callReturnType();
     if (!t || !types.needsCleanup(t) || t->returnByAddress()) return nullptr;
     return t;
 }
@@ -111,7 +111,7 @@ std::vector<std::pair<int64_t, int64_t>> collectCleanupObjects(const CFG& cfg,
                 const int64_t begin = in.markerSlotOffset();
                 objects.emplace_back(begin, begin + static_cast<int64_t>(t->size));
             } else if (TypeInfo::ConstPointer r = droppedCallResultType(in, types)) {
-                owned.emplace(in.callResult, r);
+                owned.emplace(in.callResult(), r);
             }
         }
     }
@@ -227,12 +227,12 @@ bool aliasProveEnabled() {
 // different fresh-allocation call sites cannot alias. `realloc` is deliberately
 // excluded -- it can return its own input pointer.
 static bool isFreshAllocCall(const Instruction* d) {
-    if (!d || d->op != OpRegistry::CALL || d->callTarget == nullptr)
+    if (!d || d->op != OpRegistry::CALL || d->callTarget() == nullptr)
         return false;
     static const ISymbol kAlloc    = ISYM("alloc");
     static const ISymbol kMalloc   = ISYM("malloc");
     static const ISymbol kEnvAlloc = ISYM("__env_alloc");
-    const ISymbol n = d->callTarget->name;
+    const ISymbol n = d->callTarget()->name;
     return n == kAlloc || n == kMalloc || n == kEnvAlloc;
 }
 
@@ -734,7 +734,7 @@ bool separatedByType(MemAccessClass a, MemAccessClass b) {
 }
 
 uint32_t fieldTagOf(const Instruction& in) {
-    return fieldTagBytes(in.fieldTag) == in.operandBytes() ? in.fieldTag : 0;
+    return fieldTagBytes(in.fieldTag()) == in.operandBytes() ? in.fieldTag() : 0;
 }
 
 bool separatedByField(uint32_t a, uint32_t b) {

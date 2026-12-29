@@ -296,7 +296,7 @@ CallableRegistry::PendingSpecialization::PendingSpecialization(PendingSpecializa
 CallableRegistry::PendingSpecialization& CallableRegistry::PendingSpecialization::operator=(PendingSpecialization&&) noexcept = default;
 
 bool CallableRegistry::PendingSpecialization::compiles() const {
-    return ast->kind == NodeKind::FUNCTION_DECL && (!ast->functionDecl.isInline || needsBody);
+    return ast->kind == NodeKind::FUNCTION_DECL && (!ast->functionDecl->isInline || needsBody);
 }
 
 std::string CallableRegistry::renderTypeName(TypeInfo::ConstPointer t) {
@@ -578,7 +578,7 @@ bool CallableRegistry::paramsNameBareModuleType(const TypeInfo::Signature& sig) 
 }
 
 ISymbol CallableRegistry::mangleName(ISymbol name,
-                                     const std::vector<TypeInfo::ConstPointer>& typeArgs,
+                                     std::span<const TypeInfo::ConstPointer> typeArgs,
                                      const TypeInfo::Signature& signature) {
     // A well-formed signature is [returnType, firstParam, ...] -- always >= 2
     // ([returnType, void] for no-param functions). Throw (not assert): asserts
@@ -632,7 +632,7 @@ ISymbol CallableRegistry::mangleName(ISymbol name, const TypeInfo::Signature& si
 }
 
 ISymbol CallableRegistry::mangleFunctionRef(ISymbol name,
-                                            const std::vector<TypeInfo::ConstPointer>& explicitTypeArgs,
+                                            std::span<const TypeInfo::ConstPointer> explicitTypeArgs,
                                             TypeInfo::ConstPointer fnPtr) {
     const auto& sig = fnPtr->fields.types;
     bool needsTypeArgsPrefix = !explicitTypeArgs.empty() && sig.size() >= 2 && sig[1] &&
@@ -641,7 +641,7 @@ ISymbol CallableRegistry::mangleFunctionRef(ISymbol name,
 }
 
 ISymbol CallableRegistry::mangleOperatorName(ISymbol lexeme, Fixity fixity,
-                                             const std::vector<TypeInfo::ConstPointer>& typeArgs,
+                                             std::span<const TypeInfo::ConstPointer> typeArgs,
                                              const TypeInfo::Signature& signature) {
     ISymbol base = mangleName(lexeme, typeArgs, signature);
     if (fixity != Fixity::POSTFIX) return base;
@@ -862,7 +862,7 @@ CallableInfo* CallableRegistry::get(ISymbol mangledName, ISymbol module) const {
 }
 
 CallableInfo* CallableRegistry::callableForDecl(const Node& decl, ISymbol module) const {
-    const FunctionDeclData& fd = decl.functionDecl;
+    const FunctionDeclData& fd = *decl.functionDecl;
     if (CallableInfo* ci = get(fd.mangledName, module)) return ci;
     for (CallableInfo* ci : getOverloads(fd.name))
         if (ci && ci->declAst == &decl) return ci;
@@ -1066,11 +1066,11 @@ CallableInfo* CallableRegistry::registerGeneric(ISymbol name, TypeInfo::Signatur
     Node* astRaw = astTemplate.get();
     ownedGenericAsts_.push_back(std::move(astTemplate));
     info->genericAst = astRaw;
-    info->operatorFlag = astRaw->functionDecl.isOperator;
+    info->operatorFlag = astRaw->functionDecl->isOperator;
     if (info->operatorFlag) {
-        info->fixity = astRaw->functionDecl.fixity;
+        info->fixity = astRaw->functionDecl->fixity;
     }
-    info->isInline = astRaw->functionDecl.isInline;
+    info->isInline = astRaw->functionDecl->isInline;
     return finalizeCallable(std::move(info), true);
 }
 
@@ -1119,7 +1119,7 @@ void CallableRegistry::clearPendingSpecializations() {
     // `declAst` (set by finalizeSpecialization for every arm that
     // needs inline expansion, including hot-only, whose `isInline` is deliberately false
     // so its AST lands in this queue rather than in `ownedGenericAsts_`), and
-    // `genInlineExpansion` sizes a vector from `declAst->functionDecl.paramNames.size()`.
+    // `genInlineExpansion` sizes a vector from `declAst->functionDecl->paramNames.size()`.
     // Collect what is being freed, then null every pointer into it.
     FlatSet<const Node*> freed;
     for (const auto& spec : pendingSpecializations_)
@@ -3703,7 +3703,7 @@ void CallableRegistry::registerActorIntrinsics(TypeInfo::ConstPointer actorType,
         // dedup to the same overload — they really *are* the same
         // function, semantically.
         const bool isReceive = (name == ISYM("receive"));
-        ISymbol mangledName = isReceive ? mangleName(name, {messageType}, sig) : mangleName(name, sig);
+        ISymbol mangledName = isReceive ? mangleName(name, {&messageType, 1}, sig) : mangleName(name, sig);
         // Owned by the type whose name makes the mangle distinct: `receive` is spelled by
         // its message type, everything else by the actor.
         ISymbol owner = isReceive ? messageType->module : actorType->module;

@@ -14,13 +14,18 @@
 #include <inphorm/vreg_map.h>              // VRegToVReg
 
 #include <platphorm/small_vector.h>        // VRegList
+#include <platphorm/thin_vector.h>         // VRegArgs
 
 #include <transphorm/frame_slot.h>
 #include <transphorm/ISymbol.h>
 
 #include <vector>
 #include <cstdint>
+#include <cstring>
+#include <new>
+#include <span>
 #include <string>
+#include <type_traits>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -377,6 +382,38 @@ struct SwitchCaseEntry {
     int64_t      caseValue;
     BasicBlock*  target;
 };
+using SwitchCaseVec = std::vector<SwitchCaseEntry>;
+
+// A SWITCH_BR's targets: the default block and the per-value cases.
+struct InstrSwitchData {
+    BasicBlock*   defaultTarget = nullptr;
+    SwitchCaseVec cases;
+};
+
+// An instruction's register list: a CALL's arguments, a PHI's inputs. One pointer wide.
+using VRegArgs = ThinVector<VReg>;
+
+using CallArgTypes = std::vector<const TypeInfo*>;
+
+// What an op that names or makes a call carries beyond its registers (CALL, CALL_INDIRECT,
+// TAIL_JMP, FUNC_ADDR, the calls they lower to), and a STACK_ALLOC's type and scope. One
+// allocation the instruction owns: few instructions are calls, and inline these fields made
+// every instruction carry them.
+struct InstrCallData {
+    // Resolved callable, filled once at load rather than per execution:
+    // CALL / TAIL_JMP use it for direct dispatch, FUNC_ADDR for its funcId.
+    // Populated by the Interpreter's clone-path resolution loop; deliberately
+    // NOT serialized, so an op that arrives by another route falls back to
+    // resolving by name.
+    const CallableInfo* target = nullptr;
+    const TypeInfo* returnType = nullptr;  // Return type of CALL (for DropElaboration)
+    ReturnPoint* returnPoint = nullptr;    // The CALL's entry in Function::returnPoints
+    int64_t allocScopeId = -1;             // Scope ID for allocation CALLs (for DropElaboration)
+    CallArgTypes argTypes;                 // Type info (for intrinsics)
+    ISymbol name;                          // the callee's qualified name
+    VReg result = NO_REG;                  // virtual reg for call result
+    uint32_t numStackArgs = 0;             // 8-byte stack-argument slots CC lowering placed (a by-value object takes several)
+};
 
 // ============================================================================
 // The stored operand: the meanings behind the encoder's one `disp` field
@@ -492,6 +529,13 @@ using InstrOperand = std::variant<OpndAddr, OpndSlot, OpndGlobal, OpndTls, OpndR
                                   OpndTableEntry, OpndTableBase, OpndTlsSlot, OpndTlsDisp,
                                   OpndFuncId, OpndActorIds, OpndTlsBlockFn>;
 
+// An Instruction holds the operand as its bytes and its alternative's index (InstrCore's
+// operandKind) apart, since the variant's own index would cost it four bytes: InstrOperand is
+// the form an operand is passed around in. Index 0 with zero bytes is the default OpndAddr.
+constexpr size_t kOperandBytes = 8;
+template <class T>
+inline constexpr uint8_t kOperandKind = static_cast<uint8_t>(InstrOperand(std::in_place_type<T>).index());
+
 // The last arm of an `if constexpr` chain in a std::visit: names every alternative, and an
 // alternative added to the variant without an arm is a compile error, not a fallthrough.
 template <class> inline constexpr bool kUnhandledAlternative = false;
@@ -500,6 +544,23 @@ template <class> inline constexpr bool kUnhandledAlternative = false;
 inline uint64_t lowBytesMask(int bytes) {
     return bytes >= 8 ? ~uint64_t(0) : (uint64_t(1) << (8 * bytes)) - 1;
 }
+
+// What an instruction's 8-byte detail slot holds. The ops divide into kinds that need at most
+// one of these: a jump its block, a call its record, a load or store its field tag. From Call
+// on, the slot is a record the instruction owns.
+enum class InstrDetail : uint8_t {
+    None, Block, RetValue, FieldTag, AsmPayload, DropType, Call, Switch
+};
+union InstrDetailSlot {
+    uint64_t         bits = 0;
+    BasicBlock*      block;
+    VReg             retValue;
+    uint32_t         fieldTag;
+    int              asmPayload;
+    const TypeInfo*  dropType;
+    InstrCallData*   call;
+    InstrSwitchData* switchData;
+};
 
 // PROTECTED inheritance, a sanctioned access-control exception: an Instruction must not
 // convert implicitly to an InstrCore, or a function taking one could be handed a compiler
@@ -539,70 +600,121 @@ struct Instruction : protected InstrCore {
     // What the encoder's disp / scale / segOverride spell, one alternative per meaning
     // (see InstrOperand). Read through memOperand and the named accessors
     // below; the few layout owners that touch it directly switch on the alternative.
-    InstrOperand operand;
+    InstrOperand operand() const;
+    void setOperand(const InstrOperand& o);
+    template <class T>
+    void setOperand(const T& v) {
+        static_assert(sizeof(T) <= kOperandBytes && std::is_trivially_copyable_v<T>);
+        std::memset(operandStorage_, 0, kOperandBytes);
+        new (operandStorage_) T(v);
+        operandKind = kOperandKind<T>;
+    }
+    // The operand as alternative T, null when it is another one.
+    template <class T>
+    const T* operandIf() const {
+        return operandKind == kOperandKind<T> ? reinterpret_cast<const T*>(operandStorage_) : nullptr;
+    }
+    template <class T>
+    T* operandIf() {
+        return operandKind == kOperandKind<T> ? reinterpret_cast<T*>(operandStorage_) : nullptr;
+    }
+    template <class T>
+    bool holdsOperand() const { return operandKind == kOperandKind<T>; }
 
     // =========================================================================
-    // Compiler-only call/return metadata
+    // The detail slot: mutually-exclusive data, one kind per op
     // =========================================================================
-    VReg callResult = NO_REG;       // virtual reg for call result
-    VReg retValue = NO_REG;         // virtual reg for return value
-
-    // For ASM_BLOCK only : index into the host Function's `asmBlockPayloads`
-    // vector. -1 for every other op.
-    // Here, not beside the pointers below: with the 12-byte operand and the two
-    // VRegs it fills the 8-byte slot before `callTarget` instead of padding one.
-    int asmBlockPayloadIdx = -1;
-
-    // Resolved callable, filled once at load rather than per execution:
-    // CALL / TAIL_JMP use it for direct dispatch, FUNC_ADDR for its funcId.
-    // Populated by the Interpreter's clone-path resolution loop; deliberately
-    // NOT serialized, so an op that arrives by another route falls back to
-    // resolving by name.
-    const CallableInfo* callTarget = nullptr;
-
-    // =========================================================================
-    // Union for Mutually-Exclusive Data (8 bytes)
-    // =========================================================================
-    // Only one of these is valid per instruction type:
-    // - Jumps/branches: targetBlock
-    // - Calls: funcName
-    // - Inline closures: funcPtr
+    // Each getter answers its field's default when the slot holds another kind. A setter gives
+    // the slot its kind, and THROWS when it already holds another: no op needs two, and one
+    // that came to would lose the first silently. Setting a field to its default where the
+    // slot does not hold it changes nothing.
     // (The encoder's `imm` lives in the base class ; this is a separate
     // 8-byte slot the compiler uses for branch/call destinations, so imm
     // never aliases these pointer types.)
-    union {
-        BasicBlock* targetBlock = nullptr;  // JMP, Jcc, BR
-        ISymbol funcName;                   // CALL, CALL_INDIRECT
-        Function* funcPtr;                  // Inline coroutine/closure
-        // A GLOBAL_ADDR's / TLS_ADDR's owning module is not here: it is half of the
-        // address, so it lives in OpndGlobal / OpndTls beside the offset: one op reading
-        // another op's member is then a throw rather than a wrong module.
-    };
+    // A GLOBAL_ADDR's / TLS_ADDR's owning module is not here: it is half of the
+    // address, so it lives in OpndGlobal / OpndTls beside the offset: one op reading
+    // another op's member is then a throw rather than a wrong module.
+    InstrDetail detail() const { return static_cast<InstrDetail>(detailKind); }
 
-    // =========================================================================
-    // Call Arguments (only populated for CALL instructions)
-    // =========================================================================
-
-    std::vector<VReg> callArgs;     // Virtual registers for call arguments
-    std::vector<const TypeInfo*> callArgTypes;  // Type info (for intrinsics)
+    // JMP, Jcc, BR; and a SWITCH_BR's DEFAULT block.
+    BasicBlock* targetBlock() const {
+        return detail() == InstrDetail::Block    ? slot_.block
+               : detail() == InstrDetail::Switch ? slot_.switchData->defaultTarget
+                                                 : nullptr;
+    }
+    void setTargetBlock(BasicBlock* target);
 
     // Multi-target dispatch table for SWITCH_BR (single-instruction switch
     // terminator). `targetBlock` holds the DEFAULT block ; switchCases holds
     // the per-value cases. Empty for every non-SWITCH_BR instruction.
-    std::vector<SwitchCaseEntry> switchCases;
-    uint32_t numStackArgs = 0;      // 8-byte stack-argument slots CC lowering placed (a by-value object takes several)
+    std::span<const SwitchCaseEntry> switchCases() const {
+        if (detail() != InstrDetail::Switch) return {};
+        return slot_.switchData->cases;
+    }
+    std::span<SwitchCaseEntry> switchCases() {
+        if (detail() != InstrDetail::Switch) return {};
+        return slot_.switchData->cases;
+    }
+    void setSwitchCases(SwitchCaseVec cases);
+
+    // Virtual reg for a RETURN's value. The slot is null where there is none, for a pass that
+    // rewrites registers in place.
+    VReg retValue() const { return detail() == InstrDetail::RetValue ? slot_.retValue : NO_REG; }
+    VReg* retValueSlot() { return detail() == InstrDetail::RetValue ? &slot_.retValue : nullptr; }
+    const VReg* retValueSlot() const { return detail() == InstrDetail::RetValue ? &slot_.retValue : nullptr; }
+    void setRetValue(VReg value);
+
     // On a load or store: which struct fields its bytes lie in (field_tag.h), 0 unknown.
-    // It sits in what was padding after numStackArgs.
-    uint32_t fieldTag = 0;
-    const TypeInfo* callReturnType = nullptr;  // Return type of CALL (for DropElaboration)
-    int64_t allocScopeId = -1;      // Scope ID for allocation CALLs (for DropElaboration)
-    ReturnPoint* returnPoint = nullptr;  // Pointer to return point in ExecutionContext::returnPoints (for CALL)
+    uint32_t fieldTag() const { return detail() == InstrDetail::FieldTag ? slot_.fieldTag : 0; }
+    void setFieldTag(uint32_t tag);
+
+    // For ASM_BLOCK only : index into the host Function's `asmBlockPayloads`
+    // vector. -1 for every other op.
+    int asmBlockPayloadIdx() const { return detail() == InstrDetail::AsmPayload ? slot_.asmPayload : -1; }
+    void setAsmBlockPayloadIdx(int index);
+
+    // The call record (InstrCallData says what each field is), null on an instruction without
+    // one; needCallData gives it one.
+    const InstrCallData* callData() const { return detail() == InstrDetail::Call ? slot_.call : nullptr; }
+    InstrCallData& needCallData();
+
+    const CallableInfo* callTarget() const { return callData() ? slot_.call->target : nullptr; }
+    void setCallTarget(const CallableInfo* target);
+    ISymbol funcName() const { return callData() ? slot_.call->name : ISymbol(); }
+    void setFuncName(ISymbol name);
+    const CallArgTypes& callArgTypes() const;
+    void setCallArgTypes(CallArgTypes types);
+    VReg callResult() const { return callData() ? slot_.call->result : NO_REG; }
+    VReg* callResultSlot() { return callData() ? &slot_.call->result : nullptr; }
+    void setCallResult(VReg result);
+    uint32_t numStackArgs() const { return callData() ? slot_.call->numStackArgs : 0; }
+    void setNumStackArgs(uint32_t count);
+    int64_t allocScopeId() const { return callData() ? slot_.call->allocScopeId : -1; }
+    void setAllocScopeId(int64_t scopeId);
+    ReturnPoint* returnPoint() const { return callData() ? slot_.call->returnPoint : nullptr; }
+    void setReturnPoint(ReturnPoint* point);
+    // A call's return type; for a DROP, the type it drops (dropType, which throws when missing).
+    const TypeInfo* callReturnType() const {
+        return callData() ? slot_.call->returnType
+               : detail() == InstrDetail::DropType ? slot_.dropType : nullptr;
+    }
+    void setCallReturnType(const TypeInfo* type);
+
+    // The heap bytes behind this instruction: its argument list and its owned record.
+    size_t heapBytes() const;
+
+    // =========================================================================
+    // Storage. Eight bytes each, through the accessors above except `callArgs`.
+    // =========================================================================
+    alignas(4) unsigned char operandStorage_[kOperandBytes] = {};
+    InstrDetailSlot slot_;
+    VRegArgs callArgs;              // Virtual registers for call arguments, a PHI's inputs
 
     // Total overflow bytes on stack including alignment pad.
     // Odd overflow PUSHes misalign RSP; CC lowering emits an extra PUSH to fix it.
     int64_t overflowBytes() const {
-        int64_t pad = (numStackArgs % 2) ? 8 : 0;
-        return static_cast<int64_t>(numStackArgs) * 8 + pad;
+        int64_t pad = (numStackArgs() % 2) ? 8 : 0;
+        return static_cast<int64_t>(numStackArgs()) * 8 + pad;
     }
 
     // Convenience accessors
@@ -646,6 +758,7 @@ struct Instruction : protected InstrCore {
     // (expandDropsToCalls replaces every one before the backend), so none arrives with only
     // the id; throws when the type is missing.
     const TypeInfo* dropType() const;
+    void     setDropType(const TypeInfo* type);
     int32_t  markerSlotOffset() const;          // STACK_ALLOC, CONSUME_SLOT: the owned slot
     void     setMarkerSlotOffset(int32_t offset);
     int32_t  fusedCmpImm() const;               // fused CMP_RI_Jcc: the compare immediate
@@ -660,16 +773,39 @@ struct Instruction : protected InstrCore {
         op = op_;                       // base member
     }
     // The core copied, with no memory operand -- fromEncoder's first step.
-    explicit Instruction(const InstrCore& c) : InstrCore(c) {}
+    explicit Instruction(const InstrCore& c) : InstrCore(c) {
+        operandKind = 0;                // tags of what the core's owner held, not of ours
+        detailKind = 0;
+    }
+
+    // A copy has its own record; a move takes it. The rest of a moved-from instruction reads as
+    // it did, except its record and its argument list, which are gone.
+    Instruction(const Instruction& other);
+    Instruction(Instruction&& other) noexcept
+        : InstrCore(other), slot_(other.slot_), callArgs(std::move(other.callArgs)) {
+        std::memcpy(operandStorage_, other.operandStorage_, kOperandBytes);
+        if (other.ownsRecord()) other.forgetRecord();
+    }
+    Instruction& operator=(const Instruction& other);
+    Instruction& operator=(Instruction&& other) noexcept;
+    ~Instruction() {
+        if (ownsRecord()) deleteRecord();
+    }
+    bool ownsRecord() const { return detailKind >= static_cast<uint8_t>(InstrDetail::Call); }
+    void forgetRecord() {
+        slot_.bits = 0;
+        detailKind = 0;
+    }
+    void deleteRecord();
 };
 
 // The layout every object must agree on, as InstrCore's (inphorm/encoder_instruction.h: why).
 // Stated by size: a change to Instruction's own fields that moves one without changing the size
 // must bump the string's revision by hand.
-static_assert(sizeof(Instruction) == 192,
+static_assert(sizeof(Instruction) == 64,
               "Instruction's layout changed: update its size AND its detect_mismatch string below");
 #if defined(_MSC_VER)
-#pragma detect_mismatch("phorm_layout_Instruction", "192 r2")
+#pragma detect_mismatch("phorm_layout_Instruction", "64 r1")
 #endif
 
 // Instruction storage for a block (BasicBlock::instructions) and any code that
@@ -683,11 +819,14 @@ using InstrVec = std::vector<Instruction>;
 // removal moves the block's tail each time, quadratic in a long block.
 void eraseMarked(InstrVec& ins, const std::vector<char>& dead);
 
+// Instructions to insert, each with the position it goes before.
+using InstrInsertions = std::vector<std::pair<size_t, Instruction>>;
+
 // Inserts each item before ins[pos] (pos == ins.size(): at the end), positions taken in the
 // block as it was: one merge pass, where an `insert` per item is quadratic in a long block.
 // Items come in non-decreasing pos; ones sharing a pos land in the order given. Throws on
-// a pos past the end or out of order.
-void insertAtPositions(InstrVec& ins, std::vector<std::pair<size_t, Instruction>>& items);
+// a pos past the end or out of order. With no items the block is left alone, storage included.
+void insertAtPositions(InstrVec& ins, InstrInsertions& items);
 
 // A 64-bit digest of an operand: its alternative and every field. For hashes only (payload
 // keys, body hashes); equality compares the operands themselves.
@@ -703,7 +842,7 @@ std::string operandText(const Instruction& in);
 [[noreturn]] void throwOperandMismatch(const Instruction& in, const char* want);
 template <class T>
 const T& operandAs(const Instruction& in, const char* want) {
-    if (const T* p = std::get_if<T>(&in.operand)) return *p;
+    if (const T* p = in.operandIf<T>()) return *p;
     throwOperandMismatch(in, want);
 }
 
@@ -1061,7 +1200,7 @@ namespace Instr {
 
     Instruction jmp(BasicBlock* target);
 
-    Instruction call(const CallableInfo* callable, std::vector<VReg> args,
+    Instruction call(const CallableInfo* callable, VRegArgs args,
                      std::vector<const TypeInfo*> argTypes,
                      VReg result, bool resultIsFP, int64_t scopeId,
                      const TypeInfo* returnTypeOverride);
@@ -1073,7 +1212,7 @@ namespace Instr {
     // result: virtual register for result (NO_REG if void)
     // returnType: the callee's return type, as a direct call's callable gives it (a
     // SysV register-pair struct return defines a second register, which only it shows)
-    Instruction call_indirect(VReg funcPtrReg, std::vector<VReg> args,
+    Instruction call_indirect(VReg funcPtrReg, VRegArgs args,
                               std::vector<const TypeInfo*> argTypes,
                               VReg result, bool resultIsFP, const TypeInfo* returnType);
 
@@ -1103,7 +1242,7 @@ namespace Instr {
     // block->predecessors.size()` and for re-ordering when predecessors
     // are reordered. OpRegistry::PHI must NOT survive to module serialization;
     // ir_serialization asserts this.
-    Instruction phi(VReg rd, std::vector<VReg> inputs);
+    Instruction phi(VReg rd, VRegArgs inputs);
 
     // === SSA spill / reload (transient, in-process only) ===
     //

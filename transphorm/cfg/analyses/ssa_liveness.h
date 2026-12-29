@@ -45,6 +45,8 @@
 // you find yourself instantiating `SsaLivenessAnalysis` directly,
 // switch to `am.getResult<SsaLivenessAnalysis>(cfg)` instead.
 
+#include <platphorm/grouped_lists.h>
+
 #include <transphorm/ir_access.h>   // InstrAccess / VRegList (walkBlockLiveBefore)
 #include <transphorm/op_registry.h>   // isCondJumpOp (the edge rule)
 
@@ -71,6 +73,21 @@ namespace ifrules { struct CopyValues; }
 [[noreturn]] void throwStaleLivenessQuery(const char* who, size_t blockId, size_t idx,
                                           size_t rows);
 
+
+// A hash of what a block's instructions say to liveness, taken in its backward walk: each
+// instruction's op, def and uses, whether it is part of a parallel-copy run and where the
+// run ends, and a jump's target. Phi inputs count though they are not uses in the block
+// (they seed the predecessors). Two walks of an unchanged block agree.
+struct StreamSig {
+    uint64_t value = 1469598103934665603ULL;   // FNV-1a offset basis
+    void mix(uint64_t x);
+    // `uses` as InstrAccess::getUses gives them; a phi's are read off it instead.
+    void step(const Instruction& instr, VReg def, const VRegList& uses);
+};
+
+// The same hash over the block's leading phis alone: what its predecessors' rows depend on
+// here (the edge rule adds a jump target's phi inputs).
+uint64_t phiStreamSig(const std::vector<Instruction>& instrs);
 
 // Computed per-program-point liveness data. Owned by the
 // AnalysisManager cache; queries return references into its internal
@@ -116,11 +133,9 @@ struct SsaLivenessResult {
     std::vector<VRegList> defsList_;
     std::vector<VRegList> useBeforeDefList_;
 
-    // The inverse of defsList_ (CSR): the blocks defining vreg v are
-    // defBlock_[defBlockStart_[v] .. defBlockStart_[v+1]). A per-variable walk stamps
+    // The inverse of defsList_: the blocks defining each vreg. A per-variable walk stamps
     // them (stampDefBlocks) and then asks "does B define v" in O(1).
-    std::vector<uint32_t> defBlockStart_;   // numVars + 1
-    std::vector<uint32_t> defBlock_;
+    GroupedLists<uint32_t> defBlocks_;
 
     // Point membership by binary search over the sorted lists. For probes and
     // diagnostics; a per-variable walk uses stampDefBlocks instead.
@@ -137,7 +152,10 @@ struct SsaLivenessResult {
     // unchanged at block b; drives incremental liveness change detection.
     // Backward-order accumulation is
     // fine -- only compared to itself across builds.
+    // Rows written after the build (RegionalLivenessResult::writeRows) are checked
+    // against it, and against phiSig_ for the blocks they lead to.
     std::vector<uint64_t> streamSig_;
+    std::vector<uint64_t> phiSig_;   // phiStreamSig of each block
 
     // ---- Public query API ------------------------------------------
 
@@ -244,6 +262,12 @@ public:
 // ssa_liveness.cpp); see walkBlockLiveBefore.
 void ssaStepBackwardNonPhi(BitVector& live, const Instruction& instr, size_t numVars);
 
+// The first copy of the FLAG_PARALLEL_COPY run whose LAST copy is `last`. FLAG_PM_LAST ends
+// an emission site's group: the copy before it belongs to another run. A run is one step to
+// every backward walk: it reads all its sources before it writes, and a phi lowered on a loop
+// edge can read what another one of the same run writes.
+size_t parallelCopyRunStart(const std::vector<Instruction>& instrs, size_t last);
+
 // THE EDGE RULE of the per-block walk. Code may sit between a conditional jump and the
 // trailing `jmp` to run on the fall-through edge alone (drop elaboration's region-exit
 // drops, CssaIsolate's copies for that edge). A value only the Jcc's target needs is
@@ -271,7 +295,7 @@ inline size_t edgeSplitTailJmp(const std::vector<Instruction>& instrs) {
 inline size_t edgeLeaveIndex(const std::vector<Instruction>& instrs, const BasicBlock* target) {
     if (edgeSplitTailJmp(instrs) == SIZE_MAX) return instrs.size();
     for (size_t i = 0; i < instrs.size(); ++i)
-        if (isCondJumpOp(instrs[i].op) && instrs[i].targetBlock == target) return i;
+        if (isCondJumpOp(instrs[i].op) && instrs[i].targetBlock() == target) return i;
     return instrs.size();
 }
 
@@ -312,7 +336,7 @@ void walkBlockLiveBefore(const std::vector<Instruction>& instrs, BitVector cur,
     size_t tailJmp = edgeSplitTailJmp(instrs);
     if (tailJmp != SIZE_MAX) {
         BitVector fall(numVars);
-        if (edgeNeeds(instrs[tailJmp].targetBlock, fall)) cur = fall;
+        if (edgeNeeds(instrs[tailJmp].targetBlock(), fall)) cur = fall;
         else tailJmp = SIZE_MAX;   // the caller cannot say: no refinement here
     }
     visit(n, static_cast<const BitVector&>(cur));
@@ -324,13 +348,7 @@ void walkBlockLiveBefore(const std::vector<Instruction>& instrs, BitVector cur,
             continue;
         }
         if (instr.hasFlag(FLAG_PARALLEL_COPY)) {
-            // Walk back to the start of the run (i is its LAST copy). FLAG_PM_LAST ends
-            // an emission site's group: the copy before it belongs to another run.
-            size_t s = i;
-            while (s > 0 && instrs[s - 1].hasFlag(FLAG_PARALLEL_COPY) &&
-                   !instrs[s - 1].hasFlag(FLAG_PM_LAST)) {
-                --s;
-            }
+            const size_t s = parallelCopyRunStart(instrs, i);
             for (size_t j = s; j <= i; ++j) {
                 VReg d = InstrAccess::getDef(instrs[j]);
                 if (d != NO_REG && d.num() < numVars) cur.clear(d.num());
@@ -352,7 +370,7 @@ void walkBlockLiveBefore(const std::vector<Instruction>& instrs, BitVector cur,
             ssaStepBackwardNonPhi(cur, instr, numVars);
             if (tailJmp != SIZE_MAX && isCondJumpOp(instr.op)) {
                 BitVector taken(numVars);
-                if (!edgeNeeds(instr.targetBlock, taken))
+                if (!edgeNeeds(instr.targetBlock(), taken))
                     throw std::logic_error("walkBlockLiveBefore: edge needs for the trailing jmp "
                                            "but not for a conditional jump of the same block");
                 cur |= taken;

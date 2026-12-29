@@ -561,7 +561,7 @@ bool TypeRegistry::copyMayDropConst(TypeInfo::ConstPointer type) const {
 
 TypeInfo::ConstPointer TypeRegistry::copyCtorSource(const Node& fn) const {
     if (fn.kind != NodeKind::FUNCTION_DECL) return nullptr;
-    const auto& fd = fn.functionDecl;
+    const auto& fd = *fn.functionDecl;
     if (!fd.type || fd.isOperator || fd.deleted) return nullptr;
     const auto& sig = fd.type->fields.types;
     if (sig.size() != 2 || !CallableRegistry::classifyAsCtor(fd.name, sig)) return nullptr;
@@ -1695,7 +1695,7 @@ TypeInfo::ConstPointer TypeRegistry::registerStruct(std::string_view name, ISymb
 // and needs no flag distinguishing them -- a concrete condition folds to the same
 // answer it folded to at parse time.
 void TypeRegistry::flattenFieldDecls(
-        const std::vector<std::unique_ptr<Node>>& decls,
+        const NodeList& decls,
         const FlatMap<ISymbol, TypeInfo::ConstPointer>& bindings,
         ISymbol writtenIn,
         std::vector<const Node*>& out,
@@ -1733,10 +1733,10 @@ void TypeRegistry::applyTemplateAliases(
     // does not is exactly the split this feature exists to avoid.
     std::vector<const Node*> unusedDecls;
     std::vector<std::pair<ISymbol, TypeInfo::ConstPointer>> armAliases;
-    flattenFieldDecls(tmpl->astTemplate->structDecl.fieldDecls, bindings, tmpl->module,
+    flattenFieldDecls(tmpl->astTemplate->structDecl->fieldDecls, bindings, tmpl->module,
                       unusedDecls, armAliases);
 
-    const auto& ownAliases = tmpl->astTemplate->structDecl.typeAliases;
+    const auto& ownAliases = tmpl->astTemplate->structDecl->typeAliases;
     if (ownAliases.empty() && armAliases.empty()) return;
     auto* mut = const_cast<TypeInfo*>(result);
     using AliasList = std::vector<std::pair<ISymbol, TypeInfo::ConstPointer>>;
@@ -2842,7 +2842,7 @@ void TypeRegistry::deferGenericBody(Node* decl, std::shared_ptr<AstDeserializeCo
                                     std::vector<uint8_t> bodyBytes) {
     // insert_or_assign: a node freed with its registry entry left behind could share an
     // address with this one, and the fresh registration is the truth.
-    deferredBodies_.insert_or_assign(decl, DeferredBody{decl, decl->functionDecl.name, std::move(ctx),
+    deferredBodies_.insert_or_assign(decl, DeferredBody{decl, decl->functionDecl->name, std::move(ctx),
                                                         std::move(bodyBytes)});
 }
 
@@ -2869,7 +2869,7 @@ void TypeRegistry::releaseGenericTemplateAsts() {
 }
 
 void TypeRegistry::ensureGenericBody(const Node* decl) {
-    if (!decl || decl->functionDecl.body) return;
+    if (!decl || decl->functionDecl->body) return;
     // Nothing deferred means the pmod recorded no body: a declaration that has none, such
     // as a deleted overload (`function<T> atomic(atomic<T>* src) -> atomic<T> = delete;`).
     auto it = deferredBodies_.find(decl);
@@ -2878,15 +2878,15 @@ void TypeRegistry::ensureGenericBody(const Node* decl) {
     deferredBodies_.erase(it);
     // An entry that outlived its declaration (a free point that skipped forgetDeferredBodies)
     // would decode another function's body into this one.
-    if (deferred.name != decl->functionDecl.name) {
+    if (deferred.name != decl->functionDecl->name) {
         throw std::runtime_error(std::string("ensureGenericBody: stale deferred body -- entry for '")
-            + deferred.name.c_str() + "' found at the address of '" + decl->functionDecl.name.c_str() + "'");
+            + deferred.name.c_str() + "' found at the address of '" + decl->functionDecl->name.c_str() + "'");
     }
     size_t offset = 0;
-    deferred.decl->functionDecl.body =
+    deferred.decl->functionDecl->body =
         Node::deserialize(deferred.bytes.data(), offset, deferred.bytes.size(), *deferred.ctx);
-    if (!deferred.decl->functionDecl.body || offset != deferred.bytes.size()) {
-        throw std::runtime_error(std::string("ensureGenericBody: '") + decl->functionDecl.name.c_str()
+    if (!deferred.decl->functionDecl->body || offset != deferred.bytes.size()) {
+        throw std::runtime_error(std::string("ensureGenericBody: '") + decl->functionDecl->name.c_str()
             + "' deferred body did not decode to exactly its " + std::to_string(deferred.bytes.size())
             + " bytes (decoded " + std::to_string(offset) + ")");
     }
@@ -3113,7 +3113,7 @@ static bool bindTypeValueParams(
     TypeRegistry& types,
     FlatMap<ISymbol, TypeInfo::ConstPointer>& outBindings) {
     outBindings = bindings;
-    auto& vps = cloned->functionDecl.valueParams;
+    auto& vps = cloned->functionDecl->valueParams;
     if (vps.empty()) return true;
     for (auto vp : vps) {
         auto it = bindings.find(vp);
@@ -3134,10 +3134,10 @@ static bool bindTypeValueParams(
     for (size_t i = 0; i < vps.size(); ++i) {
         outBindings[types.registerValueParam(i)->name] = bindings.find(vps[i])->second;
     }
-    if (cloned->functionDecl.body && cloned->functionDecl.body->kind == NodeKind::BLOCK) {
+    if (cloned->functionDecl->body && cloned->functionDecl->body->kind == NodeKind::BLOCK) {
         std::vector<int64_t> values;
         for (auto vp : vps) values.push_back(static_cast<int64_t>(bindings.find(vp)->second->valueConst()));
-        prependValueParamConsts(*cloned->functionDecl.body, vps, values, t_size_t);
+        prependValueParamConsts(*cloned->functionDecl->body, vps, values, t_size_t);
     }
     vps.clear();
     return true;
@@ -3177,14 +3177,14 @@ void TypeRegistry::pushCtorDtorTemplates(
         if (!bindTypeValueParams(cloned.get(), bindings, builtins().t_size_t,
                                  *this, ctorBindings)) {
             CTORDTOR_LOG("SKIP value-param ctor template '"
-                         << ctorAst->functionDecl.name.c_str() << "'");
+                         << ctorAst->functionDecl->name.c_str() << "'");
             continue;
         }
         // The cloned AST's `name` is already the type's base name (set by
         // parseFunctionDecl when the constructor was originally parsed —
         // `function<T> Array(…) -> Array<T>` has name `Array`). Don't
         // overwrite it.
-        auto oldFuncType = cloned->functionDecl.type;
+        auto oldFuncType = cloned->functionDecl->type;
         // THE CONSTRUCTOR'S PARAMETERS ARE ITS OWN, bound by what it returns, not by position
         // from the type's: `function<T> span(const Array<T> a) -> span<const T>` builds
         // `span<const int>` with T = int, and cannot build `span<int>` at all. Bound by
@@ -3222,12 +3222,12 @@ void TypeRegistry::pushCtorDtorTemplates(
         // in the program. It specializes on demand at the call site, which deduces U.
         if (ownTypeParam) {
             CTORDTOR_LOG("SKIP ctor template with its own type param '"
-                         << ctorAst->functionDecl.name.c_str() << "'");
+                         << ctorAst->functionDecl->name.c_str() << "'");
             continue;
         }
-        cloned->functionDecl.type = registerFunctionPointer(newSig);
-        cloned->functionDecl.typeParams.clear();
-        CTORDTOR_LOG("push ctor: " << cloned->functionDecl.type->name.c_str()
+        cloned->functionDecl->type = registerFunctionPointer(newSig);
+        cloned->functionDecl->typeParams.clear();
+        CTORDTOR_LOG("push ctor: " << cloned->functionDecl->type->name.c_str()
                      << " module=" << tmpl->module.c_str());
         // A specialization knows all its facts from inception: its template declares them. So
         // the traits this constructor gives it are set NOW, by the one rule (constructorFacts),
@@ -3235,7 +3235,7 @@ void TypeRegistry::pushCtorDtorTemplates(
         // only then, a type whose USER_DESTRUCTOR was already known read as not copyable (no
         // copy ctor, and not memberwise), and so did everything holding it.
         if (specialized)
-            addTypeFlags(specialized, constructorFacts(specialized->unwrap(), newSig, cloned->functionDecl.deleted,
+            addTypeFlags(specialized, constructorFacts(specialized->unwrap(), newSig, cloned->functionDecl->deleted,
                                                        /*synthesized=*/false).flags);
         pendingCtorDtors_.push_back({std::move(cloned), ctorBindings, tmpl->dependencyGlobals, tmpl->module,
                                      instantiationSite});
@@ -3253,7 +3253,7 @@ void TypeRegistry::pushCtorDtorTemplates(
         }
         // The cloned AST's `name` is already KW_DESTRUCTOR (set by
         // parseDestructorDecl). Don't overwrite.
-        auto oldFuncType = cloned->functionDecl.type;
+        auto oldFuncType = cloned->functionDecl->type;
         TypeInfo::Signature newSig;
         for (auto t : oldFuncType->fields.types) {
             auto sub = substituteType(t, dtorBindings, tmpl->module, nullptr);
@@ -3261,9 +3261,9 @@ void TypeRegistry::pushCtorDtorTemplates(
                          << " -> " << (sub ? sub->name.c_str() : "NULL"));
             newSig.push_back(sub);
         }
-        cloned->functionDecl.type = registerFunctionPointer(newSig);
-        cloned->functionDecl.typeParams.clear();
-        CTORDTOR_LOG("push dtor: " << cloned->functionDecl.type->name.c_str()
+        cloned->functionDecl->type = registerFunctionPointer(newSig);
+        cloned->functionDecl->typeParams.clear();
+        CTORDTOR_LOG("push dtor: " << cloned->functionDecl->type->name.c_str()
                      << " module=" << tmpl->module.c_str());
         pendingCtorDtors_.push_back({std::move(cloned), dtorBindings, tmpl->dependencyGlobals, tmpl->module,
                                      instantiationSite});
@@ -3545,7 +3545,7 @@ TypeInfo::ConstPointer TypeRegistry::specializeGenericType(
         // `fieldDecls` (the source of truth post FIELD_DECL rewrite);
         // the registered TypeInfo's flat `fields` table will be filled
         // in by finalizeStruct from the substituted entries we hand it.
-        auto& origDecls = tmpl->astTemplate->structDecl.fieldDecls;
+        auto& origDecls = tmpl->astTemplate->structDecl->fieldDecls;
         TypeInfo::Fields substitutedFields;
         // A field-position `#if` arrives as a COMPTIME_IF whose branches hold the
         // fields, so the list is flattened under THESE bindings before it is walked:
@@ -3577,7 +3577,7 @@ TypeInfo::ConstPointer TypeRegistry::specializeGenericType(
     }
     else if (tmpl->kind == TypeInfo::Kind::ENUM) {
         // Clone and substitute enum variant payloads
-        auto& origVariants = tmpl->astTemplate->enumDecl.variants;
+        auto& origVariants = tmpl->astTemplate->enumDecl->variants;
         std::vector<ISymbol> variantNames;
         std::vector<TypeInfo::ConstPointer> payloadTypes;
         for (auto& v : origVariants) {
@@ -3586,7 +3586,7 @@ TypeInfo::ConstPointer TypeRegistry::specializeGenericType(
                 ? substituteType(v.payloadType, bindings, tmpl->module, nullptr)
                 : v.payloadType);  // Preserve t_void as-is
         }
-        result = registerEnum(specializedName, tmpl->astTemplate->enumDecl.tagType,
+        result = registerEnum(specializedName, tmpl->astTemplate->enumDecl->tagType,
                               variantNames, payloadTypes, tmpl->module, name);
     }
 
@@ -3677,8 +3677,8 @@ void TypeRegistry::completeSettledSpecializations() {
     // takes a pointer to it.
     std::unordered_set<TypeInfo::ConstPointer> awaiting;
     for (const PendingCtorDtor& p : pendingCtorDtors_) {
-        if (!p.ast || p.ast->kind != NodeKind::FUNCTION_DECL || !p.ast->functionDecl.type) continue;
-        const auto& sig = p.ast->functionDecl.type->fields.types;
+        if (!p.ast || p.ast->kind != NodeKind::FUNCTION_DECL || !p.ast->functionDecl->type) continue;
+        const auto& sig = p.ast->functionDecl->type->fields.types;
         if (!sig.empty() && sig[0]) awaiting.insert(sig[0]->unwrap());
         if (sig.size() >= 2 && sig[1] && sig[1]->isPointer() && sig[1]->base)
             awaiting.insert(sig[1]->base->unwrap());
