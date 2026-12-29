@@ -1489,7 +1489,8 @@ std::unique_ptr<Runtime::ModuleCompileState> Runtime::compileModuleFrontEnd(
     moduleIR->buildUnit = ISymbol::intern(std::string(chargingBuild ? "charging:" : "module:") + moduleNameSym.c_str());
     checker.setComptimeBaseIR(moduleIR);
     // A cross-target artifact cannot own host-pipelined cleanup bodies.
-    // Let the comptime sandbox own them and requeue them on teardown.
+    // Keep the target queue intact while the comptime sandbox builds
+    // the lifecycle closure of its own calls and drops.
     if (!prepareHost) checker.setLifecycleGen(&gen);
     {
         compile_timing::PhaseScope _jtTc(compile_timing::Phase::TypeCheck);

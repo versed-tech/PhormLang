@@ -173,6 +173,38 @@ TEST_CASE("Wasm separates host interpolation from target cleanup and dispatch", 
     CHECK(readWasmTestFile(output) == bytes);
 }
 
+TEST_CASE("Wasm interpolation does not demand unrelated target destructors on the host", "[wasm]") {
+    const auto source = testTempDir() / "wmanaged.phorm";
+    const auto output = testTempDir() / "wmanaged.wasm";
+    std::ofstream(source) << R"(
+        import array;
+        import string;
+        function size(int i) -> int { string s = `value {i}`; return int(len(s)); }
+        struct Managed { int[] items; int extra; }
+        destructor Managed { }
+        export function measure(int i) -> int {
+            Managed m;
+            m.items = [i];
+            return size(i) + m.items[0];
+        }
+    )";
+    REQUIRE(compileWasmFile(source, output, g_testOptLevel));
+}
+
+TEST_CASE("Wasm checks assertions before emitting the module", "[wasm]") {
+    const auto source = testTempDir() / "wassert.phorm";
+    const auto output = testTempDir() / "wassert.wasm";
+    std::ofstream(source) << "import string; #assert(len(string(\"abc\")) == 3, \"length\");\n"
+                             "export function get() -> int { return 3; }";
+    REQUIRE(compileWasmFile(source, output, g_testOptLevel));
+    const auto bytes = readWasmTestFile(output);
+    std::ofstream(source) << "#assert(false, \"rejected on host\");\n"
+                             "export function get() -> int { return 4; }";
+    REQUIRE_THROWS_WITH(compileWasmFile(source, output, g_testOptLevel),
+                        Catch::Matchers::Contains("rejected on host"));
+    CHECK(readWasmTestFile(output) == bytes);
+}
+
 TEST_CASE("Wasm strings use portable dependencies and reject reachable native code", "[wasm]") {
     const auto source = testTempDir() / "wnative.phorm";
     const auto output = testTempDir() / "wnative.wasm";
@@ -401,8 +433,11 @@ TEST_CASE("Wasm reserves closure storage internally and rejects exported handles
 TEST_CASE("Wasm rejects unsupported signatures before touching output", "[wasm]") {
     auto source = testTempDir() / "wasmbad.phorm";
     auto output = testTempDir() / "wasmbad.wasm";
-    std::ofstream(source) << "export function f(int* x) -> int* { return x; }";
     std::ofstream(output) << "original";
+    std::ofstream(source) << "export struct Word { int i; } export function word() -> Word { return Word{1}; }";
+    REQUIRE_THROWS_WITH(compileWasmFile(source, output, g_testOptLevel),
+                        Catch::Matchers::Contains("unsupported return type"));
+    std::ofstream(source) << "export function f(int* x) -> int* { return x; }";
     REQUIRE_THROWS_WITH(compileWasmFile(source, output, g_testOptLevel),
                         Catch::Matchers::Contains("unsupported return type"));
     CHECK(readWasmTestFile(output) == "original");

@@ -101,8 +101,8 @@ uint8_t parameter(const TypeRegistry& types, const TypeInfo* t) {
     if (byteValue(types, t)) return I32;
     if (t->unwrap()->isPointer() || t->isCallable() || types.passByPointer(t)) return I64;
     // Empty dispatch tags still occupy an argument slot before inlining.
-    // Preserve the raw register bits of small plain aggregates internally.
-    if (t->unwrap()->isStruct() && plainElement(types, t)) return I64;
+    // Preserve the raw register bits of small aggregates internally.
+    if (t->isStruct()) return I64;
     if (t->isEnum() && !t->hasPayload()) return t->size > 4 ? I64 : I32;
     return scalar(types, t);
 }
@@ -114,6 +114,9 @@ size_t argumentCount(const Function& f) {
 uint8_t callResultType(const TypeRegistry& types, const TypeInfo* t, bool hidden) {
     if (byteValue(types, t)) return I32;
     if (hidden || t->unwrap()->isPointer() || t->isCallable()) return I64;
+    // Small internal aggregates return their raw register contents even
+    // when the value owns resources or contains pointers.
+    if (t->isStruct() && !t->returnByAddress()) return I64;
     if (t == types.builtins().t_void) return Void;
     return scalar(types, t);
 }
@@ -1878,7 +1881,7 @@ Bytes encode(const Sources& sources, const Runtime::ModuleCompileState& root,
         if (!f->callable || f->callable->module != root.moduleNameSym ||
             !checker.getExports().callables.count(f->declaredName)) continue;
         if (!sources.owner.count(f.get())) throw std::runtime_error("Wasm export requires early IR");
-        if (f->returnType->unwrap()->isPointer() || f->returnType->isCallable() ||
+        if (f->returnType->unwrap()->isPointer() || f->returnType->isCallable() || f->returnType->isStruct() ||
             f->hiddenRetPtrVReg != NO_REG ||
             byteValue(root.ir->types, f->returnType))
             throw std::runtime_error("Wasm unsupported return type");
@@ -2289,7 +2292,9 @@ void finishSource(Runtime& rt, Sources& sources, bool root) {
         throw std::runtime_error(rt.sourcePath.string() + ": Wasm cannot relocate frozen host images");
     for (const auto& stmt : state.program->statements) {
         const auto& decl = stmt->kind == NodeKind::EXPORT_DECL ? stmt->exportDecl.declaration : stmt;
-        if (decl->kind == NodeKind::IMPORT_DECL || decl->kind == NodeKind::TYPESUFFIX_DECL ||
+        // IRGen has already evaluated top-level assertions on the host.
+        if (decl->kind == NodeKind::ASSERT_DIRECTIVE ||
+            decl->kind == NodeKind::IMPORT_DECL || decl->kind == NodeKind::TYPESUFFIX_DECL ||
             decl->kind == NodeKind::EXTERN_DECL || decl->kind == NodeKind::ENUM_DECL) continue;
         if (decl->kind == NodeKind::BLOCK && std::all_of(decl->block.statements.begin(),
                 decl->block.statements.end(), [](const auto& s) { return s->kind == NodeKind::EXTERN_DECL; }))
@@ -2450,6 +2455,23 @@ bool compileWasmFile(const std::filesystem::path& source, const std::filesystem:
     // Keep the host IR and its registry separate from the original bodies.
     std::map<ISymbol, std::unique_ptr<Runtime>> hosts;
     ParallelCompiler graph;
+    auto buildHost = [&](ISymbol name, const std::filesystem::path& path,
+                         const std::vector<ISymbol>& imports) {
+        auto& host = *(hosts[name] = std::make_unique<Runtime>());
+        host.sourcePath = std::filesystem::absolute(path);
+        host.addModuleSearchPath(host.sourcePath.parent_path());
+        for (ISymbol child : imports) loadInterface(host, child);
+        if (!frontEnd(host, level, {})) return false;
+        host.synthesizeExportedLifecycle(*host.compileState());
+        host.runPipeline(*host.compileState()->ir, level);
+        return true;
+    };
+    auto prepareImports = [&](const std::vector<ISymbol>& imports) {
+        for (ISymbol q : imports) {
+            if (!hosts.count(q) && !buildHost(q, graph.sourceFile(q), graph.transitiveDepsLeavesFirst(q)))
+                throw std::runtime_error("Wasm host compilation failed");
+        }
+    };
     auto prepare = [&](const Program& program, const std::vector<ISymbol>& imports) {
         bool needed = false;
         std::function<void(const Node&)> scan = [&](const Node& n) {
@@ -2458,17 +2480,17 @@ bool compileWasmFile(const std::filesystem::path& source, const std::filesystem:
             if (!needed) n.forEachChild(scan);
         };
         for (const auto& stmt : program.statements) scan(*stmt);
-        if (!needed) return;
-        for (ISymbol q : imports) {
-            if (hosts.count(q)) continue;
-            auto& host = *(hosts[q] = std::make_unique<Runtime>());
-            host.sourcePath = std::filesystem::absolute(graph.sourceFile(q));
-            host.addModuleSearchPath(host.sourcePath.parent_path());
-            for (ISymbol child : graph.transitiveDepsLeavesFirst(q)) loadInterface(host, child);
-            if (!frontEnd(host, level, {})) throw std::runtime_error("Wasm host compilation failed");
-            host.synthesizeExportedLifecycle(*host.compileState());
-            host.runPipeline(*host.compileState()->ir, level);
-        }
+        if (needed) prepareImports(imports);
+    };
+    auto sourceFrontEnd = [&](Runtime& target, const std::vector<ISymbol>& imports) {
+        if (!frontEnd(target, level, [&](const Program& p) { prepare(p, imports); })) return false;
+        const auto& state = *target.compileState();
+        // Inspect expanded declarations too. An assertion can be generated
+        // by a macro and can reach the module's own globals and functions.
+        if (std::none_of(state.program->statements.begin(), state.program->statements.end(),
+                         [](const auto& s) { return s->kind == NodeKind::ASSERT_DIRECTIVE; })) return true;
+        prepareImports(imports);
+        return buildHost(state.moduleNameSym, target.sourcePath, imports);
     };
     std::vector<ISymbol> imported;
     std::vector<std::pair<ISymbol, std::filesystem::path>> roots;
@@ -2498,7 +2520,7 @@ bool compileWasmFile(const std::filesystem::path& source, const std::filesystem:
                     loadInterface(dep, child);
                     sources.importConstructors(dep, child);
                 }
-                if (!frontEnd(dep, level, [&](const Program& p) { prepare(p, children); })) {
+                if (!sourceFrontEnd(dep, children)) {
                     ModuleLoader::storeFrontEndFailed(q);
                     return false;
                 }
@@ -2516,7 +2538,7 @@ bool compileWasmFile(const std::filesystem::path& source, const std::filesystem:
             imported.push_back(q);
         }
     }
-    if (!frontEnd(rt, level, [&](const Program& p) { prepare(p, imported); })) return false;
+    if (!sourceFrontEnd(rt, imported)) return false;
     finishSource(rt, sources, true);
     // The software FMA library is a leaf containing only pure arithmetic.
     // Keep its runtime alive through emission, without publishing symbols
@@ -2546,7 +2568,7 @@ bool compileWasmFile(const std::filesystem::path& source, const std::filesystem:
                 arithmetic->sourcePath = std::filesystem::absolute(path);
                 // A nonempty preparation callback keeps Phorm's call
                 // shape. The native SysV ABI splits Wide across registers.
-                if (!frontEnd(*arithmetic, level, [&](const Program& p) { prepare(p, {}); }))
+                if (!sourceFrontEnd(*arithmetic, {}))
                     throw std::runtime_error("Wasm __fma: failed to compile " + path.string());
                 finishSource(*arithmetic, sources, false);
             }

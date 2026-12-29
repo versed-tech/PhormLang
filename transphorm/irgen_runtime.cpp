@@ -336,13 +336,18 @@ void IRGen::pipelineAllFunctions(IR& target, int optLevel, const FlatSet<Functio
     // compile path): synthesizing here would build a duplicate into the throwaway
     // that overwrites the base's linked body and then gets nulled by the dangling
     // cleanup. The evalIR links to the base's body via callable->function instead.
+    // With a cross-target base IR, the pending queue belongs to the
+    // target. The host evaluator needs only the closure below. Draining
+    // unrelated types here can require target-only constructors to run
+    // on the host during an otherwise independent macro expansion.
+    const bool drainLifecycle = !baseHasLifecycle_ && !comptimeBaseIR_;
     if (kLifecycleDebug)
         fprintf(stderr, "[LIFECYCLE] pipelineAllFunctions: baseHasLifecycle=%d pending=%d -> %s\n",
                 (int)baseHasLifecycle_, (int)callables_.hasPendingLifecycle(),
-                baseHasLifecycle_ ? "SKIP synthesizeLifecycle" : "run synthesizeLifecycle");
-    if (!baseHasLifecycle_) { PROFILE("pipelineAll::synthesizeLifecycle"); synthesizeLifecycle(target); }
-    // A buffer's glue is built only where it is called or dropped, so an eval that drops one
-    // builds it here unless some IR of this Runtime already has.
+                drainLifecycle ? "run synthesizeLifecycle" : "SKIP synthesizeLifecycle");
+    if (drainLifecycle) { PROFILE("pipelineAll::synthesizeLifecycle"); synthesizeLifecycle(target); }
+    // Include implicit drops and buffer glue, even when the evaluator
+    // does not own the pending queue.
     { PROFILE("pipelineAll::lifecycleClosure");
       buildLifecycleClosure(target, LifecycleHome::Anywhere); }
 

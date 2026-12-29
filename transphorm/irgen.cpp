@@ -2912,7 +2912,9 @@ std::unique_ptr<IR> IRGen::generate(const Program& program, bool isModuleCompila
     { PROFILE("IRGen::topLevelRunBlocks");
       evaluateTopLevelRunBlocks(program); }
 
-    evaluateAssertDirectives(program);
+    // Wasm checks these in its host compilation of the same source.
+    // Evaluating here would pipeline the target initializer and callees.
+    if (nativeCallAbi_) evaluateAssertDirectives(program);
 
     finishGenerate(program);
 

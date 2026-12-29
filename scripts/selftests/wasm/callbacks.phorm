@@ -1,4 +1,15 @@
 using Numeric = function_ptr(double, float) -> double;
+struct Box { int* value; }
+#noinline function box(int* p) -> Box { return Box{p}; }
+#noinline function unbox(const Box b) -> int { return *b.value; }
+export function boxed(int x) -> int {
+    function_ptr(int*) -> Box make = box;
+    function_ptr(const Box) -> int read = unbox;
+    int y = x + 1;
+    Box first = make(&x);
+    Box second = box(&y);
+    return unbox(first) + read(second);
+}
 function scale(double x, float factor) -> double { return x * double(factor); }
 struct Handler { Numeric operation; };
 function through_field(Handler* handler, double x, float factor) -> double {

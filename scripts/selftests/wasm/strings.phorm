@@ -1,5 +1,14 @@
 import array;
 import string;
+import parsing;
+
+// The assertion must leave both this function and the initializer
+// available to the target. Exercise the scanner past one native chunk.
+const char* quoted = "012345678901234567890123456789012345\"end";
+export function first_quote() -> size_t {
+    return _raw_find_quote_or_escape(quoted, 40);
+}
+#assert(first_quote() == 36, "expected a quote after 36 digits");
 
 export function decimal_text(double v, int mode, size_t precision, char* dst) -> size_t {
     string s;

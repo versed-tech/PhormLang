@@ -2,6 +2,7 @@ const assert = require('node:assert/strict');
 const mod = new WebAssembly.Module(require('node:fs').readFileSync('program.wasm'));
 assert.deepEqual(WebAssembly.Module.imports(mod), []);
 const w = new WebAssembly.Instance(mod).exports;
+assert.equal(w.first_quote(), 36n);
 assert.deepEqual([0, 1, 2].map(i => w.day_initial(i)), [83, 77, 70]);
 const a = w.buffer_start.value;
 const b = a + 4096n;

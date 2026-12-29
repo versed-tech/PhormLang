@@ -3,6 +3,7 @@ const mod = new WebAssembly.Module(require('node:fs').readFileSync('program.wasm
 assert.deepEqual(WebAssembly.Module.imports(mod), []);
 const w = new WebAssembly.Instance(mod).exports;
 assert.equal(w.scaled(3.25, -1.5), -4.875);
+assert.equal(w.boxed(-17), -33);
 assert.throws(() => w.missing(1), WebAssembly.RuntimeError);
 assert.equal(w.updated(-9), 8);
 assert.equal(w.paired(5000000000n), 10000000001n);
