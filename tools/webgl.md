@@ -22,6 +22,32 @@ and a PNG screenshot round trip. The last frame clears the canvas. The
 result text is the test verdict. The generated page contains a test font
 and is for local use.
 
+## Try the interactive demo
+
+Run these commands at the root of the public checkout with the same setup
+as the rendering test.
+
+```
+phorm -O2 --target wasm64 scripts/webgl_orbit.phorm -o trace/orbit.wasm
+node tools/webgl_orbit.cjs
+phorm -O2 tools/webgl_interactive.phorm
+```
+
+The second command embeds the module and browser host in `trace/orbit.html`.
+You can open that file directly. Drag the sun, roll the wheel to change
+the orbit radius, use the arrow keys to nudge it, press Space to pause
+or Escape to stop, and click Restart to reload the application.
+
+The last command launches an isolated headless Chromium profile via Phorm
+CDP and checks the rendered sun against a screenshot. It also tests focus,
+key repeat, pointer capture, pausing, resizing, wheel units and restart.
+Set `CDP_BROWSER` to choose the browser executable. The runner requests
+software WebGL for repeatability and saves a preview in `trace/orbit.png`.
+
+For the kit's wheel API, one notch is approximated by 100 CSS pixels,
+three lines or one page. Browser devices vary. Pointer positions use
+the canvas backing size when the event arrives.
+
 ## Embed an application
 
 Serve the module and `tools/webgl.mjs` with your page. Put a canvas in the

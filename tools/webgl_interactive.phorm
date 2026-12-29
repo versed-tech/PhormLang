@@ -1,0 +1,97 @@
+// Drive the generated Orbit page with real Chromium input, in a fresh profile.
+import cdp;
+import fs;
+import json;
+import string;
+import array;
+import result;
+import image;
+
+function check(Browser* b, string condition) -> CdpResult<bool> {
+    wait_for(b, condition, 4000)!;
+    print(condition);
+    return CdpResult<bool>::ok(true);
+}
+
+function exercise(Browser* b) -> CdpResult<bool> {
+    CdpOptions opts = CdpOptions();
+    opts.timeout_ms = 6000;
+    push(opts.args, "--use-angle=swiftshader");
+    launch(b, opts)!;
+    string path = replace_all(cwd(), "\\", "/") + "/trace/orbit.html";
+    string prefix = starts_with(path, "/") ? "file://" : "file:///";
+    navigate(b, prefix + replace_all(path, " ", "%20"))!;
+    set_viewport(b, 1000, 800, 1.0, false)!;
+    check(b, "window.orbit && orbit.ticks() >= 5 && orbit.canvas_width() === 800")!;
+    CdpPoint p = locate(b, element_css("canvas"))!;
+    mouse_down(b, p.x, p.y)!;
+    check(b, "orbit.dragging() && orbit.down_count() === 1")!;
+    mouse_move(b, p.x + 80, p.y)!;
+    check(b, "Math.abs(orbit.centre_x() - 480) <= 1")!;
+    Image img = screenshot_image(b, false)!;
+    Color c = img.pixel(int(p.x + 80), int(p.y));
+    if (c.r < 0.9 || c.g < 0.5 || c.b > 0.5) {
+        return CdpResult<bool>::error("Missing sun at the dragged position");
+    }
+    mouse_move(b, p.x - 450, p.y)!;
+    check(b, "orbit.centre_x() === 20 && orbit.dragging()")!;
+    mouse_up(b, p.x - 450, p.y)!;
+    check(b, "!orbit.dragging() && orbit.up_count() === 1")!;
+    key_down(b, "ArrowRight")!;
+    check(b, "orbit.holding() && orbit.centre_x() === 28")!;
+    JsonValue repeat = must(json_parse("{\"type\":\"rawKeyDown\",\"code\":\"ArrowRight\","
+                                       "\"key\":\"ArrowRight\",\"windowsVirtualKeyCode\":39,\"autoRepeat\":true}"));
+    cdp_call(b, "Input.dispatchKeyEvent", repeat)!;
+    check(b, "orbit.centre_x() === 36")!;
+    evaluate(b, "document.querySelector('button').focus()")!;
+    check(b, "!orbit.holding()")!;
+    key_up(b, "ArrowRight")!;
+    click_at(b, p.x, p.y)!;
+    check(b, "orbit.down_count() === 2 && orbit.up_count() === 2")!;
+    press_key(b, "Space")!;
+    check(b, "orbit.stopped() === 1")!;
+    evaluate(b, "window.base = [orbit.ticks(), framesDrawn, orbit.resize_count()]")!;
+    check(b, "framesDrawn >= base[1]+4 && orbit.ticks() === base[0]")!;
+    JsonValue wheel = must(json_parse("{\"type\":\"mouseWheel\",\"x\":500,\"y\":300,\"deltaX\":0,\"deltaY\":-100}"));
+    cdp_call(b, "Input.dispatchMouseEvent", wheel)!;
+    check(b, "orbit.orbit_radius() === 104")!;
+    set_viewport(b, 640, 640, 2.0, false)!;
+    check(b, "orbit.canvas_width() === 1152 && orbit.resize_count() > base[2]")!;
+    CdpPoint q = locate(b, element_css("canvas"))!;
+    click_at(b, q.x, q.y)!;
+    check(b, "Math.abs(orbit.centre_x()-576)<=2 && Math.abs(orbit.centre_y()-324)<=2")!;
+    press_key(b, "Space")!;
+    check(b, "orbit.ticks() > base[0]+3 && orbit.orbit_radius() === 104")!;
+    screenshot(b, "trace/orbit.png", false)!;
+    // Exercise two cases the CDP mouse interface cannot schedule precisely.
+    // A line-based wheel, then a resize and drag within one browser task.
+    evaluate(b, "document.querySelector('canvas').dispatchEvent(new WheelEvent('wheel',"
+                "{deltaMode:1,deltaY:3}))")!;
+    check(b, "orbit.orbit_radius() === 96")!;
+    mouse_down(b, q.x, q.y)!;
+    check(b, "orbit.dragging() === 1")!;
+    evaluate(b, "(()=>{const c=document.querySelector('canvas'),r=c.getBoundingClientRect();"
+                "c.width=800; const pos={clientX:r.left+r.width/2,clientY:r.top+20};"
+                "c.dispatchEvent(new PointerEvent('pointermove',pos));"
+                "return true})()")!;
+    check(b, "orbit.canvas_width() === 800 && Math.abs(orbit.centre_x()-400)<=2")!;
+    mouse_up(b, q.x, q.y)!;
+    press_key(b, "Escape")!;
+    check(b, "document.querySelector('output').textContent === 'Closed'")!;
+    click(b, "button")!;
+    check(b, "document.querySelector('output')?.textContent.startsWith('Live') && orbit.ticks() >= 4 && orbit.down_count() === 0")!;
+    return CdpResult<bool>::ok(true);
+}
+
+function main() -> int {
+    Browser browser;
+    CdpResult<bool> r = exercise(&browser);
+    if (r.tag == CdpResult<bool>::error) {
+        print(r.error);
+        for browser.console : line { print(*line); }
+        for browser.errors : error { print(*error); }
+        return 1;
+    }
+    print("Orbit passed");
+    return 0;
+}

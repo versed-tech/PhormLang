@@ -190,7 +190,10 @@ function attachCanvas(api, canvas, gl, ints) {
         : /^F([1-9]|1[0-2])$/.test(e.code) ? 289 + Number(e.code.slice(1)) : 0);
     function move(e) {
         const r = canvas.getBoundingClientRect();
-        events.push([1, (e.clientX - r.left) * width / r.width, (e.clientY - r.top) * height / r.height]);
+        // A resize can precede the next poll. Sample both coordinate spaces now.
+        if (r.width && r.height)
+            events.push([1, (e.clientX - r.left) * canvas.width / r.width,
+                (e.clientY - r.top) * canvas.height / r.height]);
     }
     api.canvasOpen = (w, h) => {
         if (controller || w <= 0 || h <= 0 || gl.isContextLost()) return 0;
@@ -215,7 +218,11 @@ function attachCanvas(api, canvas, gl, ints) {
         on('keyup', e => keys.delete(code(e)));
         on('blur', () => { keys.clear(); events.push([6, 0, 0]); });
         on('pointercancel', () => events.push([6, 0, 0]));
-        on('wheel', e => events.push([5, -e.deltaY, e.deltaX]));
+        on('wheel', e => {
+            // Approximate a notch by 100 CSS pixels, three lines or one page.
+            const unit = e.deltaMode === 1 ? 100 / 3 : e.deltaMode === 2 ? 100 : 1;
+            events.push([5, Math.round(-e.deltaY * unit), Math.round(e.deltaX * unit)]);
+        });
         return 1;
     };
     api.canvasClose = () => {

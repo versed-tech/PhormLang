@@ -1,0 +1,96 @@
+// One tick per browser animation frame. All motion and input use GL Kit.
+import gl_kit;
+import gl_bindings;
+import image;
+import math;
+import result;
+
+Window view;
+float x = 320.0f;
+float y = 180.0f;
+float radius = 96.0f;
+float angle;
+bool paused;
+int steps;
+int presses;
+int releases;
+int resizes;
+
+export function start() -> int {
+    GlResult<Window> r = open("Orbit", 640, 360);
+    if (r.tag == GlResult<Window>::error) { return -1; }
+    view = move(r.ok);
+    view.set_exit_key(KEY_ESCAPE);
+    return 1;
+}
+
+function confine(float value, float low, float high) -> float {
+    if (value < low) { return low; }
+    if (value > high) { return high; }
+    return value;
+}
+
+function render() -> void {
+    clear(0.027, 0.055, 0.105, 1.0);
+    for (int i = 16; i < view.width; i += 32) {
+        for (int j = 16; j < view.height; j += 32) {
+            view.draw_rect(Rect{float(i), float(j), 2.0, 2.0}, rgba(0x1B3650FF));
+        }
+    }
+    Point centre = Point{x, y};
+    view.draw_circle(centre, radius + 1.5f, rgba(0x254362FF));
+    view.draw_circle(centre, radius, rgba(0x0B182CFF));
+    for 0..40 : i {
+        float t = float(i) / 39.0f;
+        float a = angle - (1.0f - t) * 2.6f;
+        Point p = Point{x + radius * cos(a), y + radius * sin(a)};
+        view.draw_circle(p, 1.0f + t * 6.0f, Color{0.25, 0.92, 0.83, t});
+    }
+    view.draw_circle(centre, 20.0, rgba(0x392D32FF));
+    view.draw_circle(centre, 13.0, paused ? rgba(0xABB8C8FF) : rgba(0xFFAE58FF));
+}
+
+export function frame() -> int {
+    if (!view.poll()) { view.close(); return 0; }
+    if (view.took_resize()) { ++resizes; }
+    bool pressed = view.took_press(0);
+    if (pressed) { ++presses; }
+    if (view.took_release(0)) { ++releases; }
+    if (pressed || view.mouse_down(0)) {
+        x = view.mouse_x();
+        y = view.mouse_y();
+    }
+    for (int k = view.next_key(); k != 0; k = view.next_key()) {
+        if (k == KEY_SPACE) { paused = !paused; }
+        if (k == KEY_RIGHT) { x += 8.0f; }
+        if (k == KEY_LEFT) { x -= 8.0f; }
+        if (k == KEY_DOWN) { y += 8.0f; }
+        if (k == KEY_UP) { y -= 8.0f; }
+    }
+    while (view.next_char() != 0) {}
+    radius = confine(radius + 8.0f * view.take_wheel(), 32.0f, 160.0f);
+    x = confine(x, 20.0f, float(view.width) - 20.0f);
+    y = confine(y, 20.0f, float(view.height) - 20.0f);
+    float dt = view.frame_time();
+    if (!paused && dt > 0.0f) {
+        angle += 1.8f * confine(dt, 0.0f, 0.1f);
+        if (angle > 6.283185f) { angle -= 6.283185f; }
+        ++steps;
+    }
+    render();
+    view.swap();
+    return glGetError() == 0 ? 1 : -1;
+}
+
+// Observations use the state consumed by the application.
+export function centre_x() -> int { return int(x); }
+export function centre_y() -> int { return int(y); }
+export function orbit_radius() -> int { return int(radius); }
+export function ticks() -> int { return steps; }
+export function down_count() -> int { return presses; }
+export function up_count() -> int { return releases; }
+export function resize_count() -> int { return resizes; }
+export function canvas_width() -> int { return view.width; }
+export function dragging() -> int { return view.mouse_down(0) ? 1 : 0; }
+export function holding() -> int { return view.key_down(KEY_RIGHT) ? 1 : 0; }
+export function stopped() -> int { return paused ? 1 : 0; }
