@@ -1564,26 +1564,13 @@ Function* IRGen::consumePayloadFunction(ISymbol mangledName, const FunctionPaylo
     if (kPmodDebug && linked) {
         // Consume-time corruption probe: scan the just-linked body for obviously-garbage opcodes.
         // Garbage HERE => relocation/decode bug; clean here but faulting at exec => a later clobber.
-        size_t total = 0, bad = 0;
-        for (const auto& b : linked->blocks) for (const auto& in : b->instructions) {
-            ++total;
-            if (static_cast<uint32_t>(in.op) > 100000u) ++bad;
-        }
+        size_t total = 0;
+        for (const auto& b : linked->blocks) total += b->instructions.size();
+        const size_t bad = countUnknownOps(linked);
         PMOD_LOG("C3 consume-verify '" << mangledName.c_str() << "' instrs=" << total
                  << " GARBAGE_OPS=" << bad << (bad ? "  <<< CORRUPT AT CONSUME" : ""));
     }
     return linked;
-}
-
-// Corruption probe: count obviously-garbage opcodes in a body (a clobbered op field reads as a huge
-// value). Gated by callers on kPmodDebug.
-static size_t countGarbageOps(const Function* f) {
-    if (!f) return 0;
-    size_t bad = 0;
-    for (const auto& b : f->blocks)
-        if (b) for (const auto& in : b->instructions)
-            if (static_cast<uint32_t>(in.op) > 100000u) ++bad;
-    return bad;
 }
 
 // Whether `fn`, built here, is published to the spec store. Not the comptime sandbox's build of a
@@ -1637,7 +1624,7 @@ Function* IRGen::materializeImportedFunction(CallableInfo* ci) {
         if (Function* f = buildComptimePrefixFunction(ci)) return f;
     auto matLog = [&](const char* path) {
         if (kPmodDebug) {
-            size_t g = countGarbageOps(linkedFunction(ci));
+            size_t g = countUnknownOps(linkedFunction(ci));
             PMOD_LOG("MATERIALIZE '" << ci->mangledName.c_str() << "' via " << path
                      << " owner='" << ci->module.c_str()
                      << "' reused=" << (ModuleLoader::storeFullyBuilt(ci->module) ? 1 : 0)

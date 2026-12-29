@@ -49,12 +49,9 @@ thread_local std::function<Function*(CallableInfo*)> g_materializeImportedFn;
 // torn/corrupt serve. Also flags a poisoned (0xCC) Function pointer.
 static void serveDbgProbe(const char* where, const CallableInfo* callable, const Function* fn) {
     if (!kMacroDebug) return;
-    size_t bad = 0;
     uintptr_t fu = reinterpret_cast<uintptr_t>(fn);
     bool poison = fn && (fu < 0x10000 || (fu >> 47) != 0);
-    if (fn && !poison) for (const auto& b : fn->blocks)
-        if (b) for (const auto& in : b->instructions)
-            if (static_cast<uint32_t>(in.op) > 100000u) ++bad;
+    const size_t bad = poison ? 0 : countUnknownOps(fn);
     MACRO_LOG("serve %s '%s' fn=%p garbage=%zu%s", where,
               callable ? callable->mangledName.c_str() : "?", (const void*)fn, bad,
               poison ? " POISONED-FNPTR" : "");
@@ -1661,6 +1658,19 @@ void registerRuntimeOp(Op op, RuntimeOpLowering lowering, RuntimeOpRenderer rend
 
 bool isRuntimeOp(Op op) {
     return static_cast<size_t>(op) >= static_cast<size_t>(RUNTIME_OPS_BEGIN);
+}
+
+bool isKnownOp(Op op) {
+    return !isRuntimeOp(op) || runtimeIndexOf(op) < numRuntimeInstrs();
+}
+
+size_t countUnknownOps(const Function* fn) {
+    if (!fn) return 0;
+    size_t unknown = 0;
+    for (const auto& b : fn->blocks)
+        if (b) for (const auto& in : b->instructions)
+            if (!isKnownOp(in.op)) ++unknown;
+    return unknown;
 }
 
 bool isFusedCmpRiJcc(Op op) {

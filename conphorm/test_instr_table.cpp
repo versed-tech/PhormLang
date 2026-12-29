@@ -24,6 +24,7 @@
 
 #include <cstdint>
 #include <cstring>
+#include <memory>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -432,4 +433,23 @@ TEST_CASE("Instruction: a second kind of detail is refused, a field's default is
     ret.setRetValue(NO_REG);
     ret.setFieldTag(7);
     REQUIRE(ret.fieldTag() == 7);
+}
+
+TEST_CASE("countUnknownOps: finds an op that is neither builtin nor registered", "[instr_table]") {
+    initOpRegistry();
+    REQUIRE(isKnownOp(Op::MOV_RR));
+    REQUIRE(isKnownOp(OpRegistry::CALL));
+    const Op past = static_cast<Op>(static_cast<size_t>(RUNTIME_OPS_BEGIN) + numRuntimeInstrs());
+    REQUIRE_FALSE(isKnownOp(past));
+    REQUIRE_FALSE(isKnownOp(static_cast<Op>(0xCCCC)));   // poisoned memory
+
+    Function fn(ISymbol::intern("probe"), nullptr);
+    fn.blocks.push_back(std::make_unique<BasicBlock>(ISymbol::intern("entry")));
+    InstrVec& ins = fn.blocks.back()->instructions;
+    ins.resize(3);
+    ins[0].op = Op::MOV_RR;
+    ins[1].op = static_cast<Op>(0xCCCC);
+    ins[2].op = OpRegistry::CALL;
+    REQUIRE(countUnknownOps(&fn) == 1);
+    REQUIRE(countUnknownOps(nullptr) == 0);
 }
