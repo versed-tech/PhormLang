@@ -39,6 +39,7 @@ export function gl_bindgen_options() -> BindgenOptions {
     opts.output = "scripts/modules/gl_bindings.phorm";
     opts.loader_output = "scripts/modules/gl_load.phorm";
     opts.loader_module_import = "gl_bindings";
+    opts.wasm_host = "webgl";
     opts.preserve_comments = true;
     opts.header = "// OpenGL bindings (from scripts/bindgen/headers/gl_core.h)";
     return opts;

@@ -1864,6 +1864,14 @@ void IRGen::materializeReachableImports() {
     auto tryMat = [this](const CallableInfo* ci) {
         // Imported (module set) + not yet cloned -> pull its body (+ transitively).
         if (needsBody(ci) && !ci->module.empty()) {
+            // This sweep also visits lifecycle glue unrelated to the current
+            // graft. It can lead to a helper later in our own source. That
+            // declaration is not in the checked prefix yet, and the module
+            // cannot have published it. Revisit it when the prefix extends.
+            // Actual interpreter demands still go through the normal hook.
+            if (comptimeEval_ && ci->module == comptimeUnit_ && !ci->instantiation &&
+                !ci->synthesized && !comptimePrefixDecls_.count(ci))
+                return;
             materializeImportedFunction(const_cast<CallableInfo*>(ci));
         }
     };
@@ -5087,6 +5095,15 @@ const CallableInfo* IRGen::serveCtorFormOrGlue(TypeInfo::ConstPointer type,
             // the flood (settleDeferredSpecs), and a call site needs only the callable. So is
             // one whose body is being built further up this stack (specsBuilding_).
             if (linkedFunction(ci) || (ci && (deferredSpecCis_.count(ci) || specsBuilding_.count(ci)))) return ci;
+        }
+        // A dependency can own the only specialization of a nested field's
+        // constructor. Import just its signature for the Wasm call site.
+        // The target linker takes the body from the dependency's own IR.
+        if (!nativeCallAbi_ && deferGlueBuild_ && !ci && !type->module.empty()) {
+            BodyNeededNow host(*this);
+            if (registerFromSpecEntry(cand, type->module)) {
+                if (auto* imported = callables_.get(cand, type->module)) return imported;
+            }
         }
     }
     return nullptr;

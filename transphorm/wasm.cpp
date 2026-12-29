@@ -151,6 +151,8 @@ size_t argumentCount(const Function& f) {
 uint8_t callResultType(const TypeRegistry& types, const TypeInfo* t, bool hidden) {
     if (narrowValue(types, t)) return I32;
     if (hidden || t->unwrap()->isPointer() || t->isCallable()) return I64;
+    // An uninlined helper can return the same tag-only enum it takes.
+    if (t->isEnum() && !t->hasPayload()) return t->size > 4 ? I64 : I32;
     // Small internal aggregates return their raw register contents even
     // when the value owns resources or contains pointers.
     if (t->isStruct() && !t->returnByAddress()) return I64;

@@ -250,6 +250,110 @@ export using PFNGLFRAMEBUFFERRENDERBUFFERPROC = function_ptr(GLenum, GLenum, GLe
 export using PFNGLDELETERENDERBUFFERSPROC = function_ptr(GLsizei, GLuint*) -> void;
 export using PFNGLBLITFRAMEBUFFERPROC = function_ptr(GLint, GLint, GLint, GLint, GLint, GLint, GLint, GLint, GLbitfield, GLenum) -> void;
 
+#if (PLATFORM == "Wasm")
+#from "wasm:host/v1/webgl" {
+    extern function glGetString(GLenum name, u8* dst, int capacity) -> int as getStringBytes;
+    extern function glShaderSource(GLuint id, int n, u64 src, int* sizes) -> void as shaderStrings;
+    extern function glDepthMask(int on) -> void as depthMask;
+    extern function glUniformMatrix4fv(int loc, int n, int tr, float* p) -> void as matrix4;
+    extern function glVertexAttribPointer(u32 i, int n, u32 t, int norm, int stride, u8* p) -> void as attribPointer;
+}
+u8<4096> driverText;
+export function glGetString(GLenum name) -> GLubyte* {
+    if (getStringBytes(name, begin(driverText), 4096) == 0) { return null; }
+    return begin(driverText);
+}
+export function glShaderSource(GLuint id, GLsizei n, GLchar** src, GLint* sizes) -> void {
+    shaderStrings(id, n, bit_cast<u64>(src), sizes);
+}
+export function glDepthMask(GLboolean on) -> void { depthMask(on); }
+export function glUniformMatrix4fv(GLint loc, GLsizei n, GLboolean tr, GLfloat* p) -> void {
+    matrix4(loc, n, tr, p);
+}
+export function glVertexAttribPointer(GLuint i, GLint n, GLenum t, GLboolean norm, GLsizei stride, u8* p) -> void {
+    attribPointer(i, n, t, norm, stride, p);
+}
+export #from "wasm:host/v1/webgl" {
+    extern function glClear(GLbitfield mask) -> void;
+    extern function glClearColor(GLfloat red, GLfloat green, GLfloat blue, GLfloat alpha) -> void;
+    extern function glViewport(GLint x, GLint y, GLsizei width, GLsizei height) -> void;
+    extern function glScissor(GLint x, GLint y, GLsizei width, GLsizei height) -> void;
+    extern function glEnable(GLenum cap) -> void;
+    extern function glDisable(GLenum cap) -> void;
+    extern function glBlendFunc(GLenum sfactor, GLenum dfactor) -> void;
+    extern function glBlendFuncSeparate(GLenum srcRGB, GLenum dstRGB, GLenum srcAlpha, GLenum dstAlpha) -> void;
+    extern function glBlendEquation(GLenum mode) -> void;
+    extern function glDepthFunc(GLenum func) -> void;
+    extern function glCullFace(GLenum mode) -> void;
+    extern function glFrontFace(GLenum mode) -> void;
+    extern function glPolygonOffset(GLfloat factor, GLfloat units) -> void;
+    extern function glLineWidth(GLfloat width) -> void;
+    extern function glPixelStorei(GLenum pname, GLint param) -> void;
+    extern function glGetError() -> GLenum;
+    extern function glGetIntegerv(GLenum pname, GLint* data) -> void;
+    extern function glFinish() -> void;
+    extern function glFlush() -> void;
+    extern function glReadPixels(GLint x, GLint y, GLsizei width, GLsizei height, GLenum format, GLenum type, u8* pixels) -> void;
+    extern function glDrawArrays(GLenum mode, GLint first, GLsizei count) -> void;
+    extern function glDrawElements(GLenum mode, GLsizei count, GLenum type, u8* indices) -> void;
+    extern function glDrawArraysInstanced(GLenum mode, GLint first, GLsizei count, GLsizei instancecount) -> void;
+    extern function glDrawElementsInstanced(GLenum mode, GLsizei count, GLenum type, u8* indices, GLsizei instancecount) -> void;
+    extern function glCreateShader(GLenum type) -> GLuint;
+    extern function glCompileShader(GLuint shader) -> void;
+    extern function glGetShaderiv(GLuint shader, GLenum pname, GLint* params) -> void;
+    extern function glGetShaderInfoLog(GLuint shader, GLsizei bufSize, GLsizei* length, GLchar* infoLog) -> void;
+    extern function glDeleteShader(GLuint shader) -> void;
+    extern function glCreateProgram() -> GLuint;
+    extern function glAttachShader(GLuint program, GLuint shader) -> void;
+    extern function glLinkProgram(GLuint program) -> void;
+    extern function glGetProgramiv(GLuint program, GLenum pname, GLint* params) -> void;
+    extern function glGetProgramInfoLog(GLuint program, GLsizei bufSize, GLsizei* length, GLchar* infoLog) -> void;
+    extern function glUseProgram(GLuint program) -> void;
+    extern function glDeleteProgram(GLuint program) -> void;
+    extern function glGetUniformLocation(GLuint program, GLchar* name) -> GLint;
+    extern function glGetAttribLocation(GLuint program, GLchar* name) -> GLint;
+    extern function glUniform1i(GLint location, GLint v0) -> void;
+    extern function glUniform1f(GLint location, GLfloat v0) -> void;
+    extern function glUniform2f(GLint location, GLfloat v0, GLfloat v1) -> void;
+    extern function glUniform3f(GLint location, GLfloat v0, GLfloat v1, GLfloat v2) -> void;
+    extern function glUniform4f(GLint location, GLfloat v0, GLfloat v1, GLfloat v2, GLfloat v3) -> void;
+    extern function glGenBuffers(GLsizei n, GLuint* buffers) -> void;
+    extern function glBindBuffer(GLenum target, GLuint buffer) -> void;
+    extern function glBufferData(GLenum target, GLsizeiptr size, u8* data, GLenum usage) -> void;
+    extern function glBufferSubData(GLenum target, GLintptr offset, GLsizeiptr size, u8* data) -> void;
+    extern function glDeleteBuffers(GLsizei n, GLuint* buffers) -> void;
+    extern function glGenVertexArrays(GLsizei n, GLuint* arrays) -> void;
+    extern function glBindVertexArray(GLuint array) -> void;
+    extern function glDeleteVertexArrays(GLsizei n, GLuint* arrays) -> void;
+    extern function glEnableVertexAttribArray(GLuint index) -> void;
+    extern function glDisableVertexAttribArray(GLuint index) -> void;
+    extern function glVertexAttribIPointer(GLuint index, GLint size, GLenum type, GLsizei stride, u8* pointer) -> void;
+    extern function glVertexAttribDivisor(GLuint index, GLuint divisor) -> void;
+    extern function glGenTextures(GLsizei n, GLuint* textures) -> void;
+    extern function glBindTexture(GLenum target, GLuint texture) -> void;
+    extern function glTexImage2D(GLenum target, GLint level, GLint internalformat, GLsizei width, GLsizei height, GLint border, GLenum format, GLenum type, u8* pixels) -> void;
+    extern function glTexSubImage2D(GLenum target, GLint level, GLint xoffset, GLint yoffset, GLsizei width, GLsizei height, GLenum format, GLenum type, u8* pixels) -> void;
+    extern function glTexParameteri(GLenum target, GLenum pname, GLint param) -> void;
+    extern function glTexParameterfv(GLenum target, GLenum pname, GLfloat* params) -> void;
+    extern function glDrawBuffer(GLenum buf) -> void;
+    extern function glReadBuffer(GLenum src) -> void;
+    extern function glDeleteTextures(GLsizei n, GLuint* textures) -> void;
+    extern function glActiveTexture(GLenum texture) -> void;
+    extern function glGenerateMipmap(GLenum target) -> void;
+    extern function glGenFramebuffers(GLsizei n, GLuint* framebuffers) -> void;
+    extern function glBindFramebuffer(GLenum target, GLuint framebuffer) -> void;
+    extern function glFramebufferTexture2D(GLenum target, GLenum attachment, GLenum textarget, GLuint texture, GLint level) -> void;
+    extern function glCheckFramebufferStatus(GLenum target) -> GLenum;
+    extern function glDeleteFramebuffers(GLsizei n, GLuint* framebuffers) -> void;
+    extern function glGenRenderbuffers(GLsizei n, GLuint* renderbuffers) -> void;
+    extern function glBindRenderbuffer(GLenum target, GLuint renderbuffer) -> void;
+    extern function glRenderbufferStorage(GLenum target, GLenum internalformat, GLsizei width, GLsizei height) -> void;
+    extern function glRenderbufferStorageMultisample(GLenum target, GLsizei samples, GLenum internalformat, GLsizei width, GLsizei height) -> void;
+    extern function glFramebufferRenderbuffer(GLenum target, GLenum attachment, GLenum renderbuffertarget, GLuint renderbuffer) -> void;
+    extern function glDeleteRenderbuffers(GLsizei n, GLuint* renderbuffers) -> void;
+    extern function glBlitFramebuffer(GLint srcX0, GLint srcY0, GLint srcX1, GLint srcY1, GLint dstX0, GLint dstY0, GLint dstX1, GLint dstY1, GLbitfield mask, GLenum filter) -> void;
+}
+#else
 // ================= the pointers =================
 export PFNGLCLEARPROC glClear = null;
 export PFNGLCLEARCOLORPROC glClearColor = null;
@@ -334,4 +438,5 @@ export PFNGLRENDERBUFFERSTORAGEMULTISAMPLEPROC glRenderbufferStorageMultisample 
 export PFNGLFRAMEBUFFERRENDERBUFFERPROC glFramebufferRenderbuffer = null;
 export PFNGLDELETERENDERBUFFERSPROC glDeleteRenderbuffers = null;
 export PFNGLBLITFRAMEBUFFERPROC glBlitFramebuffer = null;
+#endif
 

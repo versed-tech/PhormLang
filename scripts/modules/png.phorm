@@ -21,6 +21,17 @@ import image;
 import profile;
 #endif
 
+#if (PLATFORM == "Wasm")
+import wasm_assets;
+#endif
+function _png_diagnostic(string message) -> void {
+    #if (PLATFORM == "Wasm")
+    asset_error(message);
+    #else
+    print(message);
+    #endif
+}
+
 // --- checksums ---------------------------------------------------------------
 //
 // Both are tiny and fully specified, and both are checked against an independent
@@ -290,7 +301,7 @@ function _deflate_fixed(u8* src, size_t n) -> string {
     // wrong number of bytes produces a stream that still looks like a PNG and
     // fails only inside somebody else's inflate. Cheap here, unfindable there.
     if (pos != limit) {
-        print(`[png] BUG: deflate covered {pos} bytes of {limit}`);
+        _png_diagnostic(`[png] BUG: deflate covered {pos} bytes of {limit}`);
     }
     _put_literal(&b, 256);   // end of block
     _flush_bits(&b);
@@ -618,12 +629,12 @@ function _dynamic_trees(BitIn* b, Huffman* lit, Huffman* dist) -> bool {
     int hlit = int(_get_bits(b, 5)) + 257;
     int hdist = int(_get_bits(b, 5)) + 1;
     int hclen = int(_get_bits(b, 4)) + 4;
-    if (b.bad) { print(string("[png] truncated dynamic block header")); return false; }
+    if (b.bad) { _png_diagnostic("[png] truncated dynamic block header"); return false; }
 
     int[] clen;
     resize(&clen, size_t(19));
     for 0..hclen : i { clen[size_t(_CLEN_ORDER[size_t(i)])] = int(_get_bits(b, 3)); }
-    if (b.bad) { print(string("[png] truncated code-length lengths")); return false; }
+    if (b.bad) { _png_diagnostic("[png] truncated code-length lengths"); return false; }
     Huffman clTree = huffman(clen);
 
     // The two alphabets' lengths are coded as ONE run and split afterwards,
@@ -631,14 +642,14 @@ function _dynamic_trees(BitIn* b, Huffman* lit, Huffman* dist) -> bool {
     int[] lengths;
     while (int(len(lengths)) < hlit + hdist) {
         int sym = _decode_symbol(b, &clTree);
-        if (sym < 0) { print(string("[png] bad code-length symbol")); return false; }
+        if (sym < 0) { _png_diagnostic("[png] bad code-length symbol"); return false; }
         if (sym < 16) { lengths.push(sym); continue; }
 
         int repeat = 0;
         int value = 0;
         if (sym == 16) {
             if (len(lengths) == size_t(0)) {
-                print(string("[png] repeat with no previous code length"));
+                _png_diagnostic("[png] repeat with no previous code length");
                 return false;
             }
             value = lengths[len(lengths) - size_t(1)];
@@ -648,11 +659,11 @@ function _dynamic_trees(BitIn* b, Huffman* lit, Huffman* dist) -> bool {
         } else {
             repeat = 11 + int(_get_bits(b, 7));
         }
-        if (b.bad) { print(string("[png] truncated repeat")); return false; }
+        if (b.bad) { _png_diagnostic("[png] truncated repeat"); return false; }
         for 0..repeat : k { lengths.push(value); }
     }
     if (int(len(lengths)) != hlit + hdist) {
-        print(string("[png] code lengths overrun their alphabets"));
+        _png_diagnostic("[png] code lengths overrun their alphabets");
         return false;
     }
 
@@ -685,7 +696,7 @@ function _inflate(u8* src, size_t n, u8[]* out, size_t expect) -> bool {
     while (!last) {
         last = _get_bits(&b, 1) != u32(0);
         u32 btype = _get_bits(&b, 2);
-        if (b.bad) { print(string("[png] truncated deflate stream")); return false; }
+        if (b.bad) { _png_diagnostic("[png] truncated deflate stream"); return false; }
 
         if (btype == u32(0)) {
             // STORED: discard the partial byte, and give back the whole bytes the buffer
@@ -694,18 +705,18 @@ function _inflate(u8* src, size_t n, u8[]* out, size_t expect) -> bool {
             b.pos -= size_t(b.nbits / 8);
             b.acc = 0;
             b.nbits = 0;
-            if (b.pos + 4 > b.n) { print(string("[png] truncated stored block")); return false; }
+            if (b.pos + 4 > b.n) { _png_diagnostic("[png] truncated stored block"); return false; }
             size_t blockLen = b.src[b.pos] | (size_t(b.src[b.pos + 1]) << size_t(8));
             b.pos += 4;
-            if (b.pos + blockLen > b.n) { print(string("[png] stored block overruns")); return false; }
-            if (op + blockLen > expect) { print(string("[png] more data than the image holds")); return false; }
+            if (b.pos + blockLen > b.n) { _png_diagnostic("[png] stored block overruns"); return false; }
+            if (op + blockLen > expect) { _png_diagnostic("[png] more data than the image holds"); return false; }
             memcpy(o +@ op, b.src +@ b.pos, blockLen);
             op += blockLen;
             b.pos += blockLen;
             continue;
         }
         if (btype == u32(3)) {
-            print(string("[png] deflate block type 3 is not a type (reserved)"));
+            _png_diagnostic("[png] deflate block type 3 is not a type (reserved)");
             return false;
         }
 
@@ -722,10 +733,10 @@ function _inflate(u8* src, size_t n, u8[]* out, size_t expect) -> bool {
 
         while (true) {
             int sym = _decode_symbol(&b, &lit);
-            if (sym < 0) { print(string("[png] bad Huffman code")); return false; }
+            if (sym < 0) { _png_diagnostic("[png] bad Huffman code"); return false; }
             if (sym == 256) { break; }
             if (sym < 256) {
-                if (op >= expect) { print(string("[png] more data than the image holds")); return false; }
+                if (op >= expect) { _png_diagnostic("[png] more data than the image holds"); return false; }
                 o[op] = u8(sym);
                 ++op;
                 #if (#defined(PNG_PROFILE))
@@ -735,7 +746,7 @@ function _inflate(u8* src, size_t n, u8[]* out, size_t expect) -> bool {
             }
 
             int li = sym - 257;
-            if (li > 28) { print(string("[png] length symbol out of range")); return false; }
+            if (li > 28) { _png_diagnostic("[png] length symbol out of range"); return false; }
             int length = _LEN_BASE[li];
             if (_LEN_EXTRA[li] > 0) { length += int(_get_bits(&b, _LEN_EXTRA[li])); }
 
@@ -743,17 +754,17 @@ function _inflate(u8* src, size_t n, u8[]* out, size_t expect) -> bool {
             // FIXED block its lengths happen to be a flat 5 bits; a dynamic
             // block's is not flat, so the code has to be decoded rather than read.
             int dcode = _decode_symbol(&b, &dist);
-            if (dcode < 0) { print(string("[png] bad distance code")); return false; }
-            if (dcode > 29) { print(string("[png] distance symbol out of range")); return false; }
+            if (dcode < 0) { _png_diagnostic("[png] bad distance code"); return false; }
+            if (dcode > 29) { _png_diagnostic("[png] distance symbol out of range"); return false; }
             int distance = _DIST_BASE[dcode];
             if (_DIST_EXTRA[dcode] > 0) {
                 distance += int(_get_bits(&b, _DIST_EXTRA[dcode]));
             }
             if (size_t(distance) > op) {
-                print(string("[png] back-reference before the start of the stream"));
+                _png_diagnostic("[png] back-reference before the start of the stream");
                 return false;
             }
-            if (op + length > expect) { print(string("[png] more data than the image holds")); return false; }
+            if (op + length > expect) { _png_diagnostic("[png] more data than the image holds"); return false; }
 
             // A match may overlap its own output (dist 1, length 200 is a 200-byte run): a
             // block copy of the whole would read bytes before this copy wrote them. It is the
@@ -908,7 +919,7 @@ function _unfilter_rows(u8[]* raw, size_t stride, int width, int height, int bpp
         string why;
         why << "[png] decoded " << int(len(*raw)) << " bytes, expected "
             << int(want) << " for " << width << "x" << height;
-        print(why);
+        _png_diagnostic(why);
         return false;
     }
     u8[] zeros;
@@ -922,7 +933,7 @@ function _unfilter_rows(u8[]* raw, size_t stride, int width, int height, int bpp
         if (filter > u8(4)) {
             string why;
             why << "[png] scanline filter " << int(filter) << " is not one of the five";
-            print(why);
+            _png_diagnostic(why);
             return false;
         }
         // Four Sub rows on RGBA in a row: undone together.
@@ -967,7 +978,7 @@ function _expand_palette(u8[]* recon, size_t stride, int width, int height, int 
                 string why;
                 why << "[png] palette index " << int(e) << " past the " << int(entries)
                     << "-entry PLTE";
-                print(why);
+                _png_diagnostic(why);
                 return false;
             }
             size_t p = (size_t(y) * size_t(width) + x) * 4;
@@ -1025,14 +1036,14 @@ function _be32_read(u8* p) -> u32 {
 // by-value array parameter is borrowed, not copied.)
 export function png_decode(u8[]* bytes, Image* out) -> bool {
     size_t n = len(*bytes);
-    if (n < 8) { print(string("[png] too short to be a PNG")); return false; }
+    if (n < 8) { _png_diagnostic("[png] too short to be a PNG"); return false; }
     u8* p = begin(*bytes);
 
     // The eight-byte signature, checked rather than skipped: the commonest way
     // to arrive here with the wrong bytes is a path that named something else.
     u8[] sig = [137, 80, 78, 71, 13, 10, 26, 10];
     for 0..8 : i {
-        if (p[i] != sig[i]) { print(string("[png] not a PNG (bad signature)")); return false; }
+        if (p[i] != sig[i]) { _png_diagnostic("[png] not a PNG (bad signature)"); return false; }
     }
 
     int width = 0;
@@ -1056,7 +1067,7 @@ export function png_decode(u8[]* bytes, Image* out) -> bool {
     while (at + 8 <= n) {
         size_t clen = _be32_read(p +@ at);
         size_t body = at + 8;
-        if (body + clen + 4 > n) { print(string("[png] chunk overruns the file")); return false; }
+        if (body + clen + 4 > n) { _png_diagnostic("[png] chunk overruns the file"); return false; }
 
         // EVERY CHUNK'S CRC IS CHECKED, including ones this decoder then ignores.
         // It covers the type and the data together, which is why `crc32` is
@@ -1077,7 +1088,7 @@ export function png_decode(u8[]* bytes, Image* out) -> bool {
                 << char(p[at + 4]) << char(p[at + 5])
                 << char(p[at + 6]) << char(p[at + 7])
                 << "' -- the file is damaged, not merely unsupported";
-            print(why);
+            _png_diagnostic(why);
             return false;
         }
         bool isIHDR = p[at + 4] == u8('I') && p[at + 5] == u8('H')
@@ -1092,7 +1103,7 @@ export function png_decode(u8[]* bytes, Image* out) -> bool {
                    && p[at + 6] == u8('N') && p[at + 7] == u8('S');
 
         if (isIHDR) {
-            if (clen < 13) { print(string("[png] short IHDR")); return false; }
+            if (clen < 13) { _png_diagnostic("[png] short IHDR"); return false; }
             width = int(_be32_read(p +@ body));
             height = int(_be32_read(p +@ (body + 4)));
             u8 bits = p[body + 8];
@@ -1111,16 +1122,16 @@ export function png_decode(u8[]* bytes, Image* out) -> bool {
                     << ", colour type " << int(ctype) << ", interlace "
                     << int(interlace)
                     << " (this decoder reads 8-bit RGB or RGBA and 1/2/4/8-bit palette, non-interlaced)";
-                print(why);
+                _png_diagnostic(why);
                 return false;
             }
             palette = indexed;
             depth = bits;
             channels = ctype == u8(6) ? 4 : 3;
-            if (width <= 0 || height <= 0) { print(string("[png] empty image")); return false; }
+            if (width <= 0 || height <= 0) { _png_diagnostic("[png] empty image"); return false; }
             sawHeader = true;
         } else if (isIDAT) {
-            if (!sawHeader) { print(string("[png] IDAT before IHDR")); return false; }
+            if (!sawHeader) { _png_diagnostic("[png] IDAT before IHDR"); return false; }
             _append(&idat, p +@ body, clen);
         } else if (isPLTE) {
             _append(&plte, p +@ body, clen);
@@ -1132,8 +1143,8 @@ export function png_decode(u8[]* bytes, Image* out) -> bool {
         at = body + clen + 4;
     }
 
-    if (!sawHeader) { print(string("[png] no IHDR")); return false; }
-    if (len(idat) < 3) { print(string("[png] no image data")); return false; }
+    if (!sawHeader) { _png_diagnostic("[png] no IHDR"); return false; }
+    if (len(idat) < 3) { _png_diagnostic("[png] no image data"); return false; }
 
     // Past the two-byte zlib header. The Adler-32 trailer is checked below, on
     // the bytes it actually covers. What it inflates to is known from the header: every
@@ -1151,7 +1162,7 @@ export function png_decode(u8[]* bytes, Image* out) -> bool {
     #endif
     if (palette) {
         if (len(plte) == 0 || len(plte) % 3 != 0) {
-            print(string("[png] a palette image needs a PLTE of whole RGB entries"));
+            _png_diagnostic("[png] a palette image needs a PLTE of whole RGB entries");
             return false;
         }
         size_t stride = (size_t(width) * size_t(depth) + 7) / 8;
@@ -1172,7 +1183,7 @@ export function png_decode(u8[]* bytes, Image* out) -> bool {
     #endif
     u32 got = adler32(begin(raw), len(raw));
     if (want != got) {
-        print(string("[png] Adler-32 mismatch: the decoded bytes are not the encoded ones"));
+        _png_diagnostic("[png] Adler-32 mismatch: the decoded bytes are not the encoded ones");
         return false;
     }
     return true;
@@ -1181,19 +1192,28 @@ export function png_decode(u8[]* bytes, Image* out) -> bool {
 // `read_bytes`, never `read_text`: see png_decode on why a PNG cannot travel in
 // a `string`.
 export function load_png(string path, Image* out) -> bool {
+    #if (PLATFORM == "Wasm")
+    u8[] bytes = asset_read(path);
+    return png_decode(&bytes, out);
+    #else
     FsResult<u8[]> body = read_bytes(path);
     if (body.tag == FsResult<u8[]>::error) {
         string why;
         why << "[png] cannot read " << path << ": " << body.error;
-        print(why);
+        _png_diagnostic(why);
         return false;
     }
     return png_decode(body.ok, out);
+    #endif
 }
 
 export function save_png(Image* img, string path) -> bool {
     string bytes = png_encode(img);
     if (len(bytes) == 0) { return false; }
+    #if (PLATFORM == "Wasm")
+    return asset_write(path, bytes);
+    #else
     FsResult<bool> r = write_text(path, bytes);
     return r.tag != Result<string, bool>::error;
+    #endif
 }

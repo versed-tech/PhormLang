@@ -5,6 +5,9 @@ import gl_bindings;
 export using BindGetProc = function_ptr(char*) -> u8*;
 
 export function load_bindings(BindGetProc get_proc) -> bool {
+    #if (PLATFORM == "Wasm")
+    return true; // imports resolved at instantiation
+    #else
     bool ok = true;
     u8* _addr = null;
     _addr =@ get_proc("glClear");
@@ -257,4 +260,5 @@ export function load_bindings(BindGetProc get_proc) -> bool {
     if (_addr ==@ null) { ok = false; }
     glBlitFramebuffer = PFNGLBLITFRAMEBUFFERPROC(_addr);
     return ok;
+    #endif
 }

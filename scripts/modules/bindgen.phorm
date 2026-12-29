@@ -36,6 +36,7 @@ export struct BindgenOptions {
     string[] ignore_attrs;
     string   loader_get_proc_type; // default: function_ptr(char*) -> u8*
     string   loader_module_import; // module name for `import X` in loader
+    string   wasm_host;            // optional Wasm host for the loader targets
     bool     emit_function_ptr_exports;
 };
 
@@ -183,6 +184,7 @@ function to_emit_options(BindgenOptions* opts) -> EmitOptions {
     e.library = opts.library;
     e.library_posix = opts.library_posix;
     e.library_comment = opts.library_comment;
+    e.wasm_host = opts.wasm_host;
     e.header = opts.header;
     e.footer = opts.footer;
     e.emit_function_ptr_exports = opts.emit_function_ptr_exports;
@@ -218,7 +220,7 @@ export function generate_bindings(BindgenOptions opts) -> Result<string, bool> {
                 mod = substr(mod, 0, len(mod) - 6);
             }
         }
-        string loader = emit_loader(&ir.ok, mod, opts.loader_get_proc_type);
+        string loader = emit_loader(&ir.ok, mod, opts.loader_get_proc_type, len(opts.wasm_host) > 0);
         FsResult<bool> wr2 = write_text(opts.loader_output, loader);
         if (wr2.tag == Result<string, bool>::error) {
             return Result<string, bool>::error(`write {opts.loader_output}: {wr2.error}`);
@@ -245,6 +247,6 @@ export function generate_loader_text(BindgenOptions opts) -> Result<string, stri
     }
     string mod = opts.loader_module_import;
     if (len(mod) == 0) { mod = "gl_bindings"; }
-    string loader = emit_loader(&ir.ok, mod, opts.loader_get_proc_type);
+    string loader = emit_loader(&ir.ok, mod, opts.loader_get_proc_type, len(opts.wasm_host) > 0);
     return Result<string, string>::ok(loader);
 }

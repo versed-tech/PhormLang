@@ -109,6 +109,59 @@ TEST_CASE("Wasm lowers dynamic byte operations to memory64 bulk instructions", "
     CHECK(shape.fills == 1);
 }
 
+TEST_CASE("Wasm resolves nested widget layout copies and imports WebGL", "[wasm][regression]") {
+    // ui_core instantiates the copy constructor for Array<LaidLine>.
+    // ui_gl needs its signature when lowering the enclosing map's copy.
+    const auto output = testTempDir() / "webgl.wasm";
+    REQUIRE(compileWasmFile(repoRoot() + "scripts/selftests/wasm/webgl.phorm", output, g_testOptLevel));
+    const auto bytes = readWasmTestFile(output);
+    CHECK(bytes.find("webgl") != std::string::npos);
+    CHECK(bytes.find("glCreateShader") != std::string::npos);
+    CHECK(bytes.find("glDrawElementsInstanced") != std::string::npos);
+    CHECK(bytes.find("canvasOpen") != std::string::npos);
+    CHECK(bytes.find("wglGetProcAddress") == std::string::npos);
+}
+
+TEST_CASE("Wasm bit instructions can execute during host evaluation", "[wasm][comptime][regression]") {
+    const auto source = testTempDir() / "whostbits.phorm";
+    std::ofstream(source) << R"(
+        import bits;
+        #assert(clz(u64(1)) == 63 && ctz(u64(8)) == 3 && popcount(u64(5)) == 2, "bit counts");
+        export function readbit() -> int { return 0; }
+    )";
+    REQUIRE(compileWasmFile(source, testTempDir() / "whostbits.wasm", g_testOptLevel));
+}
+
+TEST_CASE("A graft can precede the helper called by a destructor", "[wasm][comptime][regression]") {
+    const auto dir = testTempDir();
+    // Building map cleanup while evaluating the interpolation visits other
+    // destructors too. The helper is declared after the checked prefix.
+    std::ofstream(dir / "wgl_prefix.phorm") << R"(
+        import string;
+        import result;
+        import umap;
+        import array;
+        string global;
+        export struct Config { umap<string, int> counts; };
+        Config cfg;
+        export struct Win { string name; };
+        destructor Win { this.shutdown(); }
+        export function shutdown(Win* w) -> void { later(w); }
+        export function acquire() -> Result<string, Win> {
+            Win w;
+            return Result<string, Win>::ok(w);
+        }
+        export function fmt(int x) -> string { return `{x}`; }
+        function later(Win* w) -> void { w.name = ""; }
+    )";
+    const auto source = dir / "wgl_forward.phorm";
+    std::ofstream(source) << R"(
+        import wgl_prefix;
+        export function paint() -> int { Win w; shutdown(&w); return 0; }
+    )";
+    REQUIRE(compileWasmFile(source, dir / "wgl_forward.wasm", g_testOptLevel));
+}
+
 TEST_CASE("Wasm reserves a host buffer limit only for reachable heap calls", "[wasm]") {
     const auto source = testTempDir() / "wheap.phorm";
     const auto output = testTempDir() / "wheap.wasm";

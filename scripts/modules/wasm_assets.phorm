@@ -1,0 +1,24 @@
+// Browser-owned byte assets. No filesystem or network access from the guest.
+import array;
+import string;
+
+#from "wasm:host/v1/assets" {
+    extern function readAsset(const char* path, u8* dst, int capacity) -> int;
+    extern function writeAsset(const char* path, const char* src, size_t size) -> int;
+}
+#from "wasm:host/v1/console" {
+    extern function reportError(const char* message) -> void;
+}
+export function asset_error(const string message) -> void { reportError(data(message)); }
+export function asset_read(const string path) -> u8[] {
+    int size = readAsset(data(path), null, 0);
+    u8[] bytes;
+    if (size > 0) {
+        resize(bytes, size_t(size));
+        if (readAsset(data(path), begin(bytes), size) != size) { clear(bytes); }
+    }
+    return bytes;
+}
+export function asset_write(const string path, const string bytes) -> bool {
+    return writeAsset(data(path), data(bytes), len(bytes)) != 0;
+}

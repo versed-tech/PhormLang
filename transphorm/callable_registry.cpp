@@ -2,6 +2,7 @@
 
 #include <transphorm/type_registry.h>
 
+#include <bit>
 #include <filesystem>
 #include <functional>
 //#include "intrinsic_registry.h"
@@ -3865,6 +3866,21 @@ bool CallableRegistry::resolveExtern(ExternFuncInfo* info) {
     requireNotQuarantined("CallableRegistry::resolveExtern");
     if (!info) return false;
     if (info->funcPtr) return true;  // Already resolved
+
+    // Compile-time evaluation (including cleanup) runs on the host before
+    // the Wasm emitter can turn these exact signatures into instructions.
+    if (info->libraryPath == "wasm:bits" && !info->isVariadic && info->type) {
+        const auto& sig = info->type->fields.types;
+        const auto* word = types_.builtins().t_u64;
+        if (sig.size() != 2 || sig[0] != word || sig[1] != word) return false;
+        using Unary = uint64_t (*)(uint64_t);
+        Unary op = nullptr;
+        if (info->symbolName == ISYM("i64_clz")) op = [](uint64_t x) -> uint64_t { return std::countl_zero(x); };
+        if (info->symbolName == ISYM("i64_ctz")) op = [](uint64_t x) -> uint64_t { return std::countr_zero(x); };
+        if (info->symbolName == ISYM("i64_popcnt")) op = [](uint64_t x) -> uint64_t { return std::popcount(x); };
+        info->funcPtr = reinterpret_cast<void*>(op);
+        return op != nullptr;
+    }
 
     const Strng libPath = externLibraryPath(*info);
     static const bool ffiDebug = kFfiDebug.asBool();

@@ -394,7 +394,13 @@ const char* G3_LIT_FS =
     "      float sum = 0.0;\n"
     "      for (int x = -1; x <= 1; ++x) {\n"
     "        for (int y = -1; y <= 1; ++y) {\n"
+    "#ifdef GL_ES\n"
+    "          vec2 uv = p.xy + vec2(x, y) * texel;\n"
+    "          bool outside = any(lessThan(uv, vec2(0.0))) || any(greaterThan(uv, vec2(1.0)));\n"
+    "          sum += outside ? 1.0 : texture(uShadow, vec3(uv, p.z));\n"
+    "#else\n"
     "          sum += texture(uShadow, vec3(p.xy + vec2(x, y) * texel, p.z));\n"
+    "#endif\n"
     "        }\n"
     "      }\n"
     "      lit = sum / 9.0;\n"
@@ -541,14 +547,25 @@ function _g3_shadow_target(Scene3D* s) -> void {
     _g3_drop_shadow(s);
     glGenTextures(1, &s.shadowTex);
     glBindTexture(GL_TEXTURE_2D, s.shadowTex);
+    #if (PLATFORM == "Wasm")
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_DEPTH_COMPONENT24, s.shadowSize, s.shadowSize, 0,
+                 GL_DEPTH_COMPONENT, GL_UNSIGNED_INT, null);
+    #else
     glTexImage2D(GL_TEXTURE_2D, 0, GL_DEPTH_COMPONENT24, s.shadowSize, s.shadowSize, 0,
                  GL_DEPTH_COMPONENT, GL_FLOAT, null);
+    #endif
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    #if (PLATFORM == "Wasm")
+    // WebGL 2 has no border colour. The shader checks each tap.
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    #else
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_BORDER);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_BORDER);
     float<4> far = [1.0f, 1.0f, 1.0f, 1.0f];
     glTexParameterfv(GL_TEXTURE_2D, GL_TEXTURE_BORDER_COLOR, &far[0]);
+    #endif
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_COMPARE_MODE, GL_COMPARE_REF_TO_TEXTURE);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_COMPARE_FUNC, GL_LEQUAL);
     glBindTexture(GL_TEXTURE_2D, 0);

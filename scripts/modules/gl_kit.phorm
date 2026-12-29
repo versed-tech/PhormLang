@@ -10,7 +10,7 @@
 // shaders -- with no knowledge of widgets, instanced per window and implemented
 // per platform, and keeping it separate keeps both of those in one file.
 //
-// It sits on `gl_bindings` + `gl_load` (67 entry points, generated from
+// It sits on `gl_bindings` + `gl_load` (generated from
 // scripts/bindgen/headers/gl_core.h), so nothing here declares a GL entry point
 // by hand.
 
@@ -2602,6 +2602,151 @@ export function close(Window* w) -> void {
 
 #else
 
+#if (PLATFORM == "Wasm")
+// One browser canvas per Wasm instance. The browser owns the context
+// and schedules frames. Input is drained on poll, before drawing.
+#from "wasm:host/v1/webgl" {
+    extern function canvasOpen(int width, int height) -> int;
+    extern function canvasClose() -> void;
+    extern function canvasTime() -> double;
+    extern function canvasKey(int key) -> int;
+    extern function canvasEvent(int* data) -> int;
+    extern function canvasFocus() -> int;
+    extern function canvasFocused() -> int;
+    extern function canvasHover() -> int;
+    extern function canvasScale() -> double;
+    extern function canvasNumLock() -> int;
+}
+
+export struct CanvasInput { InputIo io; };
+CanvasInput _glk_canvas;
+export struct Window {
+    CanvasInput* input;
+    int width;
+    int height;
+    bool ready;
+    bool quit;
+    u32 fbo;
+    int surfaceW;
+    int surfaceH;
+    Renderer gfx;
+    FrameClock clock;
+    double lastTime;
+};
+
+function _glk_forget_share_root() -> void {}
+destructor Window { this.close(); }
+
+export function close(Window* w) -> void {
+    if (!w.ready) { return; }
+    w.ready = false;
+    _glk_release_renderer(w, true);
+    w.input =@ null;
+    canvasClose();
+}
+
+export function open(string title, int width, int height) -> GlResult<Window> {
+    if (canvasOpen(width, height) == 0) {
+        return GlResult<Window>::error(string("WebGL 2 canvas unavailable or already open"));
+    }
+    Window w;
+    w.input =@ &_glk_canvas;
+    _glk_io_reset(&w.input.io);
+    w.width = width;
+    w.height = height;
+    w.surfaceW = width;
+    w.surfaceH = height;
+    w.ready = true;
+    ++_glk_shareRefs;
+    string err;
+    if (!_glk_prepare_gl(&w, &err)) {
+        w.close();
+        return GlResult<Window>::error(err);
+    }
+    viewport(0, 0, width, height);
+    return GlResult<Window>::ok(w);
+}
+
+export function should_close(Window* w) -> bool { return !w.ready || w.quit; }
+export function request_close(Window* w) -> void { w.quit = true; }
+export function make_current(Window* w) -> bool { return w.ready; }
+export function swap(Window* w) -> void { glFlush(); }
+export function set_exit_key(Window* w, int key) -> void { w.input.io.exitKey = key; }
+export function key_down(Window* w, int key) -> bool { return w.ready && canvasKey(key) != 0; }
+export function focused(Window* w) -> bool { return w.ready && canvasFocused() != 0; }
+export function take_focus(Window* w) -> bool { return w.ready && canvasFocus() != 0; }
+export function cursor_over(Window* w) -> bool { return w.ready && canvasHover() != 0; }
+export function cursor_over_any(Window* w) -> bool { return cursor_over(w); }
+export function cursor_client_x(Window* w) -> i32 { return w.ready ? w.input.io.mouseX : 0; }
+export function cursor_client_y(Window* w) -> i32 { return w.ready ? w.input.io.mouseY : 0; }
+export function display_scale() -> double { return canvasScale(); }
+export function scale(Window* w) -> double { return canvasScale(); }
+export function num_lock() -> int { return canvasNumLock(); }
+export function button_up_now(int button) -> bool {
+    return button >= 0 && button < 8 && !_glk_canvas.io.mouseDown[button];
+}
+export const int KMOD_SHIFT = 1;
+export const int KMOD_ALT = 2;
+export const int KMOD_CTRL = 4;
+export const int KMOD_SUPER = 8;
+export function held_mods() -> int {
+    int mods = 0;
+    if (canvasKey(340) != 0 || canvasKey(344) != 0) { mods |= KMOD_SHIFT; }
+    if (canvasKey(341) != 0 || canvasKey(345) != 0) { mods |= KMOD_CTRL; }
+    if (canvasKey(342) != 0 || canvasKey(346) != 0) { mods |= KMOD_ALT; }
+    if (canvasKey(343) != 0 || canvasKey(347) != 0) { mods |= KMOD_SUPER; }
+    return mods;
+}
+
+// The embedding page owns window chrome, sizing and privileged clipboard access.
+export function handle(Window* w) -> Hwnd { Hwnd h; return h; }
+export function placement(Window* w) -> Placement { Placement p; return p; }
+export function set_placement(Window* w, Placement p) -> bool { return false; }
+export function min_size(Window* w, int minW, int minH) -> void {}
+export function resizable(Window* w, bool on) -> void {}
+export function request_attention(Window* w) -> void {}
+export function set_caption_style(Window* w, CaptionStyle s) -> bool { return false; }
+export function add_handler(Window* w, u32 msg, MsgHandler h) -> bool { return false; }
+export function remove_handler(Window* w, u32 msg) -> bool { return false; }
+export function refresh_frame(Window* w) -> void {}
+export function set_clipboard(Window* w, string text) -> bool { return false; }
+export function clipboard(Window* w) -> string { return string(); }
+export function next_key(Window* w) -> int {
+    if (!w.ready || len(w.input.io.keyQueue) == 0) { return 0; }
+    int key = w.input.io.keyQueue[0];
+    erase(w.input.io.keyQueue, 0);
+    return key;
+}
+export function poll(Window* w) -> bool {
+    if (should_close(w)) { return false; }
+    InputIo* io = &w.input.io;
+    int<3> ev;
+    while (canvasEvent(begin(ev)) != 0) {
+        int a = ev[1];
+        int b = ev[2];
+        if (ev[0] == 1) { io.mouseX = a; io.mouseY = b; }
+        if (ev[0] == 2 && a >= 0 && a < 8) {
+            if (b != 0) { _glk_press(io, a); } else { _glk_release(io, a); }
+        }
+        if (ev[0] == 3) {
+            push(io.keyQueue, a);
+            if (a != 0 && a == io.exitKey) { w.quit = true; }
+        }
+        if (ev[0] == 4) { push(io.charQueue, a); }
+        if (ev[0] == 5) { io.wheel += float(a) / 100.0; io.wheelX += float(b) / 100.0; }
+        if (ev[0] == 6) { _glk_release_buttons(io); }
+        if (ev[0] == 7) {
+            w.width = a;
+            w.height = b;
+            w.surfaceW = a;
+            w.surfaceH = b;
+            io.resized = true;
+            viewport(0, 0, a, b);
+        }
+    }
+    return !w.quit;
+}
+#else
 // THE LINUX ARM: one `Window`, two surfaces behind it, chosen once per process by
 // the first `open`.
 //
@@ -4800,6 +4945,7 @@ export function next_key(Window* w) -> int {
 
 #endif
 
+#endif
 // --- input readers and pacing, on every platform --------------------------------
 //
 // What reads `InputIo` and `FrameClock` does not care which pump filled them. A
@@ -4880,6 +5026,13 @@ export function took_resize(Window* w) -> bool {
 // more FFI declaration to re-derive it would be a second source of truth.
 export function frame_time(Window* w) -> float {
     if (w.input ==@ null) { return 0.0; }
+    #if (PLATFORM == "Wasm")
+    double now = canvasTime();
+    double elapsed = w.clock.frameTimerStarted ? now - w.lastTime : 0.0;
+    w.lastTime = now;
+    w.clock.frameTimerStarted = true;
+    return float(elapsed / 1000.0);
+    #else
     FrameClock* c = &w.clock;
     if (!c.frameTimerStarted) {
         c.frameTimer = timer_start();
@@ -4889,6 +5042,7 @@ export function frame_time(Window* w) -> float {
     double us = timer_elapsed_us(c.frameTimer);
     c.frameTimer = timer_start();
     return float(us / 1000000.0);
+    #endif
 }
 
 // A target frame rate, enforced by sleeping at the end of a frame; 0 means unlimited.
@@ -4903,6 +5057,7 @@ export function set_target_fps(Window* w, int fps) -> void {
 
 // Call after swap. Named for what it does to the caller, not for what it sets.
 export function pace(Window* w) -> void {
+    #if (PLATFORM != "Wasm")
     FrameClock* c = &w.clock;
     if (w.input ==@ null || c.targetFps <= 0) { return; }
     double budgetUs = 1000000.0 / double(c.targetFps);
@@ -4913,6 +5068,7 @@ export function pace(Window* w) -> void {
     }
     c.paceTimer = timer_start();
     c.pacing = true;
+    #endif
 }
 
 // --- the renderer, on every platform -----------------------------------------
@@ -4925,9 +5081,11 @@ export function pace(Window* w) -> void {
 // lacks some entry points, and an unbound one holds a trap that reports itself if
 // called, rather than a null that would be jumped to.
 function _glk_prepare_gl(Window* w, string* err) -> bool {
+    #if (PLATFORM != "Wasm")
     if (!load_bindings(_glk_proc)) {
         print("gl_kit: some GL entry points did not resolve (see gl_bindings)");
     }
+    #endif
     // Alpha blending is on for the whole surface: every widget the kit draws is
     // either translucent chrome or an antialiased glyph, so the one case that
     // would want it off does not exist here.

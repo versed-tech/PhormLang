@@ -1,0 +1,73 @@
+import gl_kit;
+import image;
+import gl_bindings;
+import gl3d;
+import geom;
+import gl_font;
+import gl_load;
+import ui_gl;
+import ui;
+import png;
+using Box = gl_kit.Rect;
+
+export function widgets() -> int {
+    GlWindow w;
+    gl_set_font(&w, "test.ttf", "");
+    if (!gl_enter_px(&w, "Widget", 128, 128, 64, 64, 16, 60, true)) { return -1; }
+    bool loaded = gl_font_is_real(&w);
+    DecorList decor;
+    TextLine[] lines;
+    gl_poll(&w);
+    if (!gl_screenshot(&w, "shot.png")) { return -3; }
+    gl_present(&w, 0xffffff, 0x112233, &decor, lines);
+    if (glGetError() != 0) { return -5; }
+    gl_leave(&w);
+    Image shot;
+    if (!load_png("shot.png", &shot) || shot.width < 1 || shot.height < 1) { return -4; }
+    return loaded ? 0 : -2;
+}
+
+// Keep the context alive across calls so the host can inject browser events.
+Window surface;
+export function listen() -> int {
+    GlResult<Window> r = open("Input", 32, 32);
+    if (r.tag == GlResult<Window>::error) { return -1; }
+    surface = move(r.ok);
+    return 0;
+}
+export function input_check() -> int {
+    if (!poll(&surface) || next_key(&surface) != 65 || !key_down(&surface, 65)) { return -1; }
+    if (surface.width != 48) { return -2; }
+    close(&surface);
+    return 0;
+}
+
+export function paint() -> int {
+    GlResult<Window> r = open("Canvas", 64, 64);
+    if (r.tag == GlResult<Window>::error) { return -1; }
+    Window* w = &r.ok;
+    if (!poll(w)) { return -2; }
+    clear(0.0, 0.0, 1.0, 1.0);
+    draw_rect(w, Box{8.0, 8.0, 32.0, 32.0}, Color{1.0, 0.0, 0.0, 1.0});
+    Color c = pixel(w, 12, 12);
+    if (c.r < 0.9) { return -3; }
+    if (pixel(w, 12, 55).b < 0.9) { return -4; }
+    GlResult<Scene3D> result = scene3d();
+    if (result.tag == GlResult<Scene3D>::error) { return -5; }
+    Scene3D* scene = &result.ok;
+    scene.ambient = 1.0f;
+    scene.specular = 0.0f;
+    scene.shadowSize = 64;
+    Mesh3D box = mesh_box();
+    Camera3D cam = Camera3D(vec3f(0.0, 0.0, 5.0), vec3f(0.0, 0.0, 0.0), vec3f(0.0, 1.0, 0.0));
+    clear(0.0, 0.0, 1.0, 1.0);
+    begin_3d(w, scene, &cam);
+    draw_mesh(scene, &box, mat4_identity<float>(), Color{0.0, 1.0, 0.0, 1.0});
+    end_3d(w, scene);
+    if (pixel(w, 32, 32).g < 0.9) { return -6; }
+    Font font = font_open("test.ttf", 16);
+    if (!font.ready || font_measure(&font, "A") <= 0.0) { return -7; }
+    font_draw(w, &font, "A", 2.0, 18.0, Color{1.0, 1.0, 1.0, 1.0});
+    swap(w);
+    return int(glGetError());
+}

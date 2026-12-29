@@ -15,6 +15,9 @@
 // moved; every multi-byte field below is most-significant byte first, which is
 // why there is a reader per width rather than a cast over the bytes.
 import std;
+#if (PLATFORM == "Wasm")
+import wasm_assets;
+#endif
 import raster;   // Pt / Contour / Bitmap: the geometry this hands downstream
 import image;
 import png;      // a bitmap emoji face's glyphs are PNGs (CBDT)
@@ -276,6 +279,13 @@ export function face_parse(u8[] data) -> Face {
 // because a path is what every caller actually has, and `ui_gl` already holds
 // one per face.
 export function face_load(const string path) -> Face {
+    #if (PLATFORM == "Wasm")
+    u8[] bytes = asset_read(path);
+    if (len(bytes) > 0) { return face_parse(bytes); }
+    Face missing = Face();
+    fail(&missing, `font asset unavailable: {path}`);
+    return missing;
+    #else
     FsResult<u8[]> r = read_bytes(path);
     if (r.tag == FsResult<u8[]>::error) {
         Face f = Face();
@@ -283,6 +293,7 @@ export function face_load(const string path) -> Face {
         return f;
     }
     return face_parse(r.ok);
+    #endif
 }
 
 // --- cmap --------------------------------------------------------------------

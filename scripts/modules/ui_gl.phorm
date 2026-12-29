@@ -29,6 +29,9 @@ import ttf;          // the face's own metric tables
 // which is a different kind of thing. `ui_core` imports only `ui`, so there is no
 // cycle.
 import ui_core;
+#if (PLATFORM == "Wasm")
+import wasm_assets;
+#endif
 import image;
 
 // TWO MODULES DEFINE `Rect` AND THIS ONE NEEDS BOTH. `ui`'s is the LAYOUT rect a
@@ -1270,6 +1273,14 @@ function _rescale(GlWindow* w) -> bool {
     return true;
 }
 
+function _ui_gl_error(string message) -> void {
+    #if (PLATFORM == "Wasm")
+    asset_error(message);
+    #else
+    print(message);
+    #endif
+}
+
 // Open a window at an explicit PIXEL size.
 //
 // Preferred over `gl_enter`, whose cols/rows sizing multiplies by the font
@@ -1309,7 +1320,7 @@ export function gl_enter_px(GlWindow* w, string title, int width, int height,
     // bool and every caller branches on it.
     GlResult<Window> wr = open(title, width, height);
     if (wr.tag == GlResult<Window>::error) {
-        print(`ui_gl: {wr.error}`);
+        _ui_gl_error(`ui_gl: {wr.error}`);
         return false;
     }
     w.glw = move(wr.ok);
@@ -2612,7 +2623,7 @@ export function gl_effects_init(GlWindow* w) -> bool {
     w.fx.texH = w.glw.height;
     GlResult<Target> tr = target(w.fx.texW, w.fx.texH);
     if (tr.tag == GlResult<Target>::error) {
-        print(`ui_gl: effects target: {tr.error}`);
+        _ui_gl_error(`ui_gl: effects target: {tr.error}`);
         return false;
     }
     w.fx.target = move(tr.ok);
@@ -2622,7 +2633,7 @@ export function gl_effects_init(GlWindow* w) -> bool {
     if (sr.tag == GlResult<Shader>::error) {
         // THE REASON, not just the fact: a bool would report only that the
         // shader failed to build.
-        print(`ui_gl: effects shader: {sr.error}`);
+        _ui_gl_error(`ui_gl: effects shader: {sr.error}`);
         return false;
     }
     w.fx.shader = move(sr.ok);
@@ -2859,7 +2870,7 @@ char* _CHROME_FRAGMENT =
 export function gl_chrome_init(GlWindow* w) -> bool {
     GlResult<Shader> sr = shader("", _CHROME_FRAGMENT);
     if (sr.tag == GlResult<Shader>::error) {
-        print(`ui_gl: chrome shader: {sr.error}`);
+        _ui_gl_error(`ui_gl: chrome shader: {sr.error}`);
         return false;
     }
     w.chrome.shader = move(sr.ok);
@@ -3153,7 +3164,7 @@ function _serve_shot(GlWindow* w) -> void {
         if (wrote.tag == FsResult<bool>::error) {
             string msg;
             msg << "[trace] cannot write " << w.pendingTrace << ": " << wrote.error;
-            print(msg);
+            _ui_gl_error(msg);
         }
         w.pendingTrace = string("");
     }
