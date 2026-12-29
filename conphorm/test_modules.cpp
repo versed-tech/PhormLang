@@ -1120,6 +1120,37 @@ TEST_CASE("Array literals of same-named module types use separate buffer constru
     REQUIRE(*result == 57);
 }
 
+// The graft runs servedmod's initializer, which serves its `Array(string<3>)`. The program then
+// instantiates the same constructor and must find it among Array's overloads, as it finds one
+// it built itself.
+TEST_CASE("a specialization a module served is found when the program instantiates it",
+          "[modules][comptime][regression]") {
+    const auto dir = testTempDir() / "served_specialization";
+    std::filesystem::create_directories(dir);
+    std::ofstream(dir / "servedmod.phorm") << R"(
+        import array;
+        import string;
+        const string[] KEYS = ["a", "b", "c"];
+        export function key_count() -> int { return int(len(KEYS)); }
+    )";
+    const char* program = R"(
+        import macro;
+        import string;
+        import array;
+        import servedmod;
+        function probe() -> Syntax {
+            int n = key_count();
+            string out = `const int N = {n};`;
+            return parse_stmt(data(&out));
+        }
+        #graft probe();
+        const string[] MINE = ["x", "yy", "zzz"];
+        function main() -> int { return N * 10 + int(len(MINE[2])); }
+    )";
+    runColdThenWarm(dir.string(), program, 33, [] {});
+    std::filesystem::remove_all(dir);
+}
+
 // Two modules each define a `Row` and each instantiate `Array<Row>`. The specialization of
 // `Array(T* ptr, size_t n)` named from its parameters alone -- `Array@Row*@size_t` -- under the
 // template's home module would serve the second module to compile the FIRST one's body, and with

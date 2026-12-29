@@ -7275,6 +7275,8 @@ void TypeChecker::processPendingCtorDtorSpecializations() {
             ISymbol mangled = CallableRegistry::mangleName(ast->functionDecl->name,
                                                            sig[0]->genericTypeArgs, sig);
             callable = callables.registerFunction(ast->functionDecl->name, sig, spec.module, mangled);
+            // A module may have served it, unlisted.
+            callables.listOverload(callable, /*updateTraits=*/true);
         } else {
             callable = callables.registerFunction(ast->functionDecl->name, sig, spec.module);
         }
@@ -18004,6 +18006,8 @@ TypeChecker::OverloadMatch TypeChecker::finalizeSpecialization(
     if (kLifecycleDebug)
         std::fprintf(stderr, "[LIFECYCLE] specialization %s in %s: %s\n", mangledName.c_str(), genericModule.c_str(),
                      existingCallable ? existingCallable->mangledName.c_str() : "(new)");
+    // Served by a module, it is unlisted until this compile instantiates it, as here.
+    if (existingCallable) callables.listOverload(existingCallable, /*updateTraits=*/true);
     // A body another module built arrives linked with its BUILDER's inline verdict. With
     // nothing to expand it is reused as is; an expandable one falls through to be checked
     // here, since expanding needs this consumer's checked AST, and keeps that verdict below.

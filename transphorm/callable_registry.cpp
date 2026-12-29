@@ -944,12 +944,18 @@ const CallableRegistry::CallableModuleMap* CallableRegistry::getModuleMap(ISymbo
 
 CallableInfo* CallableRegistry::finalizeCallable(std::unique_ptr<CallableInfo> info,
                                                    bool updateTraits) {
+    CallableInfo* ptr = adoptCallable(std::move(info), false);
+    listOverload(ptr, updateTraits);
+    return ptr;
+}
+
+void CallableRegistry::listOverload(CallableInfo* ci, bool updateTraits) {
+    if (ci->listed) return;
     // LISTED BEFORE ITS TRAITS ARE DERIVED: updateTypeTraits reads the overloads of a name
     // (a type is iterable once its `begin` and `elem` are there), this one among them.
-    CallableInfo* ptr = adoptCallable(std::move(info), false);
-    byName_[ptr->name].push_back(ptr);
-    if (updateTraits) updateTypeTraits(ptr);
-    return ptr;
+    ci->listed = true;
+    byName_[ci->name].push_back(ci);
+    if (updateTraits) updateTypeTraits(ci);
 }
 
 CallableInfo* CallableRegistry::adoptCallable(std::unique_ptr<CallableInfo> info,

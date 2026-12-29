@@ -477,6 +477,8 @@ struct CallableInfo {
     // (TypeChecker::specializationMangledName). An importer reaches it by that name only
     // (FN_SPECIALIZATION) and sets this again, so a module re-publishing it flags it too.
     bool typeArgsInName = false;
+    // In the overloads of its name (CallableRegistry::listOverload).
+    bool listed = false;
 
     // Declared `= delete`: the signature exists and participates in overload
     // resolution, but calling it is an error. Registering it (rather than simply
@@ -876,10 +878,15 @@ public:
     CallableInfo* registerMangledFunction(ISymbol mangledName, TypeInfo::Signature signature, ISymbol module);
     CallableInfo* registerOperator(ISymbol lexeme, Fixity fixity, TypeInfo::Signature signature, ISymbol module);
     CallableInfo* registerOperator(ISymbol lexeme, Fixity fixity, TypeInfo::Signature signature, ISymbol module, ISymbol mangledName);
-    // A function reached by (mangled name, module) only, never listed among the overloads of its
-    // name (an imported FN_SPECIALIZATION entry). `fixity` is read only for an operator.
+    // A function reached by (mangled name, module) only, not listed among the overloads of its
+    // name (an imported FN_SPECIALIZATION entry) unless this compile instantiates it too
+    // (listOverload). `fixity` is read only for an operator.
     CallableInfo* registerUnlisted(ISymbol name, TypeInfo::Signature signature, ISymbol module,
                                    ISymbol mangledName, bool isOperator, Fixity fixity);
+    // Lists `ci` among the overloads of its name, once. A specialization this compile
+    // instantiates is listed whether it was built here or served by a module: findConstructor
+    // sees only listed overloads.
+    void listOverload(CallableInfo* ci, bool updateTraits);
     CallableInfo* registerBuiltinOp(ISymbol lexeme, Fixity fixity, TypeInfo::Signature signature);
     // A built-in (inline-lowered) operator OWNED by `module`, as a user operator on a
     // module's type is: a plain enum's comparisons live in the enum's module.
