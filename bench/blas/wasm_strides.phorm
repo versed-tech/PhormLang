@@ -1,0 +1,71 @@
+// Compare the index calculation only. Use wasm_strides.cjs to validate and time.
+import blas;
+import blas_testkit;
+
+#noinline function nested(Layout layout, bool rows, const double* q, i64 n) -> double {
+    double orth = 0.0;
+    for 0..n : p {
+        for 0..n : s {
+            double d = 0.0;
+            for 0..n : t {
+                const double x = rows ? q[mat_ix(layout,n,p,t)] : q[mat_ix(layout,n,t,p)];
+                const double y = rows ? q[mat_ix(layout,n,s,t)] : q[mat_ix(layout,n,t,s)];
+                d += x * y;
+            }
+            orth = maxv(orth, absd(d - (p == s ? 1.0 : 0.0)));
+        }
+    }
+    return orth;
+}
+
+#noinline function single(Layout layout, bool rows, const double* q, i64 n) -> double {
+    const bool across = rows == (layout == Layout::RowMajor);
+    double orth = 0.0;
+    for 0..n : p {
+        for 0..n : s {
+            double d = 0.0;
+            for 0..n : t {
+                const double x = across ? q[p*n+t] : q[t*n+p];
+                const double y = across ? q[s*n+t] : q[t*n+s];
+                d += x * y;
+            }
+            orth = maxv(orth, absd(d - (p == s ? 1.0 : 0.0)));
+        }
+    }
+    return orth;
+}
+
+#noinline function strides(Layout layout, bool rows, const double* q, i64 n) -> double {
+    const bool across = rows == (layout == Layout::RowMajor);
+    const i64 outer = across ? n : i64(1);
+    const i64 inner = across ? i64(1) : n;
+    double orth = 0.0;
+    for 0..n : p {
+        for 0..n : s {
+            double d = 0.0;
+            for 0..n : t {
+                const double x = q[p*outer+t*inner];
+                const double y = q[s*outer+t*inner];
+                d += x * y;
+            }
+            orth = maxv(orth, absd(d - (p == s ? 1.0 : 0.0)));
+        }
+    }
+    return orth;
+}
+
+export function run(int mode, i64 n, int reps, int rowFlag, int columnFlag) -> double {
+    const bool rows = rowFlag != 0;
+    const Layout layout = columnFlag != 0 ? Layout::ColMajor : Layout::RowMajor;
+    double* q = alloc(n*n*8);
+    for 0..n*n : i { q[i] = double((i*i+7*i+11)%31-15); }
+    double total = 0.0;
+    for 0..reps : j {
+        if (mode == 0) { total += orth_err<double>(layout,rows,q,n,n,n); }
+        else if (mode == 1) { total += nested(layout,rows,q,n); }
+        else if (mode == 2) { total += single(layout,rows,q,n); }
+        else { total += strides(layout,rows,q,n); }
+    }
+    free(q);
+    return total;
+}
