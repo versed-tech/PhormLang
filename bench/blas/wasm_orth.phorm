@@ -1,0 +1,46 @@
+// Preserve the literal layout and direction at the call site. See wasm_orth.cjs.
+import blas;
+import blas_testkit;
+import result;
+
+#noinline function strided(Layout layout, bool rows, const double* q, i64 n) -> double {
+    i64 outer = rows == (layout == Layout::RowMajor) ? n : i64(1);
+    i64 inner = outer == n ? i64(1) : n;
+    double orth = 0.0;
+    for 0..n : p {
+        for 0..n : s {
+            double d = 0.0;
+            for 0..n : t { d += q[p*outer+t*inner] * q[s*outer+t*inner]; }
+            double e = absd(d - (p == s ? 1.0 : 0.0));
+            if (e > orth) { orth = e; }
+        }
+    }
+    return orth;
+}
+#noinline function multiply(const double* q, double* c, i64 n) -> double {
+    double* work = null;
+    int rc = must(dgemm(Layout::RowMajor, Transpose::NoTrans, Transpose::Trans, n,n,n,1.0,q,n,q,n,0.0,c,n,work,0));
+    if (rc != 0) { return -1.0; }
+    double orth = 0.0;
+    for 0..n : p {
+        for 0..n : s {
+            double e = absd(c[p*n+s] - (p == s ? 1.0 : 0.0));
+            if (e > orth) { orth = e; }
+        }
+    }
+    return orth;
+}
+export function run(int mode, i64 n, int reps) -> double {
+    double* q = alloc(n*n*8);
+    double* c = alloc(n*n*8);
+    for 0..n*n : i { q[i] = double((i*i+7*i+11)%31-15); }
+    double total = 0.0;
+    for 0..reps : j {
+        if (mode == 0) { total += orth_err<double>(Layout::RowMajor,true,q,n,n,n); }
+        else if (mode == 1) { total += strided(Layout::RowMajor,true,q,n); }
+        else { total += multiply(q,c,n); }
+    }
+    free(c);
+    free(q);
+    return total;
+}

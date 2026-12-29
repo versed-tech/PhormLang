@@ -34,6 +34,10 @@
 #include <transphorm/cfg/cfg.h>
 #include <transphorm/cfg/frame_layout.h>
 #include <transphorm/cfg/transforms/cfg_edit.h>
+#include <transphorm/cfg/transforms/cfg_simplify.h>
+#include <transphorm/cfg/transforms/const_prop.h>
+#include <transphorm/cfg/transforms/copy_prop.h>
+#include <transphorm/cfg/transforms/dce.h>
 #include <transphorm/cfg/transforms/drop_elaboration.h>
 #include <transphorm/cfg/transforms/kill_unwind.h>
 #include <transphorm/cfg/transforms/licm.h>
@@ -60,11 +64,29 @@ namespace {
 
 Flag kWasmLicm{"wasm-licm", FlagTier::Internal, CacheImpact::ModuleOutput, false,
                "try pre-SSA loop-invariant code motion on Wasm bodies at O2"};
+Flag kWasmConstProp{"wasm-const-prop", FlagTier::Internal, CacheImpact::ModuleOutput, false,
+                    "try pre-SSA constant propagation and branch folding on Wasm bodies at O2"};
 
 // Wasm consumes the virtual registers directly, without an SSA exit.
 struct WasmLicm final : LoopInvariantCodeMotion {
     WasmLicm() { allowStorePromotion = false; }
 };
+
+void foldWasmConstants(CFG& cfg, AnalysisManager& analyses) {
+    // An inlined layout test can become a constant SETcc followed by a
+    // branch. Dropping an arm can expose another constant at the join.
+    for (int round = 0; round < 3; ++round) {
+        analyses.runTransform<ConstantPropagation>(cfg);
+        if (!foldConstantCondBranch(cfg, analyses)) break;
+        analyses.invalidate(ChangeKind::Cfg);
+    }
+    // Collapse the surviving arms and forward their copies. Wasm emits
+    // compares with their consumers, so DCE must also remove comparisons
+    // left without a reader when a SETcc or jump folded away.
+    if (mergeBlockIntoPredecessor(cfg)) analyses.invalidate(ChangeKind::Cfg);
+    if (!kSkipCopyProp) analyses.runTransform<CopyPropagation>(cfg);
+    analyses.runTransform<DeadCodeElimination>(cfg);
+}
 
 constexpr uint8_t I32 = 0x7f;
 constexpr uint8_t I64 = 0x7e;
@@ -2006,6 +2028,8 @@ Bytes encode(const Sources& sources, const Runtime::ModuleCompileState& root, Op
             cfg->rebuildEdges();
             const size_t originalFrame = funcs[i]->stackSize;
             paths.prepare(sources, *cfg);
+            if (level == OptLevel::O2 && kWasmConstProp && !kSkipConstProp && !kSkipDce && kDceDeadCompares)
+                foldWasmConstants(*cfg, analyses);
             if (level == OptLevel::O2 && kWasmLicm && !kSkipLicm) {
                 // Use the real panic exits for dominance. As in the native
                 // pipeline, refresh reachability before elaborating drops.

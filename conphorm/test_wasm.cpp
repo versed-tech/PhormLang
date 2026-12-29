@@ -1,3 +1,5 @@
+#include <platphorm/flag_registry.h>
+
 #include <transphorm/comptime_defines.h>
 #include <transphorm/module_format.h>
 #include <transphorm/wasm.h>
@@ -323,6 +325,23 @@ TEST_CASE("Wasm panic paths through recursive calls produce deterministic module
     CHECK(bytes.find("panic_message") != std::string::npos);
     REQUIRE(compileWasmFile(fixture, output, g_testOptLevel));
     CHECK(readWasmTestFile(output) == bytes);
+}
+
+TEST_CASE("Wasm folds literal indexing decisions but retains a dynamic choice", "[wasm]") {
+    const auto source = testTempDir() / "wfold.phorm";
+    const auto output = testTempDir() / "wfold.wasm";
+    std::ofstream(source) << R"(
+        export function index(int i, int j, int n, int direction) -> int {
+            const int layout = 0;
+            const bool rows = true;
+            const int a = rows ? (layout == 0 ? i*n+j : j*n+i) : j;
+            return direction == 0 ? a : i;
+        }
+    )";
+    const FlagOverride propagate("wasm-const-prop", "1");
+    REQUIRE(compileWasmFile(source, output, g_testOptLevel));
+    const auto shape = codeShape(readWasmTestFile(output));
+    CHECK(shape.branches == (g_testOptLevel == OptLevel::O2 ? 1u : 3u));
 }
 
 TEST_CASE("Wasm bounds control nesting independently of block count", "[wasm]") {
