@@ -161,8 +161,8 @@ public:
     // Set module name (for module compilation: cross-module specializations marked imported)
     void setModuleName(ISymbol name) { moduleName_ = name; }
     // A non-native consumer takes one register per Phorm argument and
-    // uses caller storage for large results. Host evaluators stay native.
-    void keepPhormCallShape() { nativeCallAbi_ = false; }
+    // uses caller storage for large results. Preserve target bodies too.
+    void keepPhormCallShape() { nativeCallAbi_ = false; nativeAggregates_ = false; }
     // A #run in this unit may have needed the same body on the host.
     Function* earlyBody(Function* fn) const {
         auto it = earlyBodies_.find(fn);
@@ -476,6 +476,7 @@ public:
     int optLevel_ = 0;    // OptLevel for compile-time pipelining (#run/#assert)
     const IR* comptimeBaseIR_ = nullptr;  // see setComptimeBaseIR
     bool nativeCallAbi_ = true;
+    bool nativeAggregates_;
     std::map<Function*, std::unique_ptr<Function>> earlyBodies_;
     void preserveEarlyBody(Function* f);
     bool comptimeEval_ = false;           // throwaway prefix-eval; see setComptimeEval

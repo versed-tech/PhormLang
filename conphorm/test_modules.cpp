@@ -1088,6 +1088,38 @@ TEST_CASE("qualified constructor call selects the module", "[modules][types]") {
     std::filesystem::remove_all(dir);
 }
 
+TEST_CASE("Array literals of same-named module types use separate buffer constructors",
+          "[modules][comptime][regression]") {
+    const auto dir = testTempDir() / "buffer_ctor_modules";
+    std::filesystem::create_directories(dir);
+    std::ofstream(dir / "leftbuf.phorm") << R"(
+        import array;
+        export struct Item { int value; };
+        export function read_left() -> int {
+            Item a;
+            a.value = 5;
+            Item[] items = [a, a];
+            return items[1].value;
+        }
+    )";
+    std::ofstream(dir / "rightbuf.phorm") << R"(
+        import array;
+        export struct Item { int pad; int value; };
+        export function read_right() -> int {
+            Item b;
+            b.pad = 1;
+            b.value = 7;
+            Item[] items = [b, b];
+            return items[1].value;
+        }
+    )";
+    auto result = runWithModuleDir(dir, "", R"(
+        function main() -> int { return leftbuf.read_left() * 10 + rightbuf.read_right(); }
+    )");
+    REQUIRE(result.has_value());
+    REQUIRE(*result == 57);
+}
+
 // Two modules each define a `Row` and each instantiate `Array<Row>`. The specialization of
 // `Array(T* ptr, size_t n)` named from its parameters alone -- `Array@Row*@size_t` -- under the
 // template's home module would serve the second module to compile the FIRST one's body, and with

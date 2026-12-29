@@ -894,7 +894,11 @@ IRGen::LifecycleMember::Vector IRGen::missingLifecycleMembers(IR& target, Lifecy
         // Glue no queue builds for the final program: an enum's members, and a struct's
         // destructor when it is `__dtor_` glue rather than the user's own destructor.
         auto programGlue = [&](const CallableInfo* ci) {
-            if (home != LifecycleHome::Program) return false;
+            // A cross-target sandbox cannot use the target's queued
+            // destructor bodies. Its own fini needs the same implicit
+            // glue as a standalone program, even before the queue drains.
+            const bool sandbox = home == LifecycleHome::Anywhere && comptimeBaseIR_ && !baseHasLifecycle_;
+            if (home != LifecycleHome::Program && !sandbox) return false;
             if (t->kind == TypeInfo::Kind::ENUM) return true;
             return t->kind == TypeInfo::Kind::STRUCT && ci == t->destructor_ && ci != t->userDestructor_;
         };

@@ -59,6 +59,17 @@ function verify_inventory(const string dir, const string[] tests, const string[]
         const string want = expected[i];
         ++i;
         const string base = join(dir, name);
+        // A failed compile-time destructor is reported during cleanup
+        // and can leave a runnable module and a zero process exit code.
+        if (is_file(base + ".compile.log")) {
+            const string diagnostics = must(read_text(base + ".compile.log"));
+            if (contains(diagnostics, "comptime teardown error:") ||
+                contains(diagnostics, "[TRACK_ALLOCS] phorm_free:")) {
+                print(`Compiler cleanup failed for {name}. See {base}.compile.log`);
+                ++failed;
+                continue;
+            }
+        }
         int n = 0;
         if (parse_int(want, &n) && n > 0) {
             if (row == name + "\tpass" && is_file(base + ".run.log")) {

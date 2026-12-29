@@ -550,6 +550,13 @@ bool CallableRegistry::isBitCastCall(const Node& call) {
 // own name already carries its arguments qualified (`Array<rowa.Row>`).
 std::string CallableRegistry::mangleTypeArgName(TypeInfo::ConstPointer t) {
     if (!t) return std::string("?");
+    if (t->kind == TypeInfo::Kind::BUFFER && t->base) {
+        // Keep the outermost-first dimensions of the registered name.
+        auto root = t->base;
+        while (root->kind == TypeInfo::Kind::BUFFER && root->base) root = root->base;
+        if (std::string_view(t->name).starts_with(std::string_view(root->name)))
+            return mangleTypeArgName(root) + (t->name.c_str() + root->name.size());
+    }
     if ((t->isPointer() || t->isRvalueRef() || t->isConst()) && t->base) {
         const std::string inner = mangleTypeArgName(t->base);
         if (t->isPointer())    return inner + "*";
@@ -570,7 +577,10 @@ bool CallableRegistry::isBareModuleType(TypeInfo::ConstPointer t) {
 bool CallableRegistry::paramsNameBareModuleType(const TypeInfo::Signature& sig) {
     for (size_t i = 1; i < sig.size(); ++i) {
         TypeInfo::ConstPointer leaf = sig[i];
-        while (leaf && (leaf->isPointer() || leaf->isRvalueRef() || leaf->isConst()) && leaf->base)
+        // A literal passed to Array(T<N>) can also hide a module-local
+        // type in a buffer. Its unqualified name collides across importers.
+        while (leaf && (leaf->isPointer() || leaf->isRvalueRef() || leaf->isConst() ||
+                        leaf->isBuffer()) && leaf->base)
             leaf = leaf->base;
         if (isBareModuleType(leaf)) return true;
     }

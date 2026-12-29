@@ -2526,6 +2526,10 @@ void loadInterface(Runtime& rt, ISymbol dep) {
 }
 
 bool frontEnd(Runtime& rt, OptLevel level, const std::function<void(const Program&)>& prepareHost) {
+    // #run wrappers can call imported interpreter bodies. Splitting a
+    // string_view into two SysV registers only on the receiving side
+    // would interpret an address as the first half of the view.
+    rt.ctx.portableAggregates = true;
     // runFrontEnd owns its native output and removes it on a failed
     // compile. No file belongs to this front end, even on failure.
     rt.setCompileState(rt.compileModuleFrontEnd({}, level, prepareHost));

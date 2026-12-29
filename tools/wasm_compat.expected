@@ -22,7 +22,7 @@ converting_return_selftest 23
 copy_idiom_selftest 123
 ctor_dtor_selftest 44
 datetime_selftest 47
-dd_selftest 8
+dd_selftest 14
 deque_selftest 34
 encoding_selftest 13
 enums_selftest 46
@@ -48,7 +48,7 @@ json_derive_selftest 54
 json_object_selftest 37
 json_schema_selftest 19
 lambdas_selftest 12
-math_selftest 1170
+math_selftest 1173
 memory_selftest 7
 nested_types_selftest 48
 omap_selftest 66
@@ -67,7 +67,7 @@ rotate_constant_selftest 4
 sort_managed_selftest 1
 span_selftest 37
 stable_array_selftest 39
-string_selftest 167
+string_selftest 184
 structs_selftest 57
 struct_sizes_selftest 19
 switch_selftest 70

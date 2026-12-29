@@ -132,6 +132,44 @@ TEST_CASE("Wasm bit instructions can execute during host evaluation", "[wasm][co
     REQUIRE(compileWasmFile(source, testTempDir() / "whostbits.wasm", g_testOptLevel));
 }
 
+TEST_CASE("Wasm run blocks pass complete views to imported host functions", "[wasm][comptime][regression]") {
+    const auto dir = testTempDir();
+    std::ofstream(dir / "wview.phorm") << R"(
+        import string;
+        export function checked(string_view v) -> string {
+            if (len(v) != 11) { panic("wrong view length"); }
+            if (v[0] != 'a' || v[10] != 'k') { panic("wrong view data"); }
+            string s;
+            s << v;
+            return s;
+        }
+    )";
+    const auto source = dir / "wview_user.phorm";
+    std::ofstream(source) << R"(
+        import string;
+        import wview;
+        function count(string_view v) -> int { return int(len(checked(v))); }
+        const int n = #run { return count("abcdefghijk"); };
+        export function answer() -> int { return n; }
+    )";
+    REQUIRE(compileWasmFile(source, dir / "wview_user.wasm", g_testOptLevel));
+}
+
+TEST_CASE("Inline calls in compile-time initializers retain local globals", "[wasm][comptime][regression]") {
+    const auto source = testTempDir() / "winline_prefix.phorm";
+    std::ofstream(source) << R"(
+        import string;
+        int offset = 7;
+        #inline function bump(int x) -> int { return offset + x; }
+        int value = bump(3);
+        export function read_value() -> int {
+            string msg = `total {value}`;
+            return value + int(len(msg));
+        }
+    )";
+    REQUIRE(compileWasmFile(source, testTempDir() / "winline_prefix.wasm", g_testOptLevel));
+}
+
 TEST_CASE("A foreign generic graft keeps the caller's global constructors", "[wasm][comptime][regression]") {
     const auto dir = testTempDir();
     std::ofstream(dir / "wformat.phorm") << R"(
