@@ -9,6 +9,7 @@
 #include <transphorm/ISymbol.h>
 #include <transphorm/module_dep_hash.h>   // ModuleDepHash (returned by value)
 #include <transphorm/module_format.h>
+#include <transphorm/node_list.h>
 #include <transphorm/payload_type_dict.h>
 #include <transphorm/registry_hooks.h>   // RegistryHook (held by value)
 #include <transphorm/stack_summary.h>   // StackSummary (held by value)
@@ -368,7 +369,7 @@ public:
     static void primePmodCache(const std::string& path, std::vector<uint8_t> bytes);
 
     // SECTION_TEMPLATES' quote bodies, decoded with this reader's registries, in section order.
-    bool decodeTemplates(std::vector<std::unique_ptr<Node>>& out);
+    bool decodeTemplates(NodeList& out);
 
     // Get error message
     const std::string& getError() const { return error_; }

@@ -15,6 +15,7 @@
 #include <transphorm/irgen.h>   // g_expand_macros: the post-expansion print
 #include <transphorm/module_format.h>
 #include <transphorm/module_loader.h>
+#include <transphorm/node_list.h>
 #include <transphorm/phorm_runtime.h>
 #include <transphorm/type_registry.h>
 
@@ -303,7 +304,7 @@ TEST_CASE("Macro - astHash distinguishes a splice's mode", "[macro][ast-hash]") 
         auto splice = Node::makeSpliceExpr(nullptr);
         splice->spliceExpr.slot = 0;
         splice->spliceExpr.mode = mode;
-        std::vector<std::unique_ptr<Node>> stmts;
+        NodeList stmts;
         stmts.push_back(Node::makeExprStmt(std::move(splice)));
         return astHash(*Node::makeBlock(std::move(stmts)));
     };

@@ -138,7 +138,7 @@ struct CompileContext {
     bool compileUnitSet = false;
     std::vector<ISymbol> compileUnitImports;
     FlatMap<ISymbol, ModuleSet> visibleModuleSets;
-    // The wider sets of specializations that ask for a trait (CallData::askedFrom), as long-lived
+    // The wider sets of specializations that ask for a trait (Node::askedFrom), as long-lived
     // as the ASTs holding them.
     std::vector<std::shared_ptr<const VisibleSet>> askingScopes;
 

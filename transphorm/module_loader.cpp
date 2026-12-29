@@ -28,6 +28,7 @@
 #include <transphorm/module_facts.h>         // ModuleFacts (the store's per-module facts)
 #include <transphorm/module_format.h>        // purityFromFlags / terminatesFromFlags
 #include <transphorm/module_writer.h>        // ModuleWriter (per-function serialize-on-demand)
+#include <transphorm/node_list.h>
 #include <transphorm/op_registry.h>          // renderInstr (names the guard's offending instruction)
 #include <transphorm/parser.h>
 #include <transphorm/phorm_flags.h>          // kDumpDag
@@ -410,7 +411,7 @@ std::vector<uint8_t> encodeQuoteImage(const Node& body) {
 std::unique_ptr<Node> decodeQuoteImage(const std::vector<uint8_t>& image, int sourceId,
                                        CompileContext& ctx) {
     ModuleReader reader(ctx);
-    std::vector<std::unique_ptr<Node>> bodies;
+    NodeList bodies;
     if (!reader.openView(image.data(), image.size()) || !reader.decodeTemplates(bodies))
         throw std::runtime_error("decodeQuoteImage: " + reader.getError());
     if (bodies.size() != 1)

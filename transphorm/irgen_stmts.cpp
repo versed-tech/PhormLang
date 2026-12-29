@@ -284,7 +284,7 @@ void IRGen::genBlock(const Node& block) {
     popScope();
 }
 
-void IRGen::genStmtInList(const std::vector<std::unique_ptr<Node>>& stmts, size_t i) {
+void IRGen::genStmtInList(const NodeList& stmts, size_t i) {
     if (fieldwiseInitialized(stmts, i)) fieldwiseInitDecls_.insert(stmts[i].get());
     genStmt(*stmts[i]);
 }
@@ -306,7 +306,7 @@ static bool mentionsVar(const Node& n, ISymbol var) {
 // with an rhs that does not name v (v's address cannot have left yet, so nothing else
 // reaches it). The type needs no cleanup, so no assignment destroys an old field value
 // and no destructor sees an unwritten byte.
-bool IRGen::fieldwiseInitialized(const std::vector<std::unique_ptr<Node>>& stmts, size_t i) const {
+bool IRGen::fieldwiseInitialized(const NodeList& stmts, size_t i) const {
     const Node& decl = *stmts[i];
     if (decl.kind != NodeKind::VAR_DECL || decl.varDecl.init || decl.varDecl.noInit) return false;
     TypeInfo::ConstPointer type = decl.varDecl.typeInfo;
@@ -490,7 +490,7 @@ IRGen::Home IRGen::genStructVarDecl(const Node& decl, TypeInfo::ConstPointer typ
 }
 
 bool IRGen::constructsType(const Node& init, TypeInfo::ConstPointer type) const {
-    if (init.kind != NodeKind::CALL || !init.call.isConstructorCall || !init.call.resolvedCallable) return false;
+    if (init.kind != NodeKind::CALL || !init.isConstructorCall || !init.call.resolvedCallable) return false;
     const auto& sig = init.call.resolvedCallable->signature;
     return !sig.empty() && sig[0] && type && sig[0]->unwrap() == type->unwrap();
 }
@@ -2550,7 +2550,7 @@ void IRGen::genRangeFor(const Node& stmt) {
     plan.loopName = rangeFor.label;
     plan.body = rangeFor.body.get();
     plan.rotate = shouldRotateLoop(*rangeFor.body, isColumnLoop(*rangeFor.body, rangeFor.varName));
-    if (!rangeFor.inclusive) {
+    if (!stmt.rangeInclusive) {
         // a..b: a top test, `i < end` (`i > end` decreasing), and i++ (i--). The index never
         // passes `end`, so it cannot overflow.
         plan.emitExitTest = [&](BasicBlock* exit) {

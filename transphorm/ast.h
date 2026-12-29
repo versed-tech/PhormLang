@@ -1,7 +1,10 @@
 #pragma once
 
 #include <platphorm/allocator.h>
+#include <platphorm/thin_vector.h>         // ThinVector (IdentifierData::explicitTypeArgs)
 
+#include <transphorm/decl_splices.h>       // DeclSplices (held by value)
+#include <transphorm/node_list.h>          // NodeList (held by value)
 #include <transphorm/operator_fixity.h>    // Fixity (held by value)
 #include <transphorm/owning_ptr.h>         // OwningPtr (the large payloads)
 #include <transphorm/scope_set.h>          // ScopeSet (held by value)
@@ -48,7 +51,7 @@ struct CallableInfo;   // callable_registry.h -- resolution results, held by poi
 struct VisibleSet;
 
 // Helper functions for cloning vectors
-std::vector<std::unique_ptr<Node>> clone_node_vec(const std::vector<std::unique_ptr<Node>>& vec);
+NodeList clone_node_vec(const NodeList& vec);
 
 // Serialization context interfaces (implemented by ModuleWriter/ModuleReader
 // and by the LSP binary writer). The `includeEndPosition` flag is OFF for
@@ -176,9 +179,9 @@ enum class NodeKind : uint8_t {
     TYPE_REF,
 
     // FIELD_DECL: a struct-field declaration as a first-class AST node.
-    // Carries name + typeInfo (and, in quote-template form, a `nameExpr`
+    // Carries name + typeInfo (and, in quote-template form, `splices`: a
     // SPLICE_EXPR for `$name`-at-field-name-position), which gives a
-    // struct-field splice something to hang `nameExpr` on, and carries
+    // struct-field splice something to hang on, and carries
     // source locations, decorators and `#if` inside struct bodies. The
     // flat `TypeInfo::Fields` table is the source of truth for
     // type-checking and codegen; `fieldDecls` is the parallel AST
@@ -187,7 +190,7 @@ enum class NodeKind : uint8_t {
 
     // TYPE_APPLY: a parameterized type expression carrier that survives
     // the quote → instantiate round trip. `quote { Array<$T> $x; }`
-    // produces a VAR_DECL whose `typeExpr` is a TYPE_APPLY carrying
+    // produces a VAR_DECL whose type splice is a TYPE_APPLY carrying
     // (templateName="Array", typeArgs=[SPLICE_EXPR("T")]). At
     // `__syn_instantiate` time `fillHolesInPlace` walks the args
     // (each is TYPE_REF | SPLICE_EXPR | TYPE_APPLY), resolves splices
@@ -322,10 +325,10 @@ struct NullLiteralData {
 };
 
 struct BufferLiteralData {
-    std::vector<std::unique_ptr<Node>> elements;
+    NodeList elements;
     TypeInfo::ConstPointer inferredType = nullptr;
 
-    BufferLiteralData(std::vector<std::unique_ptr<Node>> elems,
+    BufferLiteralData(NodeList elems,
                       TypeInfo::ConstPointer t)
         : elements(std::move(elems)), inferredType(t) {}
     ~BufferLiteralData() {}
@@ -333,23 +336,21 @@ struct BufferLiteralData {
 
 struct StructLiteralData {
     ISymbol typeName;
-    ISymbol module;  // Module qualifier (sym::NO_MODULE if unqualified)
-    std::vector<std::unique_ptr<Node>> fieldValues;
+    NodeList fieldValues;
     TypeInfo::ConstPointer inferredType = nullptr;
 
-    StructLiteralData(ISymbol name, std::vector<std::unique_ptr<Node>> values,
-                      TypeInfo::ConstPointer t, ISymbol mod)
-        : typeName(name), module(mod), fieldValues(std::move(values)), inferredType(t) {}
+    StructLiteralData(ISymbol name, NodeList values, TypeInfo::ConstPointer t)
+        : typeName(name), fieldValues(std::move(values)), inferredType(t) {}
     ~StructLiteralData() {}
 };
 
 struct IdentifierData {
     ISymbol name;
-    ISymbol module;  // Module qualifier (set by type checker for module.global access)
     // `.name` script-local qualifier (parser-set): resolve THIS name in the current
     // compilation unit (NO_MODULE) ONLY — the escape hatch for a local function/global
     // whose name collides with an import (a bare name would be an ambiguity error).
-    // Distinct from `module` because NO_MODULE is empty, which already means "unqualified".
+    // Distinct from Node::moduleQualifier because NO_MODULE is empty, which already means
+    // "unqualified".
     bool localScoped = false;
     // This identifier was SYNTHESIZED by the UFCS rewrite of `obj.name(args)`,
     // not written by the user. Only the diagnostic path reads it: without it a
@@ -357,13 +358,13 @@ struct IdentifierData {
     // to declare it first?", which describes neither what the user wrote nor
     // what actually failed.
     bool fromUfcs = false;
-    TypeInfo::ConstPointer inferredType = nullptr;
     bool isFunctionRef = false;  // True if this identifier refers to a function (for function pointers)
+    TypeInfo::ConstPointer inferredType = nullptr;
     // The function an isFunctionRef identifier names, as the checker resolved it (borrowed;
     // the CallableRegistry owns it). IRGen addresses THIS callable rather than re-resolving
     // a name.
     CallableInfo* resolvedFunction = nullptr;
-    std::vector<TypeInfo::ConstPointer> explicitTypeArgs;  // Explicit type args: sort<int> → [int]
+    ThinVector<TypeInfo::ConstPointer> explicitTypeArgs;  // Explicit type args: sort<int> -> [int]
     // Set-of-scopes hygiene. Sorted-unique scope IDs identifying the
     // lexical scopes this identifier reference was syntactically
     // introduced in. Empty = module/global; resolution falls back to the
@@ -374,20 +375,13 @@ struct IdentifierData {
     ~IdentifierData() {}
 };
 
-// A module-qualified operator: `x mod.+ y` resolves `+` in `mod` only, `x .+ y` in the
-// compilation unit's own module (a script's is NO_MODULE, so `module` is empty there).
-// Unqualified resolves among the visible modules. `module` is the name AS WRITTEN (an
-// import alias is mapped at type-check).
-struct OperatorQualifier {
-    bool qualified = false;
-    ISymbol module;
-};
-
 struct UnaryData {
     ISymbol lexeme;
-    std::unique_ptr<Node> operand;
-    TypeInfo::ConstPointer inferredType = nullptr;
-    CallableInfo* resolvedOp = nullptr;  // Resolved operator overload for IRGen
+    // A module-qualified operator: `x mod.+ y` resolves `+` in `mod` only, `x .+ y` in the
+    // compilation unit's own module. The module is Node::moduleQualifier, the name AS WRITTEN
+    // (an import alias is mapped at type-check); a script's own is NO_MODULE, empty, so being
+    // qualified is said here. Unqualified resolves among the visible modules.
+    bool qualified = false;
     // WHICH SIDE THE OPERATOR WAS WRITTEN ON.
     //
     // Both positions build this same node, so without this the tree cannot tell
@@ -399,7 +393,9 @@ struct UnaryData {
     // Defaults to false because prefix is the overwhelming majority; only the
     // postfix parse sets it.
     bool postfix = false;
-    OperatorQualifier qualifier;
+    std::unique_ptr<Node> operand;
+    TypeInfo::ConstPointer inferredType = nullptr;
+    CallableInfo* resolvedOp = nullptr;  // Resolved operator overload for IRGen
 
     UnaryData(ISymbol l, std::unique_ptr<Node> oper)
         : lexeme(l), operand(std::move(oper)) {}
@@ -408,11 +404,11 @@ struct UnaryData {
 
 struct BinaryData {
     ISymbol lexeme;
+    bool qualified = false;              // `x mod.+ y`, `x .+ y`: see UnaryData::qualified
     std::unique_ptr<Node> left;
     std::unique_ptr<Node> right;
     TypeInfo::ConstPointer inferredType = nullptr;
     CallableInfo* resolvedOp = nullptr;  // Resolved operator overload for IRGen
-    OperatorQualifier qualifier;
 
     BinaryData(ISymbol l, std::unique_ptr<Node> lhs, std::unique_ptr<Node> rhs)
         : lexeme(l), left(std::move(lhs)), right(std::move(rhs)) {}
@@ -433,30 +429,28 @@ struct IncDecData {
 
 struct CallData {
     std::unique_ptr<Node> callee;
-    std::vector<std::unique_ptr<Node>> args;
+    NodeList args;
     TypeInfo::ConstPointer inferredType = nullptr;
     CallableInfo* resolvedCallable = nullptr;  // Resolved function/intrinsic for IRGen
-    bool isConstructorCall = false;            // Type(args...) explicit constructor call
-    TypeInfo::ConstPointer constructedType = nullptr;  // Struct type being constructed
-    // `Module.func(args)` -- the module the callee was qualified by, RECORDED at the point
-    // the check decides it rather than re-derived later. That rewrite replaces the
-    // MEMBER_ACCESS callee with a bare identifier, so without this a second type-check of
-    // the same node (which grafted source gets: once at comptime, once after splicing) has
-    // nothing left to tell `Module.func` from an unqualified `func`, and a name exported by
-    // several modules reads as ambiguous. Empty = the call was not module-qualified.
-    ISymbol moduleQualifier;
-    // A checked `hasTrait<T>("NAME")`: what the code asking can name, since code generation, which
-    // answers it, no longer knows whose body it is in. The CompileContext owns it.
-    const VisibleSet* askedFrom = nullptr;
+    // Node::isConstructorCall says which one this is; read and set through Node's
+    // constructedType(), askedFrom(), setConstructorCall() and setAskedFrom().
+    union {
+        // Type(args...), an explicit constructor call: the struct type being constructed.
+        TypeInfo::ConstPointer constructed;
+        // A checked `hasTrait<T>("NAME")`: what the code asking can name, since code generation,
+        // which answers it, no longer knows whose body it is in. The CompileContext owns it.
+        // Null for every other call.
+        const VisibleSet* asked = nullptr;
+    };
 
-    CallData(std::unique_ptr<Node> c, std::vector<std::unique_ptr<Node>> a)
+    CallData(std::unique_ptr<Node> c, NodeList a)
         : callee(std::move(c)), args(std::move(a)) {}
     ~CallData() {}
 };
 
 struct IndexData {
     std::unique_ptr<Node> array;
-    std::vector<std::unique_ptr<Node>> indices;  // 1+ index expressions
+    NodeList indices;  // 1+ index expressions
     TypeInfo::ConstPointer inferredType = nullptr;
     CallableInfo* resolvedOp = nullptr;           // User-defined operator[]
     // That operator returns BY VALUE: the expression is a fresh owned result, not a place.
@@ -465,7 +459,7 @@ struct IndexData {
 
     IndexData(std::unique_ptr<Node> a, std::unique_ptr<Node> i)
         : array(std::move(a)) { indices.push_back(std::move(i)); }
-    IndexData(std::unique_ptr<Node> a, std::vector<std::unique_ptr<Node>> idxs)
+    IndexData(std::unique_ptr<Node> a, NodeList idxs)
         : array(std::move(a)), indices(std::move(idxs)) {}
     ~IndexData() {}
 };
@@ -478,7 +472,7 @@ struct MemberAccessData {
     // a quote body parses with member = sym::SPLICE_NAME and this carries
     // the SPLICE_EXPR whose mode (Identity / IdentName) tells
     // fillHolesInPlace how to resolve the fill to an ISymbol stamped
-    // into `member`. Same shape as VAR_DECL.nameExpr.
+    // into `member`. Same shape as a declaration's name splice (decl_splices.h).
     std::unique_ptr<Node> memberExpr;
 
     MemberAccessData(std::unique_ptr<Node> obj, ISymbol m)
@@ -537,11 +531,11 @@ struct CoroutineLiteralData {
 };
 
 struct BlockExprData {
-    std::vector<std::unique_ptr<Node>> statements;
+    NodeList statements;
     TypeInfo::ConstPointer resultType = nullptr;  // Always set (never void in valid code)
 
     BlockExprData() = default;
-    BlockExprData(std::vector<std::unique_ptr<Node>> stmts)
+    BlockExprData(NodeList stmts)
         : statements(std::move(stmts)), resultType(nullptr) {}
     ~BlockExprData() {}
 };
@@ -577,27 +571,8 @@ struct VarDeclData {
     // Set-of-scopes hygiene. The scope set this binding was
     // introduced in. Populated by the parser. See IdentifierData.scopeSet.
     ScopeSet scopeSet;
-    // Name-position splice. Inside a quote
-    // body, `int $a = 7;` parses as a VAR_DECL whose `name` is the
-    // placeholder sentinel `sym::SPLICE_NAME_SENTINEL` and whose
-    // `nameExpr` owns the SPLICE_EXPR for `a`. At `__syn_instantiate`
-    // time the fill is looked up as an IDENTIFIER node and its name
-    // ISymbol is stamped into `name` (with `nameExpr` cleared). Null
-    // outside quote-template VAR_DECLs and at every runtime VAR_DECL —
-    // ordinary user code never produces this field. Not serialised:
-    // quote templates live in SyntaxArena (comptime-only) and never
-    // reach a .pmod write.
-    std::unique_ptr<Node> nameExpr;
-    // Type-position splice, mirror of FIELD_DECL.typeExpr.
-    // Inside a quote body, `$T name;` parses as a VAR_DECL with
-    // `typeInfo` = `t_type_splice_placeholder` and `typeExpr` owning
-    // the SPLICE_EXPR for `T`. At `__syn_instantiate` time
-    // `fillHolesInPlace` resolves the slot to a TYPE_REF fill, lifts
-    // its `typeRef.type` into `typeInfo`, and clears typeExpr. Null
-    // in ordinary user-written code. When such a VAR_DECL gets
-    // rewrapped as a FIELD_DECL during a struct-body `$@` expansion,
-    // typeExpr migrates over to FIELD_DECL.typeExpr.
-    std::unique_ptr<Node> typeExpr;
+    // Inside a quote body: `int $a = 7;`, `$T name;`.
+    DeclSplices splices;
 
     VarDeclData(TypeInfo::ConstPointer dt, ISymbol n, bool c,
                 std::unique_ptr<Node> i)
@@ -606,7 +581,7 @@ struct VarDeclData {
 };
 
 struct BlockData {
-    std::vector<std::unique_ptr<Node>> statements;
+    NodeList statements;
 
     // Scoped type aliases declared by a `using` inside this block. Populated only
     // for the arm blocks of a STRUCT-BODY `#if`, which is the one place `using` is
@@ -629,7 +604,7 @@ struct BlockData {
     std::vector<std::pair<ISymbol, TypeInfo::ConstPointer>> typeAliases;
 
     BlockData() = default;
-    BlockData(std::vector<std::unique_ptr<Node>> stmts)
+    BlockData(NodeList stmts)
         : statements(std::move(stmts)) {}
     ~BlockData() {}
 };
@@ -648,12 +623,12 @@ struct FunctionDeclData {
     // reads the fill and stamps the real ISymbol into paramNames[i],
     // clearing the entry. Vector is either empty or has the same
     // length as paramNames; empty means no splices anywhere.
-    std::vector<std::unique_ptr<Node>> paramNameExprs;
+    NodeList paramNameExprs;
     // Type-position splices in the signature (`function f($T a) -> $T`), the carriers
-    // VAR_DECL.typeExpr has: the signature holds the placeholder type there until
+    // DeclSplices::type() has: the signature holds the placeholder type there until
     // `fillHolesInPlace` resolves the carrier and rebuilds `type`. paramTypeExprs is empty or
     // parallel to paramNames (nullptr where the parameter's type is written plainly).
-    std::vector<std::unique_ptr<Node>> paramTypeExprs;
+    NodeList paramTypeExprs;
     std::unique_ptr<Node> returnTypeExpr;
     std::unique_ptr<Node> body;  // Block
 
@@ -740,16 +715,15 @@ struct EnumDeclData {
 struct EnumVariantExprData {
     ISymbol enumName;
     ISymbol variantName;
-    ISymbol module;  // Module qualifier (sym::NO_MODULE if unqualified)
-    std::unique_ptr<Node> payload;  // nullptr if no payload
     bool emptyConstruct = false;    // true for Enum::Variant() — explicit value construction
+    std::unique_ptr<Node> payload;  // nullptr if no payload
     TypeInfo::ConstPointer inferredType = nullptr;  // Set by type checker
     // The enum the checker resolved `enumName` to. Differs from inferredType where the
     // expression is a bare tag (a case label, a tag compare), which types as the tag.
     TypeInfo::ConstPointer enumType = nullptr;
 
-    EnumVariantExprData(ISymbol en, ISymbol vn, std::unique_ptr<Node> p, ISymbol mod)
-        : enumName(en), variantName(vn), module(mod), payload(std::move(p)) {}
+    EnumVariantExprData(ISymbol en, ISymbol vn, std::unique_ptr<Node> p)
+        : enumName(en), variantName(vn), payload(std::move(p)) {}
     ~EnumVariantExprData() {}
 };
 
@@ -757,12 +731,12 @@ struct StructDeclData {
     ISymbol name;
 
     // Per-field AST nodes — the AST-side source of truth. Each FIELD_DECL
-    // carries name + typeInfo (and, in quote-template form, a `nameExpr`
+    // carries name + typeInfo (and, in quote-template form, `splices`: a
     // SPLICE_EXPR for `$name`-at-field-name-position). The runtime/type-
     // checker reads its own flat `TypeInfo::Fields` table on the
     // registered struct type (populated by `types.finalizeStruct` at
     // parse time); AST consumers walk `fieldDecls`.
-    std::vector<std::unique_ptr<Node>> fieldDecls;
+    NodeList fieldDecls;
 
     // Generic struct type parameters (e.g., ["T"] for struct<T>)
     // Empty for non-generic structs.
@@ -813,7 +787,7 @@ struct DecoratorDeclData {
 struct TypeApplyData {
     ISymbol templateName;
     ISymbol templateModule;
-    std::vector<std::unique_ptr<Node>> typeArgs;
+    NodeList typeArgs;
 
     TypeApplyData(ISymbol name, ISymbol mod)
         : templateName(name), templateModule(mod) {}
@@ -828,22 +802,8 @@ struct FieldDeclData {
     // parser.
     ScopeSet scopeSet;
 
-    // Name-position splice. Same pattern VAR_DECL.nameExpr and
-    // FunctionDeclData.nameExpr use — when set, `name` is the
-    // `sym::SPLICE_NAME` sentinel and this SPLICE_EXPR carries the
-    // IDENTIFIER fill that `fillHolesInPlace` resolves at instantiate
-    // time. Null in ordinary user-written struct bodies; populated only
-    // inside quote templates.
-    std::unique_ptr<Node> nameExpr;
-
-    // Type-position splice. `quote { struct Foo { $T x; } }`
-    // parses as a FIELD_DECL whose `typeInfo` is a sentinel splice
-    // placeholder and whose `typeExpr` owns the SPLICE_EXPR(IDENT-fill).
-    // At `__syn_instantiate` time `fillHolesInPlace` resolves the slot
-    // to a TYPE_REF fill, lifts its `typeRef.type` into `typeInfo`,
-    // and clears `typeExpr`. Null in ordinary user-written struct
-    // bodies and in quote templates without a type-position splice.
-    std::unique_ptr<Node> typeExpr;
+    // Inside a quote body: `quote { struct Foo { $T x; int $a; } }`.
+    DeclSplices splices;
 
     FieldDeclData(ISymbol n, TypeInfo::ConstPointer t)
         : name(n), typeInfo(t) {}
@@ -921,20 +881,18 @@ struct ForStmtData {
 
 struct RangeForStmtData {
     std::unique_ptr<Node> start;      // Range start expression
-    std::unique_ptr<Node> end;        // Range end expression
-    bool inclusive;                    // True for ..= (inclusive), false for .. (exclusive)
+    std::unique_ptr<Node> end;        // Range end expression (Node::rangeInclusive: `..=`)
     ISymbol varName;                   // Loop variable name
-    std::unique_ptr<Node> body;
     ISymbol label;
+    std::unique_ptr<Node> body;
     // Loop variable's type. Follows the end expression so
     // `for 0..size_t_n : i` declares i as size_t, while
     // `for 0..int_n : i` keeps it int. Set by type checker.
     TypeInfo::ConstPointer loopVarType = nullptr;
 
     RangeForStmtData(std::unique_ptr<Node> s, std::unique_ptr<Node> e,
-                     bool incl, ISymbol name, std::unique_ptr<Node> b)
-        : start(std::move(s)), end(std::move(e)), inclusive(incl),
-          varName(name), body(std::move(b)) {}
+                     ISymbol name, std::unique_ptr<Node> b)
+        : start(std::move(s)), end(std::move(e)), varName(name), body(std::move(b)) {}
     ~RangeForStmtData() {}
 };
 
@@ -996,9 +954,9 @@ struct CaseBinding {
 };
 
 struct CaseClause {
-    std::vector<std::unique_ptr<Node>> values;  // Empty for default case
+    NodeList values;  // Empty for default case
     std::vector<CaseBinding> bindings;           // Parallel to values — destructured payload bindings
-    std::vector<std::unique_ptr<Node>> body;    // Statements in this case
+    NodeList body;    // Statements in this case
     bool isDefault = false;
     bool hasFallthrough = false;
 
@@ -1101,14 +1059,14 @@ struct ActorFunctionDeclData {
 
 struct SpawnExprData {
     std::unique_ptr<Node> actorExpr;              // Actor function or inline actor
-    std::vector<std::unique_ptr<Node>> args;      // Arguments to pass
+    NodeList args;      // Arguments to pass
     TypeInfo::ConstPointer inferredType = nullptr;  // Actor handle type (set by type checker)
     // Optional per-spawn fiber stack size in KB, parsed as `spawn<N>(...)`.
     // 0 = use the runtime default (PHORM_ACTOR_STACK_KB or 16). Validated
     // by the type checker against the runtime's accepted range [4, 1024].
     int32_t stackSizeKB = 0;
 
-    SpawnExprData(std::unique_ptr<Node> a, std::vector<std::unique_ptr<Node>> args)
+    SpawnExprData(std::unique_ptr<Node> a, NodeList args)
         : actorExpr(std::move(a)), args(std::move(args)) {}
     ~SpawnExprData() {}
 };
@@ -1404,7 +1362,7 @@ struct QuoteExprData {
     // QUOTE_EXPR emits a CALL(__syn_instantiate, template_id, lift(fill_0),
     // ..., lift(fill_n-1)) — each lift dispatches to __syn_*_lit based on
     // the fill's static type, or is an identity for Syntax-typed fills.
-    std::vector<std::unique_ptr<Node>> fillExprs;
+    NodeList fillExprs;
     // Parallel to fillExprs: did slot k come from SPLICE_LIST_EXPR (`$@xs`)
     // rather than SPLICE_EXPR (`$x`)? The TypeChecker QUOTE_EXPR case reads
     // this to know how to lower the fill: list splices get wrapped in
@@ -1534,15 +1492,33 @@ struct Node {
     static void operator delete(void* p) { phorm_allocator_free(p); }
 #endif
 
-    // Source location
+    // THE HEADER is 24 bytes and the largest payload 40, a node one cache line
+    // (static_assert below the class). What a payload has no room for is here.
+
+    // Source location. (line, column) also tells nodes apart -- a `#run`'s cached value and a
+    // closure's name are found by it -- so both are exact.
     int line = 0;
     int column = 0;
     int endLine = 0;
-    int endColumn = 0;
     // Buffer this node was parsed from. Defaults to 0 for synthesized nodes
     // that don't correspond to any user-visible source. Real parsed nodes
     // get this stamped from the producing Lexer via Parser::setLoc.
     int sourceId = 0;
+
+    // The module a qualified name was written with, or that the checker found it in; empty when
+    // unqualified. For an IDENTIFIER (`mod.global`), a STRUCT_LITERAL, an ENUM_VARIANT_EXPR, a
+    // qualified operator (UnaryData::qualified) and a CALL.
+    //
+    // For the call, `Module.func(args)`, it is RECORDED at the point the check decides it rather
+    // than re-derived later. That rewrite replaces the MEMBER_ACCESS callee with a bare
+    // identifier, so without this a second type-check of the same node (which grafted source
+    // gets: once at comptime, once after splicing) has nothing left to tell `Module.func` from
+    // an unqualified `func`, and a name exported by several modules reads as ambiguous.
+    ISymbol moduleQualifier;
+
+    // Set through setEnd. Only drawing a span reads it (a diagnostic's carets, an editor's
+    // range), so one past 65535 is held as 65535.
+    uint16_t endColumn = 0;
 
     // Node type tag
     NodeKind kind;
@@ -1550,7 +1526,11 @@ struct Node {
     // The last statement a resolved `#if` spliced in place of itself. Whether it completes is
     // this build's or this instantiation's answer only: the statement after it is reached in
     // another, so it is not called unreachable (FlowWarningWalker::walkList).
-    bool endsComptimeBranch = false;
+    bool endsComptimeBranch : 1 = false;
+    // CALL: `Type(args...)`, an explicit constructor call. See CallData::constructed.
+    bool isConstructorCall : 1 = false;
+    // RANGE_FOR_STMT: `a..=b`, whose end is in the range, rather than `a..b`.
+    bool rangeInclusive : 1 = false;
 
     // Union of all node data types. The large ones, each rare next to the expressions, are
     // allocated apart and owned from here, so they do not set the size of every node.
@@ -1643,7 +1623,7 @@ public:
     // Move every directly-owned child into `out`. The destructor uses this to
     // tear a tree down ITERATIVELY -- see ast.cpp for why recursion here is a
     // stack overflow on deep expressions, and why the switch has no `default:`.
-    void takeChildren(std::vector<std::unique_ptr<Node>>& out);
+    void takeChildren(NodeList& out);
 
     // Delete copy/move constructors/assignment (unique_ptr manages lifetime)
     Node(const Node&) = delete;
@@ -1690,7 +1670,7 @@ public:
     }
 
     static std::unique_ptr<Node> makeBufferLiteral(
-        std::vector<std::unique_ptr<Node>> elements,
+        NodeList elements,
         TypeInfo::ConstPointer type) {
         auto node = std::unique_ptr<Node>(new Node(NodeKind::BUFFER_LITERAL));
         new (&node->bufferLiteral) BufferLiteralData(std::move(elements), type);
@@ -1699,12 +1679,12 @@ public:
 
     static std::unique_ptr<Node> makeStructLiteral(
         ISymbol typeName,
-        std::vector<std::unique_ptr<Node>> fieldValues,
+        NodeList fieldValues,
         TypeInfo::ConstPointer type,
         ISymbol module) {
         auto node = std::unique_ptr<Node>(new Node(NodeKind::STRUCT_LITERAL));
-        new (&node->structLiteral) StructLiteralData(
-            typeName, std::move(fieldValues), type, module);
+        new (&node->structLiteral) StructLiteralData(typeName, std::move(fieldValues), type);
+        node->moduleQualifier = module;
         return node;
     }
 
@@ -1746,7 +1726,7 @@ public:
     }
 
     static std::unique_ptr<Node> makeCall(std::unique_ptr<Node> callee,
-                                           std::vector<std::unique_ptr<Node>> args) {
+                                           NodeList args) {
         auto node = std::unique_ptr<Node>(new Node(NodeKind::CALL));
         new (&node->call) CallData(std::move(callee), std::move(args));
         return node;
@@ -1760,7 +1740,7 @@ public:
     }
 
     static std::unique_ptr<Node> makeIndex(std::unique_ptr<Node> array,
-                                            std::vector<std::unique_ptr<Node>> indices) {
+                                            NodeList indices) {
         auto node = std::unique_ptr<Node>(new Node(NodeKind::INDEX));
         new (&node->index) IndexData(std::move(array), std::move(indices));
         return node;
@@ -1803,7 +1783,7 @@ public:
     }
 
     static std::unique_ptr<Node> makeBlockExpr(
-        std::vector<std::unique_ptr<Node>> statements) {
+        NodeList statements) {
         auto node = std::unique_ptr<Node>(new Node(NodeKind::BLOCK_EXPR));
         new (&node->blockExpr) BlockExprData(std::move(statements));
         return node;
@@ -1814,7 +1794,8 @@ public:
         ISymbol module) {
         auto node = std::unique_ptr<Node>(new Node(NodeKind::ENUM_VARIANT_EXPR));
         new (&node->enumVariantExpr) EnumVariantExprData(
-            enumName, variantName, std::move(payload), module);
+            enumName, variantName, std::move(payload));
+        node->moduleQualifier = module;
         return node;
     }
 
@@ -1836,7 +1817,7 @@ public:
     }
 
     static std::unique_ptr<Node> makeBlock(
-        std::vector<std::unique_ptr<Node>> statements) {
+        NodeList statements) {
         auto node = std::unique_ptr<Node>(new Node(NodeKind::BLOCK));
         new (&node->block) BlockData(std::move(statements));
         return node;
@@ -1957,7 +1938,8 @@ public:
                                                    std::unique_ptr<Node> body) {
         auto node = std::unique_ptr<Node>(new Node(NodeKind::RANGE_FOR_STMT));
         new (&node->rangeForStmt) RangeForStmtData(std::move(start), std::move(end),
-                                                    inclusive, varName, std::move(body));
+                                                    varName, std::move(body));
+        node->rangeInclusive = inclusive;
         return node;
     }
 
@@ -2061,7 +2043,7 @@ public:
 
     static std::unique_ptr<Node> makeSpawnExpr(
         std::unique_ptr<Node> actorExpr,
-        std::vector<std::unique_ptr<Node>> args,
+        NodeList args,
         int32_t stackSizeKB) {
         auto node = std::unique_ptr<Node>(new Node(NodeKind::SPAWN_EXPR));
         new (&node->spawnExpr) SpawnExprData(std::move(actorExpr), std::move(args));
@@ -2167,7 +2149,7 @@ public:
     // A DECLARATION'S NAME AND TYPE, whichever of the declaring kinds it is.
     //
     // `FieldDeclData` is a STRICT SUBSET of `VarDeclData` -- same `name`, `typeInfo`,
-    // `scopeSet`, `nameExpr`, `typeExpr`, with VarDecl adding `isConst`/`noInit`/
+    // `scopeSet`, `splices`, with VarDecl adding `isConst`/`noInit`/
     // `init`. So a field list holding either kind is not a type confusion to be
     // converted away; the two genuinely are the same declaration in different
     // positions, and a reader that only wants the name and the type should not have
@@ -2192,8 +2174,7 @@ public:
         auto f = makeFieldDecl(vd.varDecl.name, vd.varDecl.typeInfo);
         f->line = vd.line;
         f->column = vd.column;
-        if (vd.varDecl.nameExpr) f->fieldDecl.nameExpr = std::move(vd.varDecl.nameExpr);
-        if (vd.varDecl.typeExpr) f->fieldDecl.typeExpr = std::move(vd.varDecl.typeExpr);
+        f->fieldDecl.splices = std::move(vd.varDecl.splices);
         f->fieldDecl.scopeSet = vd.varDecl.scopeSet;
         return f;
     }
@@ -2228,23 +2209,25 @@ public:
     // Helper Methods
     // ========================================================================
 
-    void setLocation(int l, int c) {
-        line = l;
-        column = c;
-        endLine = l;
-        endColumn = c;
-    }
+    void setEnd(int eLine, int eCol);
+
+    void setLocation(int l, int c) { setLocation(l, c, l, c); }
 
     void setLocation(int sLine, int sCol, int eLine, int eCol) {
         line = sLine;
         column = sCol;
-        endLine = eLine;
-        endColumn = eCol;
+        setEnd(eLine, eCol);
     }
 
-    SourceLocation getLocation() const {
-        return SourceLocation(line, column, endLine, endColumn, sourceId);
-    }
+    SourceLocation getLocation() const;
+
+    // What a CALL carries besides its operands (CallData::constructed, CallData::asked). Each
+    // getter is null when the call carries the other, or neither.
+    TypeInfo::ConstPointer constructedType() const;
+    const VisibleSet* askedFrom() const;
+    void setConstructorCall(TypeInfo::ConstPointer type);
+    // Null: a call that carries neither.
+    void setAskedFrom(const VisibleSet* from);
 
     // A loop's label (`name:` before it), or null for a node that is not a loop. The one place
     // that knows which kinds are loops, for the parser, cloning, serialization and IRGen.
@@ -2383,6 +2366,12 @@ public:
                                                       size_t sz, AstDeserializeContext& ctx);
 };
 
+// A payload that outgrows its 40 bytes goes behind an OwningPtr, as the declarations are.
+// (A Debug build's std::vector is wider.)
+#ifndef _DEBUG
+static_assert(sizeof(Node) == 64, "Node no longer fits a cache line");
+#endif
+
 // ============================================================================
 // Helper Functions
 // ============================================================================
@@ -2490,9 +2479,9 @@ inline bool reevaluableStorage(const Node& n) {
     }
 }
 
-inline std::vector<std::unique_ptr<Node>> clone_node_vec(
-    const std::vector<std::unique_ptr<Node>>& vec) {
-    std::vector<std::unique_ptr<Node>> result;
+inline NodeList clone_node_vec(
+    const NodeList& vec) {
+    NodeList result;
     result.reserve(vec.size());
     for (const auto& ptr : vec) {
         result.push_back(ptr ? ptr->clone() : nullptr);
@@ -2505,7 +2494,7 @@ inline std::vector<std::unique_ptr<Node>> clone_node_vec(
 // ============================================================================
 
 struct Program {
-    std::vector<std::unique_ptr<Node>> statements;
+    NodeList statements;
     // The module this source was parsed AS (Parser::setModuleName), empty for a script.
     // Carried with the program so every later stage agrees with the parser about it:
     // the parser registers the source's types under this module, and a checker that

@@ -1215,14 +1215,14 @@ bool ModuleReader::loadTemplates() {
     if (!typesLoaded_ && !loadTypes()) return false;
     PROFILE("ModuleReader::loadTemplates");
     if (!astLoaded_ && !loadAST()) return false;
-    std::vector<std::unique_ptr<Node>> bodies;
+    NodeList bodies;
     if (!decodeTemplates(bodies)) return false;
     for (const auto& body : bodies) TemplateStore::global().registerTemplate(*body);
     templatesLoaded_ = true;
     return true;
 }
 
-bool ModuleReader::decodeTemplates(std::vector<std::unique_ptr<Node>>& out) {
+bool ModuleReader::decodeTemplates(NodeList& out) {
     if (!typesLoaded_ && !loadTypes()) return false;
     auto* section = findSection(SECTION_TEMPLATES);
     if (!section) return true;  // No templates = module has no quote bodies. OK.

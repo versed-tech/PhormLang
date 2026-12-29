@@ -122,7 +122,7 @@ std::optional<int64_t> foldConstInt(const Node& expr, const TypeRegistry& types,
         return normalizeToType(*v, target, types);
     }
     case NodeKind::UNARY: {
-        if (expr.unary.qualifier.qualified || !expr.unary.operand) return std::nullopt;
+        if (expr.unary.qualified || !expr.unary.operand) return std::nullopt;
         auto v = foldConstInt(*expr.unary.operand, types, leaf);
         if (!v) return std::nullopt;
         const ISymbol op = expr.unary.lexeme;
@@ -142,7 +142,7 @@ std::optional<int64_t> foldConstInt(const Node& expr, const TypeRegistry& types,
         return normalizeToType(r, self, types);
     }
     case NodeKind::BINARY: {
-        if (expr.binary.qualifier.qualified || !expr.binary.left || !expr.binary.right)
+        if (expr.binary.qualified || !expr.binary.left || !expr.binary.right)
             return std::nullopt;
         const ISymbol op = expr.binary.lexeme;
         // Short-circuit, so a right side that is never evaluated is never asked about
@@ -236,7 +236,7 @@ std::optional<double> foldConstFp(const Node& expr, const TypeRegistry& types, c
         return roundToFp(*v, target);
     }
     case NodeKind::UNARY: {
-        if (expr.unary.qualifier.qualified || !expr.unary.operand || expr.unary.postfix) return std::nullopt;
+        if (expr.unary.qualified || !expr.unary.operand || expr.unary.postfix) return std::nullopt;
         if (!self || !types.isFloatingPoint(self)) return std::nullopt;
         auto v = foldFpOperand(*expr.unary.operand, types, leaf);
         if (!v) return std::nullopt;
@@ -245,7 +245,7 @@ std::optional<double> foldConstFp(const Node& expr, const TypeRegistry& types, c
         return std::nullopt;
     }
     case NodeKind::BINARY: {
-        if (expr.binary.qualifier.qualified || !expr.binary.left || !expr.binary.right) return std::nullopt;
+        if (expr.binary.qualified || !expr.binary.left || !expr.binary.right) return std::nullopt;
         if (!self || !types.isFloatingPoint(self)) return std::nullopt;
         const ISymbol op = expr.binary.lexeme;
         if (op != sym::OP_PLUS && op != sym::OP_MINUS && op != sym::OP_STAR && op != sym::OP_SLASH) return std::nullopt;

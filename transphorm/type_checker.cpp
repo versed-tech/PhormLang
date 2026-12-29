@@ -50,7 +50,8 @@
 #include <functional>  // std::function (the recursive AST walks)
 #include <mutex>     // std::once_flag / call_once (inline-stats init)
 #include <optional>  // BodyContextScope held across a body check
-#include <string>    // std::to_string in diagnostics
+#include <span>
+#include <string>   // std::to_string in diagnostics
 #include <string_view>   // a #graft text's words
 #include <unordered_set>
 #include <vector>
@@ -330,12 +331,16 @@ inline void hashI64(uint64_t& h, int64_t v) {
 }
 
 void hashRec(uint64_t& h, const Node& n);
-void hashChildren(uint64_t& h, const std::vector<std::unique_ptr<Node>>& v) {
+void hashChildren(uint64_t& h, const NodeList& v) {
     hashCombine(h, v.size());
     for (const auto& c : v) {
         if (c) { hashCombine(h, 1); hashRec(h, *c); }
         else   { hashCombine(h, 0); }
     }
+}
+void hashSplices(uint64_t& h, const DeclSplices& splices) {
+    if (const Node* name = splices.name()) hashRec(h, *name);
+    if (const Node* type = splices.type()) hashRec(h, *type);
 }
 
 // CONTRACT: any TypeInfo*/CallableInfo* field this hash function
@@ -424,8 +429,7 @@ void hashRec(uint64_t& h, const Node& n) {
         if (n.varDecl.typeInfo) hashISym(h, n.varDecl.typeInfo->name);
         else hashCombine(h, 0);
         if (n.varDecl.init) hashRec(h, *n.varDecl.init);
-        if (n.varDecl.nameExpr) hashRec(h, *n.varDecl.nameExpr);
-        if (n.varDecl.typeExpr) hashRec(h, *n.varDecl.typeExpr);
+        hashSplices(h, n.varDecl.splices);
         break;
     case NodeKind::RETURN_STMT:
         if (n.returnStmt.value) hashRec(h, *n.returnStmt.value);
@@ -475,8 +479,7 @@ void hashRec(uint64_t& h, const Node& n) {
         hashISym(h, n.fieldDecl.name);
         if (n.fieldDecl.typeInfo) hashISym(h, n.fieldDecl.typeInfo->name);
         else hashCombine(h, 0);
-        if (n.fieldDecl.nameExpr) hashRec(h, *n.fieldDecl.nameExpr);
-        if (n.fieldDecl.typeExpr) hashRec(h, *n.fieldDecl.typeExpr);
+        hashSplices(h, n.fieldDecl.splices);
         break;
     case NodeKind::TYPE_APPLY:
         hashISym(h, n.typeApply.templateName);
@@ -554,7 +557,7 @@ uint64_t TemplateStore::registerTemplate(const Node& body) {
     // load-side re-registration hashes a stripped body too); if we
     // hashed the UNSTRIPPED body here, write-side and load-side hashes
     // would diverge whenever stripping affects any hashed field
-    // (CALL.isConstructorCall flips false, CALL.constructedType nulls,
+    // (CALL's isConstructorCall flips false, its constructedType() nulls,
     // etc. — and astHash transitively walks children, so unrelated
     // upstream fields cascade in). With strip-first, the hash matches
     // the cross-process load.
@@ -2286,26 +2289,23 @@ CallableInfo* TypeChecker::tryResolveOperator(
                                 argTypes, skipIrOps, scope, ambiguousOut).match.info;
 }
 
-const VisibleSet* TypeChecker::operatorScope(
-    OperatorQualifier& q, const Node& at, VisibleSet& storage) {
-    if (!q.qualified) return &visibleHere();
-    auto alias = importedModules_.find(q.module);
-    if (alias != importedModules_.end()) q.module = alias->second.originalName;
-    if (!visibleHere().count(q.module)) {
-        diag.error(Strng("Operator qualifier '") + q.module.c_str() +
-                   "' names no module visible here", at.getLocation(), "");
-        return nullptr;
+std::optional<VisibleSet> TypeChecker::qualifiedOperatorScope(Node& expr) {
+    ISymbol& module = expr.moduleQualifier;
+    auto alias = importedModules_.find(module);
+    if (alias != importedModules_.end()) module = alias->second.originalName;
+    if (!visibleHere().count(module)) {
+        diag.error(Strng("Operator qualifier '") + module.c_str() +
+                   "' names no module visible here", expr.getLocation(), "");
+        return std::nullopt;
     }
     // Still written FROM this unit: a module's private operator is reachable only from itself.
-    storage = VisibleSet{visibleHere().unit, {q.module}, {}};
-    return &storage;
+    return VisibleSet{visibleHere().unit, {module}, {}};
 }
 
 TypeInfo::ConstPointer TypeChecker::checkQualifiedOperator(
-    Node& expr, ISymbol lexeme, Fixity fixity, OperatorQualifier& q,
+    Node& expr, ISymbol lexeme, Fixity fixity,
     const std::vector<TypeInfo::ConstPointer>& argTypes, bool skipIrOps, CallableInfo*& resolvedOp) {
-    VisibleSet storage;
-    const VisibleSet* scope = operatorScope(q, expr, storage);
+    const std::optional<VisibleSet> scope = qualifiedOperatorScope(expr);
     if (!scope) return nullptr;
     // The operands as resolution matches them (resolutionArgType), in THIS scope.
     std::vector<const Node*> operands;
@@ -2328,7 +2328,8 @@ TypeInfo::ConstPointer TypeChecker::checkQualifiedOperator(
             args += argTypes[i] ? CallableRegistry::renderTypeName(argTypes[i]) : std::string("?");
         }
         diag.error(Strng("No operator '") + lexeme.c_str() + "' for (" + args.c_str() + ") in " +
-                   (q.module.empty() ? "this unit" : (std::string("module '") + q.module.c_str() + "'").c_str()),
+                   (expr.moduleQualifier.empty() ? "this unit"
+                        : (std::string("module '") + expr.moduleQualifier.c_str() + "'").c_str()),
                    expr.getLocation(), "");
         return nullptr;
     }
@@ -2347,7 +2348,7 @@ bool TypeChecker::isForEachBinding(ISymbol name) const {
 
 bool TypeChecker::validateAutoRefArgs(
     const TypeInfo::Signature& sig,
-    const std::vector<std::unique_ptr<Node>>& args,
+    const NodeList& args,
     const std::vector<TypeInfo::ConstPointer>& argTypes,
     size_t sigOffset) {
     for (size_t i = 0; i < argTypes.size() && i + sigOffset < sig.size(); ++i) {
@@ -2502,7 +2503,7 @@ bool TypeChecker::canCompleteNormally(const Node& stmt) const {
     auto isTrue = [](const Node* cond) {
         return !cond || (cond->kind == NodeKind::LITERAL && cond->literal.value == sym::KW_TRUE);
     };
-    auto listCompletes = [&](const std::vector<std::unique_ptr<Node>>& stmts) {
+    auto listCompletes = [&](const NodeList& stmts) {
         for (const auto& s : stmts)
             if (s && !canCompleteNormally(*s)) return false;
         return true;
@@ -6195,7 +6196,7 @@ void TypeChecker::runBorrowInference() {
 // registerDeclarations / checkStmt so the type checker sees the
 // global form throughout.
 void TypeChecker::promoteVarDeclsToGlobals(
-    std::vector<std::unique_ptr<Node>>& stmts) {
+    NodeList& stmts) {
     for (auto& s : stmts) {
         if (!s || s->kind != NodeKind::VAR_DECL) continue;
         auto& vd = s->varDecl;
@@ -6213,9 +6214,9 @@ void TypeChecker::promoteVarDeclsToGlobals(
 // Unwrap a macro / graft / decorator handler's output into the statement list
 // to splice in its place. BLOCK and BLOCK_EXPR contribute their inner
 // statements; anything else is a single replacement node.
-std::vector<std::unique_ptr<Node>> TypeChecker::unwrapSplicedStatements(
+NodeList TypeChecker::unwrapSplicedStatements(
     std::unique_ptr<Node> cloned) {
-    std::vector<std::unique_ptr<Node>> spliced;
+    NodeList spliced;
     if (cloned->kind == NodeKind::BLOCK) {
         for (auto& s : cloned->block.statements) {
             if (s) spliced.push_back(std::move(s));
@@ -6287,7 +6288,7 @@ bool exportableDeclaration(NodeKind k) {
         || k == NodeKind::GLOBAL_VAR_DECL;
 }
 
-void exportDecorated(std::vector<std::unique_ptr<Node>>& spliced) {
+void exportDecorated(NodeList& spliced) {
     for (auto& stmt : spliced) {
         if (!stmt || !exportableDeclaration(stmt->kind)) continue;
         const SourceLocation loc = stmt->getLocation();
@@ -6382,7 +6383,7 @@ void TypeChecker::drainAfterDecoration(const Program& program) {
 //      the aggregate gets passed by value instead of by reference and no DROP is
 //      emitted, so `push()` on it writes through a stale null pointer and it
 //      leaks. Silent in both engines at every -O.
-bool TypeChecker::checkTopLevelSplice(std::vector<std::unique_ptr<Node>>& spliced) {
+bool TypeChecker::checkTopLevelSplice(NodeList& spliced) {
     promoteVarDeclsToGlobals(spliced);
 
     size_t errorsBefore = diag.numErrors();
@@ -6404,7 +6405,7 @@ bool TypeChecker::checkTopLevelSplice(std::vector<std::unique_ptr<Node>>& splice
 // See the declaration. A recorded declaration left behind would be read after the fragment
 // is freed: measureInlineFactsBottomUp walked a decorator's failed output (an access violation
 // in the gate's interpreter leg, a stale read elsewhere).
-void TypeChecker::forgetInlineFactsUnder(const std::vector<std::unique_ptr<Node>>& roots) {
+void TypeChecker::forgetInlineFactsUnder(const NodeList& roots) {
     FlatSet<const Node*> under;
     std::function<void(const Node&)> collect = [&](const Node& n) {
         under.insert(&n);
@@ -6420,7 +6421,7 @@ void TypeChecker::forgetInlineFactsUnder(const std::vector<std::unique_ptr<Node>
 // but a graft or decorator, which checkStmt cannot expand: the top-level walk expands those when
 // it reaches them and passes over the rest. Recorded only here, where the nodes enter the program
 // and stay until the walk reaches them, so no recorded node is freed first.
-void TypeChecker::spliceIntoProgram(Program& program, size_t i, std::vector<std::unique_ptr<Node>>& spliced) {
+void TypeChecker::spliceIntoProgram(Program& program, size_t i, NodeList& spliced) {
     for (const auto& s : spliced)
         if (s && s->kind != NodeKind::GRAFT_DIRECTIVE && s->kind != NodeKind::DECORATOR_DECL)
             checkedSplices_.insert(s.get());
@@ -6467,7 +6468,7 @@ bool TypeChecker::expandGraftAtIndex(Program& program, size_t i) {
         return finalizeUsingGraft(program, i, g, *cloned);
     }
 
-    std::vector<std::unique_ptr<Node>> spliced = unwrapSplicedStatements(std::move(cloned));
+    NodeList spliced = unwrapSplicedStatements(std::move(cloned));
 
     if (!checkTopLevelSplice(spliced)) return false;
     spliceIntoProgram(program, i, spliced);
@@ -6596,13 +6597,13 @@ bool TypeChecker::expandDecoratorAtIndex(Program& program, size_t i) {
     // eval point at the user-written expressions inside.)
     std::unique_ptr<Node> decoratee = Node::makeCall(
         Node::makeIdentifier(ISYM("__decoratee")),
-        std::vector<std::unique_ptr<Node>>{});
+        NodeList{});
 
     std::unique_ptr<Node> synthesized;
     if (d.decoratorExpr->kind == NodeKind::CALL) {
         // Clone the CALL with the decoratee prepended.
         auto& origCall = d.decoratorExpr->call;
-        std::vector<std::unique_ptr<Node>> newArgs;
+        NodeList newArgs;
         newArgs.reserve(origCall.args.size() + 1);
         newArgs.push_back(std::move(decoratee));
         for (auto& a : origCall.args) {
@@ -6611,7 +6612,7 @@ bool TypeChecker::expandDecoratorAtIndex(Program& program, size_t i) {
         synthesized = Node::makeCall(origCall.callee->clone(), std::move(newArgs));
     } else {
         // Wrap the bare expr in a CALL with the decoratee as the only arg.
-        std::vector<std::unique_ptr<Node>> args;
+        NodeList args;
         args.push_back(std::move(decoratee));
         synthesized = Node::makeCall(d.decoratorExpr->clone(), std::move(args));
     }
@@ -6666,7 +6667,7 @@ bool TypeChecker::expandDecoratorAtIndex(Program& program, size_t i) {
     unionExpansionScopeRec(*cloned, expansionId);
 
     // Splice the handler's output in place of the wrapper.
-    std::vector<std::unique_ptr<Node>> spliced = unwrapSplicedStatements(std::move(cloned));
+    NodeList spliced = unwrapSplicedStatements(std::move(cloned));
     if (exported) exportDecorated(spliced);
 
     if (!checkTopLevelSplice(spliced)) {
@@ -7353,6 +7354,12 @@ void TypeChecker::processPendingCtorDtorSpecializations() {
     if (recursionDepth == 0) callables.types().completeSettledSpecializations();
 }
 
+void TypeChecker::collectDeclSplices(DeclSplices& splices, NodeList& fills, std::vector<bool>& isList,
+                                     std::vector<SpliceMode>& modes) {
+    if (Node* name = splices.name()) collectSplices(*name, fills, isList, modes);
+    if (Node* type = splices.type()) collectSplices(*type, fills, isList, modes);
+}
+
 // ============================================================================
 // Macro kernel: splice substitution
 // ============================================================================
@@ -7376,7 +7383,7 @@ void TypeChecker::processPendingCtorDtorSpecializations() {
 // Pre-order traversal so a quote body's splice numbering matches the
 // reading order — `quote { $a * $b }` → fills = [a, b].
 void TypeChecker::collectSplices(Node& node,
-                                 std::vector<std::unique_ptr<Node>>& fills,
+                                 NodeList& fills,
                                  std::vector<bool>& isList,
                                  std::vector<SpliceMode>& modes) {
     if (node.kind == NodeKind::SPLICE_EXPR) {
@@ -7441,12 +7448,9 @@ void TypeChecker::collectSplices(Node& node,
         if (node.exprStmt.expr) collectSplices(*node.exprStmt.expr, fills, isList, modes);
         break;
     case NodeKind::VAR_DECL:
-        // Name-position splice: VAR_DECL.nameExpr holds the SPLICE_EXPR
-        // for `int $a = ...;` patterns. Recurse so its slot gets stamped
-        // alongside expression-position splices.
-        if (node.varDecl.nameExpr) collectSplices(*node.varDecl.nameExpr, fills, isList, modes);
-        // Type-position splice carrier (`$T name;`).
-        if (node.varDecl.typeExpr) collectSplices(*node.varDecl.typeExpr, fills, isList, modes);
+        // The name's splice (`int $a = ...;`) and the type's (`$T name;`), so that
+        // their slots get stamped alongside expression-position splices.
+        collectDeclSplices(node.varDecl.splices, fills, isList, modes);
         if (node.varDecl.init) collectSplices(*node.varDecl.init, fills, isList, modes);
         break;
     case NodeKind::FUNCTION_DECL:
@@ -7467,7 +7471,7 @@ void TypeChecker::collectSplices(Node& node,
         break;
     case NodeKind::STRUCT_DECL:
         // Struct-field-name splice: `struct Foo { int $a; }` carries
-        // SPLICE_EXPRs on each FIELD_DECL's `nameExpr`. Walk every
+        // SPLICE_EXPRs in each FIELD_DECL's `splices`. Walk every
         // field decl so its slot gets stamped at quote-eval time.
         // Struct-name splice: `struct $name { ... }` carries
         // a SPLICE_EXPR on `nameExpr`; walk it too.
@@ -7477,8 +7481,7 @@ void TypeChecker::collectSplices(Node& node,
         }
         break;
     case NodeKind::FIELD_DECL:
-        if (node.fieldDecl.nameExpr) collectSplices(*node.fieldDecl.nameExpr, fills, isList, modes);
-        if (node.fieldDecl.typeExpr) collectSplices(*node.fieldDecl.typeExpr, fills, isList, modes);
+        collectDeclSplices(node.fieldDecl.splices, fills, isList, modes);
         break;
     case NodeKind::TYPE_APPLY:
         for (auto& a : node.typeApply.typeArgs) {
@@ -8081,7 +8084,7 @@ void TypeChecker::checkStructDecl(const Node& sd) {
 
     // Re-finalize the struct's flat field table if any
     // field's typeInfo was resolved post parse-time (via the splice
-    // substrate: fieldDecl.typeExpr → fieldDecl.typeInfo was rewritten
+    // substrate: fieldDecl.typeInfo was rewritten from the field's type splice
     // by fillHolesInPlace's resolveTypeExpr). The parser eagerly
     // called `finalizeStruct` with the sentinel type at parse time;
     // re-finalizing here syncs the registered TypeInfo's `fields`
@@ -8774,11 +8777,10 @@ bool TypeChecker::convertTernaryArm(Node& block, TypeInfo::ConstPointer from, Ty
     auto callee = Node::makeIdentifier(CallableRegistry::extractBaseTypeName(built));
     callee->setLocation(at.line, at.column, at.line, at.column);
     callee->sourceId = at.sourceId;
-    std::vector<std::unique_ptr<Node>> args;
+    NodeList args;
     args.push_back(std::move(slot));
     auto call = Node::makeCall(std::move(callee), std::move(args));
-    call->call.isConstructorCall = true;
-    call->call.constructedType = built;
+    call->setConstructorCall(built);
     call->setLocation(call->call.args[0]->line, call->call.args[0]->column, call->call.args[0]->line,
                       call->call.args[0]->column);
     call->sourceId = call->call.args[0]->sourceId;
@@ -9218,7 +9220,7 @@ static std::unique_ptr<Node> makeForEachSource(TypeInfo::ConstPointer sourceType
 // already dropped and end into another.
 static void bindForEachSource(TypeRegistry& types, TypeInfo::ConstPointer sourceType,
                               std::unique_ptr<Node> source,
-                              std::vector<std::unique_ptr<Node>>& stmts,
+                              NodeList& stmts,
                               std::unique_ptr<Node>& srcBegin, std::unique_ptr<Node>& srcEnd) {
     if (effectivelyOwnedExpr(*source)) {
         stmts.push_back(makeForEachSource(sourceType, std::move(source)));
@@ -9244,7 +9246,7 @@ static void bindForEachSource(TypeRegistry& types, TypeInfo::ConstPointer source
 // increment node in the advance block).
 static std::unique_ptr<Node> foreachIncrement(std::unique_ptr<Node> advance, bool withIndex, ISymbol indexName) {
     if (!withIndex) return advance;
-    std::vector<std::unique_ptr<Node>> incrs;
+    NodeList incrs;
     incrs.push_back(std::move(advance));
     incrs.push_back(Node::makeExprStmt(
         Node::makePrefixIncDec(sym::OP_PLUSPLUS, Node::makeIdentifier(indexName))));
@@ -9451,7 +9453,7 @@ void TypeChecker::desugarPointerForEach(Node& stmt, TypeInfo::ConstPointer sourc
     // loop through every CFG pass. genContainerFor's pointer emitter runs only for buffers
     // + generators.
     auto& fe = *stmt.forEachStmt;
-    std::vector<std::unique_ptr<Node>> stmts;
+    NodeList stmts;
 
     // Source: a variable is referenced directly (by-ref ABI -> no copy, idempotent); an
     // owned rvalue (`for makeArray(): x`) is bound once into a loop-scope local so drop
@@ -9466,7 +9468,7 @@ void TypeChecker::desugarPointerForEach(Node& stmt, TypeInfo::ConstPointer sourc
     // into the binding, which the body owns.
     const ISymbol cursorName = consuming ? ISYM("__foreach_cur") : fe.elementName;
     if (consuming) {
-        std::vector<std::unique_ptr<Node>> iteration;
+        NodeList iteration;
         iteration.push_back(Node::makeVarDecl(elemType, fe.elementName, fe.isConst,
             Node::makeMoveExpr(Node::makeUnary(sym::OP_STAR, Node::makeIdentifier(cursorName)))));
         iteration.push_back(std::move(fe.body));
@@ -9475,7 +9477,7 @@ void TypeChecker::desugarPointerForEach(Node& stmt, TypeInfo::ConstPointer sourc
 
     // <iterType> __foreach_end = end(<src>);
     {
-        std::vector<std::unique_ptr<Node>> a; a.push_back(std::move(srcEnd));
+        NodeList a; a.push_back(std::move(srcEnd));
         stmts.push_back(Node::makeVarDecl(iterType, ISYM("__foreach_end"), false,
             Node::makeCall(Node::makeIdentifier(sym::ID_END), std::move(a))));
     }
@@ -9492,7 +9494,7 @@ void TypeChecker::desugarPointerForEach(Node& stmt, TypeInfo::ConstPointer sourc
     // advance -> infinite loop.
     //   for (<elemPtrType> <elem> = begin(<src>); <elem> !=@ __foreach_end; ++@<elem> [+ ++<idx>])
     //       { <body> }
-    std::vector<std::unique_ptr<Node>> beginArgs; beginArgs.push_back(std::move(srcBegin));
+    NodeList beginArgs; beginArgs.push_back(std::move(srcBegin));
     // NOT `fe.isConst` for the cursor's own const flag: `elemPtrType`
     // ALREADY carries the element's constness as POINTER(CONST(T))
     // (built above), so passing it again marks the POINTER const as
@@ -9572,10 +9574,10 @@ void TypeChecker::checkForEachStructIter(Node& stmt, TypeInfo::ConstPointer sour
         return;
     }
     auto& fe = forEach;
-    std::vector<std::unique_ptr<Node>> stmts;
+    NodeList stmts;
 
     auto call1 = [&](ISymbol fn, std::unique_ptr<Node> arg) {
-        std::vector<std::unique_ptr<Node>> a; a.push_back(std::move(arg));
+        NodeList a; a.push_back(std::move(arg));
         return Node::makeCall(Node::makeIdentifier(fn), std::move(a));
     };
     auto iterId = [&]() { return Node::makeIdentifier(ISYM("__foreach_iter")); };
@@ -9607,7 +9609,7 @@ void TypeChecker::checkForEachStructIter(Node& stmt, TypeInfo::ConstPointer sour
     // (and the elem-index bump) live in the for's INCREMENT, not here, so `continue`
     // runs them (continue -> the for's advance block), mirroring genContainerFor's
     // pushLoop(end, advance). A while would skip the advance on continue -> infinite loop.
-    std::vector<std::unique_ptr<Node>> loopBody;
+    NodeList loopBody;
     if (isKeyValue && fe.hasIndex) {
         // KeyT <elem> = key(iter);  ValueT <idx> = value(iter);  (indexName = value)
         loopBody.push_back(Node::makeVarDecl(keyMatch.info->returnType(), fe.elementName,
@@ -9885,7 +9887,7 @@ TypeInfo::ConstPointer TypeChecker::checkExprQuote(Node& expr,
         // cross-compile stamping). The splice walk is destructive:
         // running it twice would yield empty fillExprs the second
         // time.
-        std::vector<std::unique_ptr<Node>> fills;
+        NodeList fills;
         std::vector<bool> isList;
         std::vector<SpliceMode> modes;
         collectSplices(*expr.quoteExpr->body, fills, isList, modes);
@@ -9902,19 +9904,19 @@ TypeInfo::ConstPointer TypeChecker::checkExprQuote(Node& expr,
             auto inner = std::move(fills[k]);
             auto innerForBegin = inner->clone();
             auto innerForLen   = inner->clone();
-            std::vector<std::unique_ptr<Node>> beginArgs;
+            NodeList beginArgs;
             beginArgs.push_back(std::move(innerForBegin));
             auto beginCall = Node::makeCall(
                 Node::makeIdentifier(ISYM("begin")), std::move(beginArgs));
             beginCall->line = inner->line;
             beginCall->column = inner->column;
-            std::vector<std::unique_ptr<Node>> lenArgs;
+            NodeList lenArgs;
             lenArgs.push_back(std::move(innerForLen));
             auto lenCall = Node::makeCall(
                 Node::makeIdentifier(ISYM("len")), std::move(lenArgs));
             lenCall->line = inner->line;
             lenCall->column = inner->column;
-            std::vector<std::unique_ptr<Node>> listLitArgs;
+            NodeList listLitArgs;
             listLitArgs.push_back(std::move(beginCall));
             listLitArgs.push_back(std::move(lenCall));
             // Identity (`$@xs`) → __syn_list_lit (expects Syntax[]).
@@ -10250,7 +10252,7 @@ TypeInfo::ConstPointer TypeChecker::checkExprIdentifier(Node& expr, TypeInfo::Co
     // Handle explicit type args: name<Type1, Type2> as value expression
     if (!expr.identifier.explicitTypeArgs.empty()) {
         auto match = specializeGenericExplicit(expr.identifier.name, expr.identifier.explicitTypeArgs,
-                                               scopeOfName(expr.identifier, ISymbol()));
+                                               scopeOfName(expr, ISymbol()));
         if (match) {
             auto funcPtrType = callables.types().registerFunctionPointer(match.info->signature);
             expr.identifier.inferredType = funcPtrType;
@@ -10274,8 +10276,8 @@ TypeInfo::ConstPointer TypeChecker::checkExprIdentifier(Node& expr, TypeInfo::Co
     // This must happen before lookup() to avoid spurious "Undefined variable"
     // Variable lookup (no error — we may resolve via callable registry below)
     ISymbol lookupName = expr.identifier.name;
-    if (!expr.identifier.module.empty()) {
-        Strng q = Strng(expr.identifier.module.c_str()) + "." + expr.identifier.name.c_str();
+    if (!expr.moduleQualifier.empty()) {
+        Strng q = Strng(expr.moduleQualifier.c_str()) + "." + expr.identifier.name.c_str();
         lookupName = ISymbol::intern(q.c_str());
     }
     // Honor an already-resolved function reference. `isFunctionRef` +
@@ -10290,15 +10292,15 @@ TypeInfo::ConstPointer TypeChecker::checkExprIdentifier(Node& expr, TypeInfo::Co
         // The serialized type names the overload; resolve it where the body was written.
         ISymbol mangled = CallableRegistry::mangleFunctionRef(
             expr.identifier.name, expr.identifier.explicitTypeArgs, expr.identifier.inferredType);
-        expr.identifier.resolvedFunction = expr.identifier.module.empty()
+        expr.identifier.resolvedFunction = expr.moduleQualifier.empty()
             ? callables.resolveIn(mangled, visibleHere(), nullptr)
-            : callables.get(mangled, expr.identifier.module);
+            : callables.get(mangled, expr.moduleQualifier);
         if (expr.identifier.resolvedFunction) {
             recordFunctionRefDemand(expr.identifier.resolvedFunction);
         } else if (currentModuleName_ != ctx.compileUnit) {
             // A body written in another module, naming a function of it this unit never
             // registered (a private one): qualify it by its owner, and IRGen serves it.
-            if (expr.identifier.module.empty()) expr.identifier.module = currentModuleName_;
+            if (expr.moduleQualifier.empty()) expr.moduleQualifier = currentModuleName_;
         } else {
             diag.error(Strng("Function reference '") + expr.identifier.name.c_str() +
                        "' names no function visible in module '" + currentModuleName_.c_str() + "'",
@@ -10396,9 +10398,9 @@ TypeInfo::ConstPointer TypeChecker::checkExprIdentifier(Node& expr, TypeInfo::Co
                 if (expr.identifier.localScoped) {
                     // `.name` — resolve the script-local (NO_MODULE) function only.
                     funcInfo = callables.get(mangledName, sym::NO_MODULE);
-                } else if (!expr.identifier.module.empty()) {
+                } else if (!expr.moduleQualifier.empty()) {
                     // `module.name`: that module's function, if it exports it.
-                    funcInfo = callables.get(mangledName, expr.identifier.module);
+                    funcInfo = callables.get(mangledName, expr.moduleQualifier);
                     if (funcInfo && funcInfo->privateToModule) funcInfo = nullptr;
                 } else {
                     std::vector<ISymbol> ambiguousModules;
@@ -10421,8 +10423,8 @@ TypeInfo::ConstPointer TypeChecker::checkExprIdentifier(Node& expr, TypeInfo::Co
             for (auto* ov : overloads) {
                 if (ov->kind == CallableInfo::ImplKind::FUNCTION ||
                     ov->kind == CallableInfo::ImplKind::EXTERN) {
-                    if (!expr.identifier.module.empty() &&
-                        ov->module != expr.identifier.module) continue;
+                    if (!expr.moduleQualifier.empty() &&
+                        ov->module != expr.moduleQualifier) continue;
                     if (expr.identifier.localScoped && !ov->module.empty()) continue;  // `.name` — local only
                     funcOverloads.push_back(ov);
                 }
@@ -10552,9 +10554,9 @@ TypeInfo::ConstPointer TypeChecker::checkExprBinaryNode(Node& expr,
         return nullptr;
     }
 
-    if (expr.binary.qualifier.qualified) {
-        return checkQualifiedOperator(expr, expr.binary.lexeme, Fixity::INFIX, expr.binary.qualifier,
-                                      {l, r}, isAssignment, expr.binary.resolvedOp);
+    if (expr.binary.qualified) {
+        return checkQualifiedOperator(expr, expr.binary.lexeme, Fixity::INFIX, {l, r}, isAssignment,
+                                      expr.binary.resolvedOp);
     }
 
     if (!checkBinaryWidthRules(expr, l, r)) return nullptr;
@@ -11763,7 +11765,7 @@ bool TypeChecker::checkExprCallResolveFuncArgs(Node& expr, ISymbol name,
 }
 
 TypeInfo::ConstPointer TypeChecker::checkExprCallConstructor(Node& expr) {
-    auto structType = expr.call.constructedType;
+    auto structType = expr.constructedType();
     // The constructed type AS IT ARRIVED. Logged unconditionally rather than only on
     // failure: a `$N` in this name means the call carried an UNSUBSTITUTED type parameter
     // in from somewhere upstream, and the mismatch error that follows names both sides
@@ -11969,7 +11971,7 @@ ISymbol TypeChecker::resolveCallQualifier(Node& expr) {
                 // overload lives in that module" would also claim a module-qualified
                 // GLOBAL (`math.sqrt`, a function_ptr value), which must be called THROUGH
                 // rather than resolved against that module's functions.
-                expr.call.moduleQualifier = callQualifier;
+                expr.moduleQualifier = callQualifier;
                 expr.call.callee = Node::makeIdentifier(ma.member);
             }
         }
@@ -11980,8 +11982,8 @@ ISymbol TypeChecker::resolveCallQualifier(Node& expr) {
         // qualification was lost before type-check rather than inside it.
         MACRO_LOG("qualdbg: CALL ident='%s' module='%s' localScoped=%d",
                   expr.call.callee->identifier.name.c_str(),
-                  expr.call.callee->identifier.module.empty()
-                      ? "(none)" : expr.call.callee->identifier.module.c_str(),
+                  expr.call.callee->moduleQualifier.empty()
+                      ? "(none)" : expr.call.callee->moduleQualifier.c_str(),
                   expr.call.callee->identifier.localScoped ? 1 : 0);
     }
 
@@ -11991,21 +11993,21 @@ ISymbol TypeChecker::resolveCallQualifier(Node& expr) {
     // filter by module exactly like function calls do.
     //
     // Gated on the name actually being a TYPE in that module. A module-qualified
-    // GLOBAL carries `identifier.module` too (`math.sqrt`, a function_ptr global),
+    // GLOBAL carries `moduleQualifier` too (`math.sqrt`, a function_ptr global),
     // and that is a value to be called THROUGH, not a name to resolve against the
     // module's functions -- qualifying it sends the lookup hunting for a function
     // `sqrt` in `math`, which does not exist.
     if (callQualifier.empty() && expr.call.callee->kind == NodeKind::IDENTIFIER
-        && !expr.call.callee->identifier.module.empty()
+        && !expr.call.callee->moduleQualifier.empty()
         && callables.types().get(expr.call.callee->identifier.name,
-                                 expr.call.callee->identifier.module) != nullptr) {
-        callQualifier = expr.call.callee->identifier.module;
+                                 expr.call.callee->moduleQualifier) != nullptr) {
+        callQualifier = expr.call.callee->moduleQualifier;
     }
 
     // A NODE CHECKED BEFORE ALREADY DECIDED THIS. Read the recorded answer rather than
     // working it out again from a shape the rewrite above deliberately flattened.
-    if (callQualifier.empty() && !expr.call.moduleQualifier.empty()) {
-        callQualifier = expr.call.moduleQualifier;
+    if (callQualifier.empty() && !expr.moduleQualifier.empty()) {
+        callQualifier = expr.moduleQualifier;
     }
     return callQualifier;
 }
@@ -12125,7 +12127,7 @@ TypeInfo::ConstPointer TypeChecker::checkExprCall(Node& expr, TypeInfo::ConstPoi
     ByValueArgCopyCheck _byValueArgCopyCheck{this, expr.call.resolvedCallable, std::move(callArgs)};
 
     // Handle explicit constructor call: Type(args...)
-    if (expr.call.isConstructorCall) return checkExprCallConstructor(expr);
+    if (expr.isConstructorCall) return checkExprCallConstructor(expr);
 
     ISymbol callQualifier = resolveCallQualifier(expr);
 
@@ -12185,10 +12187,10 @@ TypeInfo::ConstPointer TypeChecker::checkExprCallIdentifier(
             // must be there already: asked for now.
             if (name == ISYM("hasTrait") && expr.call.args[0]->kind == NodeKind::STRING_LITERAL) {
                 TypeInfo::ConstPointer asked = expr.call.callee->identifier.explicitTypeArgs[0];
-                expr.call.askedFrom = askingScope();
+                expr.setAskedFrom(askingScope());
                 if (asked && !asked->hasUnresolvedTypeParams()) {
                     try {
-                        callables.typeHasTrait(asked, expr.call.args[0]->stringLiteral.value, *expr.call.askedFrom);
+                        callables.typeHasTrait(asked, expr.call.args[0]->stringLiteral.value, *expr.askedFrom());
                     } catch (const std::runtime_error& e) {
                         diag.error(e.what(), expr.getLocation(), "");
                     }
@@ -12729,7 +12731,7 @@ void TypeChecker::adaptGenericLiteralArgs(Node& expr, ISymbol name, TypeInfo::Co
 TypeInfo::ConstPointer TypeChecker::checkExprCallExplicitTypeArgs(
     Node& expr, ISymbol name, ISymbol callQualifier, const std::vector<TypeInfo::ConstPointer>& argTypes) {
     const auto& explicitArgs = expr.call.callee->identifier.explicitTypeArgs;
-    const VisibleSet scope = scopeOfName(expr.call.callee->identifier, callQualifier);
+    const VisibleSet scope = scopeOfName(*expr.call.callee, callQualifier);
     auto match = explicitArgsChooseByArguments(name, explicitArgs, scope)
         ? trySpecializeGeneric(name, argTypes, nullptr, scope, std::nullopt, explicitArgs)
         : specializeGenericExplicit(name, explicitArgs, scope);
@@ -12817,10 +12819,10 @@ static VisibleSet qualifiedScope(const VisibleSet& scope, ISymbol qualifier, boo
     return narrowed;
 }
 
-VisibleSet TypeChecker::scopeOfName(const IdentifierData& id, ISymbol callQualifier) const {
-    const ISymbol qualifier = callQualifier.empty() ? id.module : callQualifier;
-    if (qualifier.empty() && !id.localScoped) return visibleHere();
-    return qualifiedScope(visibleHere(), qualifier, id.localScoped);
+VisibleSet TypeChecker::scopeOfName(const Node& id, ISymbol callQualifier) const {
+    const ISymbol qualifier = callQualifier.empty() ? id.moduleQualifier : callQualifier;
+    if (qualifier.empty() && !id.identifier.localScoped) return visibleHere();
+    return qualifiedScope(visibleHere(), qualifier, id.identifier.localScoped);
 }
 
 void TypeChecker::collectOverloadCandidates(
@@ -13037,7 +13039,7 @@ TypeInfo::ConstPointer TypeChecker::checkQualifiedCallableGlobal(
     auto varType = lookup(qualifiedName, nullptr, expr.getLocation());
     if (varType && types.isCallable(varType)) {
         auto newCallee = Node::makeIdentifier(name);
-        newCallee->identifier.module = callQualifier;
+        newCallee->moduleQualifier = callQualifier;
         newCallee->identifier.inferredType = varType;
         expr.call.callee = std::move(newCallee);
 
@@ -13592,7 +13594,7 @@ static void rewriteAsModuleIdentifier(Node& expr, ISymbol module) {
     expr.memberAccess.~MemberAccessData();
     expr.kind = NodeKind::IDENTIFIER;
     new (&expr.identifier) IdentifierData(member);
-    expr.identifier.module = module;
+    expr.moduleQualifier = module;
 }
 
 TypeInfo::ConstPointer TypeChecker::checkExprMemberAccessNode(
@@ -13783,9 +13785,9 @@ TypeInfo::ConstPointer TypeChecker::checkExprUnary(Node& expr, TypeInfo::ConstPo
     // both sides and means different things there, so asking for the wrong one would
     // resolve `!someResult` to the propagation operator.
     const Fixity writtenAs = expr.unary.postfix ? Fixity::POSTFIX : Fixity::PREFIX;
-    if (expr.unary.qualifier.qualified) {
-        return checkQualifiedOperator(expr, expr.unary.lexeme, writtenAs, expr.unary.qualifier,
-                                      { operandType }, false, expr.unary.resolvedOp);
+    if (expr.unary.qualified) {
+        return checkQualifiedOperator(expr, expr.unary.lexeme, writtenAs, {operandType}, false,
+                                      expr.unary.resolvedOp);
     }
     const TypeInfo::ConstPointer operandArg = resolutionArgType(
         *expr.unary.operand, operandType, expr.unary.lexeme, writtenAs, 0, visibleHere());
@@ -13997,8 +13999,8 @@ TypeInfo::ConstPointer TypeChecker::checkExprStructLiteral(
     // only a node without one is looked up by name.
     auto structType = expr.structLiteral.inferredType;
     if (!structType)
-        structType = callables.types().get(expr.structLiteral.typeName, expr.structLiteral.module);
-    if (!structType && expr.structLiteral.module.empty()) {
+        structType = callables.types().get(expr.structLiteral.typeName, expr.moduleQualifier);
+    if (!structType && expr.moduleQualifier.empty()) {
         std::vector<ISymbol> ambiguousModules;
         structType = callables.types().resolveIn(expr.structLiteral.typeName, visibleHere(), &ambiguousModules);
         if (!structType && !ambiguousModules.empty()) {
@@ -14118,14 +14120,14 @@ TypeInfo::ConstPointer TypeChecker::checkExprEnumVariant(Node& expr, TypeInfo::C
 
     // Look up enum type
     PMOD_LOG("ENUM_VARIANT_EXPR: enumName='" << ev.enumName.c_str() << "' module='"
-             << (ev.module.empty() ? "(none)" : ev.module.c_str()) << "' variant='"
+             << (expr.moduleQualifier.empty() ? "(none)" : expr.moduleQualifier.c_str()) << "' variant='"
              << ev.variantName.c_str() << "'");
     // The type the parser resolved (a specialization), substituted by instantiation;
     // only a node without one is looked up by name.
     auto enumType = ev.enumType;
-    if (!enumType) enumType = callables.types().get(ev.enumName, ev.module);
+    if (!enumType) enumType = callables.types().get(ev.enumName, expr.moduleQualifier);
     // Not a script-local enum: resolve among the modules this body can see
-    if ((!enumType || enumType->kind != TypeInfo::Kind::ENUM) && ev.module.empty()) {
+    if ((!enumType || enumType->kind != TypeInfo::Kind::ENUM) && expr.moduleQualifier.empty()) {
         std::vector<ISymbol> ambiguousModules;
         enumType = callables.types().resolveIn(ev.enumName, visibleHere(), &ambiguousModules);
         if (!enumType && !ambiguousModules.empty()) {
@@ -14349,7 +14351,7 @@ TypeInfo::ConstPointer TypeChecker::checkExprSpawn(Node& expr,
     }
 
     // IRGen addresses the actor body in the module that declares the actor.
-    expr.spawnExpr.actorExpr->identifier.module = actorT->module;
+    expr.spawnExpr.actorExpr->moduleQualifier = actorT->module;
 
     // The actor function's type, set on the identifier for IRGen. An actor this unit
     // declares is in scope (registerDeclarations declares it); an imported one is not, so
@@ -16309,7 +16311,7 @@ bool TypeChecker::inferTypeParams(const TypeInfo::Signature& genericSig,
 
 
 bool TypeChecker::resolveComptimeSwitchStmt(
-    std::vector<std::unique_ptr<Node>>& stmts, size_t i,
+    NodeList& stmts, size_t i,
     const FlatMap<ISymbol, TypeInfo::ConstPointer>& bindings) {
     auto& stmt = stmts[i];
     auto& switchExpr = *stmt->comptimeSwitch.expr;
@@ -16318,8 +16320,8 @@ bool TypeChecker::resolveComptimeSwitchStmt(
     if (!switchType) return false;
 
     // Find matching case or default
-    std::vector<std::unique_ptr<Node>>* matchedBody = nullptr;
-    std::vector<std::unique_ptr<Node>>* defaultBody = nullptr;
+    NodeList* matchedBody = nullptr;
+    NodeList* defaultBody = nullptr;
 
     for (auto& c : stmt->comptimeSwitch.cases) {
         if (c.isDefault) {
@@ -16352,7 +16354,7 @@ bool TypeChecker::resolveComptimeSwitchStmt(
 }
 
 void TypeChecker::substituteTypesInStatements(
-    std::vector<std::unique_ptr<Node>>& stmts,
+    NodeList& stmts,
     const FlatMap<ISymbol, TypeInfo::ConstPointer>& bindings,
     ISymbol module) {
     for (size_t i = 0; i < stmts.size(); ) {
@@ -16473,9 +16475,8 @@ void TypeChecker::substituteTypesInNode(
         // file is not yet a specializable type when the parser reaches the call, so
         // `specializedType` is null, no constructor call is built, and the ordinary
         // generic-call path handles it with bindings in hand.
-        if (node.call.constructedType)
-            node.call.constructedType =
-                types.substituteType(node.call.constructedType, bindings, module, &valueParamBindings_);
+        if (const TypeInfo::ConstPointer built = node.constructedType())
+            node.setConstructorCall(types.substituteType(built, bindings, module, &valueParamBindings_));
         if (node.call.callee)
             substituteTypesInNode(*node.call.callee, bindings, module);
         for (auto& arg : node.call.args)
@@ -16743,13 +16744,13 @@ bool TypeChecker::reportNoIndexOpFor(TypeInfo::ConstPointer base,
 // The `#if` or `#assert` at `i` of a statement list resolved in place: the taken branch spliced
 // in, an assertion checked and removed. Every statement list is resolved so -- a block's, a
 // switch case's, a block expression's -- so the passes after the checker never meet one.
-bool TypeChecker::resolveStatementDirective(std::vector<std::unique_ptr<Node>>& stmts, size_t i) {
+bool TypeChecker::resolveStatementDirective(NodeList& stmts, size_t i) {
     static const FlatMap<ISymbol, TypeInfo::ConstPointer> none;
     return spliceResolvedComptimeIf(stmts, i, none) || resolveComptimeAssert(stmts, i, none);
 }
 
 bool TypeChecker::spliceResolvedComptimeIf(
-    std::vector<std::unique_ptr<Node>>& stmts, size_t i,
+    NodeList& stmts, size_t i,
     const FlatMap<ISymbol, TypeInfo::ConstPointer>& bindings) {
     Node* stmt = stmts[i].get();
     if (stmt->kind != NodeKind::COMPTIME_IF || !stmt->comptimeIf.condition) return false;
@@ -16757,7 +16758,7 @@ bool TypeChecker::spliceResolvedComptimeIf(
     if (result != 1 && result != 0) return false;
     Node* branch = (result == 1) ? stmt->comptimeIf.thenBranch.get()
                                  : stmt->comptimeIf.elseBranch.get();
-    std::vector<std::unique_ptr<Node>> spliced;
+    NodeList spliced;
     if (branch && branch->kind == NodeKind::BLOCK)
         spliced = std::move(branch->block.statements);
     // A nested `#if` or `#assert` ending the branch is resolved in its turn and marks its own.
@@ -16772,7 +16773,7 @@ bool TypeChecker::spliceResolvedComptimeIf(
 }
 
 bool TypeChecker::resolveComptimeAssert(
-    std::vector<std::unique_ptr<Node>>& stmts, size_t i,
+    NodeList& stmts, size_t i,
     const FlatMap<ISymbol, TypeInfo::ConstPointer>& bindings) {
     Node* stmt = stmts[i].get();
     if (stmt->kind != NodeKind::ASSERT_DIRECTIVE || !stmt->assertDirective.condition) return false;
@@ -17026,7 +17027,7 @@ TypeChecker::OverloadMatch TypeChecker::trySpecializeGeneric(
     ISymbol name, const std::vector<TypeInfo::ConstPointer>& argTypes,
     TypeInfo::ConstPointer expectedReturnType, const VisibleSet& scope,
     std::optional<Fixity> operatorSide,
-    const std::vector<TypeInfo::ConstPointer>& leadingTypeArgs) {
+    std::span<const TypeInfo::ConstPointer> leadingTypeArgs) {
     const ChosenGeneric chosen = chooseGeneric(name, argTypes, expectedReturnType, scope, operatorSide, leadingTypeArgs);
     if (!chosen.generic) return {};
     // A call that gives leading type arguments has no candidate list to show a tie in.
@@ -17053,7 +17054,7 @@ TypeChecker::ChosenGeneric TypeChecker::chooseGeneric(
     ISymbol name, const std::vector<TypeInfo::ConstPointer>& argTypes,
     TypeInfo::ConstPointer expectedReturnType, const VisibleSet& scope,
     std::optional<Fixity> operatorSide,
-    const std::vector<TypeInfo::ConstPointer>& leadingTypeArgs) {
+    std::span<const TypeInfo::ConstPointer> leadingTypeArgs) {
 
     auto allGenerics = callables.genericsIn(name, scope);
     if (allGenerics.empty()) return {};
@@ -17324,7 +17325,7 @@ const Node* TypeChecker::specializedAstFor(CallableInfo* served) {
 //     Generics from DIFFERENT modules stay ambiguous:
 //     specializeGenericExplicit asks for the qualified name.
 bool TypeChecker::explicitArgsChooseByArguments(ISymbol name,
-                                                const std::vector<TypeInfo::ConstPointer>& explicitTypes,
+                                                std::span<const TypeInfo::ConstPointer> explicitTypes,
                                                 const VisibleSet& scope) {
     for (auto arg : explicitTypes)
         if (arg && arg->isValueConst()) return false;
@@ -17344,7 +17345,7 @@ bool TypeChecker::explicitArgsChooseByArguments(ISymbol name,
 }
 
 TypeChecker::OverloadMatch TypeChecker::specializeGenericExplicit(
-    ISymbol name, const std::vector<TypeInfo::ConstPointer>& explicitTypes, const VisibleSet& scope) {
+    ISymbol name, std::span<const TypeInfo::ConstPointer> explicitTypes, const VisibleSet& scope) {
 
     auto allGenerics = callables.genericsIn(name, scope);
     // Filter to only GENERIC kind
@@ -17483,11 +17484,10 @@ void rewriteStructCasts(Node& node) {
             auto callee = Node::makeIdentifier(CallableRegistry::extractBaseTypeName(type));
             callee->setLocation(slot->line, slot->column, slot->line, slot->column);
             callee->sourceId = slot->sourceId;
-            std::vector<std::unique_ptr<Node>> args;
+            NodeList args;
             args.push_back(std::move(slot->castExpr.operand));
             auto call = Node::makeCall(std::move(callee), std::move(args));
-            call->call.isConstructorCall = true;
-            call->call.constructedType = type;
+            call->setConstructorCall(type);
             call->setLocation(slot->line, slot->column, slot->line, slot->column);
             call->sourceId = slot->sourceId;
             slot = std::move(call);

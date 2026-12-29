@@ -8,7 +8,9 @@
 #include <transphorm/type_registry.h>   // exprInferredType: builtins for char/string literals
 #include <transphorm/use_tally.h>       // ~Node forgets a freed imported-AST root
 
+#include <algorithm>
 #include <atomic>
+#include <cstdint>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -109,7 +111,7 @@ bool isStatementKind(NodeKind k) {
 // a NodeKind it does not know throws there rather than silently leaking its children,
 // which is a failure no test would catch. Moving out leaves null slots behind, which the
 // node's own destruction then skips.
-void Node::takeChildren(std::vector<std::unique_ptr<Node>>& out) {
+void Node::takeChildren(NodeList& out) {
     forEachChildSlot([&out](std::unique_ptr<Node>& p) {
         if (p) out.push_back(std::move(p));
     });
@@ -140,9 +142,9 @@ Node::~Node() {
     // Each node popped here is destroyed at the end of its iteration, which
     // re-enters this destructor -- but its children were already moved out, so
     // that call's `takeChildren` finds nothing and the recursion stops at depth
-    // one. An empty `std::vector` allocates nothing, so the leaf case is free.
+    // one. An empty list allocates nothing, so the leaf case is free.
     {
-        std::vector<std::unique_ptr<Node>> work;
+        NodeList work;
         takeChildren(work);
         while (!work.empty()) {
             std::unique_ptr<Node> n = std::move(work.back());
@@ -347,6 +349,35 @@ Node::~Node() {
     }
 }
 
+void Node::setEnd(int eLine, int eCol) {
+    endLine = eLine;
+    endColumn = static_cast<uint16_t>(std::clamp(eCol, 0, int(UINT16_MAX)));
+}
+
+SourceLocation Node::getLocation() const {
+    // An end held as 65535 can fall short of a start that is not: then the span is its start.
+    const int end = endLine == line ? std::max<int>(endColumn, column) : endColumn;
+    return SourceLocation(line, column, endLine, end, sourceId);
+}
+
+TypeInfo::ConstPointer Node::constructedType() const {
+    return isConstructorCall ? call.constructed : nullptr;
+}
+
+const VisibleSet* Node::askedFrom() const {
+    return isConstructorCall ? nullptr : call.asked;
+}
+
+void Node::setConstructorCall(TypeInfo::ConstPointer type) {
+    isConstructorCall = true;
+    call.constructed = type;
+}
+
+void Node::setAskedFrom(const VisibleSet* from) {
+    isConstructorCall = false;
+    call.asked = from;
+}
+
 std::unique_ptr<Node> Node::clone() const {
     auto result = cloneImpl();
     if (result) {
@@ -362,6 +393,9 @@ std::unique_ptr<Node> Node::clone() const {
         result->endLine = endLine;
         result->endColumn = endColumn;
         result->sourceId = sourceId;
+        // Carried, or a CLONE of an already-checked qualified call loses which module it
+        // named, and a grafted `mod.fn()` becomes an ambiguous `fn()`.
+        result->moduleQualifier = moduleQualifier;
         result->endsComptimeBranch = endsComptimeBranch;
         if (ISymbol* label = result->loopLabel()) *label = loopLabelOf();   // a loop's `name:`
     }
@@ -379,9 +413,7 @@ static void stripTypeInfoRec(Node& n) {
     case NodeKind::CALL:
         n.call.inferredType = nullptr;
         n.call.resolvedCallable = nullptr;
-        n.call.constructedType = nullptr;
-        n.call.isConstructorCall = false;
-        n.call.askedFrom = nullptr;
+        n.setAskedFrom(nullptr);   // nor a constructor call
         if (n.call.callee) stripTypeInfoRec(*n.call.callee);
         for (auto& a : n.call.args) if (a) stripTypeInfoRec(*a);
         break;
@@ -432,7 +464,7 @@ static void stripTypeInfoRec(Node& n) {
     case NodeKind::VAR_DECL:
         // Keep typeInfo: the declared type is the parser's (see above).
         if (n.varDecl.init) stripTypeInfoRec(*n.varDecl.init);
-        if (n.varDecl.nameExpr) stripTypeInfoRec(*n.varDecl.nameExpr);
+        if (Node* splice = n.varDecl.splices.name()) stripTypeInfoRec(*splice);
         break;
     case NodeKind::RETURN_STMT:
         if (n.returnStmt.value) stripTypeInfoRec(*n.returnStmt.value);
@@ -541,10 +573,9 @@ std::unique_ptr<Node> Node::cloneImpl() const {
         return makeStructLiteral(structLiteral.typeName,
             clone_node_vec(structLiteral.fieldValues),
             structLiteral.inferredType,
-            structLiteral.module);
+            moduleQualifier);
     case NodeKind::IDENTIFIER: {
         auto cloned = makeIdentifier(identifier.name);
-        cloned->identifier.module = identifier.module;
         cloned->identifier.localScoped = identifier.localScoped;
         cloned->identifier.inferredType = identifier.inferredType;
         cloned->identifier.isFunctionRef = identifier.isFunctionRef;
@@ -560,14 +591,14 @@ std::unique_ptr<Node> Node::cloneImpl() const {
         // The POSITION travels with the clone: a macro expansion or a generic
         // instantiation that dropped it would re-resolve the operator as prefix.
         cloned->unary.postfix = unary.postfix;
-        cloned->unary.qualifier = unary.qualifier;
+        cloned->unary.qualified = unary.qualified;
         return cloned;
     }
     case NodeKind::BINARY: {
         auto cloned = makeBinary(binary.lexeme, binary.left->clone(), binary.right->clone());
         cloned->binary.inferredType = binary.inferredType;
         cloned->binary.resolvedOp = binary.resolvedOp;
-        cloned->binary.qualifier = binary.qualifier;
+        cloned->binary.qualified = binary.qualified;
         return cloned;
     }
     case NodeKind::PREFIX_INC_DEC:
@@ -582,11 +613,8 @@ std::unique_ptr<Node> Node::cloneImpl() const {
     case NodeKind::CALL: {
         auto cloned = makeCall(call.callee->clone(), clone_node_vec(call.args));
         cloned->call.inferredType = call.inferredType;
-        cloned->call.isConstructorCall = call.isConstructorCall;
-        cloned->call.constructedType = call.constructedType;
-        // Carried, or a CLONE of an already-checked qualified call loses which module it
-        // named, and a grafted `mod.fn()` becomes an ambiguous `fn()`.
-        cloned->call.moduleQualifier = call.moduleQualifier;
+        if (isConstructorCall) cloned->setConstructorCall(constructedType());
+        else                   cloned->setAskedFrom(askedFrom());
         // resolvedCallable is borrowed (CallableRegistry owns it); copy the
         // pointer so IRGen on the clone takes the constructor / direct-call
         // fast path. Without this, a cloned CALL with isConstructorCall=true
@@ -594,7 +622,6 @@ std::unique_ptr<Node> Node::cloneImpl() const {
         // calleeType — most visibly when a global initializer like
         // `string G = string("hi");` reaches generateInitFunction.
         cloned->call.resolvedCallable = call.resolvedCallable;
-        cloned->call.askedFrom = call.askedFrom;
         return cloned;
     }
     case NodeKind::INDEX: {
@@ -639,7 +666,7 @@ std::unique_ptr<Node> Node::cloneImpl() const {
     case NodeKind::ENUM_VARIANT_EXPR: {
         auto cloned = makeEnumVariantExpr(enumVariantExpr.enumName, enumVariantExpr.variantName,
             enumVariantExpr.payload ? enumVariantExpr.payload->clone() : nullptr,
-            enumVariantExpr.module);
+            moduleQualifier);
         cloned->enumVariantExpr.inferredType = enumVariantExpr.inferredType;
         cloned->enumVariantExpr.enumType = enumVariantExpr.enumType;
         cloned->enumVariantExpr.emptyConstruct = enumVariantExpr.emptyConstruct;
@@ -686,16 +713,10 @@ std::unique_ptr<Node> Node::cloneStmtKinds() const {
         cloned->varDecl.noInit = varDecl.noInit;   // `= noinit` opt-out survives clone/specialization
         cloned->varDecl.extendTemporaries = varDecl.extendTemporaries;
         cloned->varDecl.typeDeduced = varDecl.typeDeduced;
-        // Macro kernel -- preserve the name-splice expression through
-        // clone so collectSplices / __syn_instantiate find the same
-        // SPLICE_EXPR node in the arena's cloned template.
-        if (varDecl.nameExpr) {
-            cloned->varDecl.nameExpr = varDecl.nameExpr->clone();
-        }
-        // Same for the type-position splice carrier.
-        if (varDecl.typeExpr) {
-            cloned->varDecl.typeExpr = varDecl.typeExpr->clone();
-        }
+        // Macro kernel -- preserve the name and type splice expressions
+        // through clone so collectSplices / __syn_instantiate find the same
+        // SPLICE_EXPR nodes in the arena's cloned template.
+        cloned->varDecl.splices = varDecl.splices.clone();
         cloned->varDecl.scopeSet = varDecl.scopeSet;
         return cloned;
     }
@@ -723,7 +744,7 @@ std::unique_ptr<Node> Node::cloneStmtKinds() const {
     case NodeKind::RANGE_FOR_STMT:
         return makeRangeForStmt(rangeForStmt.start->clone(),
             rangeForStmt.end->clone(),
-            rangeForStmt.inclusive,
+            rangeInclusive,
             rangeForStmt.varName,
             rangeForStmt.body->clone());
     case NodeKind::BREAK_STMT:
@@ -899,8 +920,7 @@ std::unique_ptr<Node> Node::cloneDeclKinds() const {
         return makeTypeRef(typeRef.type);
     case NodeKind::FIELD_DECL: {
         auto cloned = makeFieldDecl(fieldDecl.name, fieldDecl.typeInfo);
-        if (fieldDecl.nameExpr) cloned->fieldDecl.nameExpr = fieldDecl.nameExpr->clone();
-        if (fieldDecl.typeExpr) cloned->fieldDecl.typeExpr = fieldDecl.typeExpr->clone();
+        cloned->fieldDecl.splices = fieldDecl.splices.clone();
         cloned->fieldDecl.scopeSet = fieldDecl.scopeSet;
         return cloned;
     }
@@ -1144,9 +1164,12 @@ void Node::locateUnlocated(const SourceLocation& at) {
 
 void Node::forEachChildSlot(const std::function<void(std::unique_ptr<Node>&)>& fn) {
     auto one  = [&](std::unique_ptr<Node>& c) { fn(c); };
-    auto many = [&](std::vector<std::unique_ptr<Node>>& v) { for (auto& c : v) fn(c); };
+    auto many = [&](NodeList& v) { for (auto& c : v) fn(c); };
     auto cases = [&](std::vector<CaseClause>& cs) {
         for (auto& cl : cs) { many(cl.values); many(cl.body); }
+    };
+    auto splices = [&](DeclSplices& s) {
+        if (s.carriers) { one(s.carriers->name); one(s.carriers->type); }
     };
     switch (kind) {
     case NodeKind::LITERAL: case NodeKind::CHAR_LITERAL: case NodeKind::STRING_LITERAL:
@@ -1173,7 +1196,7 @@ void Node::forEachChildSlot(const std::function<void(std::unique_ptr<Node>&)>& f
     case NodeKind::IF_EXPR:
         one(ifExpr.condition); one(ifExpr.thenBranch); one(ifExpr.elseBranch); return;
     case NodeKind::EXPR_STMT: one(exprStmt.expr); return;
-    case NodeKind::VAR_DECL: one(varDecl.init); one(varDecl.nameExpr); one(varDecl.typeExpr); return;
+    case NodeKind::VAR_DECL: one(varDecl.init); splices(varDecl.splices); return;
     case NodeKind::BLOCK: many(block.statements); return;
     case NodeKind::FUNCTION_DECL:
         one(functionDecl->body); many(functionDecl->paramNameExprs); one(functionDecl->nameExpr);
@@ -1212,7 +1235,7 @@ void Node::forEachChildSlot(const std::function<void(std::unique_ptr<Node>&)>& f
     case NodeKind::SPLICE_LIST_EXPR: one(spliceListExpr.expr); return;
     case NodeKind::GRAFT_DIRECTIVE:
         one(graftDirective.sourceExpr); one(graftDirective.resolvedExpr); return;
-    case NodeKind::FIELD_DECL: one(fieldDecl.nameExpr); one(fieldDecl.typeExpr); return;
+    case NodeKind::FIELD_DECL: splices(fieldDecl.splices); return;
     case NodeKind::TYPE_APPLY: many(typeApply.typeArgs); return;
     case NodeKind::DECORATOR_DECL:
         one(decoratorDecl.decoratorExpr); one(decoratorDecl.decoratedDecl); return;
@@ -1272,8 +1295,8 @@ void Node::print(int indent, std::ostream& os) const {
     case NodeKind::IDENTIFIER:
         ast_indent(indent, os);
         os << "Identifier(";
-        if (!identifier.module.empty()) {
-            os << identifier.module << ".";
+        if (!moduleQualifier.empty()) {
+            os << moduleQualifier << ".";
         }
         os << identifier.name;
         if (!identifier.explicitTypeArgs.empty()) {
@@ -1305,8 +1328,8 @@ void Node::print(int indent, std::ostream& os) const {
         break;
     case NodeKind::CALL:
         ast_indent(indent, os);
-        if (call.isConstructorCall) {
-            os << "ConstructorCall(" << call.constructedType->name.c_str() << ")\n";
+        if (isConstructorCall) {
+            os << "ConstructorCall(" << constructedType()->name.c_str() << ")\n";
         } else {
             os << "Call\n";
         }
@@ -1520,7 +1543,7 @@ void Node::printStmtKinds(int indent, std::ostream& os) const {
     case NodeKind::RANGE_FOR_STMT:
         ast_indent(indent, os);
         os << "RangeFor " << rangeForStmt.varName
-            << (rangeForStmt.inclusive ? " ..= " : " .. ") << "\n";
+            << (rangeInclusive ? " ..= " : " .. ") << "\n";
         rangeForStmt.start->print(indent + 1, os);
         rangeForStmt.end->print(indent + 1, os);
         rangeForStmt.body->print(indent + 1, os);
@@ -1825,8 +1848,8 @@ void Node::printDeclKinds(int indent, std::ostream& os) const {
         ast_indent(indent, os);
         os << "FieldDecl " << fieldDecl.name << ": "
            << (fieldDecl.typeInfo ? fieldDecl.typeInfo->name.c_str() : "<null>");
-        if (fieldDecl.nameExpr) os << " (nameExpr present)";
-        if (fieldDecl.typeExpr) os << " (typeExpr present)";
+        if (fieldDecl.splices.name()) os << " (nameExpr present)";
+        if (fieldDecl.splices.type()) os << " (typeExpr present)";
         os << "\n";
         break;
     case NodeKind::TYPE_APPLY:
@@ -1896,7 +1919,7 @@ void ppKindFallback(const Node& n, int indent, std::ostream& os) {
     os << "/* " << nodeKindName(n.kind) << " */\n";
 }
 
-void ppBlock(const std::vector<std::unique_ptr<Node>>& stmts, int indent, std::ostream& os);
+void ppBlock(const NodeList& stmts, int indent, std::ostream& os);
 bool isBlockStmt(const Node& n);
 
 // A loop's body after its header: a block on the header's line, else the statement indented below.
@@ -2020,7 +2043,7 @@ void ppVarDecl(const Node& n, int indent, std::ostream& os, bool isGlobal) {
     (void)isGlobal;
 }
 
-void ppBlock(const std::vector<std::unique_ptr<Node>>& stmts, int indent, std::ostream& os) {
+void ppBlock(const NodeList& stmts, int indent, std::ostream& os) {
     os << "{\n";
     for (auto& s : stmts) {
         if (!s) continue;
@@ -2030,7 +2053,7 @@ void ppBlock(const std::vector<std::unique_ptr<Node>>& stmts, int indent, std::o
     os << "}\n";
 }
 
-void ppCallArgs(const std::vector<std::unique_ptr<Node>>& args, std::ostream& os) {
+void ppCallArgs(const NodeList& args, std::ostream& os) {
     os << "(";
     for (size_t i = 0; i < args.size(); ++i) {
         if (i) os << ", ";
@@ -2054,8 +2077,8 @@ void ppExpr(const Node& n, std::ostream& os) {
         os << "null";
         break;
     case NodeKind::IDENTIFIER:
-        if (n.identifier.module != ISymbol() && n.identifier.module != sym::NO_MODULE) {
-            os << n.identifier.module.c_str() << ".";
+        if (n.moduleQualifier != ISymbol() && n.moduleQualifier != sym::NO_MODULE) {
+            os << n.moduleQualifier.c_str() << ".";
         }
         os << n.identifier.name.c_str();
         break;
@@ -2276,7 +2299,7 @@ void ppNode(const Node& n, int indent, std::ostream& os) {
         ppIndent(indent, os);
         os << "for ";
         if (n.rangeForStmt.start) ppExpr(*n.rangeForStmt.start, os);
-        os << (n.rangeForStmt.inclusive ? "..=" : "..");
+        os << (n.rangeInclusive ? "..=" : "..");
         if (n.rangeForStmt.end) ppExpr(*n.rangeForStmt.end, os);
         os << " : " << n.rangeForStmt.varName.c_str() << " ";
         ppLoopBody(n.rangeForStmt.body.get(), indent, os);

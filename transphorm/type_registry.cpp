@@ -1695,7 +1695,7 @@ TypeInfo::ConstPointer TypeRegistry::registerStruct(std::string_view name, ISymb
 // and needs no flag distinguishing them -- a concrete condition folds to the same
 // answer it folded to at parse time.
 void TypeRegistry::flattenFieldDecls(
-        const std::vector<std::unique_ptr<Node>>& decls,
+        const NodeList& decls,
         const FlatMap<ISymbol, TypeInfo::ConstPointer>& bindings,
         ISymbol writtenIn,
         std::vector<const Node*>& out,

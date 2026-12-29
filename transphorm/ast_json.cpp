@@ -257,9 +257,9 @@ void writeNodeJson(std::ostream& os, const Node& n) {
         case NodeKind::STRUCT_LITERAL:
             os << ",\"typeName\":";
             writeJsonString(os, n.structLiteral.typeName);
-            if (!n.structLiteral.module.empty()) {
+            if (!n.moduleQualifier.empty()) {
                 os << ",\"module\":";
-                writeJsonString(os, n.structLiteral.module);
+                writeJsonString(os, n.moduleQualifier);
             }
             writeChildArray(os, "fieldValues", n.structLiteral.fieldValues,
                             childrenOpen, firstRole);
@@ -268,9 +268,9 @@ void writeNodeJson(std::ostream& os, const Node& n) {
         case NodeKind::IDENTIFIER:
             os << ",\"name\":";
             writeJsonString(os, n.identifier.name);
-            if (!n.identifier.module.empty()) {
+            if (!n.moduleQualifier.empty()) {
                 os << ",\"module\":";
-                writeJsonString(os, n.identifier.module);
+                writeJsonString(os, n.moduleQualifier);
             }
             if (!n.identifier.explicitTypeArgs.empty()) {
                 os << ",\"typeArgs\":[";
@@ -309,11 +309,11 @@ void writeNodeJson(std::ostream& os, const Node& n) {
             break;
 
         case NodeKind::CALL:
-            if (n.call.isConstructorCall) {
+            if (n.isConstructorCall) {
                 os << ",\"isConstructorCall\":true";
-                if (n.call.constructedType) {
+                if (n.constructedType()) {
                     os << ",\"constructedType\":";
-                    writeTypeRef(os, n.call.constructedType);
+                    writeTypeRef(os, n.constructedType());
                 }
             }
             writeChildSingle(os, "callee", n.call.callee.get(),
@@ -380,9 +380,9 @@ void writeNodeJson(std::ostream& os, const Node& n) {
             writeJsonString(os, n.enumVariantExpr.enumName);
             os << ",\"variantName\":";
             writeJsonString(os, n.enumVariantExpr.variantName);
-            if (!n.enumVariantExpr.module.empty()) {
+            if (!n.moduleQualifier.empty()) {
                 os << ",\"module\":";
-                writeJsonString(os, n.enumVariantExpr.module);
+                writeJsonString(os, n.moduleQualifier);
             }
             if (n.enumVariantExpr.emptyConstruct)
                 os << ",\"emptyConstruct\":true";
@@ -496,7 +496,7 @@ void writeStmtJson(std::ostream& os, const Node& n, bool& childrenOpen, bool& fi
         case NodeKind::RANGE_FOR_STMT:
             os << ",\"varName\":";
             writeJsonString(os, n.rangeForStmt.varName);
-            os << ",\"inclusive\":" << (n.rangeForStmt.inclusive ? "true" : "false");
+            os << ",\"inclusive\":" << (n.rangeInclusive ? "true" : "false");
             writeChildSingle(os, "start", n.rangeForStmt.start.get(),
                              childrenOpen, firstRole);
             writeChildSingle(os, "end",   n.rangeForStmt.end.get(),

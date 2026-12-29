@@ -577,7 +577,7 @@ bool CallableRegistry::paramsNameBareModuleType(const TypeInfo::Signature& sig) 
 }
 
 ISymbol CallableRegistry::mangleName(ISymbol name,
-                                     const std::vector<TypeInfo::ConstPointer>& typeArgs,
+                                     std::span<const TypeInfo::ConstPointer> typeArgs,
                                      const TypeInfo::Signature& signature) {
     // A well-formed signature is [returnType, firstParam, ...] -- always >= 2
     // ([returnType, void] for no-param functions). Throw (not assert): asserts
@@ -631,7 +631,7 @@ ISymbol CallableRegistry::mangleName(ISymbol name, const TypeInfo::Signature& si
 }
 
 ISymbol CallableRegistry::mangleFunctionRef(ISymbol name,
-                                            const std::vector<TypeInfo::ConstPointer>& explicitTypeArgs,
+                                            std::span<const TypeInfo::ConstPointer> explicitTypeArgs,
                                             TypeInfo::ConstPointer fnPtr) {
     const auto& sig = fnPtr->fields.types;
     bool needsTypeArgsPrefix = !explicitTypeArgs.empty() && sig.size() >= 2 && sig[1] &&
@@ -640,7 +640,7 @@ ISymbol CallableRegistry::mangleFunctionRef(ISymbol name,
 }
 
 ISymbol CallableRegistry::mangleOperatorName(ISymbol lexeme, Fixity fixity,
-                                             const std::vector<TypeInfo::ConstPointer>& typeArgs,
+                                             std::span<const TypeInfo::ConstPointer> typeArgs,
                                              const TypeInfo::Signature& signature) {
     ISymbol base = mangleName(lexeme, typeArgs, signature);
     if (fixity != Fixity::POSTFIX) return base;
@@ -3702,7 +3702,7 @@ void CallableRegistry::registerActorIntrinsics(TypeInfo::ConstPointer actorType,
         // dedup to the same overload — they really *are* the same
         // function, semantically.
         const bool isReceive = (name == ISYM("receive"));
-        ISymbol mangledName = isReceive ? mangleName(name, {messageType}, sig) : mangleName(name, sig);
+        ISymbol mangledName = isReceive ? mangleName(name, {&messageType, 1}, sig) : mangleName(name, sig);
         // Owned by the type whose name makes the mangle distinct: `receive` is spelled by
         // its message type, everything else by the actor.
         ISymbol owner = isReceive ? messageType->module : actorType->module;

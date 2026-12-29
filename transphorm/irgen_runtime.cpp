@@ -149,7 +149,7 @@ VReg IRGen::genSpawnExpr(const Node& expr) {
     TypeInfo::Signature actorSig(actorFuncType->fields.types.begin(), actorFuncType->fields.types.end());
     types_.closeNullarySignature(actorSig);
     const CallableInfo* actorFn =
-        callableForFunction(actorName, std::move(actorSig), spawn.actorExpr->identifier.module);
+        callableForFunction(actorName, std::move(actorSig), spawn.actorExpr->moduleQualifier);
     VReg funcPtrReg = allocGprWord();
     emit(Instr::func_addr(actorFn, funcPtrReg));
 

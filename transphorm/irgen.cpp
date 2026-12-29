@@ -2991,7 +2991,7 @@ void IRGen::flushDtorValidation() {
         : nullptr;
     if (verbose && !printCallable) return;  // verbose requested, but no print
 
-    std::vector<std::unique_ptr<Node>> statements;
+    NodeList statements;
     statements.reserve(reg.dtorTypes().size() * (verbose ? 2 : 1));
 
     for (auto type : reg.dtorTypes()) {
@@ -3007,7 +3007,7 @@ void IRGen::flushDtorValidation() {
             label += "\n";
             auto lit = Node::makeStringLiteral(ISymbol::intern(label.c_str()));
             auto callee = Node::makeIdentifier(ISYM("print"));
-            std::vector<std::unique_ptr<Node>> args;
+            NodeList args;
             args.push_back(std::move(lit));
             auto printCall = Node::makeCall(std::move(callee), std::move(args));
             // Stamp the resolution that TypeChecker would normally fill in.
@@ -3017,7 +3017,7 @@ void IRGen::flushDtorValidation() {
         }
 
         // { T _v; } — pure zero-init followed by scope-exit DROP.
-        std::vector<std::unique_ptr<Node>> innerStmts;
+        NodeList innerStmts;
         innerStmts.push_back(Node::makeVarDecl(type, ISYM("_v"), false, nullptr));
         statements.push_back(Node::makeBlock(std::move(innerStmts)));
     }
@@ -5796,13 +5796,13 @@ std::optional<ComptimeValue> IRGen::evalComptimeIntrinsic(const Node& call) {
         call.call.callee->kind != NodeKind::IDENTIFIER) return std::nullopt;
     const auto* comptime = callables_.comptimeIntrinsicFor(call);
     if (!comptime) return std::nullopt;
-    return comptime->eval(call.call.callee->identifier.explicitTypeArgs, call.call.args, call.call.askedFrom);
+    return comptime->eval(call.call.callee->identifier.explicitTypeArgs, call.call.args, call.askedFrom());
 }
 
 const IRGen::GlobalInfo* IRGen::globalBoundBy(const Node& id) {
     if (id.kind != NodeKind::IDENTIFIER) return nullptr;
-    auto lookup = id.identifier.module.empty() ? lookupVarOrGlobal(id.identifier.name)
-                                               : lookupVarOrGlobal(id.identifier.name, id.identifier.module);
+    auto lookup = id.moduleQualifier.empty() ? lookupVarOrGlobal(id.identifier.name)
+                                             : lookupVarOrGlobal(id.identifier.name, id.moduleQualifier);
     return lookup.local ? nullptr : lookup.global;
 }
 

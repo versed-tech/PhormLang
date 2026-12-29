@@ -27,6 +27,7 @@
 #include <transphorm/execution_context.h>
 #include <transphorm/ir_core.h>
 #include <transphorm/ISymbol.h>
+#include <transphorm/node_list.h>
 
 #include <map>
 #include <functional>
@@ -2434,7 +2435,7 @@ public:
     bool tryMoveConstructEnumPayload(const Node& payload, TypeInfo::ConstPointer payloadType,
                                      size_t payloadOffset, VReg enumAddrReg);
     VReg genEnumMemberAccess(const Node& expr, TypeInfo::ConstPointer enumType, bool isPointer);
-    VReg genEnumTagCheck(const std::vector<std::unique_ptr<Node>>& args);  // __enum_tag_check
+    VReg genEnumTagCheck(const NodeList& args);  // __enum_tag_check
     VReg genIncDec(const Node& expr);         // ++i, --i, i++, i--
     VReg genCastExpr(const Node& expr);       // type(value) explicit cast
     VReg genCastFloatToInt(VReg srcReg, TypeInfo::ConstPointer srcType, TypeInfo::ConstPointer targetType);   // genCastExpr: float -> int
@@ -2648,8 +2649,8 @@ public:
 
     void genStmt(const Node& stmt);
     // genStmt for `stmts[i]`, first noting a declaration fieldwiseInitialized finds.
-    void genStmtInList(const std::vector<std::unique_ptr<Node>>& stmts, size_t i);
-    bool fieldwiseInitialized(const std::vector<std::unique_ptr<Node>>& stmts, size_t i) const;
+    void genStmtInList(const NodeList& stmts, size_t i);
+    bool fieldwiseInitialized(const NodeList& stmts, size_t i) const;
     void genBlock(const Node& block);
     void genVarDecl(const Node& decl);
     // genVarDecl's storage kinds (irgen_stmts.cpp): each places the variable, runs its
@@ -3114,10 +3115,10 @@ public:
     // Intrinsic Code Generation
     // =========================================================================
 
-    VReg genIntrinsic(const CallableInfo* resolved, const std::vector<std::unique_ptr<Node>>& args);
+    VReg genIntrinsic(const CallableInfo* resolved, const NodeList& args);
     // genIntrinsic's families. A tryGen* returns whether it lowered the call, with the
     // result in `out` (NO_REG for a void intrinsic).
-    using IntrinsicArgs = std::vector<std::unique_ptr<Node>>;
+    using IntrinsicArgs = NodeList;
     VReg genBitCast(const Node& expr);
     bool tryGenBufferIntrinsic(ISymbol name, const IntrinsicArgs& args, VReg& out);
     VReg genBufferFind(const IntrinsicArgs& args, TypeInfo::ConstPointer bufType, bool isFind);
@@ -3136,7 +3137,7 @@ public:
     // The IEEE-exact math intrinsics behind `math` (__sqrt, __fma, __floor, __ceil, __trunc,
     // __roundeven, __fabs, __copysign): one instruction each, or NO_REG for another name.
     VReg genFpMathIntrinsic(ISymbol name, TypeInfo::ConstPointer type,
-                            const std::vector<std::unique_ptr<Node>>& args);
+                            const NodeList& args);
     VReg genRecvIntrinsic(TypeInfo::ConstPointer actualReturnType, int32_t& owned);
 
     // =========================================================================

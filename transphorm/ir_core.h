@@ -22,6 +22,7 @@
 #include <transphorm/freeze_reloc.h>   // FreezeReloc — shared with irgen.h / callable_registry.h
 #include <transphorm/ir_instruction.h>
 #include <transphorm/ISymbol.h>
+#include <transphorm/node_list.h>
 
 #include <atomic>   // Function::returnPointsBuilt publishes stamps across threads
 #include <memory>
@@ -1484,7 +1485,7 @@ struct IR {
     // back into the loading process's TemplateStore — the hash baked
     // into the IR by `mov_ri tidReg, <hash>` is content-stable, so the
     // baked hash continues to resolve after load. See comptime_arena.h.
-    std::vector<std::unique_ptr<Node>> templateBodies;
+    NodeList templateBodies;
 
     // The constructors compiled to run at compile time for constant rows (IRGen::constRowBuilder).
     // Each one's interpreter runs `functions` and clears pointers in them as it dies, so this is

@@ -3,6 +3,7 @@
 #include <platphorm/flat_map.h>
 
 #include <transphorm/ISymbol.h>
+#include <transphorm/node_list.h>
 #include <transphorm/source_location.h>   // SourceLocation (held by value)
 #include <transphorm/symbols.h>
 #include <transphorm/type_info.h>
@@ -61,8 +62,8 @@ struct GenericTypeTemplate {
     TypeInfo::Kind kind;                   // STRUCT or ENUM
 
     // Template constructors/destructors associated with this generic type
-    std::vector<std::unique_ptr<Node>> ctorTemplates;
-    std::vector<std::unique_ptr<Node>> dtorTemplates;
+    NodeList ctorTemplates;
+    NodeList dtorTemplates;
 
     // Non-exported module globals that template bodies may reference
     std::vector<std::pair<ISymbol, TypeInfo::ConstPointer>> dependencyGlobals;
@@ -367,7 +368,7 @@ public:
     // the alias naming their type does not.
     // `writtenIn` is the module whose source holds `decls` (the template's).
     void flattenFieldDecls(
-        const std::vector<std::unique_ptr<Node>>& decls,
+        const NodeList& decls,
         const FlatMap<ISymbol, TypeInfo::ConstPointer>& bindings,
         ISymbol writtenIn,
         std::vector<const Node*>& out,
@@ -1436,7 +1437,7 @@ private:
     // Buffer-length expressions this registry OWNS; each buffer type's
     // TypeInfo::bufferSizeExpr points at one of these. Owned rather than borrowed so
     // an interned buffer type cannot outlive the expression that gives it a length.
-    std::vector<std::unique_ptr<Node>> bufferSizeExprs_;
+    NodeList bufferSizeExprs_;
 
     // Installed by the type-checker; see setComptimeFolder.
     ComptimeFolder comptimeFolder_;

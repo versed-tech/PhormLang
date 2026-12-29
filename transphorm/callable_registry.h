@@ -6,6 +6,7 @@
 #include <transphorm/borrow_facts.h>   // BorrowFacts (held by value)
 #include <transphorm/freeze_reloc.h>   // FreezeReloc — shared freeze-image relocation struct
 #include <transphorm/ISymbol.h>
+#include <transphorm/node_list.h>
 #include <transphorm/operator_fixity.h>   // Assoc, Fixity
 #include <transphorm/registry_hooks.h>   // RegistryHook, HookRun
 #include <transphorm/stack_summary.h>   // StackSummary (held by value)
@@ -17,6 +18,7 @@
 #include <transphorm/visible_set.h>
 
 #include <algorithm>
+#include <span>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -66,9 +68,9 @@ struct ComptimeIntrinsicInfo {
     size_t numTypeArgs;                 // Number of explicit type args (e.g., 1 for sizeof<T>)
     TypeInfo::Signature signature;      // [returnType, argType1, ...] or [returnType, void]
     // Evaluator: given resolved type args, call arg AST nodes and what the call's code can name
-    // (CallData::askedFrom; only hasTrait reads it), returns the compile-time constant
-    using EvalFn = std::function<ComptimeValue(const std::vector<TypeInfo::ConstPointer>& typeArgs,
-                                               const std::vector<std::unique_ptr<Node>>& callArgs,
+    // (Node::askedFrom; only hasTrait reads it), returns the compile-time constant
+    using EvalFn = std::function<ComptimeValue(std::span<const TypeInfo::ConstPointer> typeArgs,
+                                               const NodeList& callArgs,
                                                const VisibleSet* from)>;
     EvalFn eval;
     // How many runtime (non-type) arguments a call passes: 0 for the `[returnType, void]` form.
@@ -1274,7 +1276,7 @@ public:
     // The 3-arg form is canonical. The 2-arg form is a convenience for the
     // common non-specialization case where typeArgs is empty; it forwards.
     static ISymbol mangleName(ISymbol name,
-                              const std::vector<TypeInfo::ConstPointer>& typeArgs,
+                              std::span<const TypeInfo::ConstPointer> typeArgs,
                               const TypeInfo::Signature& signature);
     static ISymbol mangleName(ISymbol name, const TypeInfo::Signature& signature);
     // A type argument as the `$` region spells it: module-qualified for a module's own
@@ -1290,7 +1292,7 @@ public:
     // signature is the void sentinel); any other specialization is registered under the
     // params-only mangle.
     static ISymbol mangleFunctionRef(ISymbol name,
-                                     const std::vector<TypeInfo::ConstPointer>& explicitTypeArgs,
+                                     std::span<const TypeInfo::ConstPointer> explicitTypeArgs,
                                      TypeInfo::ConstPointer fnPtr);
     // Is `mangled` a name mangleName produced for base name `base` (a plain overload,
     // `base@params...`), or `base` itself? The one place outside mangleName that knows
@@ -1314,7 +1316,7 @@ public:
     // decorating one side is sufficient, and leaves the other side's names in a
     // .pmod unchanged.
     static ISymbol mangleOperatorName(ISymbol lexeme, Fixity fixity,
-                                      const std::vector<TypeInfo::ConstPointer>& typeArgs,
+                                      std::span<const TypeInfo::ConstPointer> typeArgs,
                                       const TypeInfo::Signature& signature);
     static ISymbol mangleOperatorName(ISymbol lexeme, Fixity fixity,
                                       const TypeInfo::Signature& signature);
@@ -1781,7 +1783,7 @@ private:
     ForeignBindSlots* bindSuccessor_ = nullptr;
 
     // Owned generic AST templates (raw pointers stored in CallableInfo::genericAst)
-    std::vector<std::unique_ptr<Node>> ownedGenericAsts_;
+    NodeList ownedGenericAsts_;
 
     // parkInlineBody's callables, until takeParkedInlines.
     std::vector<CallableInfo*> parkedInlines_;

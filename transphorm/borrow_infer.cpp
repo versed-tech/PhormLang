@@ -8,6 +8,7 @@
 #include <transphorm/borrow_frame_audit.h>
 #include <transphorm/callable_registry.h>
 #include <transphorm/compile_timing.h>
+#include <transphorm/node_list.h>
 #include <transphorm/phorm_flags.h>   // kDumpBorrowFacts
 #include <transphorm/symbols.h>
 #include <transphorm/type_info.h>
@@ -449,7 +450,7 @@ struct BorrowInference {
     void stmtForEach(const Node& s);
     void stmtSwitch(const Node& s);
     void stmtAsm(const Node& s);
-    void stmts(const std::vector<std::unique_ptr<Node>>& list);
+    void stmts(const NodeList& list);
 
     // Field reads RELEASED from their owner: `x = o.f` (a declaration or a `=@`) of an owning
     // object's pointer field, followed in the same block by `o.f =@ ...` with nothing between
@@ -458,7 +459,7 @@ struct BorrowInference {
     // the rebind, and after it `o` frees it no more, so the read does not point into `o`
     // (valueMemberAccess). Only a named object (`o` a local or parameter), compared by name.
     FlatSet<const Node*> releasedReads_;
-    void noteReleasedReads(const std::vector<std::unique_ptr<Node>>& list);
+    void noteReleasedReads(const NodeList& list);
 };
 
 // How a type kind answers "does a value of it hold a pointer": never, always, as its base
@@ -2168,7 +2169,7 @@ static bool namesOrLeaves(const Node& n, ISymbol object) {
     return found;
 }
 
-void BorrowInference::noteReleasedReads(const std::vector<std::unique_ptr<Node>>& list) {
+void BorrowInference::noteReleasedReads(const NodeList& list) {
     for (size_t i = 0; i < list.size(); ++i) {
         const Node* read = list[i] ? namedFieldRead(*list[i]) : nullptr;
         if (!read) continue;
@@ -2185,7 +2186,7 @@ void BorrowInference::noteReleasedReads(const std::vector<std::unique_ptr<Node>>
     }
 }
 
-void BorrowInference::stmts(const std::vector<std::unique_ptr<Node>>& list) {
+void BorrowInference::stmts(const NodeList& list) {
     noteReleasedReads(list);
     for (const auto& s : list)
         if (s) stmt(*s);
@@ -2627,7 +2628,7 @@ uint32_t BorrowInference::makeTemp(const Node& e) {
 std::string BorrowInference::describeTemp(const Node& e) const {
     const TypeInfo* t = typeOf(e);
     const std::string type = t ? t->name.c_str() : "value";
-    if (e.kind == NodeKind::CALL && e.call.resolvedCallable && !e.call.isConstructorCall)
+    if (e.kind == NodeKind::CALL && e.call.resolvedCallable && !e.isConstructorCall)
         return "the `" + type + "` returned by `" + e.call.resolvedCallable->name.c_str() + "`";
     return "a temporary `" + type + "`";
 }

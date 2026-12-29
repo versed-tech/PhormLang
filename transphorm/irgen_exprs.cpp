@@ -668,7 +668,7 @@ VReg IRGen::genInlineExpansion(const CallableInfo* callable,
                     continue;
                 }
             }
-            ISymbol argMod = argNodes[i]->identifier.module;
+            ISymbol argMod = argNodes[i]->moduleQualifier;
             GlobalInfo* argGlobal = nullptr;
             if (argVar) {
                 // A local shadows any global of its name; it is evaluated below.
@@ -3172,11 +3172,11 @@ VReg IRGen::genIdentifier(const Node& expr) {
     // was re-checked as that module).
     if (expr.identifier.isFunctionRef) {
         const CallableInfo* target = expr.identifier.resolvedFunction;
-        if (!target && !expr.identifier.module.empty()) {
+        if (!target && !expr.moduleQualifier.empty()) {
             // The checker qualified it by its owner: a private function this unit never
             // registered, which the owner's spec store serves.
             target = resolveOrServe(CallableRegistry::mangleFunctionRef(
-                name, expr.identifier.explicitTypeArgs, expr.identifier.inferredType), expr.identifier.module);
+                name, expr.identifier.explicitTypeArgs, expr.identifier.inferredType), expr.moduleQualifier);
         }
         if (!target)
             throw std::runtime_error("IRGen: function reference '" + std::string(name.c_str()) +
@@ -3186,7 +3186,7 @@ VReg IRGen::genIdentifier(const Node& expr) {
         return rd;
     }
 
-    ISymbol module = expr.identifier.module;
+    ISymbol module = expr.moduleQualifier;
     PMOD_LOG("genIdentifier: name='" << name.c_str() << "' module='"
              << (module.empty() ? "(local)" : module.c_str()) << "'");
     auto lookup = module.empty() ? lookupVarOrGlobal(name) : lookupVarOrGlobal(name, module);
@@ -3756,7 +3756,7 @@ static bool astExprEqual(const Node& a, const Node& b) {
     switch (a.kind) {
         case NodeKind::IDENTIFIER:
             return a.identifier.name == b.identifier.name &&
-                   a.identifier.module == b.identifier.module;
+                   a.moduleQualifier == b.moduleQualifier;
         case NodeKind::LITERAL:
             return a.literal.value == b.literal.value &&
                    a.literal.type == b.literal.type;
@@ -5730,7 +5730,7 @@ VReg IRGen::genZeroValue(TypeInfo::ConstPointer type) {
 VReg IRGen::genConstructorCall(const Node& expr, const Dest& dest, int32_t& owned) {
     owned = INT32_MIN;
     const auto& call = expr.call;
-    auto structType = call.constructedType;
+    auto structType = expr.constructedType();
     auto* ctor = call.resolvedCallable;
 
     // A constructor is an ordinary function returning its type, so it takes the same
@@ -6241,10 +6241,10 @@ VReg IRGen::genCall(const Node& expr, const Dest& dest, int32_t& owned) {
 
     // Handle explicit constructor call: Type(args...), and `T()` at a scalar T, which has
     // no constructor to call (checkExprCallConstructor).
-    if (call.isConstructorCall && call.resolvedCallable) return genConstructorCall(expr, dest, owned);
-    if (call.isConstructorCall && call.constructedType
-        && call.constructedType->kind != TypeInfo::Kind::STRUCT)
-        return genZeroValue(call.constructedType);
+    if (expr.isConstructorCall && call.resolvedCallable) return genConstructorCall(expr, dest, owned);
+    if (const TypeInfo::ConstPointer built = expr.constructedType();
+        built && built->kind != TypeInfo::Kind::STRUCT)
+        return genZeroValue(built);
 
     // Check if this is an intrinsic call
     if (call.callee->kind == NodeKind::IDENTIFIER) {
@@ -8374,7 +8374,7 @@ VReg IRGen::genEnumMemberAccess(const Node& expr, TypeInfo::ConstPointer enumTyp
     return resultReg;
 }
 
-VReg IRGen::genEnumTagCheck(const std::vector<std::unique_ptr<Node>>& args) {
+VReg IRGen::genEnumTagCheck(const NodeList& args) {
     // __enum_tag_check(enumObj, "VariantName") -> bool
     // Returns true if enumObj.tag == EnumType::VariantName
     // Used by try_get desugaring.
@@ -9193,7 +9193,7 @@ std::pair<VReg, TypeInfo::ConstPointer> IRGen::resolveExecutableHandle(const Nod
 }
 
 VReg IRGen::genFpMathIntrinsic(ISymbol name, TypeInfo::ConstPointer type,
-                               const std::vector<std::unique_ptr<Node>>& args) {
+                               const NodeList& args) {
     enum class Kind { Sqrt, Fma, Round, Fabs, Copysign };
     Kind kind;
     int mode = 0;   // ROUNDSD's: 0 nearest-even, 1 floor, 2 ceil, 3 truncate
@@ -9771,7 +9771,7 @@ VReg IRGen::genCoroSend(const IntrinsicArgs& args) {
     return NO_REG;  // void return
 }
 
-VReg IRGen::genIntrinsic(const CallableInfo* resolved, const std::vector<std::unique_ptr<Node>>& args) {
+VReg IRGen::genIntrinsic(const CallableInfo* resolved, const NodeList& args) {
     ISymbol name = resolved->name;
     TypeInfo::ConstPointer returnType = resolved->returnType();
 
