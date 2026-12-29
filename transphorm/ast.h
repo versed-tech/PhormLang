@@ -3,6 +3,7 @@
 #include <platphorm/allocator.h>
 
 #include <transphorm/operator_fixity.h>    // Fixity (held by value)
+#include <transphorm/owning_ptr.h>         // OwningPtr (the large payloads)
 #include <transphorm/scope_set.h>          // ScopeSet (held by value)
 #include <transphorm/source_location.h>    // SourceLocation (getLocation)
 #include <transphorm/type_info.h>
@@ -1551,7 +1552,8 @@ struct Node {
     // another, so it is not called unreachable (FlowWarningWalker::walkList).
     bool endsComptimeBranch = false;
 
-    // Union of all node data types
+    // Union of all node data types. The large ones, each rare next to the expressions, are
+    // allocated apart and owned from here, so they do not set the size of every node.
     union {
         LiteralData literal;
         CharLiteralData charLiteral;
@@ -1567,17 +1569,17 @@ struct Node {
         IndexData index;
         MemberAccessData memberAccess;
         LambdaData lambda;
-        ClosureData closure;
-        CoroutineLiteralData coroutineLiteral;
+        OwningPtr<ClosureData> closure;
+        OwningPtr<CoroutineLiteralData> coroutineLiteral;
         BlockExprData blockExpr;
         EnumVariantExprData enumVariantExpr;
         ExprStmtData exprStmt;
         VarDeclData varDecl;
         BlockData block;
-        FunctionDeclData functionDecl;
+        OwningPtr<FunctionDeclData> functionDecl;
         ExternDeclData externDecl;
-        EnumDeclData enumDecl;
-        StructDeclData structDecl;
+        OwningPtr<EnumDeclData> enumDecl;
+        OwningPtr<StructDeclData> structDecl;
         ReturnStmtData returnStmt;
         IfStmtData ifStmt;
         IfExprData ifExpr;
@@ -1588,16 +1590,16 @@ struct Node {
         BreakStmtData breakStmt;
         ContinueStmtData continueStmt;
         WithStmtData withStmt;
-        ForEachStmtData forEachStmt;
+        OwningPtr<ForEachStmtData> forEachStmt;
         SwitchStmtData switchStmt;
         FallthroughStmtData fallthroughStmt;
         CastExprData castExpr;
-        CoroutineFunctionDeclData coroutineFunctionDecl;
+        OwningPtr<CoroutineFunctionDeclData> coroutineFunctionDecl;
         YieldStmtData yieldStmt;
         GlobalVarDeclData globalVarDecl;
 
         // Actor data
-        ActorFunctionDeclData actorFunctionDecl;
+        OwningPtr<ActorFunctionDeclData> actorFunctionDecl;
         SpawnExprData spawnExpr;
         SelfExprData selfExpr;
         MoveExprData moveExpr;
@@ -1609,9 +1611,9 @@ struct Node {
         AssertDirectiveData assertDirective;
         ComptimeIfData comptimeIf;
         ComptimeSwitchData comptimeSwitch;
-        TypeSuffixDeclData typeSuffixDecl;
+        OwningPtr<TypeSuffixDeclData> typeSuffixDecl;
         // Macro kernel.
-        QuoteExprData quoteExpr;
+        OwningPtr<QuoteExprData> quoteExpr;
         SpliceExprData spliceExpr;
         SpliceListExprData spliceListExpr;
         GraftDirectiveData graftDirective;
@@ -1619,7 +1621,7 @@ struct Node {
         FieldDeclData fieldDecl;
         TypeApplyData typeApply;
         DecoratorDeclData decoratorDecl;
-        AsmBlockData asmBlock;
+        OwningPtr<AsmBlockData> asmBlock;
     };
 
     // Constructor (private - use factory methods)
@@ -1783,7 +1785,8 @@ public:
                                               TypeInfo::ConstPointer type,
                                               std::unique_ptr<Node> body) {
         auto node = std::unique_ptr<Node>(new Node(NodeKind::CLOSURE));
-        new (&node->closure) ClosureData(std::move(paramNames), type, std::move(body));
+        new (&node->closure) OwningPtr<ClosureData>(
+            std::make_unique<ClosureData>(std::move(paramNames), type, std::move(body)));
         return node;
     }
 
@@ -1793,8 +1796,9 @@ public:
                                                        TypeInfo::ConstPointer messageType,
                                                        std::unique_ptr<Node> body) {
         auto node = std::unique_ptr<Node>(new Node(NodeKind::COROUTINE_LITERAL));
-        new (&node->coroutineLiteral) CoroutineLiteralData(
-            std::move(paramNames), type, yieldType, messageType, std::move(body));
+        new (&node->coroutineLiteral) OwningPtr<CoroutineLiteralData>(
+            std::make_unique<CoroutineLiteralData>(
+                std::move(paramNames), type, yieldType, messageType, std::move(body)));
         return node;
     }
 
@@ -1847,11 +1851,9 @@ public:
         // An ordinary function is not an operator, so `fixity` carries no
         // meaning here; Fixity has no "none", and INFIX is the inert choice
         // every non-operator path already reads past.
-        new (&node->functionDecl) FunctionDeclData(name, type,
-                                                    std::move(paramNames),
-                                                    std::move(body),
-                                                    /*isOperator=*/false,
-                                                    Fixity::INFIX);
+        new (&node->functionDecl) OwningPtr<FunctionDeclData>(
+            std::make_unique<FunctionDeclData>(name, type, std::move(paramNames), std::move(body),
+                                               /*isOperator=*/false, Fixity::INFIX));
         return node;
     }
 
@@ -1862,10 +1864,9 @@ public:
         std::unique_ptr<Node> body,
         Fixity fixity) {
         auto node = std::unique_ptr<Node>(new Node(NodeKind::FUNCTION_DECL));
-        new (&node->functionDecl) FunctionDeclData(lexeme, type,
-                                                    std::move(paramNames),
-                                                    std::move(body),
-                                                    true, fixity);
+        new (&node->functionDecl) OwningPtr<FunctionDeclData>(
+            std::make_unique<FunctionDeclData>(lexeme, type, std::move(paramNames), std::move(body),
+                                               /*isOperator=*/true, fixity));
         return node;
     }
 
@@ -1884,13 +1885,14 @@ public:
                                                TypeInfo::ConstPointer tagType,
                                                std::vector<Variant> variants) {
         auto node = std::unique_ptr<Node>(new Node(NodeKind::ENUM_DECL));
-        new (&node->enumDecl) EnumDeclData(name, tagType, std::move(variants));
+        new (&node->enumDecl) OwningPtr<EnumDeclData>(
+            std::make_unique<EnumDeclData>(name, tagType, std::move(variants)));
         return node;
     }
 
     static std::unique_ptr<Node> makeStructDecl(ISymbol name) {
         auto node = std::unique_ptr<Node>(new Node(NodeKind::STRUCT_DECL));
-        new (&node->structDecl) StructDeclData(name);
+        new (&node->structDecl) OwningPtr<StructDeclData>(std::make_unique<StructDeclData>(name));
         return node;
     }
 
@@ -1986,8 +1988,9 @@ public:
                                                   bool isConst,
                                                   std::unique_ptr<Node> body) {
         auto node = std::unique_ptr<Node>(new Node(NodeKind::FOREACH_STMT));
-        new (&node->forEachStmt) ForEachStmtData(std::move(source), elementName,
-                                                  indexName, hasIndex, isConst, std::move(body));
+        new (&node->forEachStmt) OwningPtr<ForEachStmtData>(
+            std::make_unique<ForEachStmtData>(std::move(source), elementName,
+                                              indexName, hasIndex, isConst, std::move(body)));
         return node;
     }
 
@@ -2017,8 +2020,9 @@ public:
         std::vector<ISymbol> paramNames,
         std::unique_ptr<Node> body) {
         auto node = std::unique_ptr<Node>(new Node(NodeKind::COROUTINE_FUNCTION_DECL));
-        new (&node->coroutineFunctionDecl) CoroutineFunctionDeclData(
-            name, type, yieldType, messageType, std::move(paramNames), std::move(body));
+        new (&node->coroutineFunctionDecl) OwningPtr<CoroutineFunctionDeclData>(
+            std::make_unique<CoroutineFunctionDeclData>(
+                name, type, yieldType, messageType, std::move(paramNames), std::move(body)));
         return node;
     }
 
@@ -2049,8 +2053,9 @@ public:
         std::vector<ISymbol> paramNames,
         std::unique_ptr<Node> body) {
         auto node = std::unique_ptr<Node>(new Node(NodeKind::ACTOR_FUNCTION_DECL));
-        new (&node->actorFunctionDecl) ActorFunctionDeclData(
-            name, type, messageType, std::move(paramNames), std::move(body));
+        new (&node->actorFunctionDecl) OwningPtr<ActorFunctionDeclData>(
+            std::make_unique<ActorFunctionDeclData>(
+                name, type, messageType, std::move(paramNames), std::move(body)));
         return node;
     }
 
@@ -2121,15 +2126,16 @@ public:
                                                     TypeInfo::ConstPointer rhsType,
                                                     ISymbol module) {
         auto node = std::unique_ptr<Node>(new Node(NodeKind::TYPESUFFIX_DECL));
-        new (&node->typeSuffixDecl) TypeSuffixDeclData(binder, std::move(suffixTokens),
-                                                       rhsType, module);
+        new (&node->typeSuffixDecl) OwningPtr<TypeSuffixDeclData>(
+            std::make_unique<TypeSuffixDeclData>(binder, std::move(suffixTokens), rhsType, module));
         return node;
     }
 
     // Macro kernel factories.
     static std::unique_ptr<Node> makeQuoteExpr(std::unique_ptr<Node> body) {
         auto node = std::unique_ptr<Node>(new Node(NodeKind::QUOTE_EXPR));
-        new (&node->quoteExpr) QuoteExprData(std::move(body));
+        new (&node->quoteExpr) OwningPtr<QuoteExprData>(
+            std::make_unique<QuoteExprData>(std::move(body)));
         return node;
     }
     static std::unique_ptr<Node> makeSpliceExpr(std::unique_ptr<Node> expr) {
@@ -2210,11 +2216,11 @@ public:
                                               std::vector<AsmInstr> instructions,
                                               std::vector<AsmLocal> locals) {
         auto node = std::unique_ptr<Node>(new Node(NodeKind::ASM_BLOCK));
-        new (&node->asmBlock) AsmBlockData();
-        node->asmBlock.mode         = mode;
-        node->asmBlock.constraints  = std::move(constraints);
-        node->asmBlock.locals       = std::move(locals);
-        node->asmBlock.instructions = std::move(instructions);
+        new (&node->asmBlock) OwningPtr<AsmBlockData>(std::make_unique<AsmBlockData>());
+        node->asmBlock->mode         = mode;
+        node->asmBlock->constraints  = std::move(constraints);
+        node->asmBlock->locals       = std::move(locals);
+        node->asmBlock->instructions = std::move(instructions);
         return node;
     }
 
@@ -2249,7 +2255,7 @@ public:
         case NodeKind::DO_STMT:        return &doStmt.label;
         case NodeKind::FOR_STMT:       return &forStmt.label;
         case NodeKind::RANGE_FOR_STMT: return &rangeForStmt.label;
-        case NodeKind::FOREACH_STMT:   return &forEachStmt.label;
+        case NodeKind::FOREACH_STMT:   return &forEachStmt->label;
         default:                       return nullptr;
         }
     }
@@ -2261,7 +2267,7 @@ public:
         case NodeKind::DO_STMT:        return doStmt.body.get();
         case NodeKind::FOR_STMT:       return forStmt.body.get();
         case NodeKind::RANGE_FOR_STMT: return rangeForStmt.body.get();
-        case NodeKind::FOREACH_STMT:   return forEachStmt.body.get();
+        case NodeKind::FOREACH_STMT:   return forEachStmt->body.get();
         default:                       return nullptr;
         }
     }

@@ -1261,7 +1261,7 @@ void IRGen::collectLoopCarriedAssigns(const Node& node,
             // Each `out(reg, ident)` mutates the identifier's slot AND each
             // `in(reg, ident)` reads it. Both are simultaneous live-ins at
             // body entry alongside the loop-carried updates.
-            for (const auto& c : node.asmBlock.constraints) {
+            for (const auto& c : node.asmBlock->constraints) {
                 if (!c.valueExpr || c.valueExpr->kind != NodeKind::IDENTIFIER) continue;
                 if (!lookupVar(c.valueExpr->identifier.name)) continue;
                 out.insert(c.valueExpr->identifier.name);
@@ -1312,7 +1312,7 @@ void IRGen::collectLoopCarriedAssigns(const Node& node,
             collectLoopCarriedAssigns(*node.rangeForStmt.body, out);
             break;
         case NodeKind::FOREACH_STMT:
-            collectLoopCarriedAssigns(*node.forEachStmt.body, out);
+            collectLoopCarriedAssigns(*node.forEachStmt->body, out);
             break;
         case NodeKind::SWITCH_STMT:
             for (const auto& cc : node.switchStmt.cases)
@@ -1338,7 +1338,7 @@ static void scanColumnLoop(const Node& n, ISymbol var, bool& ok, bool& indexed) 
             return;
         case NodeKind::CALL: {
             const CallableInfo* c = n.call.resolvedCallable;
-            if (!c || !c->declAst || !c->declAst->functionDecl.isInline) {
+            if (!c || !c->declAst || !c->declAst->functionDecl->isInline) {
                 ok = false;
                 return;
             }
@@ -1765,7 +1765,7 @@ void IRGen::genWhile(const Node& stmt) {
 void IRGen::genFor(const Node& stmt) {
     assert(stmt.kind == NodeKind::FOREACH_STMT);
 
-    const auto& forEach = stmt.forEachStmt;
+    const auto& forEach = *stmt.forEachStmt;
 
     // (Container-for over heap pointer iterators is desugared to a plain BLOCK in the type checker,
     // so this emitter runs only for buffers, struct iterators, and generators.)
@@ -1908,7 +1908,7 @@ TypeInfo::ConstPointer IRGen::foreachCursorType(TypeInfo::ConstPointer elemType,
 
 void IRGen::genBufferForEach(const Node& stmt) {
     // Desugar: { elem=&buf[0]; end=&buf[N]; while(elem!=@end){body; elem+=@elemSize;} }
-    const auto& forEach = stmt.forEachStmt;
+    const auto& forEach = *stmt.forEachStmt;
 
     // Get types
     TypeInfo::ConstPointer sourceType = getExprType(*forEach.source);
@@ -2029,7 +2029,7 @@ VReg IRGen::emitIterAccessor(const CallableInfo* accessor, int32_t iterOffset,
 }
 
 void IRGen::genContainerFor(const Node& stmt) {
-    const auto& forEach = stmt.forEachStmt;
+    const auto& forEach = *stmt.forEachStmt;
     TypeInfo::ConstPointer sourceType = getExprType(*forEach.source);
     auto iterType = forEach.iteratorType;
 
@@ -2260,7 +2260,7 @@ void IRGen::genCoroutineForEach(const Node& stmt) {
     //     <body>
     //     goto loop
 
-    const auto& forEach = stmt.forEachStmt;
+    const auto& forEach = *stmt.forEachStmt;
 
     // Get generator type and yield type
     TypeInfo::ConstPointer genType = getExprType(*forEach.source);
@@ -2407,7 +2407,7 @@ void IRGen::genCoroutineForEach(const Node& stmt) {
     BasicBlock* nextBlock = forEach.hasIndex ? createBlock(ISYM("genforeach.next")) : condBlock;
 
     // Generate loop body
-    pushLoop(endBlock, nextBlock, loopScopeDepth, stmt.forEachStmt.label);
+    pushLoop(endBlock, nextBlock, loopScopeDepth, stmt.forEachStmt->label);
     genStmt(*forEach.body);
     popLoop();
     popScope();   // the iteration's
@@ -3620,7 +3620,7 @@ struct AsmPendingOutStore {
 
 void IRGen::genAsmBlock(const Node& stmt) {
     assert(stmt.kind == NodeKind::ASM_BLOCK);
-    const auto& data = stmt.asmBlock;
+    const auto& data = *stmt.asmBlock;
 
     // The type-checker (`checkAsmBlock`) already rejected `pin` mode +
     // any block whose first operand writes RBP/RSP. We trust that here

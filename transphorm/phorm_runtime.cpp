@@ -1850,7 +1850,7 @@ void Runtime::exportConcreteInlinesToWriter(ModuleWriter& writer, TypeChecker& c
             decline("no FUNCTION_DECL ast");
             continue;
         }
-        if (!ci->declAst->functionDecl.typeParams.empty()) { decline("generic"); continue; }
+        if (!ci->declAst->functionDecl->typeParams.empty()) { decline("generic"); continue; }
         // Exclude specializations of a generic (e.g. fm_tag@int*): those are
         // kind FUNCTION + no typeParams after substitution, but the consumer
         // gets them by specializing the exported TEMPLATE, not a separate

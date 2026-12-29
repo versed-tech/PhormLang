@@ -643,6 +643,7 @@
     <ClInclude Include="ir_instruction.h" />
     <ClInclude Include="field_tag.h" />
     <ClInclude Include="scope_set.h" />
+    <ClInclude Include="owning_ptr.h" />
     <ClInclude Include="line_align.h" />
     <ClInclude Include="global_block.h" />
     <ClInclude Include="mem_operand.h" />

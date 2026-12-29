@@ -491,14 +491,14 @@ void hashRec(uint64_t& h, const Node& n) {
         // decorator scenarios where two distinct quote bodies happen to
         // be FUNCTION_DECLs. Hash name + signature shape + body so the
         // hash actually distinguishes them.
-        hashISym(h, n.functionDecl.name);
-        if (n.functionDecl.type) hashISym(h, n.functionDecl.type->name);
+        hashISym(h, n.functionDecl->name);
+        if (n.functionDecl->type) hashISym(h, n.functionDecl->type->name);
         else hashCombine(h, 0);
-        for (auto pn : n.functionDecl.paramNames) hashISym(h, pn);
-        for (auto tp : n.functionDecl.typeParams) hashISym(h, tp);
-        for (auto vp : n.functionDecl.valueParams) hashISym(h, vp);
-        if (n.functionDecl.nameExpr) hashRec(h, *n.functionDecl.nameExpr);
-        if (n.functionDecl.body) hashRec(h, *n.functionDecl.body);
+        for (auto pn : n.functionDecl->paramNames) hashISym(h, pn);
+        for (auto tp : n.functionDecl->typeParams) hashISym(h, tp);
+        for (auto vp : n.functionDecl->valueParams) hashISym(h, vp);
+        if (n.functionDecl->nameExpr) hashRec(h, *n.functionDecl->nameExpr);
+        if (n.functionDecl->body) hashRec(h, *n.functionDecl->body);
         break;
     case NodeKind::STRUCT_DECL:
         // Hash struct name + the per-field AST nodes. FIELD_DECL's own
@@ -507,9 +507,9 @@ void hashRec(uint64_t& h, const Node& n) {
         // (STRUCT_DECL serialization round-trips them), so the hash is
         // origin-independent. nameExpr (struct-name splice)
         // also contributes.
-        hashISym(h, n.structDecl.name);
-        if (n.structDecl.nameExpr) hashRec(h, *n.structDecl.nameExpr);
-        for (const auto& fd : n.structDecl.fieldDecls) {
+        hashISym(h, n.structDecl->name);
+        if (n.structDecl->nameExpr) hashRec(h, *n.structDecl->nameExpr);
+        for (const auto& fd : n.structDecl->fieldDecls) {
             if (fd) hashRec(h, *fd);
         }
         break;
@@ -519,11 +519,11 @@ void hashRec(uint64_t& h, const Node& n) {
         // all collide in TemplateStore, and the first one registered wins every
         // later lookup -- a second generated enum comes back carrying the FIRST
         // one's variants and reports "Unknown variant" at the use site.
-        hashISym(h, n.enumDecl.name);
-        if (n.enumDecl.tagType) hashISym(h, n.enumDecl.tagType->name);
+        hashISym(h, n.enumDecl->name);
+        if (n.enumDecl->tagType) hashISym(h, n.enumDecl->tagType->name);
         else hashCombine(h, 0);
-        for (auto tp : n.enumDecl.typeParams) hashISym(h, tp);
-        for (const auto& v : n.enumDecl.variants) {
+        for (auto tp : n.enumDecl->typeParams) hashISym(h, tp);
+        for (const auto& v : n.enumDecl->variants) {
             hashISym(h, v.name);
             // Payload by NAME, not pointer, for the same reason TYPE_REF and
             // FIELD_DECL do: TypeInfo* is per-process and the hash has to
@@ -716,8 +716,8 @@ struct UserSiteScope {
 static void noteInstantiation(DiagnosticEngine& diag, size_t errorsBefore, const Node& decl,
                               const SourceLocation& site) {
     if (diag.numErrors() == errorsBefore) return;
-    std::string what = std::string(decl.functionDecl.name.c_str()) +
-                       CallableRegistry::renderSignature(decl.functionDecl.type->fields.types);
+    std::string what = std::string(decl.functionDecl->name.c_str()) +
+                       CallableRegistry::renderSignature(decl.functionDecl->type->fields.types);
     diag.note(Strng("in the instantiation of '") + what.c_str() + "', required here", site, "");
 }
 
@@ -956,7 +956,7 @@ void TypeChecker::registerImportedSymbols(const ModuleInterface& iface, ISymbol 
                     produces = types.substituteType(generic->signature[i], bindings, generic->module,
                                                     &valueParamBindings_) == callable->signature[i];
                 if (!produces) continue;
-                const auto& typeParamNames = generic->genericAst->functionDecl.typeParams;
+                const auto& typeParamNames = generic->genericAst->functionDecl->typeParams;
                 std::vector<TypeInfo::ConstPointer> concreteTypes;
                 for (size_t pi = 0; pi < typeParamNames.size(); pi++) {
                     auto it = bindings.find(callables.types().getTypeParam(pi)->name);
@@ -1134,18 +1134,18 @@ void TypeChecker::checkExportNamesOnlyExported(const Node& inner) {
     ISymbol declName;
     switch (inner.kind) {
         case NodeKind::FUNCTION_DECL:
-            kind = "function"; declName = inner.functionDecl.name;
-            if (inner.functionDecl.type)
-                for (auto t : inner.functionDecl.type->fields.types) roots.push_back(t);
+            kind = "function"; declName = inner.functionDecl->name;
+            if (inner.functionDecl->type)
+                for (auto t : inner.functionDecl->type->fields.types) roots.push_back(t);
             break;
         case NodeKind::STRUCT_DECL:
-            kind = "struct"; declName = inner.structDecl.name;
-            for (const auto& fd : inner.structDecl.fieldDecls)
+            kind = "struct"; declName = inner.structDecl->name;
+            for (const auto& fd : inner.structDecl->fieldDecls)
                 if (fd && fd->kind == NodeKind::FIELD_DECL) roots.push_back(fd->fieldDecl.typeInfo);
             break;
         case NodeKind::ENUM_DECL:
-            kind = "enum"; declName = inner.enumDecl.name;
-            for (const auto& v : inner.enumDecl.variants) roots.push_back(v.payloadType);
+            kind = "enum"; declName = inner.enumDecl->name;
+            for (const auto& v : inner.enumDecl->variants) roots.push_back(v.payloadType);
             break;
         case NodeKind::GLOBAL_VAR_DECL:
             kind = "global"; declName = inner.globalVarDecl.name;
@@ -1190,29 +1190,29 @@ static std::string traceTypeName(TypeInfo::ConstPointer t) {
 bool TypeChecker::recordExport(const Node& inner) {
     switch (inner.kind) {
         case NodeKind::FUNCTION_DECL: {
-            exports_.callables.insert(inner.functionDecl.name);
+            exports_.callables.insert(inner.functionDecl->name);
             // The signature, [return, params...] on the declaration's function type.
             std::string sig;
-            if (TypeInfo::ConstPointer ft = inner.functionDecl.type)
+            if (TypeInfo::ConstPointer ft = inner.functionDecl->type)
                 for (TypeInfo::ConstPointer t : ft->fields.types) sig += " " + traceTypeName(t);
-            TYPES_LOG("export function '" << inner.functionDecl.name.c_str() << "' module='"
+            TYPES_LOG("export function '" << inner.functionDecl->name.c_str() << "' module='"
                       << currentModuleName_.c_str() << "' signature:" << sig);
             break;
         }
         case NodeKind::STRUCT_DECL: {
-            exports_.structs.insert(inner.structDecl.name);
+            exports_.structs.insert(inner.structDecl->name);
             std::string fields;
-            for (const auto& fd : inner.structDecl.fieldDecls)
+            for (const auto& fd : inner.structDecl->fieldDecls)
                 if (fd && fd->kind == NodeKind::FIELD_DECL)
                     fields += " " + std::string(fd->fieldDecl.name.c_str()) + ":"
                             + traceTypeName(fd->fieldDecl.typeInfo);
-            TYPES_LOG("export struct '" << inner.structDecl.name.c_str() << "' module='"
+            TYPES_LOG("export struct '" << inner.structDecl->name.c_str() << "' module='"
                       << currentModuleName_.c_str() << "' fields:" << fields);
             break;
         }
         case NodeKind::ENUM_DECL:
-            exports_.enums.insert(inner.enumDecl.name);
-            TYPES_LOG("export enum '" << inner.enumDecl.name.c_str() << "' module='"
+            exports_.enums.insert(inner.enumDecl->name);
+            TYPES_LOG("export enum '" << inner.enumDecl->name.c_str() << "' module='"
                       << currentModuleName_.c_str() << "' (payload types: its finalizeEnum line)");
             break;
         case NodeKind::ACTOR_FUNCTION_DECL:
@@ -1225,8 +1225,8 @@ bool TypeChecker::recordExport(const Node& inner) {
             // name". A coroutine does the same (the case below). No double export:
             // `addExportedActor` pushes to `exportedActors_`, a separate list from
             // `exportedFunctions_`.
-            exports_.actors.insert(inner.actorFunctionDecl.name);
-            exports_.callables.insert(inner.actorFunctionDecl.name);
+            exports_.actors.insert(inner.actorFunctionDecl->name);
+            exports_.callables.insert(inner.actorFunctionDecl->name);
             break;
         case NodeKind::GLOBAL_VAR_DECL:
             exports_.globals.insert(inner.globalVarDecl.name);
@@ -1235,7 +1235,7 @@ bool TypeChecker::recordExport(const Node& inner) {
                       << traceTypeName(inner.globalVarDecl.typeInfo));
             break;
         case NodeKind::COROUTINE_FUNCTION_DECL:
-            exports_.callables.insert(inner.coroutineFunctionDecl.name);
+            exports_.callables.insert(inner.coroutineFunctionDecl->name);
             break;
         default:
             return false;
@@ -1483,8 +1483,8 @@ static void unionExpansionScopeRec(Node& n, int expansionId) {
         break;
     case NodeKind::FUNCTION_DECL:
         // Parameters the parser did not tag (a declaration read from a module) stay untagged.
-        if (!n.functionDecl.paramScopeSet.empty())
-            n.functionDecl.paramScopeSet = n.functionDecl.paramScopeSet.with(expansionId);
+        if (!n.functionDecl->paramScopeSet.empty())
+            n.functionDecl->paramScopeSet = n.functionDecl->paramScopeSet.with(expansionId);
         break;
     default:
         break;
@@ -1538,10 +1538,10 @@ static void unionExpansionScopeRec(Node& n, int expansionId) {
         if (n.memberAccess.object) unionExpansionScopeRec(*n.memberAccess.object, expansionId);
         break;
     case NodeKind::FUNCTION_DECL:
-        if (n.functionDecl.body) unionExpansionScopeRec(*n.functionDecl.body, expansionId);
+        if (n.functionDecl->body) unionExpansionScopeRec(*n.functionDecl->body, expansionId);
         break;
     case NodeKind::STRUCT_DECL:
-        for (auto& fd : n.structDecl.fieldDecls) if (fd) unionExpansionScopeRec(*fd, expansionId);
+        for (auto& fd : n.structDecl->fieldDecls) if (fd) unionExpansionScopeRec(*fd, expansionId);
         break;
     default:
         break;
@@ -2057,8 +2057,8 @@ bool TypeChecker::returnsThroughCaller(const CallableInfo* callee) {
 TypeInfo::ConstPointer TypeChecker::enclosingReturnType() const {
     if (runExprDepth_ > 0) return runExprReturnType_;
     if (closureReturnType) return closureReturnType;
-    if (currentFunction && currentFunction->functionDecl.type)
-        return currentFunction->functionDecl.type->fields.types[0];
+    if (currentFunction && currentFunction->functionDecl->type)
+        return currentFunction->functionDecl->type->fields.types[0];
     return nullptr;
 }
 
@@ -2610,9 +2610,9 @@ const Node* TypeChecker::findUnconditionalSelfCall(const Node& n, const Callable
 }
 
 void TypeChecker::rejectUnconditionalRecursion(const Node& fn, const CallableInfo* self) {
-    if (!self || !fn.functionDecl.body) return;
-    if (const Node* call = findUnconditionalSelfCall(*fn.functionDecl.body, self)) {
-        diag.error(Strng("'") + fn.functionDecl.name.c_str() + "' calls itself on every path "
+    if (!self || !fn.functionDecl->body) return;
+    if (const Node* call = findUnconditionalSelfCall(*fn.functionDecl->body, self)) {
+        diag.error(Strng("'") + fn.functionDecl->name.c_str() + "' calls itself on every path "
                    "before it can return: unconditional infinite recursion",
                    call->getLocation(),
                    "check which overload the call resolves to -- a conversion can route a call "
@@ -2660,8 +2660,8 @@ struct InlineCostRun {
         if (n.kind == NodeKind::VAR_DECL) locals.push_back(n.varDecl.name);
         else if (n.kind == NodeKind::RANGE_FOR_STMT) locals.push_back(n.rangeForStmt.varName);
         else if (n.kind == NodeKind::FOREACH_STMT) {
-            locals.push_back(n.forEachStmt.elementName);
-            locals.push_back(n.forEachStmt.indexName);
+            locals.push_back(n.forEachStmt->elementName);
+            locals.push_back(n.forEachStmt->indexName);
         }
         n.forEachChild([&](const Node& c) { declared(c); });
     }
@@ -3283,7 +3283,7 @@ struct InlineCostRun {
     ValueKey expandInPlace(const CallableInfo* callee, const std::vector<ValueKey>& keys, int standalone) {
         const Node* decl = callee->declAst;
         const bool walkable = decl && decl->kind == NodeKind::FUNCTION_DECL &&
-            decl->functionDecl.body && decl->functionDecl.body.get() != fd.body && chain.size() < 8 &&
+            decl->functionDecl->body && decl->functionDecl->body.get() != fd.body && chain.size() < 8 &&
             std::find(chain.begin(), chain.end(), callee) == chain.end();
         if (!walkable) {
             e.cost += standalone;
@@ -3291,7 +3291,7 @@ struct InlineCostRun {
             return fresh();
         }
         ++inPlaceWalks;
-        const auto& cfd = decl->functionDecl;
+        const auto& cfd = *decl->functionDecl;
         const auto savedVals = vals;
         const auto savedAddrBound = addrBound;
         const size_t savedLocals = locals.size();
@@ -4096,7 +4096,7 @@ struct InlineCostRun {
                        true, false);
             return;
         case NodeKind::FOREACH_STMT: {
-            const auto& f = s.forEachStmt;
+            const auto& f = *s.forEachStmt;
             if (f.source) rv(*f.source);
             protocolCall(f.iterBegin);
             protocolCall(f.iterEnd);
@@ -4139,7 +4139,7 @@ struct InlineCostRun {
             return;
         case NodeKind::ASM_BLOCK:
             // An inline-asm call: its operand setup and the call (inline-asm-instr-cost is 0).
-            e.cost += instr * (1 + static_cast<int>(s.asmBlock.constraints.size()));
+            e.cost += instr * (1 + static_cast<int>(s.asmBlock->constraints.size()));
             forgetMemory();
             return;
         default:
@@ -4336,8 +4336,8 @@ void TypeChecker::analyzeForInline(const Node& node, InlineAnalysis& r) const {
     case NodeKind::FOREACH_STMT:
         r.hasLoop = true;
         r.stmtCount++;
-        if (node.forEachStmt.source) analyzeForInline(*node.forEachStmt.source, r);
-        if (node.forEachStmt.body) analyzeForInline(*node.forEachStmt.body, r);
+        if (node.forEachStmt->source) analyzeForInline(*node.forEachStmt->source, r);
+        if (node.forEachStmt->body) analyzeForInline(*node.forEachStmt->body, r);
         break;
     // Closures/coroutines capture from enclosing scope — inlining changes that scope.
     //
@@ -4436,7 +4436,7 @@ void TypeChecker::analyzeForInline(const Node& node, InlineAnalysis& r) const {
         // instrs -> ~13), so its in/out/clobber pins can't flood the caller's
         // regalloc. Ceil division so a trivial 1-instruction
         // `#asm { MOV rax, rcx; }` wrapper still counts 1.
-        const size_t nInstr = node.asmBlock.instructions.size();
+        const size_t nInstr = node.asmBlock->instructions.size();
         r.stmtCount += static_cast<int>((nInstr + 3) / 4);
         break;
     }
@@ -4487,7 +4487,7 @@ bool TypeChecker::shouldAutoInline(const Node& funcDecl, bool recordStats, bool 
                                    bool alwaysMeasure, InlineSizeFacts& facts) const {
     compile_timing::BodyScope _bs(compile_timing::BodyPhase::InlineDecide);
     assert(funcDecl.kind == NodeKind::FUNCTION_DECL);
-    const auto& fd = funcDecl.functionDecl;
+    const auto& fd = *funcDecl.functionDecl;
 
     // Not at -O0, nor under no-inline (a kill switch for IR / drop elaboration issues that
     // inlining hides).
@@ -4655,14 +4655,14 @@ TypeChecker::InlineShape TypeChecker::inlineShapeOf(const InlineAnalysis& result
     auto calleeSmallInline = [&](const CallableInfo* callee) {
         if (!settledInline(callee)) return false;
         const Node* decl = callee->declAst;
-        if (!decl || decl->kind != NodeKind::FUNCTION_DECL || !decl->functionDecl.isInline ||
-            !decl->functionDecl.body)
+        if (!decl || decl->kind != NodeKind::FUNCTION_DECL || !decl->functionDecl->isInline ||
+            !decl->functionDecl->body)
             return true;
         InlineAnalysis inner;
-        inner.selfName = decl->functionDecl.name;
-        inner.selfArity = decl->functionDecl.paramNames.size();
-        inner.selfSignature = decl->functionDecl.type ? &decl->functionDecl.type->fields.types : nullptr;
-        analyzeForInline(*decl->functionDecl.body, inner);
+        inner.selfName = decl->functionDecl->name;
+        inner.selfArity = decl->functionDecl->paramNames.size();
+        inner.selfSignature = decl->functionDecl->type ? &decl->functionDecl->type->fields.types : nullptr;
+        analyzeForInline(*decl->functionDecl->body, inner);
         return smallEverywhere(inner);
     };
     bool singleLeafCall = singleCallShape &&
@@ -5015,10 +5015,10 @@ void TypeChecker::registerDeclarations(Node& stmt) {
         && stmt.kind != NodeKind::BLOCK && stmt.kind != NodeKind::STRUCT_DECL
         && stmt.kind != NodeKind::IMPORT_DECL)
         _nf.emplace(compile_timing::RegPhase::NonFunc);   // export/block transparent; struct -> StructCheck; import -> Import
-    if (stmt.kind == NodeKind::FUNCTION_DECL && stmt.functionDecl.body &&
-        (!stmt.functionDecl.typeParams.empty() || !stmt.functionDecl.valueParams.empty() ||
-         stmt.functionDecl.isInline))
-        collectMentions(*stmt.functionDecl.body, transportedMentions_, false);
+    if (stmt.kind == NodeKind::FUNCTION_DECL && stmt.functionDecl->body &&
+        (!stmt.functionDecl->typeParams.empty() || !stmt.functionDecl->valueParams.empty() ||
+         stmt.functionDecl->isInline))
+        collectMentions(*stmt.functionDecl->body, transportedMentions_, false);
     if (stmt.kind == NodeKind::FUNCTION_DECL) {
         registerFunctionDecl(stmt);
     }
@@ -5026,35 +5026,35 @@ void TypeChecker::registerDeclarations(Node& stmt) {
         // Coroutine functions: build signature and register with CallableRegistry
         // Signature format: [returnType (coroutine<T>), param1, param2, ...] or [returnType, void]
         TypeInfo::Signature sig;
-        sig.push_back(stmt.coroutineFunctionDecl.type->fields.types[0]);  // return type (coroutine<T>)
-        for (size_t i = 1; i < stmt.coroutineFunctionDecl.type->fields.types.size(); ++i) {
-            sig.push_back(stmt.coroutineFunctionDecl.type->fields.types[i]);  // param types
+        sig.push_back(stmt.coroutineFunctionDecl->type->fields.types[0]);  // return type (coroutine<T>)
+        for (size_t i = 1; i < stmt.coroutineFunctionDecl->type->fields.types.size(); ++i) {
+            sig.push_back(stmt.coroutineFunctionDecl->type->fields.types[i]);  // param types
         }
 
         // Register with CallableRegistry so findBestOverload can find it. A coroutine
         // function owns its owning parameters (its environment outlives the call), so a
         // call moves them in.
-        CallableInfo* ci = callables.registerFunction(stmt.coroutineFunctionDecl.name,
+        CallableInfo* ci = callables.registerFunction(stmt.coroutineFunctionDecl->name,
                                                       std::move(sig), currentModuleName_);
         if (ci) {
             ci->movesOwningArgs = true;
             // Its result holds every argument, so it points into whatever they do.
-            ci->borrowFacts = borrowFactsHoldingParams(stmt.coroutineFunctionDecl.paramNames.size());
+            ci->borrowFacts = borrowFactsHoldingParams(stmt.coroutineFunctionDecl->paramNames.size());
         }
-        declareFunction(stmt.coroutineFunctionDecl.name, stmt.coroutineFunctionDecl.type);
+        declareFunction(stmt.coroutineFunctionDecl->name, stmt.coroutineFunctionDecl->type);
     }
     else if (stmt.kind == NodeKind::ACTOR_FUNCTION_DECL) {
         // Actor functions are declared with their function type
-        declareFunction(stmt.actorFunctionDecl.name, stmt.actorFunctionDecl.type);
+        declareFunction(stmt.actorFunctionDecl->name, stmt.actorFunctionDecl->type);
         // Register the actor<funcName> type AND the per-actor builtins
         // (send, alive, kill, wait_for_actor) — registerActor with messageType
         // wires both. send is gated on messageType being non-null. Registered in
         // this unit's module, as the parser's forward-use placeholder is, so both
         // calls land on the same registry entry -- the declaration back-fills the
         // messageType and intrinsics onto that placeholder.
-        callables.types().registerActor(stmt.actorFunctionDecl.name,
+        callables.types().registerActor(stmt.actorFunctionDecl->name,
                                         currentModuleName_,
-                                        stmt.actorFunctionDecl.messageType);
+                                        stmt.actorFunctionDecl->messageType);
     }
     else if (stmt.kind == NodeKind::EXTERN_DECL) {
         registerExternDecl(stmt);
@@ -5064,13 +5064,13 @@ void TypeChecker::registerDeclarations(Node& stmt) {
         // the current file during parsing; re-register here so IMPORTED
         // modules (deserialized from pmod, where the parser never ran)
         // also get their suffix patterns. Idempotent (last-wins dedup).
-        auto& ts = stmt.typeSuffixDecl;
+        auto& ts = *stmt.typeSuffixDecl;
         callables.types().registerTypeSuffix(ts.binderName, ts.suffixTokens,
                                              ts.rhsType, ts.module);
     }
     else if (stmt.kind == NodeKind::STRUCT_DECL) {
         // Skip generic struct templates — they're stored by the parser and specialized on use
-        if (!stmt.structDecl.typeParams.empty()) return;
+        if (!stmt.structDecl->typeParams.empty()) return;
         // Structs are already registered by the parser, just validate
         {
             compile_timing::RegScope _r(compile_timing::RegPhase::StructCheck);
@@ -5079,10 +5079,10 @@ void TypeChecker::registerDeclarations(Node& stmt) {
     }
     else if (stmt.kind == NodeKind::ENUM_DECL) {
         // Skip generic enum templates — they're stored by the parser and specialized on use
-        if (!stmt.enumDecl.typeParams.empty()) return;
+        if (!stmt.enumDecl->typeParams.empty()) return;
         // Enum types are registered during parsing (like structs)
         // Just verify the type exists
-        auto& ed = stmt.enumDecl;
+        auto& ed = *stmt.enumDecl;
         auto enumType = callables.types().get(ed.name, currentModuleName_);   // this unit's own decl
         if (!enumType || enumType->kind != TypeInfo::Kind::ENUM) {
             diag.error(Strng("Enum type not found (should have been registered during parsing): ") + ed.name.c_str(), stmt.getLocation(), "");
@@ -5158,15 +5158,15 @@ void TypeChecker::registerFunctionDecl(Node& stmt) {
     // i64<len(TABLE)> x`) folds here, in declaration order as a struct field's does: left
     // unfolded, the parameter matched no argument ("expected 'i64<expr:...>'"). A generic's
     // folds when it is specialized.
-    if (stmt.functionDecl.typeParams.empty() && stmt.functionDecl.valueParams.empty() && stmt.functionDecl.type) {
+    if (stmt.functionDecl->typeParams.empty() && stmt.functionDecl->valueParams.empty() && stmt.functionDecl->type) {
         TypeInfo::Signature folded;
         bool changed = false;
         const FlatMap<ISymbol, TypeInfo::ConstPointer> noBindings;
-        for (const auto& t : stmt.functionDecl.type->fields.types) {
+        for (const auto& t : stmt.functionDecl->type->fields.types) {
             folded.push_back(foldBufferLengths(t, noBindings));
             changed = changed || folded.back() != t;
         }
-        if (changed) stmt.functionDecl.type = types.registerFunctionPointer(std::move(folded));
+        if (changed) stmt.functionDecl->type = types.registerFunctionPointer(std::move(folded));
     }
 
     // Build signature in CallableInfo format: [returnType, param1, param2, ...]
@@ -5174,9 +5174,9 @@ void TypeChecker::registerFunctionDecl(Node& stmt) {
     TypeInfo::Signature sig;
     {
         compile_timing::RegScope _r(compile_timing::RegPhase::SigBuild);
-        sig.push_back(stmt.functionDecl.type->fields.types[0]);  // return type
-        for (size_t i = 1; i < stmt.functionDecl.type->fields.types.size(); ++i) {
-            sig.push_back(stmt.functionDecl.type->fields.types[i]);  // param types
+        sig.push_back(stmt.functionDecl->type->fields.types[0]);  // return type
+        for (size_t i = 1; i < stmt.functionDecl->type->fields.types.size(); ++i) {
+            sig.push_back(stmt.functionDecl->type->fields.types[i]);  // param types
         }
     }
 
@@ -5185,22 +5185,22 @@ void TypeChecker::registerFunctionDecl(Node& stmt) {
     CallableInfo* existingCallable;
     {
         compile_timing::RegScope _r(compile_timing::RegPhase::Mangle);
-        mangledName = callables.mangleName(stmt.functionDecl.name, sig);
+        mangledName = callables.mangleName(stmt.functionDecl->name, sig);
         existingCallable = callables.get(mangledName, currentModuleName_);
         // An operator the language already defines on these operand types (`operator + (int,
         // int)`) is a redefinition wherever it is written: the built-ins are BUILTIN's, so the
         // own-module lookup above never meets them, and the clash surfaced only at a use, as an
         // ambiguity between the two.
-        if (!existingCallable && stmt.functionDecl.isOperator) {
+        if (!existingCallable && stmt.functionDecl->isOperator) {
             CallableInfo* builtin = callables.get(mangledName, sym::BUILTIN);
             if (builtin && builtin->kind == CallableInfo::ImplKind::IR_OP) existingCallable = builtin;
         }
     }
     if (existingCallable) {
         // Build signature string for error message
-        std::string sigStr = std::string(stmt.functionDecl.name.c_str()) + "(";
-        const auto& paramNames = stmt.functionDecl.type->fields.names;
-        const auto& paramTypes = stmt.functionDecl.type->fields.types;
+        std::string sigStr = std::string(stmt.functionDecl->name.c_str()) + "(";
+        const auto& paramNames = stmt.functionDecl->type->fields.names;
+        const auto& paramTypes = stmt.functionDecl->type->fields.types;
         for (size_t i = 1; i < paramTypes.size(); ++i) {
             if (i > 1) sigStr += ", ";
             sigStr += std::string(paramTypes[i]->name.c_str());
@@ -5225,7 +5225,7 @@ void TypeChecker::registerFunctionDecl(Node& stmt) {
         return;
     }
 
-    if (!stmt.functionDecl.typeParams.empty() || !stmt.functionDecl.valueParams.empty()) {
+    if (!stmt.functionDecl->typeParams.empty() || !stmt.functionDecl->valueParams.empty()) {
         // Generic function/operator - register as template (don't type-check body yet).
         // A value-param-only list (`function<size_t N>`, no type param) is still a
         // template: N is inferred from a buffer arg at the call and injected as a
@@ -5235,36 +5235,36 @@ void TypeChecker::registerFunctionDecl(Node& stmt) {
         auto astClone = stmt.clone();
         auto* generic = [&]{
             compile_timing::RegScope _r(compile_timing::RegPhase::Insert);
-            return callables.registerGeneric(stmt.functionDecl.name, std::move(sig),
+            return callables.registerGeneric(stmt.functionDecl->name, std::move(sig),
                                   std::move(astClone), currentModuleName_);
         }();
-        if (generic && stmt.functionDecl.isOperator) {
+        if (generic && stmt.functionDecl->isOperator) {
             generic->operatorFlag = true;
-            generic->fixity = stmt.functionDecl.fixity;
+            generic->fixity = stmt.functionDecl->fixity;
         }
-        if (generic && stmt.functionDecl.isInline) {
+        if (generic && stmt.functionDecl->isInline) {
             generic->isInline = true;
             // declAst is set by registerGeneric via genericAst
         }
         // A generic COPY constructor states its source's const for the template type, so
         // every specialization knows it before its own copy constructor is minted.
-        if (generic && !stmt.functionDecl.deleted) {
-            if (auto tmpl = CallableRegistry::classifyAsCtor(stmt.functionDecl.name,
+        if (generic && !stmt.functionDecl->deleted) {
+            if (auto tmpl = CallableRegistry::classifyAsCtor(stmt.functionDecl->name,
                                                               generic->signature))
                 callables.noteCopyCtorSource(tmpl, generic, generic->signature);
         }
-    } else if (stmt.functionDecl.isOperator) {
+    } else if (stmt.functionDecl->isOperator) {
         // Register operator overload with CallableRegistry
         auto* callable = [&]{
             compile_timing::RegScope _r(compile_timing::RegPhase::Insert);
-            return callables.registerOperator(stmt.functionDecl.name, stmt.functionDecl.fixity, std::move(sig), currentModuleName_);
+            return callables.registerOperator(stmt.functionDecl->name, stmt.functionDecl->fixity, std::move(sig), currentModuleName_);
         }();
         if (callable) {
-            stmt.functionDecl.mangledName = callable->mangledName;
+            stmt.functionDecl->mangledName = callable->mangledName;
             callable->declAst = &stmt;
-            callable->noDiscard = stmt.functionDecl.noDiscard;
+            callable->noDiscard = stmt.functionDecl->noDiscard;
         }
-        if (callable && stmt.functionDecl.isInline) {
+        if (callable && stmt.functionDecl->isInline) {
             callable->isInline = true;
         }
     } else {
@@ -5279,12 +5279,12 @@ void TypeChecker::registerPlainFunctionDecl(Node& stmt, TypeInfo::Signature& sig
     // generic struct. Constructors (`function T(args...) -> T`) where
     // T has TYPE_PARAM fields are stored as templates by the parser
     // and specialized later; same for destructors (`destructor T`).
-    const auto& paramTypes = stmt.functionDecl.type->fields.types;
+    const auto& paramTypes = stmt.functionDecl->type->fields.types;
     const TypeInfo* tmplStruct = nullptr;
     if (auto ctorStructType = CallableRegistry::classifyAsCtor(
-            stmt.functionDecl.name, paramTypes)) {
+            stmt.functionDecl->name, paramTypes)) {
         tmplStruct = ctorStructType->unwrap();
-    } else if (stmt.functionDecl.name == sym::KW_DESTRUCTOR
+    } else if (stmt.functionDecl->name == sym::KW_DESTRUCTOR
                && paramTypes.size() >= 2 && paramTypes[1]->isPointer() && paramTypes[1]->base) {
         tmplStruct = paramTypes[1]->base->unwrap();
     }
@@ -5300,49 +5300,49 @@ void TypeChecker::registerPlainFunctionDecl(Node& stmt, TypeInfo::Signature& sig
     // no callable for the body named `main` and register a second).
     auto* callable = [&]{
         compile_timing::RegScope _r(compile_timing::RegPhase::Insert);
-        if (stmt.functionDecl.name == sym::ID_MAIN)
+        if (stmt.functionDecl->name == sym::ID_MAIN)
             return callables.registerFunction(sym::ID_MAIN, std::move(sig), currentModuleName_,
                                               sym::ID_MAIN);
-        return callables.registerFunction(stmt.functionDecl.name, std::move(sig), currentModuleName_);
+        return callables.registerFunction(stmt.functionDecl->name, std::move(sig), currentModuleName_);
     }();
     if (callable) {
-        stmt.functionDecl.mangledName = callable->mangledName;
+        stmt.functionDecl->mangledName = callable->mangledName;
         callable->declAst = &stmt;
-        callable->noDiscard = stmt.functionDecl.noDiscard;
+        callable->noDiscard = stmt.functionDecl->noDiscard;
     }
 
     // Validate main() signature: must be main() -> int or
     // main(int argc, char** argv) -> int. The args form takes the C
     // argc/argv primitives directly -- no Array<string> magic; user
     // code that wants the ergonomic form builds it from the std library.
-    if (stmt.functionDecl.name == sym::ID_MAIN) {
-        auto returnType = stmt.functionDecl.type->fields.types[0];
+    if (stmt.functionDecl->name == sym::ID_MAIN) {
+        auto returnType = stmt.functionDecl->type->fields.types[0];
         auto& builtins = callables.types().builtins();
         if (returnType != builtins.t_int) {
             diag.error("main() must return int", stmt.getLocation(), "");
         }
-        size_t numParams = stmt.functionDecl.paramNames.size();
+        size_t numParams = stmt.functionDecl->paramNames.size();
         if (numParams != 0 && numParams != 2) {
             diag.error("main() takes either no parameters or (int argc, char** argv)", stmt.getLocation(), "");
         } else if (numParams == 2) {
-            auto p0 = stmt.functionDecl.type->fields.types[1];
-            auto p1 = stmt.functionDecl.type->fields.types[2];
+            auto p0 = stmt.functionDecl->type->fields.types[1];
+            auto p1 = stmt.functionDecl->type->fields.types[2];
             auto charPtrPtr = callables.types().registerPointer(builtins.t_char_ptr);
             if (p0 != builtins.t_int || p1 != charPtrPtr) {
                 diag.error("main()'s parameters must be (int argc, char** argv)", stmt.getLocation(), "");
             }
         }
     }
-    if (callable && stmt.functionDecl.isInline) {
+    if (callable && stmt.functionDecl->isInline) {
         callable->isInline = true;
     }
     // A deleted declaration still registers, so overload resolution finds it
     // and reports "deleted" rather than "no such function"; populateCtorCaches
     // reads this to derive NONCOPYABLE instead of HAS_COPY_CTOR.
-    if (callable && stmt.functionDecl.deleted) {
+    if (callable && stmt.functionDecl->deleted) {
         callable->deleted = true;
     }
-    declareFunction(stmt.functionDecl.name, stmt.functionDecl.type);
+    declareFunction(stmt.functionDecl->name, stmt.functionDecl->type);
 
     // Detect constructor/destructor and populate `TypeInfo` lifecycle
     // caches + HAS_*  flags. Constructors are classified by shape
@@ -5350,10 +5350,10 @@ void TypeChecker::registerPlainFunctionDecl(Node& stmt, TypeInfo::Signature& sig
     {
         compile_timing::RegScope _r(compile_timing::RegPhase::CtorDtor);
         auto ctorStructType = CallableRegistry::classifyAsCtor(
-                stmt.functionDecl.name, paramTypes);
+                stmt.functionDecl->name, paramTypes);
         if (ctorStructType) {
             callables.populateCtorCachesNewForm(ctorStructType, callable, paramTypes);
-        } else if (stmt.functionDecl.name == sym::KW_DESTRUCTOR
+        } else if (stmt.functionDecl->name == sym::KW_DESTRUCTOR
                    && paramTypes.size() >= 2 && paramTypes[1]->isPointer() && paramTypes[1]->base) {
             callables.populateDtorCaches(paramTypes[1]->base, callable);
         }
@@ -5362,7 +5362,7 @@ void TypeChecker::registerPlainFunctionDecl(Node& stmt, TypeInfo::Signature& sig
         // destructor, separate machinery) that this does not yet implement, so
         // reject it rather than silently accepting a declaration that does
         // nothing.
-        if (stmt.functionDecl.deleted) {
+        if (stmt.functionDecl->deleted) {
             bool isCopyCtor = ctorStructType && paramTypes.size() == 2 &&
                               paramTypes[1] && paramTypes[1]->isPointer() &&
                               paramTypes[1]->base == ctorStructType;
@@ -5372,7 +5372,7 @@ void TypeChecker::registerPlainFunctionDecl(Node& stmt, TypeInfo::Signature& sig
                 // be nonsense advice.
                 Strng msg = Strng("`= delete` is only supported on a copy constructor");
                 if (ctorStructType) {
-                    const char* n = stmt.functionDecl.name.c_str();
+                    const char* n = stmt.functionDecl->name.c_str();
                     msg = msg + " (`function " + n + "(" + n + "* src) -> " + n +
                           " = delete;`)";
                 }
@@ -5605,7 +5605,7 @@ void TypeChecker::measurePendingCallees(const Node& body) {
             if (it == inlineFactsPending_.end()) return;
             const Node* fn = it->second;
             inlineFactsPending_.erase(it);
-            if (fn->functionDecl.body) measurePendingCallees(*fn->functionDecl.body);
+            if (fn->functionDecl->body) measurePendingCallees(*fn->functionDecl->body);
             measureInlineFacts(*fn);
         });
         n.forEachChild(walk);
@@ -5635,7 +5635,7 @@ void TypeChecker::measureInlineFactsBottomUp() {
     FlatMap<const CallableInfo*, size_t> indexOf;
     std::vector<const CallableInfo*> callableOf(fns.size(), nullptr);
     for (size_t i = 0; i < fns.size(); ++i) {
-        const auto& fd = fns[i]->functionDecl;
+        const auto& fd = *fns[i]->functionDecl;
         if (!fd.mangledName.index()) continue;
         if (const CallableInfo* ci = callables.get(fd.mangledName, currentModuleName_)) {
             callableOf[i] = ci;
@@ -5644,7 +5644,7 @@ void TypeChecker::measureInlineFactsBottomUp() {
     }
     std::vector<std::vector<size_t>> callees(fns.size());
     for (size_t i = 0; i < fns.size(); ++i) {
-        if (!fns[i]->functionDecl.body) continue;
+        if (!fns[i]->functionDecl->body) continue;
         std::vector<size_t>& out = callees[i];
         std::function<void(const Node&)> walk = [&](const Node& n) {
             n.forEachStoredCallable([&](CallableInfo* ci) {
@@ -5654,7 +5654,7 @@ void TypeChecker::measureInlineFactsBottomUp() {
             });
             n.forEachChild(walk);
         };
-        walk(*fns[i]->functionDecl.body);
+        walk(*fns[i]->functionDecl->body);
     }
 
     // Iterative Tarjan: a deep call chain does not grow the native stack.
@@ -5671,7 +5671,7 @@ void TypeChecker::measureInlineFactsBottomUp() {
         std::sort(members.begin(), members.end());   // file order within a cycle
         if (members.size() > 1)
             for (size_t m : members)
-                if (callableOf[m]) inlineCycle_.emplace(callableOf[m], fns[m]->functionDecl.isInline);
+                if (callableOf[m]) inlineCycle_.emplace(callableOf[m], fns[m]->functionDecl->isInline);
         for (size_t m : members) measureInlineFacts(*fns[m]);
         inlineCycle_.clear();
     };
@@ -5751,9 +5751,9 @@ void TypeChecker::recheckConcreteInline(CallableInfo* ci) {
     // Mirrors finalizeSpecialization's body re-check, minus type substitution.
     auto cloned = parked->clone();
     cloned->stripTypeInfo();
-    cloned->functionDecl.mangledName = ci->mangledName;
-    auto funcType = cloned->functionDecl.type;
-    if (!funcType || !cloned->functionDecl.body) return;
+    cloned->functionDecl->mangledName = ci->mangledName;
+    auto funcType = cloned->functionDecl->type;
+    if (!funcType || !cloned->functionDecl->body) return;
     INLINE_DEBUG_PRINT("[transport] unit=%s recheck %s.%s\n", unitModule_.c_str(), ci->module.c_str(),
                        ci->mangledName.c_str());
 
@@ -5784,10 +5784,10 @@ void TypeChecker::recheckConcreteInline(CallableInfo* ci) {
     // happened to be in. `dependencyGlobals` is exactly the set it may see.
     enterTransportedScope();
     for (const auto& [gname, gtype] : ci->dependencyGlobals) declare(gname, gtype);
-    for (size_t i = 0; i < cloned->functionDecl.paramNames.size(); ++i) {
-        declareParam(cloned->functionDecl.paramNames[i], funcType->fields.types[i + 1], false);
+    for (size_t i = 0; i < cloned->functionDecl->paramNames.size(); ++i) {
+        declareParam(cloned->functionDecl->paramNames[i], funcType->fields.types[i + 1], false);
     }
-    checkBlock(*cloned->functionDecl.body);
+    checkBlock(*cloned->functionDecl->body);
     leaveScope();
 
     // The SIZE facts IRGen's callsite price reads, measured here against this consumer's
@@ -5795,7 +5795,7 @@ void TypeChecker::recheckConcreteInline(CallableInfo* ci) {
     // verdict is ignored), and the body is never removable: the owner keeps it.
     {
         InlineSizeFacts facts;
-        measurePendingCallees(*cloned->functionDecl.body);
+        measurePendingCallees(*cloned->functionDecl->body);
         // NOT the visibility census: it asks what an importer of the OWNER can see, and this
         // checker holds the consumer's export set. The body is here, rechecked: its callees
         // resolved in this program, which is the answer by construction.
@@ -5803,13 +5803,13 @@ void TypeChecker::recheckConcreteInline(CallableInfo* ci) {
         facts.bodyRemovable = false;
         facts.calleesVisible = true;
         stampInlineFacts(*ci, facts);
-        stampSelfCost(*ci, cloned->functionDecl);
+        stampSelfCost(*ci, *cloned->functionDecl);
     }
 
     bodyContext.reset();
 
     ci->declAst = cloned.get();
-    ci->noDiscard = cloned->functionDecl.noDiscard;
+    ci->noDiscard = cloned->functionDecl->noDiscard;
     ci->pendingInlineAst = nullptr;         // rechecked; declAst now authoritative
     noteBorrowBody(ci, cloned.get());
     callables.ownAst(std::move(cloned));
@@ -5864,7 +5864,7 @@ struct ByValueArgCopyCheck {
 void TypeChecker::wrapAutoProfile(Program& program) {
     for (auto& stmt : program.statements) {
         if (!stmt || stmt->kind != NodeKind::FUNCTION_DECL) continue;
-        const auto& fd = stmt->functionDecl;
+        const auto& fd = *stmt->functionDecl;
         if (!fd.typeParams.empty()) continue;     // generic
         if (!fd.valueParams.empty()) continue;    // NTTP generic
         if (fd.name == sym::KW_DESTRUCTOR) continue;
@@ -6316,9 +6316,9 @@ static std::vector<TypeChecker::AwaitingDecoration> typesAwaitingDecoration(
         if (!decl) continue;
         ISymbol name;
         if (decl->kind == NodeKind::STRUCT_DECL) {
-            name = decl->structDecl.name;
+            name = decl->structDecl->name;
         } else if (decl->kind == NodeKind::ENUM_DECL) {
-            name = decl->enumDecl.name;
+            name = decl->enumDecl->name;
         } else {
             continue;
         }
@@ -6721,15 +6721,15 @@ bool TypeChecker::finalizeUsingGraft(Program& program, size_t i,
     Node& cloned = *effective;
     if (cloned.kind == NodeKind::STRUCT_DECL) {
         TypeInfo::Fields fields;
-        for (const auto& fd : cloned.structDecl.fieldDecls) {
+        for (const auto& fd : cloned.structDecl->fieldDecls) {
             if (!fd) continue;
             fields.push_back(fd->fieldDecl.name, fd->fieldDecl.typeInfo, 0);
         }
         types.finalizeStruct(g.boundTypePlaceholder, fields);
         // Propagate scoped type aliases if the handler supplied any.
-        if (!cloned.structDecl.typeAliases.empty()) {
+        if (!cloned.structDecl->typeAliases.empty()) {
             const_cast<TypeInfo*>(g.boundTypePlaceholder)->typeAliases =
-                cloned.structDecl.typeAliases;
+                cloned.structDecl->typeAliases;
         }
     } else if (cloned.kind == NodeKind::ENUM_DECL) {
         // Counterpart of the STRUCT_DECL branch. The placeholder was
@@ -6738,16 +6738,16 @@ bool TypeChecker::finalizeUsingGraft(Program& program, size_t i,
         // payloads and tag, exactly as finalizeStruct fills in fields.
         std::vector<ISymbol> variantNames;
         std::vector<TypeInfo::ConstPointer> payloadTypes;
-        variantNames.reserve(cloned.enumDecl.variants.size());
-        payloadTypes.reserve(cloned.enumDecl.variants.size());
-        for (const auto& v : cloned.enumDecl.variants) {
+        variantNames.reserve(cloned.enumDecl->variants.size());
+        payloadTypes.reserve(cloned.enumDecl->variants.size());
+        for (const auto& v : cloned.enumDecl->variants) {
             variantNames.push_back(v.name);
             payloadTypes.push_back(v.payloadType);
         }
         // The parser could not know the tag -- `enum X : u16` is the handler's
         // choice -- so the placeholder carries none and the real one arrives
         // here. Default u8, matching an ordinary source enum with no `: T`.
-        auto tagType = cloned.enumDecl.tagType;
+        auto tagType = cloned.enumDecl->tagType;
         if (!tagType) { tagType = types.builtins().t_u8; }
         types.finalizeEnum(const_cast<TypeInfo*>(g.boundTypePlaceholder),
                            tagType, variantNames, payloadTypes);
@@ -7160,8 +7160,8 @@ void TypeChecker::processPendingCtorDtorSpecializations() {
         for (size_t i = 0; i < pending.size() && i < 20; i++) {
             auto& p = pending[i];
             msg += "  [" + std::to_string(i) + "] " +
-                   p.ast->functionDecl.name.c_str() + " " +
-                   p.ast->functionDecl.type->name.c_str() + " module=" +
+                   p.ast->functionDecl->name.c_str() + " " +
+                   p.ast->functionDecl->type->name.c_str() + " module=" +
                    p.module.c_str() + "\n";
         }
         throw std::runtime_error(msg);
@@ -7187,27 +7187,27 @@ void TypeChecker::processPendingCtorDtorSpecializations() {
         // on-demand call path (trySpecializeGeneric →
         // finalizeSpecialization) infers N and injects the const.
         if (ast && ast->kind == NodeKind::FUNCTION_DECL
-            && !ast->functionDecl.valueParams.empty()) {
+            && !ast->functionDecl->valueParams.empty()) {
             CTORDTOR_LOG("SKIP value-param ctor '"
-                         << ast->functionDecl.name.c_str() << "' (valueParams="
-                         << ast->functionDecl.valueParams.size() << ")");
+                         << ast->functionDecl->name.c_str() << "' (valueParams="
+                         << ast->functionDecl->valueParams.size() << ")");
             continue;
         }
 
         CTORDTOR_LOG("depth=" << recursionDepth << " [" << si << "/" << pending.size()
-                     << "] " << ast->functionDecl.name.c_str()
-                     << " " << ast->functionDecl.type->name.c_str()
+                     << "] " << ast->functionDecl->name.c_str()
+                     << " " << ast->functionDecl->type->name.c_str()
                      << " module=" << spec.module.c_str());
 
         // Check for null types in signature before proceeding
         {
             bool hasNull = false;
-            for (size_t ti = 0; ti < ast->functionDecl.type->fields.types.size(); ti++) {
-                auto t = ast->functionDecl.type->fields.types[ti];
+            for (size_t ti = 0; ti < ast->functionDecl->type->fields.types.size(); ti++) {
+                auto t = ast->functionDecl->type->fields.types[ti];
                 if (!t) {
                     CTORDTOR_LOG("  ERROR: sig[" << ti << "] is NULL in "
-                                 << ast->functionDecl.name.c_str() << " "
-                                 << ast->functionDecl.type->name.c_str());
+                                 << ast->functionDecl->name.c_str() << " "
+                                 << ast->functionDecl->type->name.c_str());
                     hasNull = true;
                 }
             }
@@ -7222,7 +7222,7 @@ void TypeChecker::processPendingCtorDtorSpecializations() {
         // declaration, before `Node(Node* src)` registers and says how Node copies.
         if (TypeInfo::ConstPointer src = callables.types().copyCtorSource(*ast);
             src && src->base->isConst() &&
-            !callables.types().copyMayDropConst(ast->functionDecl.type->fields.types[0])) {
+            !callables.types().copyMayDropConst(ast->functionDecl->type->fields.types[0])) {
             continue;
         }
 
@@ -7232,7 +7232,7 @@ void TypeChecker::processPendingCtorDtorSpecializations() {
 
         // Build the specialized function signature
         TypeInfo::Signature sig;
-        for (auto t : ast->functionDecl.type->fields.types) {
+        for (auto t : ast->functionDecl->type->fields.types) {
             sig.push_back(t);
         }
 
@@ -7248,19 +7248,19 @@ void TypeChecker::processPendingCtorDtorSpecializations() {
         // the parameters-only name stays canonical wherever it still distinguishes.
         const bool nameTaken =
             sig[0] && !sig[0]->genericTypeArgs.empty() &&
-            siblingHoldsName(callables.get(CallableRegistry::mangleName(ast->functionDecl.name, sig), spec.module),
+            siblingHoldsName(callables.get(CallableRegistry::mangleName(ast->functionDecl->name, sig), spec.module),
                              sig);
         CallableInfo* callable = nullptr;
         if ((CallableRegistry::paramsNameBareModuleType(sig) || nameTaken) && sig[0] &&
             !sig[0]->genericTypeArgs.empty()) {
-            ISymbol mangled = CallableRegistry::mangleName(ast->functionDecl.name,
+            ISymbol mangled = CallableRegistry::mangleName(ast->functionDecl->name,
                                                            sig[0]->genericTypeArgs, sig);
-            callable = callables.registerFunction(ast->functionDecl.name, sig, spec.module, mangled);
+            callable = callables.registerFunction(ast->functionDecl->name, sig, spec.module, mangled);
         } else {
-            callable = callables.registerFunction(ast->functionDecl.name, sig, spec.module);
+            callable = callables.registerFunction(ast->functionDecl->name, sig, spec.module);
         }
         if (callable) {
-            ast->functionDecl.mangledName = callable->mangledName;
+            ast->functionDecl->mangledName = callable->mangledName;
             callable->instantiation = true;
         }
 
@@ -7270,9 +7270,9 @@ void TypeChecker::processPendingCtorDtorSpecializations() {
         // (KW_DESTRUCTOR), with the struct type extracted from the first
         // pointer param.
         if (auto ctorStructType = CallableRegistry::classifyAsCtor(
-                ast->functionDecl.name, sig)) {
+                ast->functionDecl->name, sig)) {
             callables.populateCtorCachesNewForm(ctorStructType, callable, sig);
-        } else if (ast->functionDecl.name == sym::KW_DESTRUCTOR
+        } else if (ast->functionDecl->name == sym::KW_DESTRUCTOR
                    && sig.size() >= 2 && sig[1] && sig[1]->isPointer() && sig[1]->base) {
             auto structType = sig[1]->base;
             if (kDropDebug) {
@@ -7286,7 +7286,7 @@ void TypeChecker::processPendingCtorDtorSpecializations() {
         }
 
         // Type-check the function body
-        auto funcType = ast->functionDecl.type;
+        auto funcType = ast->functionDecl->type;
         // If specialization is triggered from inside a closure/lambda body,
         // checkReturnStmt would otherwise check this function's own returns
         // against the *enclosing closure's* return type. Stash and clear so
@@ -7313,26 +7313,26 @@ void TypeChecker::processPendingCtorDtorSpecializations() {
         // locals still on the scope stack. It must not see them -- everything it
         // may legitimately reach is injected immediately below.
         enterTransportedScope();
-        insideInlineFunction_ = ast->functionDecl.isInline;   // its own, not the instantiating site's
+        insideInlineFunction_ = ast->functionDecl->isInline;   // its own, not the instantiating site's
         std::optional<CheckedAsModule> asTemplateModule;
-        asTemplateModule.emplace(*this, spec.module, &bindings, &ast->functionDecl.typeParams);
+        asTemplateModule.emplace(*this, spec.module, &bindings, &ast->functionDecl->typeParams);
 
         // Inject module globals needed by template body (e.g., non-exported globals from defining module)
         for (const auto& [gname, gtype] : spec.globals) {
             declare(gname, gtype);
         }
 
-        for (size_t i = 0; i < ast->functionDecl.paramNames.size(); ++i) {
-            declareParam(ast->functionDecl.paramNames[i], funcType->fields.types[i + 1], false);
+        for (size_t i = 0; i < ast->functionDecl->paramNames.size(); ++i) {
+            declareParam(ast->functionDecl->paramNames[i], funcType->fields.types[i + 1], false);
         }
 
         // No body when the specialized declaration is `= delete`.
-        if (ast->functionDecl.body) {
+        if (ast->functionDecl->body) {
             size_t errorsBefore = diag.numErrors();
-            checkBlock(*ast->functionDecl.body);
-            checkReturnsOnAllPaths(*ast->functionDecl.body, funcType->fields.types[0], *ast,
-                                   "function '" + std::string(ast->functionDecl.name.c_str()) + "'");
-            warnFlow(*ast->functionDecl.body);
+            checkBlock(*ast->functionDecl->body);
+            checkReturnsOnAllPaths(*ast->functionDecl->body, funcType->fields.types[0], *ast,
+                                   "function '" + std::string(ast->functionDecl->name.c_str()) + "'");
+            warnFlow(*ast->functionDecl->body);
             noteInstantiation(diag, errorsBefore, *ast, spec.site);
             noteBorrowBody(callable, ast.get());
         }
@@ -7343,7 +7343,7 @@ void TypeChecker::processPendingCtorDtorSpecializations() {
 
         // Decided and queued as the on-demand path does (finalizeSpecialization): which of the
         // two reaches a constructor first depends on the module, and its verdict must not.
-        if (ast->functionDecl.body) chooseSpecializationInline(callable, ast.get());
+        if (ast->functionDecl->body) chooseSpecializationInline(callable, ast.get());
         queueSpecialization(callable, spec.module, std::move(ast));
     }
     pending.clear();
@@ -7453,17 +7453,17 @@ void TypeChecker::collectSplices(Node& node,
         // Name-position splice: `function $name(...) -> T { ... }`.
         // The body is also walked so splices inside the function body
         // (statements, return values, etc.) get their slots stamped too.
-        if (node.functionDecl.nameExpr) collectSplices(*node.functionDecl.nameExpr, fills, isList, modes);
+        if (node.functionDecl->nameExpr) collectSplices(*node.functionDecl->nameExpr, fills, isList, modes);
         // Parallel per-param-name splice carrier.
-        for (auto& pe : node.functionDecl.paramNameExprs) {
+        for (auto& pe : node.functionDecl->paramNameExprs) {
             if (pe) collectSplices(*pe, fills, isList, modes);
         }
         // The signature's type splices (`-> $T`, `($T a)`).
-        if (node.functionDecl.returnTypeExpr) collectSplices(*node.functionDecl.returnTypeExpr, fills, isList, modes);
-        for (auto& te : node.functionDecl.paramTypeExprs) {
+        if (node.functionDecl->returnTypeExpr) collectSplices(*node.functionDecl->returnTypeExpr, fills, isList, modes);
+        for (auto& te : node.functionDecl->paramTypeExprs) {
             if (te) collectSplices(*te, fills, isList, modes);
         }
-        if (node.functionDecl.body) collectSplices(*node.functionDecl.body, fills, isList, modes);
+        if (node.functionDecl->body) collectSplices(*node.functionDecl->body, fills, isList, modes);
         break;
     case NodeKind::STRUCT_DECL:
         // Struct-field-name splice: `struct Foo { int $a; }` carries
@@ -7471,8 +7471,8 @@ void TypeChecker::collectSplices(Node& node,
         // field decl so its slot gets stamped at quote-eval time.
         // Struct-name splice: `struct $name { ... }` carries
         // a SPLICE_EXPR on `nameExpr`; walk it too.
-        if (node.structDecl.nameExpr) collectSplices(*node.structDecl.nameExpr, fills, isList, modes);
-        for (auto& fd : node.structDecl.fieldDecls) {
+        if (node.structDecl->nameExpr) collectSplices(*node.structDecl->nameExpr, fills, isList, modes);
+        for (auto& fd : node.structDecl->fieldDecls) {
             if (fd) collectSplices(*fd, fills, isList, modes);
         }
         break;
@@ -7818,9 +7818,9 @@ void TypeChecker::checkVarDecl(Node& decl) {
     // #run block bodies, etc.) are not recognised here yet.
     if (type == callables.types().builtins().t_syntax) {
         bool inComptimeFunction = false;
-        if (currentFunction && currentFunction->functionDecl.type &&
-            !currentFunction->functionDecl.type->fields.types.empty()) {
-            auto retType = currentFunction->functionDecl.type->fields.types[0];
+        if (currentFunction && currentFunction->functionDecl->type &&
+            !currentFunction->functionDecl->type->fields.types.empty()) {
+            auto retType = currentFunction->functionDecl->type->fields.types[0];
             if (retType && (retType->unwrap()->flags
                             & callables.types().bits().COMPTIME_ONLY) != 0) {
                 inComptimeFunction = true;
@@ -8040,10 +8040,10 @@ void TypeChecker::checkGlobalVarDecl(Node& decl) {
 // under a `#if` are not looked at, since two branches may each declare the name.
 static void reportRepeatedFields(const Node& sd, DiagnosticEngine& diag) {
     FlatSet<ISymbol> seen;
-    for (const auto& fd : sd.structDecl.fieldDecls) {
+    for (const auto& fd : sd.structDecl->fieldDecls) {
         if (!fd || fd->kind != NodeKind::FIELD_DECL) continue;
         if (seen.insert(fd->fieldDecl.name).second) continue;
-        diag.error(Strng("struct '") + sd.structDecl.name.c_str() + "' already has a field '"
+        diag.error(Strng("struct '") + sd.structDecl->name.c_str() + "' already has a field '"
                    + fd->fieldDecl.name.c_str() + "'", fd->getLocation(), "");
     }
 }
@@ -8052,7 +8052,7 @@ void TypeChecker::checkStructDecl(const Node& sd) {
     if (structFieldNamesChecked_.insert(&sd).second) reportRepeatedFields(sd, diag);
 
     // Skip generic struct templates — specialized on use
-    if (!sd.structDecl.typeParams.empty()) return;
+    if (!sd.structDecl->typeParams.empty()) return;
 
     // Validate field types. A buffer field whose length did not fold at registration
     // (`int<n>` of a variable `n`) left the struct DEFERRED with no
@@ -8061,10 +8061,10 @@ void TypeChecker::checkStructDecl(const Node& sd) {
     // form gets the same one here (once: structBufferLengthsChecked_), so either folds or is
     // reported.
     const bool lengthsUnchecked = structBufferLengthsChecked_.insert(&sd).second;
-    for (const auto& fd : sd.structDecl.fieldDecls) {
+    for (const auto& fd : sd.structDecl->fieldDecls) {
         if (!fd) continue;
         if (!fd->fieldDecl.typeInfo) {
-            diag.error(Strng("Struct ") + sd.structDecl.name.c_str()
+            diag.error(Strng("Struct ") + sd.structDecl->name.c_str()
                        + " field " + fd->fieldDecl.name.c_str()
                        + " has invalid type", fd->getLocation(), "");
             continue;
@@ -8089,13 +8089,13 @@ void TypeChecker::checkStructDecl(const Node& sd) {
     // AST typeInfo against the corresponding registered field type;
     // if any differ, re-finalize. Cheap when no splice was involved
     // (the comparisons all succeed and we exit early).
-    auto resolved = callables.types().get(sd.structDecl.name, currentModuleName_);   // this unit's own decl
+    auto resolved = callables.types().get(sd.structDecl->name, currentModuleName_);   // this unit's own decl
     if (resolved && resolved->kind == TypeInfo::Kind::STRUCT) {
         bool needsRefinalize = false;
         const auto& flat = resolved->fields;
-        if (flat.size() == sd.structDecl.fieldDecls.size()) {
-            for (size_t i = 0; i < sd.structDecl.fieldDecls.size(); ++i) {
-                auto& fd = sd.structDecl.fieldDecls[i];
+        if (flat.size() == sd.structDecl->fieldDecls.size()) {
+            for (size_t i = 0; i < sd.structDecl->fieldDecls.size(); ++i) {
+                auto& fd = sd.structDecl->fieldDecls[i];
                 if (!fd) continue;
                 // Type rewrites (field-type splice).
                 if (fd->fieldDecl.typeInfo
@@ -8115,7 +8115,7 @@ void TypeChecker::checkStructDecl(const Node& sd) {
         }
         if (needsRefinalize) {
             TypeInfo::Fields newFields;
-            for (auto& fd : sd.structDecl.fieldDecls) {
+            for (auto& fd : sd.structDecl->fieldDecls) {
                 if (!fd) continue;
                 newFields.push_back(fd->fieldDecl.name, fd->fieldDecl.typeInfo, 0);
             }
@@ -8175,24 +8175,24 @@ void TypeChecker::checkCallableBody(const std::vector<ISymbol>& paramNames,
 void TypeChecker::checkFunctionDecl(const Node& fn) {
     // `= delete` declares a signature with no body. There is nothing to check, and
     // checkCallableBody below dereferences `body` unconditionally.
-    if (fn.functionDecl.deleted) return;
+    if (fn.functionDecl->deleted) return;
 
     // Generic functions are not type-checked until specialized. A value-param-only
     // generic (`function<size_t N>`, empty typeParams) is equally a template — its
     // body references N, which only exists once specialized.
-    if (!fn.functionDecl.typeParams.empty() || !fn.functionDecl.valueParams.empty()) return;
+    if (!fn.functionDecl->typeParams.empty() || !fn.functionDecl->valueParams.empty()) return;
 
     // Template ctor/dtor for generic structs: skip — specialized later via
     // processPendingCtorDtorSpecializations. Constructors are recognized by
     // shape (`function T(args…) -> T` with T containing TYPE_PARAM fields);
     // destructors by name (KW_DESTRUCTOR).
     {
-        const auto& paramTypes = fn.functionDecl.type->fields.types;
+        const auto& paramTypes = fn.functionDecl->type->fields.types;
         const TypeInfo* tmplStruct = nullptr;
         if (auto ctorStructType = CallableRegistry::classifyAsCtor(
-                fn.functionDecl.name, paramTypes)) {
+                fn.functionDecl->name, paramTypes)) {
             tmplStruct = ctorStructType->unwrap();
-        } else if (fn.functionDecl.name == sym::KW_DESTRUCTOR
+        } else if (fn.functionDecl->name == sym::KW_DESTRUCTOR
                    && paramTypes.size() >= 2 && paramTypes[1]->isPointer() && paramTypes[1]->base) {
             tmplStruct = paramTypes[1]->base->unwrap();
         }
@@ -8205,25 +8205,25 @@ void TypeChecker::checkFunctionDecl(const Node& fn) {
 
     // #on_entry / #on_exit hooks must be nullary and return void — they are
     // invoked with no arguments and no result from __phorm_init / __phorm_fini.
-    if (fn.functionDecl.onEntry || fn.functionDecl.onExit) {
-        const char* dir = fn.functionDecl.onEntry ? "#on_entry" : "#on_exit";
-        if (!fn.functionDecl.paramNames.empty())
+    if (fn.functionDecl->onEntry || fn.functionDecl->onExit) {
+        const char* dir = fn.functionDecl->onEntry ? "#on_entry" : "#on_exit";
+        if (!fn.functionDecl->paramNames.empty())
             diag.error(Strng(dir) + " function must take no parameters", fn.getLocation(), "");
-        if (fn.functionDecl.type->fields.types[0] != callables.types().builtins().t_void)
+        if (fn.functionDecl->type->fields.types[0] != callables.types().builtins().t_void)
             diag.error(Strng(dir) + " function must return void", fn.getLocation(), "");
     }
 
     currentFunction = &fn;
     bool prevInsideInline = insideInlineFunction_;
-    if (fn.functionDecl.isInline) {
+    if (fn.functionDecl->isInline) {
         insideInlineFunction_ = true;
     }
 
-    checkCallableBody(fn.functionDecl.paramNames, fn.functionDecl.paramScopeSet,
-                       fn.functionDecl.type, *fn.functionDecl.body, false);
-    checkReturnsOnAllPaths(*fn.functionDecl.body, fn.functionDecl.type->fields.types[0], fn,
-                           "function '" + std::string(fn.functionDecl.name.c_str()) + "'");
-    warnFlow(*fn.functionDecl.body);
+    checkCallableBody(fn.functionDecl->paramNames, fn.functionDecl->paramScopeSet,
+                       fn.functionDecl->type, *fn.functionDecl->body, false);
+    checkReturnsOnAllPaths(*fn.functionDecl->body, fn.functionDecl->type->fields.types[0], fn,
+                           "function '" + std::string(fn.functionDecl->name.c_str()) + "'");
+    warnFlow(*fn.functionDecl->body);
 
     insideInlineFunction_ = prevInsideInline;
     currentFunction = nullptr;
@@ -8232,39 +8232,39 @@ void TypeChecker::checkFunctionDecl(const Node& fn) {
     // Inferred here rather than declared, so a guard-then-panic helper needs no annotation --
     // and set independently of the inline decision below, because it is a fact about the
     // function, not a policy about expanding it.
-    if (fn.functionDecl.mangledName.index() && fn.functionDecl.body) {
-        if (auto* ci = callables.get(fn.functionDecl.mangledName, currentModuleName_)) {
-            if (alwaysDiverges(*fn.functionDecl.body)) ci->noReturn = true;
+    if (fn.functionDecl->mangledName.index() && fn.functionDecl->body) {
+        if (auto* ci = callables.get(fn.functionDecl->mangledName, currentModuleName_)) {
+            if (alwaysDiverges(*fn.functionDecl->body)) ci->noReturn = true;
             rejectUnconditionalRecursion(fn, ci);
         }
     }
 
-    if (fn.functionDecl.mangledName.index())
+    if (fn.functionDecl->mangledName.index())
         if (auto* ci = callables.callableForDecl(fn, currentModuleName_)) {
-            stampSelfCost(*ci, fn.functionDecl);
+            stampSelfCost(*ci, *fn.functionDecl);
             noteBorrowBody(ci, &fn);
         }
 
     // Measured once every body of the unit is checked, callees first (measureInlineFactsBottomUp).
     // A generic template is measured per specialization instead.
-    if (!fn.functionDecl.typeParams.empty()) return;
+    if (!fn.functionDecl->typeParams.empty()) return;
     if (!deferInlineFacts_) { measureInlineFacts(fn); return; }
     deferredInlineFacts_.push_back(&fn);
-    if (fn.functionDecl.mangledName.index())
-        if (const CallableInfo* ci = callables.get(fn.functionDecl.mangledName, currentModuleName_))
+    if (fn.functionDecl->mangledName.index())
+        if (const CallableInfo* ci = callables.get(fn.functionDecl->mangledName, currentModuleName_))
             inlineFactsPending_.emplace(ci, &fn);
 }
 
 void TypeChecker::measureInlineFacts(const Node& fn) {
-    if (fn.functionDecl.mangledName.index())
-        if (const CallableInfo* ci = callables.get(fn.functionDecl.mangledName, currentModuleName_))
+    if (fn.functionDecl->mangledName.index())
+        if (const CallableInfo* ci = callables.get(fn.functionDecl->mangledName, currentModuleName_))
             inlineFactsPending_.erase(ci);
     // A keyword `#inline` body expands everywhere, so its verdict is never asked -- but a
     // CALLER's price expands it in place (estimateInlineCost), and an unmeasured callee reads
     // there as a plain call: a one-line wrapper over a large `#inline` kernel priced as tiny.
-    if (fn.functionDecl.isInline && fn.functionDecl.typeParams.empty() &&
-        fn.functionDecl.mangledName.index())
-        if (auto* callable = callables.get(fn.functionDecl.mangledName, currentModuleName_)) {
+    if (fn.functionDecl->isInline && fn.functionDecl->typeParams.empty() &&
+        fn.functionDecl->mangledName.index())
+        if (auto* callable = callables.get(fn.functionDecl->mangledName, currentModuleName_)) {
             InlineSizeFacts facts;
             shouldAutoInline(fn, false, true, /*alwaysMeasure=*/true, facts);
             stampInlineFacts(*callable, facts);
@@ -8272,9 +8272,9 @@ void TypeChecker::measureInlineFacts(const Node& fn) {
 
     // Auto-inline: after body is type-checked, all types have constructors registered.
     // Skip if already marked inline or if it's a generic template (handled during specialization).
-    if (!fn.functionDecl.isInline && fn.functionDecl.typeParams.empty()) {
-        auto* callable = fn.functionDecl.mangledName.index()
-            ? callables.get(fn.functionDecl.mangledName, currentModuleName_)
+    if (!fn.functionDecl->isInline && fn.functionDecl->typeParams.empty()) {
+        auto* callable = fn.functionDecl->mangledName.index()
+            ? callables.get(fn.functionDecl->mangledName, currentModuleName_)
             : nullptr;
         InlineSizeFacts facts;
         if (callable && !callable->isInline &&
@@ -8324,10 +8324,10 @@ void TypeChecker::declareReachableFromTransport(const Node& fn, InlineSizeFacts&
         });
         n.forEachChild(walk);
     };
-    walk(*fn.functionDecl.body);
+    walk(*fn.functionDecl->body);
     facts.calleesVisible = !blocked;
     INLINE_DEBUG_PRINT("[visible] %s.%s: its private callees are declared to importers -> %s\n",
-                       currentModuleName_.c_str(), fn.functionDecl.name.c_str(),
+                       currentModuleName_.c_str(), fn.functionDecl->name.c_str(),
                        facts.calleesVisible ? "travels" : "still blocked");
 }
 
@@ -8337,14 +8337,14 @@ void TypeChecker::checkCoroutineFunctionDecl(const Node& fn) {
     TypeInfo::ConstPointer prevYieldType = currentYieldType;
     TypeInfo::ConstPointer prevMessageType = currentMessageType;
     inCoroutine = true;
-    currentYieldType = fn.coroutineFunctionDecl.yieldType;
-    currentMessageType = fn.coroutineFunctionDecl.messageType;
+    currentYieldType = fn.coroutineFunctionDecl->yieldType;
+    currentMessageType = fn.coroutineFunctionDecl->messageType;
 
-    checkCallableBody(fn.coroutineFunctionDecl.paramNames, fn.coroutineFunctionDecl.type,
-                      *fn.coroutineFunctionDecl.body, true);
-    warnFlow(*fn.coroutineFunctionDecl.body);
+    checkCallableBody(fn.coroutineFunctionDecl->paramNames, fn.coroutineFunctionDecl->type,
+                      *fn.coroutineFunctionDecl->body, true);
+    warnFlow(*fn.coroutineFunctionDecl->body);
     // Its own size, for the inliner's growth limit (see checkActorFunctionDecl).
-    const auto& cd = fn.coroutineFunctionDecl;
+    const auto& cd = *fn.coroutineFunctionDecl;
     cd.selfCost = selfCostOf(CostedDecl{cd.name, cd.type, cd.paramNames, cd.body.get()});
 
     inCoroutine = prevInCoroutine;
@@ -8383,20 +8383,20 @@ void TypeChecker::checkActorFunctionDecl(const Node& fn) {
     bool prevInActor = inActor;
     TypeInfo::ConstPointer prevMessageType = currentMessageType;
     inActor = true;
-    currentMessageType = fn.actorFunctionDecl.messageType;
+    currentMessageType = fn.actorFunctionDecl->messageType;
 
     // Message type is bound to the actor type (and the per-actor send
     // overload registered) by registerActor(name, module, messageType) at
     // declaration time — see the registerDeclarations branch for
     // ACTOR_FUNCTION_DECL. Nothing to wire here.
 
-    checkCallableBody(fn.actorFunctionDecl.paramNames, fn.actorFunctionDecl.type,
-                      *fn.actorFunctionDecl.body, true);
-    warnFlow(*fn.actorFunctionDecl.body);
+    checkCallableBody(fn.actorFunctionDecl->paramNames, fn.actorFunctionDecl->type,
+                      *fn.actorFunctionDecl->body, true);
+    warnFlow(*fn.actorFunctionDecl->body);
     // Its own size, so inlining into it is bounded as into a function: without one the growth
     // limit read "no size" as "no limit", and webserver's `_connection` grew to 19,050 IR
     // instructions from seven called-once helpers, a second to compile, twice.
-    const auto& ad = fn.actorFunctionDecl;
+    const auto& ad = *fn.actorFunctionDecl;
     ad.selfCost = selfCostOf(CostedDecl{ad.name, ad.type, ad.paramNames, ad.body.get()});
 
     inActor = prevInActor;
@@ -8452,7 +8452,7 @@ void TypeChecker::checkReturnStmt(const Node& ret) {
     // Use closureReturnType if inside a closure/lambda, otherwise use function's return type
     TypeInfo::ConstPointer expected = closureReturnType
         ? closureReturnType
-        : currentFunction->functionDecl.type->fields.types[0];
+        : currentFunction->functionDecl->type->fields.types[0];
     TypeInfo::ConstPointer actual = expected;  // void by default
     const size_t failuresBefore = failuresAccounted();
 
@@ -9259,11 +9259,11 @@ void TypeChecker::checkForEachStmt(Node& stmt) {
     // copied, anywhere else. Only the moved OPERAND is checked here, for its type: the
     // move itself happens once, in the desugar's `<T> __foreach_src = move(v);` (checking
     // it here too would make that second check a use of a moved variable).
-    const bool consuming = stmt.forEachStmt.source->kind == NodeKind::MOVE_EXPR;
+    const bool consuming = stmt.forEachStmt->source->kind == NodeKind::MOVE_EXPR;
 
     // Check the source expression (container)
-    auto sourceType = checkExpr(consuming ? *stmt.forEachStmt.source->moveExpr.value
-                                          : *stmt.forEachStmt.source, nullptr);
+    auto sourceType = checkExpr(consuming ? *stmt.forEachStmt->source->moveExpr.value
+                                          : *stmt.forEachStmt->source, nullptr);
     if (!sourceType) {
         return;  // Error already reported
     }
@@ -9307,7 +9307,7 @@ void TypeChecker::checkForEachStmt(Node& stmt) {
         if (!pointee->iteratorType) {
             callables.types().deriveSpecializationIteratorType(pointee);
         }        if (types.isIterable(pointee) && pointee->iteratorType) {
-            auto& src = stmt.forEachStmt.source;
+            auto& src = stmt.forEachStmt->source;
             const int srcLine = src->line;
             const int srcColumn = src->column;
             src = Node::makeUnary(sym::OP_STAR, std::move(src));
@@ -9321,7 +9321,7 @@ void TypeChecker::checkForEachStmt(Node& stmt) {
     enterScope();
     ++loopDepth;
 
-    auto& forEach = stmt.forEachStmt;
+    auto& forEach = *stmt.forEachStmt;
 
     // A CONST container iterates read-only through the same protocol: its iterator type is
     // the unwrapped container's, the element binds const, and the source stays const so
@@ -9362,7 +9362,7 @@ void TypeChecker::checkForEachStmt(Node& stmt) {
 
 // for-each over a coroutine; the caller owns the loop scope and loopDepth.
 void TypeChecker::checkForEachCoroutine(Node& stmt, TypeInfo::ConstPointer sourceType) {
-    auto& forEach = stmt.forEachStmt;
+    auto& forEach = *stmt.forEachStmt;
     // Coroutine iteration: for coro: elem { } or for coro: elem, idx { }.
     // Iterating is a property of yielding, which every coroutine does, so
     // this is not conditioned on the message type: a `coroutine<T, M>` in a
@@ -9397,7 +9397,7 @@ TypeChecker::OverloadMatch TypeChecker::resolveIterAccessor(ISymbol fn, TypeInfo
 void TypeChecker::checkForEachPointerIter(Node& stmt, TypeInfo::ConstPointer sourceType,
                                           TypeInfo::ConstPointer iterSource, TypeInfo::ConstPointer iterType,
                                           bool constSource, bool consuming) {
-    auto& forEach = stmt.forEachStmt;
+    auto& forEach = *stmt.forEachStmt;
     // Pointer-based iteration (arrays, buffers)
     auto elemType = iterType->base;  // T* -> T
     // A const source's begin/end hand back `const T*`, so the cursor and the end
@@ -9450,7 +9450,7 @@ void TypeChecker::desugarPointerForEach(Node& stmt, TypeInfo::ConstPointer sourc
     // user hand-wrote the loop, so protocol accessors go through genCall (inlining) and the
     // loop through every CFG pass. genContainerFor's pointer emitter runs only for buffers
     // + generators.
-    auto& fe = stmt.forEachStmt;
+    auto& fe = *stmt.forEachStmt;
     std::vector<std::unique_ptr<Node>> stmts;
 
     // Source: a variable is referenced directly (by-ref ABI -> no copy, idempotent); an
@@ -9534,7 +9534,7 @@ void TypeChecker::desugarPointerForEach(Node& stmt, TypeInfo::ConstPointer sourc
 // over the begin/end/advance/!=/key|value|elem protocol; the caller owns the loop scope and loopDepth.
 void TypeChecker::checkForEachStructIter(Node& stmt, TypeInfo::ConstPointer sourceType,
                                          TypeInfo::ConstPointer iterType, bool constSource) {
-    auto& forEach = stmt.forEachStmt;
+    auto& forEach = *stmt.forEachStmt;
     // A const source iterates with what its CONST `begin` returns (a container's
     // const_iterator, whose accessors hand out const pointers); the declared iterator
     // type is the mutable one. A container without a const `begin` is refused here
@@ -9646,7 +9646,7 @@ void TypeChecker::checkForEachStructIter(Node& stmt, TypeInfo::ConstPointer sour
 // for-each over a type with only begin()/end() overloads: record the resolved callables for
 // IRGen's genContainerFor; the caller owns the loop scope and loopDepth.
 void TypeChecker::checkForEachBeginEndFallback(Node& stmt, TypeInfo::ConstPointer sourceType) {
-    auto& forEach = stmt.forEachStmt;
+    auto& forEach = *stmt.forEachStmt;
     // Fallback: check if the type has begin()/end() overloads (std container structs)
     auto beginMatch = findBestOverloadChecked(sym::ID_BEGIN, {sourceType}, "iterator function", stmt);
     auto endMatch = findBestOverloadChecked(sym::ID_END, {sourceType}, "iterator function", stmt);
@@ -9865,7 +9865,7 @@ TypeInfo::ConstPointer TypeChecker::checkExprLiteral(Node& expr, TypeInfo::Const
 // Macro kernel: `quote { ... }`.
 TypeInfo::ConstPointer TypeChecker::checkExprQuote(Node& expr,
                             [[maybe_unused]] TypeInfo::ConstPointer expectedType) {
-    if (!expr.quoteExpr.body) {
+    if (!expr.quoteExpr->body) {
         diag.error("quote: empty body", expr.getLocation(), "");
         return nullptr;
     }
@@ -9876,7 +9876,7 @@ TypeInfo::ConstPointer TypeChecker::checkExprQuote(Node& expr,
     // fills, so an inferredType gate would let collectSplices re-harvest a
     // body whose operands it had already moved out, pushing nulls into
     // fillExprs for IRGen's lift loop to dereference.
-    if (!expr.quoteExpr.splicesCollected) {
+    if (!expr.quoteExpr->splicesCollected) {
         // Walk the body in place: collectSplices moves each splice's
         // inner expression into `fillExprs` and stamps the in-place
         // SPLICE_EXPR with `slot >= 0`. The body itself becomes the
@@ -9888,7 +9888,7 @@ TypeInfo::ConstPointer TypeChecker::checkExprQuote(Node& expr,
         std::vector<std::unique_ptr<Node>> fills;
         std::vector<bool> isList;
         std::vector<SpliceMode> modes;
-        collectSplices(*expr.quoteExpr.body, fills, isList, modes);
+        collectSplices(*expr.quoteExpr->body, fills, isList, modes);
 
         // List splices: rewrite fills[k] from `xs` to a CALL of the
         // `__syn_list_lit(begin(xs), len(xs))` shape, so the rest of
@@ -9939,13 +9939,13 @@ TypeInfo::ConstPointer TypeChecker::checkExprQuote(Node& expr,
         for (auto& f : fills) {
             if (f) checkExpr(*f, nullptr);
         }
-        expr.quoteExpr.fillExprs    = std::move(fills);
-        expr.quoteExpr.isListSplice = std::move(isList);
-        expr.quoteExpr.modes        = std::move(modes);
-        expr.quoteExpr.splicesCollected = true;
+        expr.quoteExpr->fillExprs    = std::move(fills);
+        expr.quoteExpr->isListSplice = std::move(isList);
+        expr.quoteExpr->modes        = std::move(modes);
+        expr.quoteExpr->splicesCollected = true;
     }
     auto syntaxType = callables.types().builtins().t_syntax;
-    expr.quoteExpr.inferredType = syntaxType;
+    expr.quoteExpr->inferredType = syntaxType;
     return syntaxType;
 }
 
@@ -11518,49 +11518,49 @@ TypeInfo::ConstPointer TypeChecker::checkExprClosure(Node& expr,
 
     // Analyze captures
     CaptureInfo captures = CaptureAnalyzer::analyze(
-        *expr.closure.body,
-        expr.closure.paramNames,
+        *expr.closure->body,
+        expr.closure->paramNames,
         enclosingScope,
         callables,
         visibleHere());
 
     // Store capture info in AST node (non-const access)
-    expr.closure.capturedNames = std::move(captures.names);
-    expr.closure.capturedTypes = std::move(captures.types);
+    expr.closure->capturedNames = std::move(captures.names);
+    expr.closure->capturedTypes = std::move(captures.types);
 
     // A capture is a COPY, so it is subject to the same rule as every other copy
     // in the language. Without this the copy would happen anyway and shallowly:
     // a struct with a destructor and an owning field would end up with two
     // owners of one buffer.
-    for (size_t i = 0; i < expr.closure.capturedNames.size(); ++i) {
-        if (i < expr.closure.capturedTypes.size()) {
-            rejectNonCopyableCapture(expr.closure.capturedTypes[i],
-                                     expr.closure.capturedNames[i],
+    for (size_t i = 0; i < expr.closure->capturedNames.size(); ++i) {
+        if (i < expr.closure->capturedTypes.size()) {
+            rejectNonCopyableCapture(expr.closure->capturedTypes[i],
+                                     expr.closure->capturedNames[i],
                                      expr.getLocation());
         }
     }
 
     // Type-check closure body with parameters and captured vars in scope
     enterScope();
-    auto closureType = expr.closure.type;
+    auto closureType = expr.closure->type;
     if (closureType) {
         // Add parameters to scope
-        for (size_t i = 0; i < expr.closure.paramNames.size(); ++i) {
+        for (size_t i = 0; i < expr.closure->paramNames.size(); ++i) {
             // closureType->fields.types[0] is return type, [1..] are params
             if (i + 1 < closureType->fields.types.size()) {
-                declareParam(expr.closure.paramNames[i], closureType->fields.types[i + 1], false);
+                declareParam(expr.closure->paramNames[i], closureType->fields.types[i + 1], false);
             }
         }
     }
     // Add captured variables to scope so nested closures can see them
-    for (size_t i = 0; i < expr.closure.capturedNames.size(); ++i) {
-        declare(expr.closure.capturedNames[i], expr.closure.capturedTypes[i]);
+    for (size_t i = 0; i < expr.closure->capturedNames.size(); ++i) {
+        declare(expr.closure->capturedNames[i], expr.closure->capturedTypes[i]);
     }
     // closureType->fields.types[0] is the return type
     {
         CallableLiteralScope literal(*this, closureType ? closureType->fields.types[0] : nullptr, false);
-        checkStmt(*expr.closure.body);
-        checkReturnsOnAllPaths(*expr.closure.body, closureReturnType, expr, "closure");
+        checkStmt(*expr.closure->body);
+        checkReturnsOnAllPaths(*expr.closure->body, closureReturnType, expr, "closure");
     }
     leaveScope();
 
@@ -11573,13 +11573,13 @@ TypeInfo::ConstPointer TypeChecker::checkExprClosure(Node& expr,
     // pass still runs so the body check can declare captured vars in scope
     // for nested closures.)
     CaptureInfo captures2 = CaptureAnalyzer::analyze(
-        *expr.closure.body,
-        expr.closure.paramNames,
+        *expr.closure->body,
+        expr.closure->paramNames,
         enclosingScope,
         callables,
         visibleHere());
-    expr.closure.capturedNames = std::move(captures2.names);
-    expr.closure.capturedTypes = std::move(captures2.types);
+    expr.closure->capturedNames = std::move(captures2.names);
+    expr.closure->capturedTypes = std::move(captures2.types);
 
     return closureType;
 }
@@ -11592,8 +11592,8 @@ TypeInfo::ConstPointer TypeChecker::checkExprCoroutineLiteral(
     TypeInfo::ConstPointer prevYieldType = currentYieldType;
     TypeInfo::ConstPointer prevMessageType = currentMessageType;
     inCoroutine = true;
-    currentYieldType = expr.coroutineLiteral.yieldType;
-    currentMessageType = expr.coroutineLiteral.messageType;
+    currentYieldType = expr.coroutineLiteral->yieldType;
+    currentMessageType = expr.coroutineLiteral->messageType;
 
     // A `return` in the body belongs to the COROUTINE, not to the function that
     // lexically contains it -- the same reason checkExprLambda and
@@ -11603,9 +11603,9 @@ TypeInfo::ConstPointer TypeChecker::checkExprCoroutineLiteral(
     // `coroutine() -> int { return 0; }` inside an actor, or any void
     // function, would fail with "expected 'void', got 'int'".
     {
-        CallableLiteralScope literal(*this, expr.coroutineLiteral.yieldType, true);
+        CallableLiteralScope literal(*this, expr.coroutineLiteral->yieldType, true);
         enterScope();
-        checkStmt(*expr.coroutineLiteral.body);
+        checkStmt(*expr.coroutineLiteral->body);
         leaveScope();
     }
 
@@ -11625,15 +11625,15 @@ TypeInfo::ConstPointer TypeChecker::checkExprCoroutineLiteral(
     // resolve via the still-present enclosing scope stack).
     const CaptureAnalyzer::ScopeMap enclosingScope = capturableBindings();
     CaptureInfo captures = CaptureAnalyzer::analyze(
-        *expr.coroutineLiteral.body,
-        expr.coroutineLiteral.paramNames,
+        *expr.coroutineLiteral->body,
+        expr.coroutineLiteral->paramNames,
         enclosingScope,
         callables,
         visibleHere());
-    expr.coroutineLiteral.capturedNames = std::move(captures.names);
-    expr.coroutineLiteral.capturedTypes = std::move(captures.types);
+    expr.coroutineLiteral->capturedNames = std::move(captures.names);
+    expr.coroutineLiteral->capturedTypes = std::move(captures.types);
 
-    return expr.coroutineLiteral.type;  // coroutine<T> or coroutine<T, M>
+    return expr.coroutineLiteral->type;  // coroutine<T> or coroutine<T, M>
 }
     
 CallableInfo* TypeChecker::functionArgFor(const Node& arg, TypeInfo::ConstPointer paramType) {
@@ -13585,6 +13585,16 @@ TypeInfo::ConstPointer TypeChecker::checkExprIndex(Node& expr,
     return elemType;
 }
 
+// Rewrite `alias.member`, a MEMBER_ACCESS, in place as the IDENTIFIER `member` of `module`: name
+// and module apart, as IRGen reads them. The node that named the alias is freed.
+static void rewriteAsModuleIdentifier(Node& expr, ISymbol module) {
+    const ISymbol member = expr.memberAccess.member;
+    expr.memberAccess.~MemberAccessData();
+    expr.kind = NodeKind::IDENTIFIER;
+    new (&expr.identifier) IdentifierData(member);
+    expr.identifier.module = module;
+}
+
 TypeInfo::ConstPointer TypeChecker::checkExprMemberAccessNode(
     Node& expr, TypeInfo::ConstPointer expectedType) {
     // Check for module global/constant access: module.globalName
@@ -13605,11 +13615,7 @@ TypeInfo::ConstPointer TypeChecker::checkExprMemberAccessNode(
             PMOD_LOG("TypeChecker: module global lookup: " << qualifiedName.c_str()
                 << " found=" << (varType ? "yes" : "no"));
             if (varType) {
-                // Rewrite as IDENTIFIER with separate module + name for IRGen
-                ISymbol memberName = expr.memberAccess.member;
-                expr.kind = NodeKind::IDENTIFIER;
-                new (&expr.identifier) IdentifierData(memberName);
-                expr.identifier.module = moduleName;
+                rewriteAsModuleIdentifier(expr, moduleName);
                 expr.identifier.inferredType = varType;
                 return varType;
             }
@@ -13623,10 +13629,8 @@ TypeInfo::ConstPointer TypeChecker::checkExprMemberAccessNode(
                     (o->kind == CallableInfo::ImplKind::FUNCTION || o->kind == CallableInfo::ImplKind::EXTERN))
                     ++exported;
             if (exported > 0) {
-                ISymbol memberName = expr.memberAccess.member;
-                expr.kind = NodeKind::IDENTIFIER;
-                new (&expr.identifier) IdentifierData(memberName);
-                expr.identifier.module = moduleName;
+                const ISymbol memberName = expr.memberAccess.member;
+                rewriteAsModuleIdentifier(expr, moduleName);
                 const size_t errorsBefore = diag.numErrors();
                 auto fnType = checkExprIdentifier(expr, expectedType);
                 if (!fnType && diag.numErrors() == errorsBefore)
@@ -13846,7 +13850,7 @@ TypeInfo::ConstPointer TypeChecker::checkExprUnary(Node& expr, TypeInfo::ConstPo
         // THE NAME OF A FUNCTION, NOT A VARIABLE THAT HAPPENS TO HOLD ONE, and
         // `lookup` alone cannot tell those apart: every function declaration
         // binds its name in the ORDINARY variable scope with its function type
-        // (see `declare(stmt.functionDecl.name, ...)`), which is what lets a bare
+        // (see `declare(stmt.functionDecl->name, ...)`), which is what lets a bare
         // name be used as a value. Asking "is this identifier's type callable?"
         // would answer yes for a `function_ptr` / closure / lambda VARIABLE,
         // making `&fp` yield the function-pointer type instead of a pointer to
@@ -14438,7 +14442,7 @@ TypeInfo::ConstPointer TypeChecker::checkExprSelf(Node& expr,
     // actor* — still a pointer, no value-form leak.
     TypeInfo::ConstPointer actorT = nullptr;
     if (currentFunction && currentFunction->kind == NodeKind::ACTOR_FUNCTION_DECL) {
-        actorT = callables.types().get(currentFunction->actorFunctionDecl.name,
+        actorT = callables.types().get(currentFunction->actorFunctionDecl->name,
                                        currentModuleName_);   // the body's own actor
     }
     if (!actorT) actorT = callables.types().getActorType();
@@ -15066,7 +15070,7 @@ Strng asmOperandShapeDesc(const std::vector<AsmOperand>& operands) {
 }
 
 bool TypeChecker::checkAsmConstraintRegs(const Node& stmt) {
-    const auto& data = stmt.asmBlock;
+    const auto& data = *stmt.asmBlock;
     for (const auto& c : data.constraints) {
         if (c.kind != AsmConstraintKind::In && c.kind != AsmConstraintKind::Out &&
             c.kind != AsmConstraintKind::Clobber) continue;   // memread/memwrite name no register
@@ -15125,7 +15129,7 @@ bool TypeChecker::checkAsmConstraintRegs(const Node& stmt) {
 // `[localname]` references can be resolved / rejected here rather
 // than surfacing later as an IRGen exception.
 bool TypeChecker::checkAsmLocals(const Node& stmt) {
-    const auto& data = stmt.asmBlock;
+    const auto& data = *stmt.asmBlock;
     FlatSet<uint32_t> declaredLocals;
     for (const auto& L : data.locals) {
         const char* ts = L.typeName.c_str();
@@ -15184,7 +15188,7 @@ static bool asmRegNeedsV4(const AsmPhysReg& r) {
 //           is fine ; full 16-byte vector is fine ; YMM / AVX
 //           constraint operands aren't surfaced).
 bool TypeChecker::checkAsmConstraintValues(Node& stmt) {
-    auto& data = stmt.asmBlock;
+    auto& data = *stmt.asmBlock;
     for (auto& c : data.constraints) {
         // A zmm, a vector register above 15 or a k, bound by in() / out(). Not a clobber: one of
         // a register the target lacks changes nothing, and a re-checked body (inlined, imported)
@@ -15255,7 +15259,7 @@ bool TypeChecker::checkAsmConstraintValues(Node& stmt) {
 // block sizes (typically <=20 defs) make a linear-scan vector cheap
 // and avoids needing a std::hash<ISymbol> specialisation.
 bool TypeChecker::collectAsmLabels(const Node& stmt, std::vector<ISymbol>& labelDefs) {
-    for (const auto& inst : stmt.asmBlock.instructions) {
+    for (const auto& inst : stmt.asmBlock->instructions) {
         if (!inst.isLabelDef) continue;
         for (ISymbol prior : labelDefs) {
             if (prior == inst.opMnemonic) {
@@ -15729,7 +15733,7 @@ void appendDerivedAsmClobbers(AsmBlockData& data, const AsmClobberDerivation& de
 }
 
 void TypeChecker::checkAsmBlock(Node& stmt) {
-    auto& data = stmt.asmBlock;  // non-const : we'll stash opTableIdx + inferred clobber
+    auto& data = *stmt.asmBlock;  // non-const : we'll stash opTableIdx + inferred clobber
     if (!checkAsmConstraintRegs(stmt)) return;
     if (!checkAsmLocals(stmt)) return;
     if (!checkAsmConstraintValues(stmt)) return;
@@ -16404,9 +16408,9 @@ void TypeChecker::substituteTypesInNode(
 
     switch (node.kind) {
     case NodeKind::FUNCTION_DECL:
-        node.functionDecl.type = types.substituteType(node.functionDecl.type, bindings, module, &valueParamBindings_);
-        if (node.functionDecl.body)
-            substituteTypesInNode(*node.functionDecl.body, bindings, module);
+        node.functionDecl->type = types.substituteType(node.functionDecl->type, bindings, module, &valueParamBindings_);
+        if (node.functionDecl->body)
+            substituteTypesInNode(*node.functionDecl->body, bindings, module);
         break;
 
     case NodeKind::VAR_DECL:
@@ -16522,8 +16526,8 @@ void TypeChecker::substituteTypesInNode(
         break;
 
     case NodeKind::FOREACH_STMT:
-        if (node.forEachStmt.source) substituteTypesInNode(*node.forEachStmt.source, bindings, module);
-        if (node.forEachStmt.body) substituteTypesInNode(*node.forEachStmt.body, bindings, module);
+        if (node.forEachStmt->source) substituteTypesInNode(*node.forEachStmt->source, bindings, module);
+        if (node.forEachStmt->body) substituteTypesInNode(*node.forEachStmt->body, bindings, module);
         break;
 
     case NodeKind::INDEX:
@@ -16601,10 +16605,10 @@ void TypeChecker::substituteTypesInNode(
 
     case NodeKind::CLOSURE:
         // Substitute type params in closure type (param types and return type)
-        if (node.closure.type) {
-            node.closure.type = types.substituteType(node.closure.type, bindings, module, &valueParamBindings_);
+        if (node.closure->type) {
+            node.closure->type = types.substituteType(node.closure->type, bindings, module, &valueParamBindings_);
         }
-        if (node.closure.body) substituteTypesInNode(*node.closure.body, bindings, module);
+        if (node.closure->body) substituteTypesInNode(*node.closure->body, bindings, module);
         break;
 
     case NodeKind::ENUM_VARIANT_EXPR: {
@@ -17078,7 +17082,7 @@ TypeChecker::ChosenGeneric TypeChecker::chooseGeneric(
         // overloads is chosen (explicitArgsChooseByArguments).
         if (!leadingTypeArgs.empty()) {
             if (candidate->kind != CallableInfo::ImplKind::GENERIC || !candidate->genericAst) continue;
-            if (candidate->genericAst->functionDecl.typeParams.size() < leadingTypeArgs.size()) continue;
+            if (candidate->genericAst->functionDecl->typeParams.size() < leadingTypeArgs.size()) continue;
             for (size_t pi = 0; pi < leadingTypeArgs.size(); ++pi)
                 candidateBindings[callables.types().getTypeParam(pi)->name] = leadingTypeArgs[pi];
         }
@@ -17116,7 +17120,7 @@ TypeChecker::ChosenGeneric TypeChecker::chooseGeneric(
             rejected("not a generic with a template");
             continue;
         }
-        const auto& typeParamNames = candidate->genericAst->functionDecl.typeParams;
+        const auto& typeParamNames = candidate->genericAst->functionDecl->typeParams;
         bool allInferred = true;
         for (size_t pi = 0; pi < typeParamNames.size(); pi++) {
             auto tpName = callables.types().getTypeParam(pi)->name;
@@ -17150,7 +17154,7 @@ TypeChecker::ChosenGeneric TypeChecker::chooseGeneric(
         // And by NAME, as explicit value arguments are (the `$vp:i` substitution matches and the
         // user's own): an expression over N in the body (`int<N + 1>`) folds against these as
         // the body is substituted, so no constant of N's name is taken for it there.
-        const auto& valueParamNames = candidate->genericAst->functionDecl.valueParams;
+        const auto& valueParamNames = candidate->genericAst->functionDecl->valueParams;
         for (size_t vi = 0; vi < valueParamNames.size(); ++vi) {
             const auto vit = valueParamBindings_.find(vi);
             if (vit == valueParamBindings_.end()) continue;
@@ -17331,7 +17335,7 @@ bool TypeChecker::explicitArgsChooseByArguments(ISymbol name,
     bool oneModule = true;
     for (auto* g : generics) {
         if (!g->genericAst) return false;
-        const auto& decl = g->genericAst->functionDecl;
+        const auto& decl = *g->genericAst->functionDecl;
         if (!decl.valueParams.empty()) return false;
         if (decl.typeParams.size() <= explicitTypes.size()) partial = false;
         if (g->module != generics[0]->module) oneModule = false;
@@ -17358,8 +17362,8 @@ TypeChecker::OverloadMatch TypeChecker::specializeGenericExplicit(
     // type params -- would report "expected 0, got 1" for a well-formed `f<7>(x)`,
     // including the constructor of a generic struct, since `T<N>(...)` arrives here
     // like any other explicit specialization.
-    const auto& typeParamNames = astTemplate->functionDecl.typeParams;
-    const auto& valueParamNames = astTemplate->functionDecl.valueParams;
+    const auto& typeParamNames = astTemplate->functionDecl->typeParams;
+    const auto& valueParamNames = astTemplate->functionDecl->valueParams;
     const size_t expectedArgs = typeParamNames.size() + valueParamNames.size();
     if (explicitTypes.size() != expectedArgs) {
         diag.error(Strng("Wrong number of generic arguments for '") + name.c_str() +
@@ -17454,7 +17458,7 @@ std::vector<TypeInfo::ConstPointer> TypeChecker::specializationKey(
     // bound value as a type. concreteTypes itself stays type args only (the return type
     // uses it). With no value params specKey == concreteTypes -- identical behaviour.
     std::vector<TypeInfo::ConstPointer> specKey = concreteTypes;
-    size_t nVp = astTemplate->functionDecl.valueParams.size();
+    size_t nVp = astTemplate->functionDecl->valueParams.size();
     for (size_t vi = 0; vi < nVp; ++vi) {
         int64_t v = 0;
         auto vit = valueParamBindings_.find(vi);
@@ -17505,9 +17509,9 @@ std::unique_ptr<Node> TypeChecker::buildSpecializedAst(
     auto specializedAst = astTemplate->clone();
     substituteTypesInNode(*specializedAst, bindings, genericModule);
     rewriteStructCasts(*specializedAst);
-    specializedAst->functionDecl.type = funcType;
-    specializedAst->functionDecl.typeParams.clear();
-    specializedAst->functionDecl.name = name;
+    specializedAst->functionDecl->type = funcType;
+    specializedAst->functionDecl->typeParams.clear();
+    specializedAst->functionDecl->name = name;
 
     // NTTP: realise each value-param as an injected `size_t <name> =
     // <bound value>;` const at the TOP of the specialized body. The
@@ -17516,10 +17520,10 @@ std::unique_ptr<Node> TypeChecker::buildSpecializedAst(
     // normal local-var handling, and folds in IRGen. Signature
     // value-param buffer types were already folded to concrete sizes
     // by substituteType above.
-    if (!specializedAst->functionDecl.valueParams.empty()
-        && specializedAst->functionDecl.body
-        && specializedAst->functionDecl.body->kind == NodeKind::BLOCK) {
-        const auto& vps = specializedAst->functionDecl.valueParams;
+    if (!specializedAst->functionDecl->valueParams.empty()
+        && specializedAst->functionDecl->body
+        && specializedAst->functionDecl->body->kind == NodeKind::BLOCK) {
+        const auto& vps = specializedAst->functionDecl->valueParams;
         std::vector<int64_t> values;
         for (size_t vi = 0; vi < vps.size(); ++vi) {
             // EVERY ONE BOUND, or the specialization is wrong: an unbound value parameter would
@@ -17527,14 +17531,14 @@ std::unique_ptr<Node> TypeChecker::buildSpecializedAst(
             auto vit = valueParamBindings_.find(vi);
             if (vit == valueParamBindings_.end())
                 throw std::runtime_error(std::string("specializing '")
-                    + specializedAst->functionDecl.name.c_str() + "': value parameter '"
+                    + specializedAst->functionDecl->name.c_str() + "': value parameter '"
                     + vps[vi].c_str() + "' was never bound");
             values.push_back(vit->second);
         }
-        prependValueParamConsts(*specializedAst->functionDecl.body, vps, values,
+        prependValueParamConsts(*specializedAst->functionDecl->body, vps, values,
                                 callables.types().builtins().t_size_t);
     }
-    specializedAst->functionDecl.valueParams.clear();
+    specializedAst->functionDecl->valueParams.clear();
     return specializedAst;
 }
 
@@ -17702,7 +17706,7 @@ CallableInfo* TypeChecker::registerSpecialization(
                  << " isInline=" << existingCallable->isInline
                  << " hotOnly=" << existingCallable->inlineHotOnly
                  << " currentModule='" << currentModuleName_.c_str()
-                 << "' inFunction='" << (currentFunction ? currentFunction->functionDecl.name.c_str() : "")
+                 << "' inFunction='" << (currentFunction ? currentFunction->functionDecl->name.c_str() : "")
                  << "'");
         specializedCallable = existingCallable;
     } else if (generic->operatorFlag) {
@@ -17710,9 +17714,9 @@ CallableInfo* TypeChecker::registerSpecialization(
     } else {
         specializedCallable = callables.registerFunction(name, concreteSig, genericModule, mangledName);
     }
-    specializedAst->functionDecl.mangledName = specializedCallable->mangledName;
+    specializedAst->functionDecl->mangledName = specializedCallable->mangledName;
     specializedCallable->instantiation = true;
-    specializedCallable->noDiscard = specializedAst->functionDecl.noDiscard;
+    specializedCallable->noDiscard = specializedAst->functionDecl->noDiscard;
     specializedCallable->specializationArgs = specKey;
     // A private template's instance is as private as the template.
     specializedCallable->privateToModule = generic->privateToModule;
@@ -17745,7 +17749,7 @@ void TypeChecker::checkSpecializedBody(
     // same type.
     std::optional<BodyContextScope> bodyContext;
     bodyContext.emplace(*this, specializedAst);
-    insideInlineFunction_ = specializedAst->functionDecl.isInline;   // its own, not the instantiating site's
+    insideInlineFunction_ = specializedAst->functionDecl->isInline;   // its own, not the instantiating site's
     // TRANSPORTED. This body was written in the template's module and is being
     // checked HERE, at the site that instantiated it, with that site's locals
     // still on the scope stack -- which is why the injection below exists at
@@ -17757,7 +17761,7 @@ void TypeChecker::checkSpecializedBody(
     // `status.set_spans(s, text)` inside the template's module would become
     // UFCS on an int, an error naming a function the application never called.
     enterTransportedScope();
-    CheckedAsModule asTemplateModule(*this, genericModule, &bindings, &generic->genericAst->functionDecl.typeParams);
+    CheckedAsModule asTemplateModule(*this, genericModule, &bindings, &generic->genericAst->functionDecl->typeParams);
 
     // Inject module globals the body relies on (e.g., ARRAY_MIN_CAP from
     // the array module). Without these, bodies that reference module-
@@ -17766,17 +17770,17 @@ void TypeChecker::checkSpecializedBody(
         declare(gname, gtype);
     }
 
-    for (size_t i = 0; i < specializedAst->functionDecl.paramNames.size(); ++i) {
+    for (size_t i = 0; i < specializedAst->functionDecl->paramNames.size(); ++i) {
         auto paramType = funcType->fields.types[i + 1];
-        declareParam(specializedAst->functionDecl.paramNames[i], paramType, false);
+        declareParam(specializedAst->functionDecl->paramNames[i], paramType, false);
     }
     size_t errorsBefore = diag.numErrors();
     SourceLocation site = callables.types().instantiationSite;
-    checkBlock(*specializedAst->functionDecl.body);
-    checkReturnsOnAllPaths(*specializedAst->functionDecl.body, funcType->fields.types[0],
+    checkBlock(*specializedAst->functionDecl->body);
+    checkReturnsOnAllPaths(*specializedAst->functionDecl->body, funcType->fields.types[0],
                            *specializedAst,
-                           "function '" + std::string(specializedAst->functionDecl.name.c_str()) + "'");
-    warnFlow(*specializedAst->functionDecl.body);
+                           "function '" + std::string(specializedAst->functionDecl->name.c_str()) + "'");
+    warnFlow(*specializedAst->functionDecl->body);
     noteInstantiation(diag, errorsBefore, *specializedAst, site);
 
     leaveScope();
@@ -17784,12 +17788,12 @@ void TypeChecker::checkSpecializedBody(
 
     // DIVERGENCE, per specialization: `_bounds_fail<T>` is generic, so the concrete body is
     // only available here. Same inference as the non-generic path.
-    if (specializedAst && specializedAst->functionDecl.body &&
-        alwaysDiverges(*specializedAst->functionDecl.body)) {
+    if (specializedAst && specializedAst->functionDecl->body &&
+        alwaysDiverges(*specializedAst->functionDecl->body)) {
         specializedCallable->noReturn = true;
     }
     if (specializedAst) rejectUnconditionalRecursion(*specializedAst, specializedCallable);
-    if (specializedAst && specializedAst->functionDecl.body)
+    if (specializedAst && specializedAst->functionDecl->body)
         noteBorrowBody(specializedCallable, specializedAst);
 }
 
@@ -17822,8 +17826,8 @@ void TypeChecker::chooseSpecializationInline(
         facts.bodyRemovable = false;
         stampInlineFacts(*specializedCallable, facts);
     };
-    stampSelfCost(*specializedCallable, specializedAst->functionDecl);
-    if (specializedAst->functionDecl.body) measurePendingCallees(*specializedAst->functionDecl.body);
+    stampSelfCost(*specializedCallable, *specializedAst->functionDecl);
+    if (specializedAst->functionDecl->body) measurePendingCallees(*specializedAst->functionDecl->body);
     const char* inlineArm = "out-of-line";
     if (servedExpandable) {
         // The builder's verdict, not a re-derivation (as recheckConcreteInline): only the
@@ -17836,7 +17840,7 @@ void TypeChecker::chooseSpecializationInline(
             specializedCallable->inlineHotOnly = true;
         specializedCallable->declAst = specializedAst;
         stampSpecFacts();
-    } else if (specializedAst->functionDecl.isInline) {
+    } else if (specializedAst->functionDecl->isInline) {
         inlineArm = "declared-inline";
         specializedCallable->isInline = true;
         specializedCallable->declAst = specializedAst;
@@ -17892,10 +17896,10 @@ void TypeChecker::queueSpecialization(CallableInfo* specializedCallable,
     // A DESTRUCTOR under inline-drops likewise: a DROP without a template still calls it.
     static const bool inlineLifecycle = kInlineLifecycle.asBool();
     static const bool inlineDrops = kInlineDrops.asBool();
-    const bool ctorNeedsBody = inlineLifecycle && specializedAst->functionDecl.type &&
-        CallableRegistry::classifyAsCtor(specializedAst->functionDecl.name,
-                                         specializedAst->functionDecl.type->fields.types);
-    const bool dtorNeedsBody = inlineDrops && specializedAst->functionDecl.name == sym::KW_DESTRUCTOR;
+    const bool ctorNeedsBody = inlineLifecycle && specializedAst->functionDecl->type &&
+        CallableRegistry::classifyAsCtor(specializedAst->functionDecl->name,
+                                         specializedAst->functionDecl->type->fields.types);
+    const bool dtorNeedsBody = inlineDrops && specializedAst->functionDecl->name == sym::KW_DESTRUCTOR;
     if (linkedFunction(specializedCallable) ||
         (specializedCallable->isInline && !ctorNeedsBody && !dtorNeedsBody)) {
         callables.ownAst(std::move(specializedAst));

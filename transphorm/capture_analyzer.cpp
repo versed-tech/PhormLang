@@ -295,10 +295,10 @@ void CaptureAnalyzer::collectReferencedIdentifiers(
         break;
 
     case NodeKind::FOREACH_STMT:
-        if (node.forEachStmt.source) {
-            collectReferencedIdentifiers(*node.forEachStmt.source, referenced);
+        if (node.forEachStmt->source) {
+            collectReferencedIdentifiers(*node.forEachStmt->source, referenced);
         }
-        collectReferencedIdentifiers(*node.forEachStmt.body, referenced);
+        collectReferencedIdentifiers(*node.forEachStmt->body, referenced);
         break;
 
     case NodeKind::RANGE_FOR_STMT:
@@ -360,10 +360,10 @@ void CaptureAnalyzer::collectReferencedIdentifiers(
         // made the enclosing closure capture an outer variable of the same name --
         // refused outright when that variable cannot be copied.
         References inner;
-        collectReferencedIdentifiers(*node.closure.body, inner);
+        collectReferencedIdentifiers(*node.closure->body, inner);
         SymbolSet own;
-        collectLocalDefinitions(*node.closure.body, own);
-        own.insert(node.closure.paramNames.begin(), node.closure.paramNames.end());
+        collectLocalDefinitions(*node.closure->body, own);
+        own.insert(node.closure->paramNames.begin(), node.closure->paramNames.end());
         for (ISymbol name : inner.values) {
             if (own.count(name) == 0) referenced.values.insert(name);
         }
@@ -385,7 +385,7 @@ void CaptureAnalyzer::collectReferencedIdentifiers(
         // The asm body's own operands need no walk -- they name machine
         // registers and block-local `local` slots, neither of which is a Phorm
         // variable that could be captured.
-        for (const auto& c : node.asmBlock.constraints) {
+        for (const auto& c : node.asmBlock->constraints) {
             if (c.valueExpr) collectReferencedIdentifiers(*c.valueExpr, referenced);
         }
         break;
@@ -445,11 +445,11 @@ void CaptureAnalyzer::collectLocalDefinitions(
 
     case NodeKind::FOREACH_STMT:
         // For-each loop variable is local
-        locals.insert(node.forEachStmt.elementName);
-        if (!node.forEachStmt.indexName.empty()) {
-            locals.insert(node.forEachStmt.indexName);
+        locals.insert(node.forEachStmt->elementName);
+        if (!node.forEachStmt->indexName.empty()) {
+            locals.insert(node.forEachStmt->indexName);
         }
-        collectLocalDefinitions(*node.forEachStmt.body, locals);
+        collectLocalDefinitions(*node.forEachStmt->body, locals);
         break;
 
     case NodeKind::RANGE_FOR_STMT:

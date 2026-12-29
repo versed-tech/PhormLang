@@ -945,6 +945,9 @@
     <ClInclude Include="scope_set.h">
       <Filter>Header Files</Filter>
     </ClInclude>
+    <ClInclude Include="owning_ptr.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
     <ClInclude Include="line_align.h">
       <Filter>Header Files</Filter>
     </ClInclude>

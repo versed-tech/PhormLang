@@ -2084,9 +2084,9 @@ BorrowOriginSet BorrowInference::valueOf(const Node& e) {
         case NodeKind::MEMBER_ACCESS:
             return valueMemberAccess(e);
         case NodeKind::CLOSURE:
-            return capturedContents(e.closure.capturedNames);
+            return capturedContents(e.closure->capturedNames);
         case NodeKind::COROUTINE_LITERAL:
-            return capturedContents(e.coroutineLiteral.capturedNames);
+            return capturedContents(e.coroutineLiteral->capturedNames);
         case NodeKind::BLOCK_EXPR:
             return valueBlockExpr(e);
         case NodeKind::ENUM_VARIANT_EXPR: {
@@ -2308,16 +2308,16 @@ void BorrowInference::stmtForEach(const Node& s) {
     // Only a coroutine's for-each is still one here (the checker desugars every other
     // into ordinary declarations). The element is the yielded value, a local of the
     // loop: it points at what the coroutine reaches, and a view of it dies with it.
-    BorrowOriginSet src = closure(objectsOf(place(*s.forEachStmt.source)));
-    src.addAll(closure(value(*s.forEachStmt.source)), nullptr);
+    BorrowOriginSet src = closure(objectsOf(place(*s.forEachStmt->source)));
+    src.addAll(closure(value(*s.forEachStmt->source)), nullptr);
     pushScope();
-    addContents(declare(&s.forEachStmt, s.forEachStmt.elementName, nullptr, s.getLocation()),
+    addContents(declare(&*s.forEachStmt, s.forEachStmt->elementName, nullptr, s.getLocation()),
                 kWholeField, src);
-    if (s.forEachStmt.hasIndex)
-        declare(&s.forEachStmt.indexName, s.forEachStmt.indexName, types_.builtins().t_size_t,
+    if (s.forEachStmt->hasIndex)
+        declare(&s.forEachStmt->indexName, s.forEachStmt->indexName, types_.builtins().t_size_t,
                 s.getLocation());
-    if (checking_) walkLoop(nullptr, *s.forEachStmt.body, nullptr, s.forEachStmt.label, false);
-    else stmt(*s.forEachStmt.body);
+    if (checking_) walkLoop(nullptr, *s.forEachStmt->body, nullptr, s.forEachStmt->label, false);
+    else stmt(*s.forEachStmt->body);
     popScope();
     popFrame();
 }
@@ -2369,9 +2369,9 @@ void BorrowInference::stmtSwitch(const Node& s) {
 
 void BorrowInference::stmtAsm(const Node& s) {
     BorrowOriginSet in;
-    for (const AsmConstraint& c : s.asmBlock.constraints)
+    for (const AsmConstraint& c : s.asmBlock->constraints)
         if (c.kind == AsmConstraintKind::In && c.valueExpr) in.addAll(value(*c.valueExpr), nullptr);
-    for (const AsmConstraint& c : s.asmBlock.constraints) {
+    for (const AsmConstraint& c : s.asmBlock->constraints) {
         if (!c.valueExpr) continue;
         if (trace_) traceSite_ = std::string("line ") + std::to_string(s.line) + " asm";
         if (c.kind == AsmConstraintKind::Out) store(place(*c.valueExpr), in);
@@ -2790,7 +2790,7 @@ void BorrowInference::walkLoop(const Node* cond, const Node& body, const Node* i
 std::vector<BorrowFinding> BorrowInference::check(const Node& decl) {
     if (decl.kind != NodeKind::FUNCTION_DECL)
         throw std::logic_error("borrow check: a body that is not a FUNCTION_DECL");
-    const FunctionDeclData& fd = decl.functionDecl;
+    const FunctionDeclData& fd = *decl.functionDecl;
     beginFunction(fd);
     fnDecl_ = &decl;
     checking_ = true;
@@ -2809,7 +2809,7 @@ std::vector<BorrowFinding> BorrowInference::check(const Node& decl) {
 BorrowFacts BorrowInference::infer(const Node& decl, std::vector<const CallableInfo*>& callees) {
     if (decl.kind != NodeKind::FUNCTION_DECL)
         throw std::logic_error("borrow inference: a body that is not a FUNCTION_DECL");
-    const FunctionDeclData& fd = decl.functionDecl;
+    const FunctionDeclData& fd = *decl.functionDecl;
     beginFunction(fd);
     fnDecl_ = &decl;
     callees_ = &callees;

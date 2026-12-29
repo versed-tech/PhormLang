@@ -58,7 +58,7 @@ void IRGen::genActorFunctionDecl(const Node& decl) {
     assert(decl.kind == NodeKind::ACTOR_FUNCTION_DECL);
     GenNodeFrame frame(this, decl);   // the opener of the body's outermost scope
 
-    const auto& ad = decl.actorFunctionDecl;
+    const auto& ad = *decl.actorFunctionDecl;
 
     // Actor functions return void
     TypeInfo::ConstPointer returnType = types_.builtins().t_void;
@@ -2364,7 +2364,7 @@ std::optional<int64_t> IRGen::evaluateSyntaxSource(Node& sourceExpr,
     switch (sourceExpr.kind) {
     case NodeKind::CALL:        srcType = sourceExpr.call.inferredType; break;
     case NodeKind::IDENTIFIER:  srcType = sourceExpr.identifier.inferredType; break;
-    case NodeKind::QUOTE_EXPR:  srcType = sourceExpr.quoteExpr.inferredType; break;
+    case NodeKind::QUOTE_EXPR:  srcType = sourceExpr.quoteExpr->inferredType; break;
     default:                    srcType = nullptr; break;
     }
     if (srcType != b.t_syntax) {

@@ -658,11 +658,11 @@ private:
             scopes_.pop_back();
             break;
         case NodeKind::FOREACH_STMT:
-            if (s.forEachStmt.source) expr(*s.forEachStmt.source);
+            if (s.forEachStmt->source) expr(*s.forEachStmt->source);
             scopes_.emplace_back();
-            declareUntracked(s.forEachStmt.elementName);
-            if (s.forEachStmt.hasIndex) declareUntracked(s.forEachStmt.indexName);
-            loop(s, nullptr, *s.forEachStmt.body, nullptr, false, true);
+            declareUntracked(s.forEachStmt->elementName);
+            if (s.forEachStmt->hasIndex) declareUntracked(s.forEachStmt->indexName);
+            loop(s, nullptr, *s.forEachStmt->body, nullptr, false, true);
             scopes_.pop_back();
             break;
         case NodeKind::BREAK_STMT:
@@ -704,7 +704,7 @@ private:
             if (s.yieldStmt.value) expr(*s.yieldStmt.value);
             break;
         case NodeKind::ASM_BLOCK:
-            for (const AsmConstraint& c : s.asmBlock.constraints) {
+            for (const AsmConstraint& c : s.asmBlock->constraints) {
                 if (!c.valueExpr) continue;
                 if (c.kind == AsmConstraintKind::Out) target(*c.valueExpr, Store::Value);
                 else if (c.kind == AsmConstraintKind::In) expr(*c.valueExpr);
@@ -825,10 +825,10 @@ private:
             if (e.lambda.body) nestedBody(*e.lambda.body);
             return;
         case NodeKind::CLOSURE:
-            if (e.closure.body) nestedBody(*e.closure.body);
+            if (e.closure->body) nestedBody(*e.closure->body);
             return;
         case NodeKind::COROUTINE_LITERAL:
-            if (e.coroutineLiteral.body) nestedBody(*e.coroutineLiteral.body);
+            if (e.coroutineLiteral->body) nestedBody(*e.coroutineLiteral->body);
             return;
         // Compile time: the body runs in the interpreter, a quote is a template.
         case NodeKind::RUN_EXPR:

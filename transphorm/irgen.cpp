@@ -846,7 +846,7 @@ bool IRGen::helpUntilBackendTail(ISymbol module) {
 const Node* IRGen::pendingSpecAst(ISymbol mangledName, ISymbol module) {
     for (const auto& spec : callables_.getPendingSpecializations())
         if (spec.module == module && spec.ast && spec.ast->kind == NodeKind::FUNCTION_DECL
-            && spec.ast->functionDecl.mangledName == mangledName && !spec.ast->functionDecl.isInline)
+            && spec.ast->functionDecl->mangledName == mangledName && !spec.ast->functionDecl->isInline)
             return spec.ast.get();
     return nullptr;
 }
@@ -1021,7 +1021,7 @@ bool IRGen::buildSpecLocally(ISymbol mangledName, ISymbol templateModule) {
     // Its body is being generated further up this stack (it needs itself): served, once.
     if (specsBuilding_.count(specCi)) return true;
     // `= delete`: it never gets a body (genFunction lowers nothing), so it is never served.
-    if (specAst->functionDecl.deleted) return false;
+    if (specAst->functionDecl->deleted) return false;
 
     // In the no-execution window (deferGlueBuild_) the front end needs only the callable, which the
     // type checker registered and every Pass-3 CALL site links to; nothing runs a body before Pass 4.
@@ -2488,11 +2488,11 @@ void IRGen::dropCalledOnceBodies(const Program& program) {
         const Node* target = stmt.get();
         if (target->kind == NodeKind::EXPORT_DECL && target->exportDecl.declaration)
             target = target->exportDecl.declaration.get();
-        if (target->kind != NodeKind::FUNCTION_DECL || !target->functionDecl.body) continue;
-        const CallableInfo* ci = callables_.get(target->functionDecl.mangledName, moduleName_);
+        if (target->kind != NodeKind::FUNCTION_DECL || !target->functionDecl->body) continue;
+        const CallableInfo* ci = callables_.get(target->functionDecl->mangledName, moduleName_);
         const bool builtHere = linkedFunction(ci) != nullptr;
         const bool travels = ci && !ci->inlineBodyRemovable && (ci->isInline || ci->inlineHotOnly);
-        if (!builtHere || travels) collect(*target->functionDecl.body);
+        if (!builtHere || travels) collect(*target->functionDecl->body);
     }
 
     FlatSet<const CallableInfo*> done;
@@ -2540,7 +2540,7 @@ void IRGen::indexComptimePrefixDecls(const Program& program) {
     for (const auto& stmt : program.statements) {
         const Node* d = stmt.get();
         if (d->kind == NodeKind::EXPORT_DECL && d->exportDecl.declaration) d = d->exportDecl.declaration.get();
-        if (d->kind != NodeKind::FUNCTION_DECL || !d->functionDecl.typeParams.empty()) continue;
+        if (d->kind != NodeKind::FUNCTION_DECL || !d->functionDecl->typeParams.empty()) continue;
         if (const CallableInfo* ci = callables_.callableForDecl(*d, comptimeUnit_)) comptimePrefixDecls_[ci] = d;
     }
 }
@@ -2570,7 +2570,7 @@ void IRGen::collectEntryExitHooks(const Program& program) {
         if (target->kind == NodeKind::EXPORT_DECL && target->exportDecl.declaration)
             target = target->exportDecl.declaration.get();
         if (target->kind != NodeKind::FUNCTION_DECL) continue;
-        const auto& fd = target->functionDecl;
+        const auto& fd = *target->functionDecl;
         if (!fd.onEntry && !fd.onExit) continue;
         // The comptime sandbox never runs hooks (its __phorm_entry is discarded),
         // and its throwaway IR carries a prefix of decls -- possibly an imported
@@ -2611,7 +2611,7 @@ void IRGen::indexOwnCoroutineDecls(const Program& program) {
         if (target->kind == NodeKind::EXPORT_DECL && target->exportDecl.declaration)
             target = target->exportDecl.declaration.get();
         if (target->kind != NodeKind::COROUTINE_FUNCTION_DECL) continue;
-        const auto& coro = target->coroutineFunctionDecl;
+        const auto& coro = *target->coroutineFunctionDecl;
         if (const CallableInfo* ci = callables_.get(suspendableWrapperName(coro.name, coro.type), moduleName_))
             coroutineDecls_[ci] = target;
     }
@@ -2619,7 +2619,7 @@ void IRGen::indexOwnCoroutineDecls(const Program& program) {
 
 void IRGen::genOwnCoroutineDecl(const Node& decl) {
     // Already built into THIS IR by a #run's demand (as genProgramFunctions skips a function).
-    const auto& coro = decl.coroutineFunctionDecl;
+    const auto& coro = *decl.coroutineFunctionDecl;
     if (builtInThisIr(callables_.get(suspendableWrapperName(coro.name, coro.type), moduleName_))) return;
     homeSource_ = !moduleName_.empty();
     genCoroutineFunctionDecl(decl);
@@ -2637,27 +2637,27 @@ void IRGen::genProgramFunctions(const Program& program) {
 
         if (target->kind == NodeKind::FUNCTION_DECL) {
             // Skip inline functions (expanded at call sites, not compiled standalone)
-            if (target->functionDecl.isInline) continue;
+            if (target->functionDecl->isInline) continue;
 
             // Skip generic function templates (they produce no IR). A value-param-only
             // generic (`function<size_t N>`, empty typeParams) is equally a template --
             // its body references N, realised as an injected const only in each
             // specialization. Compiling the template directly would hit "Unknown
             // variable N" in IRGen.
-            if (!target->functionDecl.typeParams.empty()
-                || !target->functionDecl.valueParams.empty()) continue;
+            if (!target->functionDecl->typeParams.empty()
+                || !target->functionDecl->valueParams.empty()) continue;
 
             // Skip template ctor/dtor for generic structs (specialized later
             // via pending specializations). Constructors recognized by shape
             // (`function T(args...) -> T` with TYPE_PARAM in T's fields);
             // destructors by name (KW_DESTRUCTOR).
             {
-                const auto& paramTypes = target->functionDecl.type->fields.types;
+                const auto& paramTypes = target->functionDecl->type->fields.types;
                 const TypeInfo* tmplStruct = nullptr;
                 if (auto ctorStructType = CallableRegistry::classifyAsCtor(
-                        target->functionDecl.name, paramTypes)) {
+                        target->functionDecl->name, paramTypes)) {
                     tmplStruct = ctorStructType->unwrap();
-                } else if (target->functionDecl.name == sym::KW_DESTRUCTOR
+                } else if (target->functionDecl->name == sym::KW_DESTRUCTOR
                            && paramTypes.size() >= 2 && paramTypes[1]->isPointer() && paramTypes[1]->base) {
                     tmplStruct = paramTypes[1]->base->unwrap();
                 }
@@ -2673,12 +2673,12 @@ void IRGen::genProgramFunctions(const Program& program) {
             // Already built into THIS IR on demand, by a #run that called it before Pass 3 got
             // here (evaluateRunBlock's demand BFS). A second genFunction appends a second body
             // under the same name and funcId, and the pmod then carries both in an arbitrary order.
-            if (builtInThisIr(callables_.get(target->functionDecl.mangledName, moduleName_))) continue;
+            if (builtInThisIr(callables_.get(target->functionDecl->mangledName, moduleName_))) continue;
 
             uint64_t _tIr = kTimingsDetail ? compile_timing::now_ns() : 0;
             genFunction(*target, moduleName_);
             if (kTimingsDetail)
-                compile_timing::recordIrgenFunc(moduleName_, target->functionDecl.name,
+                compile_timing::recordIrgenFunc(moduleName_, target->functionDecl->name,
                                                 compile_timing::now_ns() - _tIr);
         }
         else if (target->kind == NodeKind::COROUTINE_FUNCTION_DECL) {
@@ -2697,17 +2697,17 @@ void IRGen::genPendingSpecializations() {
     for (const auto& spec : callables_.getPendingSpecializations()) {
         if (spec.ast->kind == NodeKind::FUNCTION_DECL) {
             if (!spec.compiles()) {
-                PMOD_LOG("  skipping inline specialization: " << spec.ast->functionDecl.name.c_str());
+                PMOD_LOG("  skipping inline specialization: " << spec.ast->functionDecl->name.c_str());
                 continue;
             }
             // Single serve path: already-linked CI, or consume/helpUntil/build via the canonical spec
             // store, before falling back to a direct build. Prevents a build-order-divergent second copy.
-            if (servePendingSpec(spec.ast->functionDecl.mangledName, spec.module)) continue;
-            PMOD_LOG("  compiling specialization: " << spec.ast->functionDecl.name.c_str());
+            if (servePendingSpec(spec.ast->functionDecl->mangledName, spec.module)) continue;
+            PMOD_LOG("  compiling specialization: " << spec.ast->functionDecl->name.c_str());
             uint64_t _tIr = kTimingsDetail ? compile_timing::now_ns() : 0;
             genFunction(*spec.ast, spec.module);
             if (kTimingsDetail)
-                compile_timing::recordIrgenFunc(spec.module, spec.ast->functionDecl.name,
+                compile_timing::recordIrgenFunc(spec.module, spec.ast->functionDecl->name,
                                                 compile_timing::now_ns() - _tIr);
         } else {
             PMOD_LOG("  skipping non-FUNCTION_DECL specialization kind=" << static_cast<int>(spec.ast->kind));
@@ -6943,8 +6943,8 @@ void IRGen::scanForByRefVarsNode(const Node& node, std::vector<const Node*>& wor
             break;
 
         case NodeKind::FOREACH_STMT:
-            scanForByRefVars(*node.forEachStmt.source);
-            scanForByRefVars(*node.forEachStmt.body);
+            scanForByRefVars(*node.forEachStmt->source);
+            scanForByRefVars(*node.forEachStmt->body);
             break;
 
         case NodeKind::SWITCH_STMT:
@@ -7010,7 +7010,7 @@ void IRGen::scanForByRefVarsNode(const Node& node, std::vector<const Node*>& wor
             // iteration, silently discarding whatever the asm accumulated
             // through the pointer. The asm body's own operands need no scan:
             // they name machine registers, not Phorm variables.
-            for (const auto& c : node.asmBlock.constraints) {
+            for (const auto& c : node.asmBlock->constraints) {
                 if (c.valueExpr) scanForByRefVars(*c.valueExpr);
             }
             break;
@@ -7219,7 +7219,7 @@ void IRGen::collectReturnStmts(const Node& node, std::vector<const Node*>& retur
             break;
 
         case NodeKind::FOREACH_STMT:
-            collectReturnStmts(*node.forEachStmt.body, returns);
+            collectReturnStmts(*node.forEachStmt->body, returns);
             break;
 
         case NodeKind::SWITCH_STMT:
@@ -7382,7 +7382,7 @@ void IRGen::genFunction(const Node& decl, ISymbol module) {
         ~InProgress() { if (pushed) t_genInProgress.pop_back(); }
     } inProgress;
 
-    const auto& fd = decl.functionDecl;
+    const auto& fd = *decl.functionDecl;
     CTRACE_D("genFunction", fd.mangledName.c_str());
     // A charging version is generated from the same declaration under its own name
     // (chargingVersion). Taken first, so no early return leaves it for another function.
@@ -7923,7 +7923,7 @@ const CallableInfo* IRGen::genSuspendableFunctionDecl(ISymbol name, TypeInfo::Co
 void IRGen::genCoroutineFunctionDecl(const Node& decl) {
     assert(decl.kind == NodeKind::COROUTINE_FUNCTION_DECL);
     GenNodeFrame frame(this, decl);   // the opener of the body's outermost scope
-    const auto& coro = decl.coroutineFunctionDecl;
+    const auto& coro = *decl.coroutineFunctionDecl;
     // Coroutine FUNCTION decl (vs literal) — body still captures via
     // __env for any closed-over state, so flag it Coroutine | Closure.
     const bool chargingVersion = !mangledNameOverride_.empty();

@@ -197,7 +197,7 @@ VReg IRGen::envValueWord(const VarInfo& info, TypeInfo::ConstPointer type) {
 
 VReg IRGen::genClosure(const Node& expr) {
     assert(expr.kind == NodeKind::CLOSURE);
-    const auto& closure = expr.closure;
+    const auto& closure = *expr.closure;
 
     // 1. Build environment layout from captured variables
     CaptureInfo captureInfo;
@@ -599,7 +599,7 @@ const CallableInfo* IRGen::genClosureEnvCopyFn(const std::string& baseName,
 
 VReg IRGen::genCoroutineLiteral(const Node& expr) {
     assert(expr.kind == NodeKind::COROUTINE_LITERAL);
-    const auto& coroLit = expr.coroutineLiteral;
+    const auto& coroLit = *expr.coroutineLiteral;
 
     // 1. Build environment layout from captured variables
     CaptureInfo captureInfo;

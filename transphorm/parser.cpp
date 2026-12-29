@@ -3040,9 +3040,9 @@ bool Parser::parseMarkedDecl(const char* prefix, std::unique_ptr<Node>& decl) {
         return false;
     }
     if (decl) {
-        decl->functionDecl.isInline = isInline;
-        decl->functionDecl.noInline = noInline;
-        decl->functionDecl.noDiscard = noDiscard;
+        decl->functionDecl->isInline = isInline;
+        decl->functionDecl->noInline = noInline;
+        decl->functionDecl->noDiscard = noDiscard;
     }
     return true;
 }
@@ -3816,22 +3816,22 @@ std::unique_ptr<Node> Parser::parseFunctionDecl() {
     // At its `function` keyword, before any copy of it is kept: a caller that wraps the
     // declaration (`export`, `#inline`) stamps only the wrapper.
     setLoc(node, startTok);
-    node->functionDecl.deleted = isDeleted;
-    node->functionDecl.typeParams = std::move(typeParams);
-    node->functionDecl.valueParams = std::move(valueParamsOrdered);
+    node->functionDecl->deleted = isDeleted;
+    node->functionDecl->typeParams = std::move(typeParams);
+    node->functionDecl->valueParams = std::move(valueParamsOrdered);
     // Hygiene -- parameters are all bound in the function's own
     // scope (the `fnScope` HygieneScopeGuard at function entry). All
     // params share that scope set.
-    node->functionDecl.paramScopeSet = currentScopeSet();
+    node->functionDecl->paramScopeSet = currentScopeSet();
     if (preamble.nameExpr) {
-        node->functionDecl.nameExpr = std::move(preamble.nameExpr);
+        node->functionDecl->nameExpr = std::move(preamble.nameExpr);
     }
     // Transfer the per-param-name splice carrier from the preamble.
     if (!preamble.paramNameExprs.empty()) {
-        node->functionDecl.paramNameExprs = std::move(preamble.paramNameExprs);
+        node->functionDecl->paramNameExprs = std::move(preamble.paramNameExprs);
     }
-    node->functionDecl.paramTypeExprs = std::move(preamble.paramTypeExprs);
-    node->functionDecl.returnTypeExpr = std::move(preamble.returnTypeExpr);
+    node->functionDecl->paramTypeExprs = std::move(preamble.paramTypeExprs);
+    node->functionDecl->returnTypeExpr = std::move(preamble.returnTypeExpr);
 
     // Generic-template constructor registration. If this is a
     // `function<T,…> BaseName(…) -> BaseName<…>` declaration whose return
@@ -3839,7 +3839,7 @@ std::unique_ptr<Node> Parser::parseFunctionDecl() {
     // template ctor on the generic so monomorphization can replay it for
     // each specialization (mirrors parseDestructorDecl's dtor template
     // hook).
-    if (!node->functionDecl.typeParams.empty() && function_type
+    if (!node->functionDecl->typeParams.empty() && function_type
         && !function_type->fields.types.empty()) {
         auto retType = function_type->fields.types[0];
         auto& types = lexer.callables().types();
@@ -3911,7 +3911,7 @@ std::unique_ptr<Node> Parser::parseDestructorDecl() {
     auto node = Node::makeFunctionDecl(ISymbol::intern("destructor"), function_type,
                                        paramNames, std::move(body));
     setLoc(node, startTok);   // as parseFunctionDecl: before the generic copy is kept
-    node->functionDecl.typeParams = std::move(typeParams);
+    node->functionDecl->typeParams = std::move(typeParams);
     // Carry the value params onto the node the way the `function<...>` path
     // does: specialization realises each as an injected `const size_t N = <v>;`
     // at the top of the body, and without this list the body cannot name N.
@@ -3919,7 +3919,7 @@ std::unique_ptr<Node> Parser::parseDestructorDecl() {
     {
         std::vector<ISymbol> vpOrdered(dtorValueParamCount);
         for (const auto& [vpName, vpIdx] : valueParamScope_) vpOrdered[vpIdx] = vpName;
-        node->functionDecl.valueParams = std::move(vpOrdered);
+        node->functionDecl->valueParams = std::move(vpOrdered);
     }
     valueParamScope_.clear();
 
@@ -4128,17 +4128,17 @@ std::unique_ptr<Node> Parser::parseOperatorDecl() {
 
     auto node = Node::makeOperatorDecl(lexeme, function_type, paramNames, std::move(body), fixity);
     setLoc(node, startTok);   // as parseFunctionDecl
-    node->functionDecl.typeParams = std::move(typeParams);
+    node->functionDecl->typeParams = std::move(typeParams);
     {
         std::vector<ISymbol> vpOrdered(opValueParamCount);
         for (const auto& [vpName, vpIdx] : valueParamScope_) vpOrdered[vpIdx] = vpName;
-        node->functionDecl.valueParams = std::move(vpOrdered);
+        node->functionDecl->valueParams = std::move(vpOrdered);
     }
     valueParamScope_.clear();
     // A value-param-only generic (`operator<size_t N>`) is still generic, so the
     // name has to be registered as such or overload resolution never tries to
     // specialize it.
-    if (!node->functionDecl.typeParams.empty() || !node->functionDecl.valueParams.empty())
+    if (!node->functionDecl->typeParams.empty() || !node->functionDecl->valueParams.empty())
         genericFuncNames_.insert(lexeme);
     return node;
 }
@@ -7075,7 +7075,7 @@ std::unique_ptr<Node> Parser::parseEnumDecl() {
         } else {
             // Generic: store as template, do NOT register concrete type
             auto tmpl = Node::makeEnumDecl(enumName, tagType, variants);
-            tmpl->enumDecl.typeParams = typeParams;
+            tmpl->enumDecl->typeParams = typeParams;
             types.registerGenericType(
                 enumName, typeParams, std::move(tmpl), TypeInfo::Kind::ENUM, moduleName_);
         }
@@ -7088,7 +7088,7 @@ std::unique_ptr<Node> Parser::parseEnumDecl() {
 
         // Create AST node (reuse ENUM_DECL — tagType==nullptr signals union)
         auto enumDecl = Node::makeEnumDecl(enumName, tagType, std::move(variants));
-        enumDecl->enumDecl.typeParams = std::move(typeParams);
+        enumDecl->enumDecl->typeParams = std::move(typeParams);
 
         return enumDecl;
 }
@@ -7215,11 +7215,11 @@ std::unique_ptr<Node> Parser::parseStructDecl() {
             // that clone the template AST see the per-field nodes; clone
             // each FIELD_DECL so the returned node can still own its set.
             auto tmpl = Node::makeStructDecl(structName);
-            tmpl->structDecl.typeParams = typeParams;
-            tmpl->structDecl.typeAliases = typeAliases;
-            tmpl->structDecl.fieldDecls.reserve(fieldDecls.size());
+            tmpl->structDecl->typeParams = typeParams;
+            tmpl->structDecl->typeAliases = typeAliases;
+            tmpl->structDecl->fieldDecls.reserve(fieldDecls.size());
             for (const auto& fd : fieldDecls) {
-                tmpl->structDecl.fieldDecls.push_back(fd ? fd->clone() : nullptr);
+                tmpl->structDecl->fieldDecls.push_back(fd ? fd->clone() : nullptr);
             }
             types.registerGenericType(
                 structName, typeParams, std::move(tmpl), TypeInfo::Kind::STRUCT, moduleName_);
@@ -7232,10 +7232,10 @@ std::unique_ptr<Node> Parser::parseStructDecl() {
         valueParamScope_.clear();
 
         auto node = Node::makeStructDecl(structName);
-        node->structDecl.typeParams = std::move(typeParams);
-        node->structDecl.typeAliases = std::move(typeAliases);
-        node->structDecl.fieldDecls = std::move(fieldDecls);
-        if (structNameSplice) node->structDecl.nameExpr = std::move(structNameSplice);
+        node->structDecl->typeParams = std::move(typeParams);
+        node->structDecl->typeAliases = std::move(typeAliases);
+        node->structDecl->fieldDecls = std::move(fieldDecls);
+        if (structNameSplice) node->structDecl->nameExpr = std::move(structNameSplice);
         return node;
 }
 
@@ -7290,7 +7290,7 @@ std::unique_ptr<Node> Parser::parseStructBody(
                 // A GENERIC template keeps the node instead -- it cannot be resolved
                 // until `N` has a value -- and that is safe for the same walks
                 // because they return early on a template
-                // (`if (!structDecl.typeParams.empty()) return;`). The only reader of
+                // (`if (!structDecl->typeParams.empty()) return;`). The only reader of
                 // a template's field list is specialization, which flattens it.
                 const bool concreteCtx = typeParamScope_.empty() && valueParamScope_.empty();
                 if (concreteCtx) {
@@ -8826,12 +8826,12 @@ std::unique_ptr<Node> Parser::parseHookDecl() {
     advance();  // consume "function"
     auto decl = parseFunctionDecl();
     if (!decl) return nullptr;
-    if (!decl->functionDecl.typeParams.empty() || !decl->functionDecl.valueParams.empty()) {
+    if (!decl->functionDecl->typeParams.empty() || !decl->functionDecl->valueParams.empty()) {
         reportError(std::string(directive) + ": cannot annotate a generic function");
         return nullptr;
     }
-    if (isEntry) decl->functionDecl.onEntry = true;
-    else         decl->functionDecl.onExit = true;
+    if (isEntry) decl->functionDecl->onEntry = true;
+    else         decl->functionDecl->onExit = true;
     setLoc(decl, tok);
     return decl;
 }

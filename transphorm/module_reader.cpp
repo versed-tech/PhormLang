@@ -1349,7 +1349,7 @@ bool ModuleReader::readGenericFunctionEntry(uint32_t i, std::vector<ISymbol>& lo
     auto astNode = Node::deserialize(blobStart, blobOffset, entry.astBlobSize, astCtx_);
     if (useTallyOn()) {
         bool generic = !typeParams.empty()
-            || (astNode && !astNode->functionDecl.valueParams.empty());
+            || (astNode && !astNode->functionDecl->valueParams.empty());
         ImportedAstKind kind = entry.role == GFN_CONSTRUCTOR ? ImportedAstKind::CTOR
                              : entry.role == GFN_DESTRUCTOR ? ImportedAstKind::DTOR
                              : generic ? ImportedAstKind::GENERIC_FN
@@ -1388,7 +1388,7 @@ bool ModuleReader::readGenericFunctionEntry(uint32_t i, std::vector<ISymbol>& lo
     } else if (entry.role == GFN_DESTRUCTOR) {
         deferImportedBody(types_.addGenericDtor(owner, moduleName_, std::move(astNode)), bodyCtx, bodyBytes);
     } else if (!typeParams.empty()
-               || (astNode && !astNode->functionDecl.valueParams.empty())) {
+               || (astNode && !astNode->functionDecl->valueParams.empty())) {
         registerStandaloneGeneric(entry, name, std::move(astNode), bodyCtx, bodyBytes,
                                   loadedGenericFuncNames);
     } else {
@@ -1414,10 +1414,10 @@ void ModuleReader::registerStandaloneGeneric(const GenericFunctionEntry& entry, 
     // as an inference candidate, while the overload printer still lists it.
     //
     // The entry carries no value-param count, but it does not need to: the
-    // AST blob round-trips `functionDecl.valueParams`, so the deserialized
+    // AST blob round-trips `functionDecl->valueParams`, so the deserialized
     // node is the authority and no module-format change is required.
     // Extract signature from the deserialized function type
-    auto funcType = astNode->functionDecl.type;
+    auto funcType = astNode->functionDecl->type;
     if (funcType) {
         TypeInfo::Signature sig;
         for (auto t : funcType->fields.types) {
@@ -1467,18 +1467,18 @@ void ModuleReader::registerConcreteInline(const GenericFunctionEntry& entry, ISy
     // it directly as a CALL and never re-check/inline. Register as a
     // concrete function, mark inline, and park the AST off declAst for
     // TypeChecker::recheckConcreteInline (clone+strip+check* on demand).
-    auto funcType = astNode->functionDecl.type;
+    auto funcType = astNode->functionDecl->type;
     if (funcType) {
         TypeInfo::Signature sig;
         for (auto t : funcType->fields.types) sig.push_back(t);
-        bool isOp = astNode->functionDecl.isOperator;
+        bool isOp = astNode->functionDecl->isOperator;
         ISymbol mangled = CallableRegistry::mangleName(name, sig);
         CallableInfo* ci = callables_.get(mangled, moduleName_);
         if (!ci) {
             // Register as operator or function. An operator MUST use
             // registerOperator so the consumer's operator resolution
             // finds it (registerFunction would make `b[2]` miss it).
-            ci = isOp ? callables_.registerOperator(name, astNode->functionDecl.fixity,
+            ci = isOp ? callables_.registerOperator(name, astNode->functionDecl->fixity,
                                                     std::move(sig), moduleName_, mangled)
                       : callables_.registerFunction(name, std::move(sig),
                                                     moduleName_, mangled);

@@ -720,10 +720,10 @@ void ModuleWriter::addGenericTemplate(const GenericTypeTemplate& tmpl, uint16_t 
 
     // Add associated ctor/dtor templates as generic functions
     for (const auto& ctor : tmpl.ctorTemplates) {
-        addGenericFunction(ctor->functionDecl.name, *ctor, tmpl.name, GFN_CONSTRUCTOR, 0);
+        addGenericFunction(ctor->functionDecl->name, *ctor, tmpl.name, GFN_CONSTRUCTOR, 0);
     }
     for (const auto& dtor : tmpl.dtorTemplates) {
-        addGenericFunction(dtor->functionDecl.name, *dtor, tmpl.name, GFN_DESTRUCTOR, 0);
+        addGenericFunction(dtor->functionDecl->name, *dtor, tmpl.name, GFN_DESTRUCTOR, 0);
     }
 }
 
@@ -737,8 +737,8 @@ void ModuleWriter::addGenericFunction(ISymbol name, const Node& ast,
     sf.flags = flags;
 
     // Standalone generic functions have their own typeParams
-    if (role == GFN_FUNCTION && !ast.functionDecl.typeParams.empty()) {
-        for (auto tp : ast.functionDecl.typeParams) {
+    if (role == GFN_FUNCTION && !ast.functionDecl->typeParams.empty()) {
+        for (auto tp : ast.functionDecl->typeParams) {
             sf.typeParamIds.push_back(getStringId(tp));
         }
     }
@@ -748,10 +748,10 @@ void ModuleWriter::addGenericFunction(ISymbol name, const Node& ast,
     astCtx_.omitBodyOf = &ast;
     ast.serialize(sf.astBlob, astCtx_);
     astCtx_.omitBodyOf = nullptr;
-    if (ast.functionDecl.body) {
+    if (ast.functionDecl->body) {
         std::set<uint32_t> named;
         namedTypeIdCollector_ = &named;
-        ast.functionDecl.body->serialize(sf.bodyBlob, astCtx_);
+        ast.functionDecl->body->serialize(sf.bodyBlob, astCtx_);
         namedTypeIdCollector_ = nullptr;
         sf.namedTypeIds.assign(named.begin(), named.end());
     }

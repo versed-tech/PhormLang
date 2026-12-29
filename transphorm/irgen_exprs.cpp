@@ -71,7 +71,7 @@ int IRGen::inlineDepthOf(const CallableInfo* callable) const {
 // out of step with them.
 static CallableInfo::InlinePolicy inlinePolicyOf(const CallableInfo* callable) {
     if (!callable || !callable->declAst) return CallableInfo::InlinePolicy::Never;
-    if (callable->declAst->functionDecl.isInline) return CallableInfo::InlinePolicy::Always;
+    if (callable->declAst->functionDecl->isInline) return CallableInfo::InlinePolicy::Always;
     if (callable->isInline) return CallableInfo::InlinePolicy::Auto;
     if (callable->inlineHotOnly) return CallableInfo::InlinePolicy::HotOnly;
     return CallableInfo::InlinePolicy::Never;
@@ -155,7 +155,7 @@ bool IRGen::argIsAddrOfLocal(const Node& arg, TypeInfo::ConstPointer paramType) 
         for (const auto& p : currentFunc_->params) if (p.first == name) return false;
     for (const auto& ctx : inlineStack_)
         if (ctx.callable && ctx.callable->declAst)
-            for (ISymbol pn : ctx.callable->declAst->functionDecl.paramNames)
+            for (ISymbol pn : ctx.callable->declAst->functionDecl->paramNames)
                 if (pn == name) return false;
     for (auto it = scopes_.rbegin(); it != scopes_.rend(); ++it)
         if (it->count(name)) return true;
@@ -444,7 +444,7 @@ bool IRGen::canExpandInlineImpl(const CallableInfo* callable,
     const int depth = inlineDepthOf(callable);
     if (depth == 0) return true;                 // not recursing: unchanged
     // Explicit `#inline` keeps its hard error, thrown where it always was.
-    if (callable->declAst->functionDecl.isInline) return true;
+    if (callable->declAst->functionDecl->isInline) return true;
     static const int budget = kInlineRecursiveDepth.asInt();
     static const int sizeBudget = kInlineRecursiveSize.asInt();
 
@@ -503,7 +503,7 @@ void IRGen::beginInlineExpansion(const CallableInfo* callable, const Dest& dest,
     ++inlineCopies_[callable];
 
     const bool explicitInline =
-        callable->declAst && callable->declAst->functionDecl.isInline;
+        callable->declAst && callable->declAst->functionDecl->isInline;
     if (explicitInline && inlineDepthOf(callable) > 0) {
         throw std::runtime_error("IRGen: Recursive #inline function: " +
                                  std::string(callable->name.c_str()));
@@ -605,7 +605,7 @@ VReg IRGen::genInlineExpansion(const CallableInfo* callable,
             "' is not expandable here (declAst=" + (callable && callable->declAst ? "set" : "null") +
             ") -- the callsite must consult canExpandInline first");
     }
-    const auto& fd = callable->declAst->functionDecl;
+    const auto& fd = *callable->declAst->functionDecl;
 
     // Every callable the body's nodes resolved to must be live and this registry's: the body is
     // emitted here, so a pointer another Runtime owns (or one freed since) would be followed below.
@@ -824,7 +824,7 @@ VReg IRGen::genInlineBody(const CallableInfo* callable,
                           const std::vector<const Node*>* argNodes,
                           VReg resultReg, bool isXmmResult, int32_t inlineReturnSlot,
                           int32_t& owned) {
-    const auto& fd = callable->declAst->functionDecl;
+    const auto& fd = *callable->declAst->functionDecl;
     TypeInfo::ConstPointer returnType = callable->returnType();
 
     // Before the body is lowered, so its own nested calls are priced on the updated census.
@@ -1385,7 +1385,7 @@ VReg IRGen::genInlineExpansionRegs(const CallableInfo* callable,
             "' is not expandable here (declAst=" + (callable && callable->declAst ? "set" : "null") +
             ") -- the callsite must consult canExpandInline first");
     }
-    const auto& fd = callable->declAst->functionDecl;
+    const auto& fd = *callable->declAst->functionDecl;
     if (regArgs.size() != fd.paramNames.size()) {
         throw std::runtime_error(
             std::string("genInlineExpansionRegs: arg count mismatch for '") +
@@ -2414,7 +2414,7 @@ VReg IRGen::genExprKind(const Node& expr, const Dest& dest, int32_t& owned) {
 // Lift fill `fi` of a QUOTE_EXPR into a Syntax handle (a CALL to the matching __syn_*_lit,
 // or a pass-through for a fill that already is Syntax) and return the handle's register.
 VReg IRGen::genQuoteFillLift(const Node& expr, size_t fi) {
-    const auto& q = expr.quoteExpr;
+    const auto& q = *expr.quoteExpr;
     auto& b = types_.builtins();
     auto syntaxType = b.t_syntax;
     const auto& fillExpr = q.fillExprs[fi];
@@ -2535,7 +2535,7 @@ VReg IRGen::genQuoteFillLift(const Node& expr, size_t fi) {
 // QUOTE_EXPR: macro kernel template instantiation (registered at emit).
 VReg IRGen::genQuoteExpr(const Node& expr) {
     // The type-checker has already collected SPLICE_EXPRs into
-    // quoteExpr.fillExprs (in slot order) and stamped slot
+    // quoteExpr->fillExprs (in slot order) and stamped slot
     // indices on the hole-marked body. We emit a runtime sequence
     // that uses a stable, process-global template handle:
     //   1. At IRGen time, register the body in TemplateStore::global()
@@ -2559,7 +2559,7 @@ VReg IRGen::genQuoteExpr(const Node& expr) {
     // TemplateStore via `TemplateStore::global().registerTemplate`
     // (`module_reader.cpp`). The hash is content-stable so the
     // baked tidReg immediate still resolves after load.
-    const auto& q = expr.quoteExpr;
+    const auto& q = *expr.quoteExpr;
     auto& b = types_.builtins();
     auto syntaxType = b.t_syntax;
 

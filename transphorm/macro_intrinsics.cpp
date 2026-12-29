@@ -115,19 +115,19 @@ static TypeInfo::ConstPointer reflectTypeFromHandle(int64_t rawHandle,
 }
 
 static const FunctionDeclData* asFunctionDecl(Node* n, const char* what) {
-    if (n && n->kind == NodeKind::FUNCTION_DECL) return &n->functionDecl;
+    if (n && n->kind == NodeKind::FUNCTION_DECL) return &*n->functionDecl;
     macroError(Strng(what) + ": expected a FUNCTION_DECL Syntax handle", {});
     return nullptr;
 }
 
 static const StructDeclData* asStructDecl(Node* n, const char* what) {
-    if (n && n->kind == NodeKind::STRUCT_DECL) return &n->structDecl;
+    if (n && n->kind == NodeKind::STRUCT_DECL) return &*n->structDecl;
     macroError(Strng(what) + ": expected a STRUCT_DECL Syntax handle", {});
     return nullptr;
 }
 
 static const EnumDeclData* asEnumDecl(Node* n, const char* what) {
-    if (n && n->kind == NodeKind::ENUM_DECL) return &n->enumDecl;
+    if (n && n->kind == NodeKind::ENUM_DECL) return &*n->enumDecl;
     macroError(Strng(what) + ": expected an ENUM_DECL Syntax handle", {});
     return nullptr;
 }
@@ -135,9 +135,9 @@ static const EnumDeclData* asEnumDecl(Node* n, const char* what) {
 static const std::vector<ISymbol>* getTypeParams(Node* n) {
     if (!n) return nullptr;
     switch (n->kind) {
-    case NodeKind::FUNCTION_DECL: return &n->functionDecl.typeParams;
-    case NodeKind::STRUCT_DECL:   return &n->structDecl.typeParams;
-    case NodeKind::ENUM_DECL:     return &n->enumDecl.typeParams;
+    case NodeKind::FUNCTION_DECL: return &n->functionDecl->typeParams;
+    case NodeKind::STRUCT_DECL:   return &n->structDecl->typeParams;
+    case NodeKind::ENUM_DECL:     return &n->enumDecl->typeParams;
     default: return nullptr;
     }
 }
@@ -159,9 +159,9 @@ extern "C" int64_t phorm_decl_name(int64_t rawHandle) {
     const char* s = "";
     if (n) {
         switch (n->kind) {
-        case NodeKind::FUNCTION_DECL: s = n->functionDecl.name.c_str(); break;
-        case NodeKind::STRUCT_DECL:   s = n->structDecl.name.c_str();   break;
-        case NodeKind::ENUM_DECL:     s = n->enumDecl.name.c_str();     break;
+        case NodeKind::FUNCTION_DECL: s = n->functionDecl->name.c_str(); break;
+        case NodeKind::STRUCT_DECL:   s = n->structDecl->name.c_str();   break;
+        case NodeKind::ENUM_DECL:     s = n->enumDecl->name.c_str();     break;
         case NodeKind::VAR_DECL:      s = n->varDecl.name.c_str();      break;
         case NodeKind::FIELD_DECL:    s = n->fieldDecl.name.c_str();    break;
         default:
@@ -180,7 +180,7 @@ extern "C" int64_t phorm_decl_rename(int64_t rawHandle, const char* newName) {
         return -1;
     }
     if (n->kind == NodeKind::FUNCTION_DECL && g_comptimeCtx) {
-        ISymbol origName = n->functionDecl.name;
+        ISymbol origName = n->functionDecl->name;
         auto& types = g_comptimeCtx->types;
         // A same-named type visible where the declaration lives (the unit comptime runs in);
         // several visible definitions still mean one exists.
@@ -201,9 +201,9 @@ extern "C" int64_t phorm_decl_rename(int64_t rawHandle, const char* newName) {
     auto cloned = n->clone();
     ISymbol nm = ISymbol::intern(newName, std::strlen(newName));
     switch (cloned->kind) {
-    case NodeKind::FUNCTION_DECL: cloned->functionDecl.name = nm; break;
-    case NodeKind::STRUCT_DECL:   cloned->structDecl.name   = nm; break;
-    case NodeKind::ENUM_DECL:     cloned->enumDecl.name     = nm; break;
+    case NodeKind::FUNCTION_DECL: cloned->functionDecl->name = nm; break;
+    case NodeKind::STRUCT_DECL:   cloned->structDecl->name   = nm; break;
+    case NodeKind::ENUM_DECL:     cloned->enumDecl->name     = nm; break;
     case NodeKind::VAR_DECL:      cloned->varDecl.name      = nm; break;
     case NodeKind::FIELD_DECL:    cloned->fieldDecl.name    = nm; break;
     default:
@@ -944,30 +944,30 @@ static void fillHolesInPlace(std::unique_ptr<Node>& node,
         fillHolesInPlace(node->varDecl.init, fills);
         break;
     case NodeKind::FUNCTION_DECL:
-        if (node->functionDecl.nameExpr
-            && node->functionDecl.nameExpr->kind == NodeKind::SPLICE_EXPR
-            && node->functionDecl.nameExpr->spliceExpr.slot >= 0) {
-            auto resolved = resolveSpliceFill(node->functionDecl.nameExpr->spliceExpr, fills);
+        if (node->functionDecl->nameExpr
+            && node->functionDecl->nameExpr->kind == NodeKind::SPLICE_EXPR
+            && node->functionDecl->nameExpr->spliceExpr.slot >= 0) {
+            auto resolved = resolveSpliceFill(node->functionDecl->nameExpr->spliceExpr, fills);
             if (resolved && resolved->kind == NodeKind::IDENTIFIER) {
-                node->functionDecl.name = resolved->identifier.name;
-                node->functionDecl.nameExpr.reset();
+                node->functionDecl->name = resolved->identifier.name;
+                node->functionDecl->nameExpr.reset();
             }
         }
-        for (size_t i = 0; i < node->functionDecl.paramNameExprs.size(); ++i) {
-            auto& pe = node->functionDecl.paramNameExprs[i];
+        for (size_t i = 0; i < node->functionDecl->paramNameExprs.size(); ++i) {
+            auto& pe = node->functionDecl->paramNameExprs[i];
             if (!pe || pe->kind != NodeKind::SPLICE_EXPR) continue;
-            if (i >= node->functionDecl.paramNames.size()) continue;
+            if (i >= node->functionDecl->paramNames.size()) continue;
             auto resolved = resolveSpliceFill(pe->spliceExpr, fills);
             if (!resolved || resolved->kind != NodeKind::IDENTIFIER) continue;
-            node->functionDecl.paramNames[i] = resolved->identifier.name;
+            node->functionDecl->paramNames[i] = resolved->identifier.name;
             pe.reset();
         }
         // Type splices in the signature: each resolved carrier replaces its placeholder, and the
         // function's type is the signature registered again. Slot 0 is the return type, slot
         // i + 1 parameter i.
-        if ((node->functionDecl.returnTypeExpr || !node->functionDecl.paramTypeExprs.empty()) &&
-            node->functionDecl.type && g_comptimeCtx) {
-            TypeInfo::Signature sig = node->functionDecl.type->fields.types;
+        if ((node->functionDecl->returnTypeExpr || !node->functionDecl->paramTypeExprs.empty()) &&
+            node->functionDecl->type && g_comptimeCtx) {
+            TypeInfo::Signature sig = node->functionDecl->type->fields.types;
             bool changed = false;
             auto fillSlot = [&](std::unique_ptr<Node>& carrier, size_t slot) {
                 if (!carrier || slot >= sig.size()) return;
@@ -977,34 +977,34 @@ static void fillHolesInPlace(std::unique_ptr<Node>& node,
                 carrier.reset();
                 changed = true;
             };
-            fillSlot(node->functionDecl.returnTypeExpr, 0);
-            for (size_t i = 0; i < node->functionDecl.paramTypeExprs.size(); ++i)
-                fillSlot(node->functionDecl.paramTypeExprs[i], i + 1);
-            if (changed) node->functionDecl.type = g_comptimeCtx->types.registerFunctionPointer(sig);
+            fillSlot(node->functionDecl->returnTypeExpr, 0);
+            for (size_t i = 0; i < node->functionDecl->paramTypeExprs.size(); ++i)
+                fillSlot(node->functionDecl->paramTypeExprs[i], i + 1);
+            if (changed) node->functionDecl->type = g_comptimeCtx->types.registerFunctionPointer(sig);
             bool anyLeft = false;
-            for (const auto& te : node->functionDecl.paramTypeExprs) anyLeft = anyLeft || te;
-            if (!anyLeft) node->functionDecl.paramTypeExprs.clear();
+            for (const auto& te : node->functionDecl->paramTypeExprs) anyLeft = anyLeft || te;
+            if (!anyLeft) node->functionDecl->paramTypeExprs.clear();
         }
-        fillHolesInPlace(node->functionDecl.body, fills);
+        fillHolesInPlace(node->functionDecl->body, fills);
         break;
     case NodeKind::STRUCT_DECL:
-        if (node->structDecl.nameExpr
-            && node->structDecl.nameExpr->kind == NodeKind::SPLICE_EXPR
-            && node->structDecl.nameExpr->spliceExpr.slot >= 0) {
-            auto resolved = resolveSpliceFill(node->structDecl.nameExpr->spliceExpr, fills);
+        if (node->structDecl->nameExpr
+            && node->structDecl->nameExpr->kind == NodeKind::SPLICE_EXPR
+            && node->structDecl->nameExpr->spliceExpr.slot >= 0) {
+            auto resolved = resolveSpliceFill(node->structDecl->nameExpr->spliceExpr, fills);
             if (resolved && resolved->kind == NodeKind::IDENTIFIER) {
-                node->structDecl.name = resolved->identifier.name;
-                node->structDecl.nameExpr.reset();
+                node->structDecl->name = resolved->identifier.name;
+                node->structDecl->nameExpr.reset();
             }
         }
-        expandChildList(node->structDecl.fieldDecls, fills, /*stmtPosition*/ true);
-        for (auto& fd : node->structDecl.fieldDecls) {
+        expandChildList(node->structDecl->fieldDecls, fills, /*stmtPosition*/ true);
+        for (auto& fd : node->structDecl->fieldDecls) {
             if (!fd) continue;
             if (fd->kind == NodeKind::VAR_DECL) {
                 fd = Node::makeFieldDeclFromVarDecl(*fd);
             }
         }
-        for (auto& fd : node->structDecl.fieldDecls) {
+        for (auto& fd : node->structDecl->fieldDecls) {
             if (fd) fillHolesInPlace(fd, fills);
         }
         break;

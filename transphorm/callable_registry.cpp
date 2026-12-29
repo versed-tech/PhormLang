@@ -295,7 +295,7 @@ CallableRegistry::PendingSpecialization::PendingSpecialization(PendingSpecializa
 CallableRegistry::PendingSpecialization& CallableRegistry::PendingSpecialization::operator=(PendingSpecialization&&) noexcept = default;
 
 bool CallableRegistry::PendingSpecialization::compiles() const {
-    return ast->kind == NodeKind::FUNCTION_DECL && (!ast->functionDecl.isInline || needsBody);
+    return ast->kind == NodeKind::FUNCTION_DECL && (!ast->functionDecl->isInline || needsBody);
 }
 
 std::string CallableRegistry::renderTypeName(TypeInfo::ConstPointer t) {
@@ -861,7 +861,7 @@ CallableInfo* CallableRegistry::get(ISymbol mangledName, ISymbol module) const {
 }
 
 CallableInfo* CallableRegistry::callableForDecl(const Node& decl, ISymbol module) const {
-    const FunctionDeclData& fd = decl.functionDecl;
+    const FunctionDeclData& fd = *decl.functionDecl;
     if (CallableInfo* ci = get(fd.mangledName, module)) return ci;
     for (CallableInfo* ci : getOverloads(fd.name))
         if (ci && ci->declAst == &decl) return ci;
@@ -1065,11 +1065,11 @@ CallableInfo* CallableRegistry::registerGeneric(ISymbol name, TypeInfo::Signatur
     Node* astRaw = astTemplate.get();
     ownedGenericAsts_.push_back(std::move(astTemplate));
     info->genericAst = astRaw;
-    info->operatorFlag = astRaw->functionDecl.isOperator;
+    info->operatorFlag = astRaw->functionDecl->isOperator;
     if (info->operatorFlag) {
-        info->fixity = astRaw->functionDecl.fixity;
+        info->fixity = astRaw->functionDecl->fixity;
     }
-    info->isInline = astRaw->functionDecl.isInline;
+    info->isInline = astRaw->functionDecl->isInline;
     return finalizeCallable(std::move(info), true);
 }
 
@@ -1118,7 +1118,7 @@ void CallableRegistry::clearPendingSpecializations() {
     // `declAst` (set by finalizeSpecialization for every arm that
     // needs inline expansion, including hot-only, whose `isInline` is deliberately false
     // so its AST lands in this queue rather than in `ownedGenericAsts_`), and
-    // `genInlineExpansion` sizes a vector from `declAst->functionDecl.paramNames.size()`.
+    // `genInlineExpansion` sizes a vector from `declAst->functionDecl->paramNames.size()`.
     // Collect what is being freed, then null every pointer into it.
     FlatSet<const Node*> freed;
     for (const auto& spec : pendingSpecializations_)
