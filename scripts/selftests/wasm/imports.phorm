@@ -1,4 +1,29 @@
 import array;
+import datetime;
+import string;
+
+export function clock_sample() -> double {
+    const u64 start = timer_start();
+    sleep_ms(7);
+    return timer_elapsed_us(start) + timer_elapsed_ms(start);
+}
+
+export function calendar() -> int {
+    Instant i = now();
+    if (i.secs != -1 || i.nanos != 999000000) { return 1; }
+    if (to_string(to_datetime(i)) != "1969-12-31 23:59:59") { return 2; }
+    if (to_string(to_local(i)) != "1970-01-01 05:29:59") { return 3; }
+    if (to_instant(to_datetime(i)).secs != -1) { return 4; }
+    if (format(today_utc(), "%a %d %b %Y %j %%") != "Wed 31 Dec 1969 365 %") { return 5; }
+    if (format(today(), "%A %B %u %w") != "Thursday January 4 4") { return 6; }
+    return 0;
+}
+
+struct Token { u64 value; }
+#from "wasm:host/v1/device" {
+    extern function verify(Token token) -> int;
+}
+export function check_token(u64 value) -> int { return verify(Token{value}); }
 
 #from "wasm:host/v1/config" {
     extern function seed() -> int;

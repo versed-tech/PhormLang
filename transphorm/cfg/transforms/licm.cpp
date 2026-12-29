@@ -1974,6 +1974,7 @@ void LicmLoopRun::settleAnalyses() {
     // vregs, so `mssa` and `loopDefs` are stale afterwards. Invalidate, then
     // re-acquire. (The hoist's own change was settled right after it.)
 bool LicmLoopRun::promote() {
+    if (!licm.allowStorePromotion) return false;
     bool promoted = false;
     {
         CFG_PASS_TIME("LICM::Promote");

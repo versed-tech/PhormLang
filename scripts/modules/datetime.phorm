@@ -36,6 +36,12 @@ import result;
 // FFI — ucrtbase (time functions)
 // ============================================================================
 
+#if (PLATFORM == "Wasm")
+#from "wasm:host/v1/phorm_clock_v1" {
+    extern function unix_ms() -> i64;
+    extern function local_offset_seconds(i64 epoch_seconds) -> int;
+}
+#else
 #if (PLATFORM == "Windows")
 #from "ucrtbase" {
     extern function _time64(void* timer) -> i64 as _c_time64;
@@ -67,6 +73,7 @@ function _c_gmtime64_s(void* result_, void* time) -> int {
     _c_gmtime_r(time, result_);
     return 0;
 }
+#endif
 #endif
 
 // ============================================================================
@@ -249,18 +256,26 @@ export function from_days(int day_number) -> Date {
 
 // Today's date (local time)
 export function today() -> Date {
+    #if (PLATFORM == "Wasm")
+    return to_local(now()).date;
+    #else
     i64 t = _c_time64(null);
     CTime ct;
     _c_localtime64_s(&ct, &t);
     return date(ct.year + 1900, ct.mon + 1, ct.mday);
+    #endif
 }
 
 // Today's date (UTC)
 export function today_utc() -> Date {
+    #if (PLATFORM == "Wasm")
+    return to_datetime(now()).date;
+    #else
     i64 t = _c_time64(null);
     CTime ct;
     _c_gmtime64_s(&ct, &t);
     return date(ct.year + 1900, ct.mon + 1, ct.mday);
+    #endif
 }
 
 // ============================================================================
@@ -312,33 +327,59 @@ const int TIME_UTC = 1;
 
 // Current UTC time as an Instant, to the nanosecond the platform's clock gives.
 export function now() -> Instant {
+    #if (PLATFORM == "Wasm")
+    const i64 ms = unix_ms();
+    Instant i;
+    i.secs = ms / 1000;
+    i.nanos = (ms % 1000) * 1000000;
+    if (i.nanos < 0) { --i.secs; i.nanos += 1000000000; }
+    #else
     CTimespec ts;
     if (_c_timespec_get(&ts, TIME_UTC) != TIME_UTC) { panic("timespec_get(TIME_UTC) failed: the platform has no UTC clock"); }
     Instant i;
     i.secs = ts.secs;
     i.nanos = ts.nanos_word & 0xFFFFFFFF;
+    #endif
     return i;
 }
 
 // Convert Instant to DateTime (UTC)
 export function to_datetime(Instant i) -> DateTime {
+    #if (PLATFORM == "Wasm")
+    i64 day = i.secs / 86400;
+    int s = int(i.secs % 86400);
+    if (s < 0) { --day; s += 86400; }
+    return DateTime{from_days(int(day)), time(s / 3600, (s / 60) % 60, s % 60)};
+    #else
     CTime ct;
     _c_gmtime64_s(&ct, &i.secs);
     return _from_ctime(&ct);
+    #endif
 }
 
 // Convert Instant to DateTime (local time)
 export function to_local(Instant i) -> DateTime {
+    #if (PLATFORM == "Wasm")
+    i.secs += local_offset_seconds(i.secs);
+    return to_datetime(i);
+    #else
     CTime ct;
     _c_localtime64_s(&ct, &i.secs);
     return _from_ctime(&ct);
+    #endif
 }
 
 // Convert DateTime (UTC) to Instant
 export function to_instant(DateTime dt) -> Instant {
+    #if (PLATFORM == "Wasm")
+    Instant i;
+    i.secs = i64(_days_from_civil(dt.date.year, dt.date.month, dt.date.day)) * 86400
+           + dt.time.hour * 3600 + dt.time.minute * 60 + dt.time.second;
+    #else
     CTime ct = _to_ctime(dt.date, dt.time);
     Instant i;
     i.secs = _c_mkgmtime64(&ct);
+    #endif
     i.nanos = dt.time.nanos;
     return i;
 }
@@ -518,6 +559,44 @@ export function total_millis(Duration d) -> i64 {
 // Formatting
 // ============================================================================
 
+#if (PLATFORM == "Wasm")
+// Locale-independent subset for targets without libc. Unknown format
+// directives fail explicitly so a malformed date cannot look successful.
+function _padded(int n, int width) -> string {
+    string s = to_string(n);
+    while (len(s) < size_t(width)) { s = concat("0", s); }
+    return s;
+}
+
+function _calendar_text(Date d, Time t, const char* fmt) -> string {
+    string s;
+    while (*fmt != char(0)) {
+        const char ch = *fmt;
+        ++@fmt;
+        if (ch != '%') { s << ch; continue; }
+        const char code = *fmt;
+        if (code == '%') { s << '%'; }
+        else if (code == 'Y') { s << _padded(d.year, 4); }
+        else if (code == 'y') { s << _padded(d.year % 100, 2); }
+        else if (code == 'm') { s << _padded(d.month, 2); }
+        else if (code == 'd') { s << _padded(d.day, 2); }
+        else if (code == 'j') { s << _padded(day_of_year(d), 3); }
+        else if (code == 'w') { s << weekday(d); }
+        else if (code == 'u') { s << weekday_iso(d); }
+        else if (code == 'A') { s << weekday_name(d); }
+        else if (code == 'a') { s << weekday_short(d); }
+        else if (code == 'B') { s << month_name(d.month); }
+        else if (code == 'b') { s << month_short(d.month); }
+        else if (code == 'H') { s << _padded(t.hour, 2); }
+        else if (code == 'M') { s << _padded(t.minute, 2); }
+        else if (code == 'S') { s << _padded(t.second, 2); }
+        else { panic("datetime.format: unsupported Wasm directive"); }
+        ++@fmt;
+    }
+    return s;
+}
+#endif
+
 // Format a Date using strftime format string
 export function format(Date d, char* fmt) -> string {
     Time t;
@@ -525,18 +604,26 @@ export function format(Date d, char* fmt) -> string {
     t.minute = 0;
     t.second = 0;
     t.nanos = 0;
+    #if (PLATFORM == "Wasm")
+    return _calendar_text(d, t, fmt);
+    #else
     CTime ct = _to_ctime(d, t);
     char<128> buf;
     _c_strftime(begin(buf), 128, fmt, &ct);
     return begin(buf);
+    #endif
 }
 
 // Format a DateTime using strftime format string
 export function format(DateTime dt, char* fmt) -> string {
+    #if (PLATFORM == "Wasm")
+    return _calendar_text(dt.date, dt.time, fmt);
+    #else
     CTime ct = _to_ctime(dt.date, dt.time);
     char<128> buf;
     _c_strftime(begin(buf), 128, fmt, &ct);
     return begin(buf);
+    #endif
 }
 
 // How long ago, in the form a person scanning a list recognises: "14:32" within
@@ -585,10 +672,14 @@ export function to_string(Date d) -> string {
 
 export function to_string(Time t) -> string {
     Date dummy = date(2000, 1, 1);
+    #if (PLATFORM == "Wasm")
+    return _calendar_text(dummy, t, "%H:%M:%S");
+    #else
     CTime ct = _to_ctime(dummy, t);
     char<128> buf;
     _c_strftime(begin(buf), 128, "%H:%M:%S", &ct);
     return begin(buf);
+    #endif
 }
 
 export function to_string(DateTime dt) -> string {

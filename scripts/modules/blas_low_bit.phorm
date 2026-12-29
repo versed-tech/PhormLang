@@ -304,7 +304,7 @@ function first_largest(const float* x) -> float {
     return v;
 }
 
-#if (X86_LEVEL >= 3 && !#defined(LOW_BIT_PLAIN))
+#if (#defined(X86_LEVEL) && X86_LEVEL >= 3 && !#defined(LOW_BIT_PLAIN))
 // The same: a block's largest and smallest numbers tell it, unless they are as far from 0 as each other.
 function largest_of(const float* x) -> float {
     float<2> ends = noinit;             // the largest, or 0, and the smallest, or 0
@@ -960,7 +960,7 @@ function packed_rows(LowBit kind, const u8* xq, i64 m, const u8* w, i64 blocks, 
 // bit patterns. Inputs and accumulators stay in float. No expanded matrix is needed.
 export enum Weight16 : u8 { fp16, bf16 }
 
-#if (X86_LEVEL >= 3 && !#defined(LOW_BIT_PLAIN))
+#if (#defined(X86_LEVEL) && X86_LEVEL >= 3 && !#defined(LOW_BIT_PLAIN))
 // Four output columns at once. Each 16-weight step reuses two input vectors
 // across four contiguous weight rows. The two sets of four partial sums keep
 // eight FMAs independent. The shuffle tree leaves one sum per output lane.
@@ -1175,13 +1175,13 @@ export function weight16_mm(Weight16 kind, const float* x, i64 m, const u16* w, 
     }
     if (m == 0 || n == 0 || k == 0) { return Result<string, bool>::ok(true); }
     i64 end = 0;
-    #if (X86_LEVEL >= 3 && !#defined(LOW_BIT_PLAIN))
+    #if (#defined(X86_LEVEL) && X86_LEVEL >= 3 && !#defined(LOW_BIT_PLAIN))
     end = k - k % 32;
     #endif
     for 0..m : i {
         const float* input = x +@ i * k;
         i64 start = 0;
-        #if (X86_LEVEL >= 3 && !#defined(LOW_BIT_PLAIN))
+        #if (#defined(X86_LEVEL) && X86_LEVEL >= 3 && !#defined(LOW_BIT_PLAIN))
         if (k % 16 == 0) {
             start = n - n % 4;
             if (kind == Weight16::fp16) {
@@ -1194,7 +1194,7 @@ export function weight16_mm(Weight16 kind, const float* x, i64 m, const u16* w, 
         for start..n : j {
             const u16* row = w +@ j * k;
             float sum = 0.0f;
-            #if (X86_LEVEL >= 3 && !#defined(LOW_BIT_PLAIN))
+            #if (#defined(X86_LEVEL) && X86_LEVEL >= 3 && !#defined(LOW_BIT_PLAIN))
             if (end > 0) { sum = dot16_blocks(kind, row, input, end); }
             #endif
             for end..k : p {

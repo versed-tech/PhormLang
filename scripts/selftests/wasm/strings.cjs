@@ -33,6 +33,16 @@ function write(ptr, s) {
     memory()[ptr + BigInt(s.length)] = 0;
 }
 assert.equal(w.hex_widths(), 1);
+for (const [text, expected] of [
+    ['0', 0], ['  +12\t', 12], ['-17', -17], ['-2147483648', -2147483648],
+    ['2147483647', 2147483647], ['2147483648', 2147483647], ['-2147483649', -2147483648],
+    ['-'], [''], ['+ 4'], ['1x'], ['-99999999999999x']
+]) {
+    write(a, Buffer.from(text));
+    memory().writeInt32LE(42, Number(dst));
+    assert.equal(w.read_signed(a, dst), expected === undefined ? 0 : 1, text);
+    assert.equal(memory().readInt32LE(Number(dst)), expected ?? 42, text);
+}
 for (const [text, base, expected] of [
     ['0', 0, 0n], [' +0XfF\t', 0, 255n], ['077', 0, 63n], ['0x10', 16, 16n],
     ['101', 2, 5n], ['z', 36, 35n], ['ffffffffffffffff', 16, (1n << 64n) - 1n],

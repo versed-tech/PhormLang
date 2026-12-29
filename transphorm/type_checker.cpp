@@ -13519,11 +13519,11 @@ TypeInfo::ConstPointer TypeChecker::checkExprIndex(Node& expr,
                 CallableRegistry::mangleName(sym::OP_SUBSCRIPT, refSig), sym::NO_MODULE);
         }
         if (exact) return acceptIndexOp(exact, exact->returnType(), "exact");
-        // Try generic operator specialization (e.g., operator<T> [] (Array<T>, size_t))
-        if (indexTypes.size() == 1) {
-            if (auto genericMatch = trySpecializeGeneric(sym::OP_SUBSCRIPT, { resolveBase, indexTypes[0] })) {
-                return acceptIndexOp(genericMatch.info, genericMatch.returnType, "generic");
-            }
+        // Module-qualified operators can miss the exact lookup even when
+        // the types match. Keep every index for both fallback routes.
+        argSig.erase(argSig.begin());
+        if (auto genericMatch = trySpecializeGeneric(sym::OP_SUBSCRIPT, argSig)) {
+            return acceptIndexOp(genericMatch.info, genericMatch.returnType, "generic");
         }
         auto overloads = callables.getOperatorOverloads(sym::OP_SUBSCRIPT, Fixity::INDEX);
         // FILTER BEFORE RESOLVING, rather than rejecting a bad pick afterwards.
@@ -13548,13 +13548,12 @@ TypeInfo::ConstPointer TypeChecker::checkExprIndex(Node& expr,
             overloads = std::move(constOnly);
         }
         std::vector<CallableInfo*> idxAmbig;
-        if (auto match = resolveOverload(overloads, { resolveBase, indexTypes[0] }, &idxAmbig)) {
+        if (auto match = resolveOverload(overloads, argSig, &idxAmbig)) {
             if (!idxAmbig.empty()) {
                 reportAmbiguousOverload("index operator", sym::OP_SUBSCRIPT, idxAmbig, expr);
                 return nullptr;
             }
-            // Only for single-index overloads
-            if (indexTypes.size() == 1) return acceptIndexOp(match.info, match.returnType, "scored");
+            return acceptIndexOp(match.info, match.returnType, "scored");
         }
     }
 

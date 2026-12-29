@@ -223,6 +223,28 @@ exports. Return a numeric scalar or \texttt{void}. JavaScript uses
 explicitly and check bounds before accessing memory. For an indirect
 call, take the address of a Phorm wrapper around the import.
 
+An imported function can also take a plain record containing just one
+64-bit integer by value. The host receives that integer as a
+\texttt{BigInt}. Records requiring indirect passing or cleanup do not
+qualify.
+
+\paragraph{Clocks and calendar time.}
+Calling a timer or sleep builtin requests the corresponding function
+from \texttt{phorm\_clock\_v1}. The Node adapter in
+\texttt{tools/wasm\_clock.cjs} returns a monotonic 64-bit tick from
+\texttt{timer\_start}. Both \texttt{timer\_elapsed\_us} and
+\texttt{timer\_elapsed\_ms} accept that tick and return a double.
+\texttt{sleep\_ms} takes a signed 32-bit duration and blocks the calling
+thread. Use a worker for blocking calls in a browser.
+
+The \texttt{datetime} module requests signed 64-bit Unix milliseconds
+from \texttt{unix\_ms} for the wall clock. Local conversions ask
+\texttt{local\_offset\_seconds} for the signed 32-bit offset east of UTC
+at a given signed 64-bit Unix second. UTC conversions need no host clock.
+Wasm formatting uses English names and accepts
+\verb|%Y %y %m %d %j %w %u %A %a %B %b %H %M %S %%|.
+Other directives panic.
+
 An initializer can call an import before JavaScript receives the
 instance, so avoid relying on its exported memory during startup.
 Reentering the same instance from a host function traps. If a host

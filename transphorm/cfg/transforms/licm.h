@@ -110,6 +110,8 @@ public:
     bool run(CFG& cfg, AnalysisManager& am) override;
 
     size_t hoistedCount_ = 0;
+    // Store promotion introduces PHIs and requires a later SSA exit pass.
+    bool allowStorePromotion = true;
     LicmGateLiveness gateLive_;
     // The run's def index (see LicmDefs); an edit reaching outside its loop's blocks,
     // predecessors and successors notes what it wrote here.

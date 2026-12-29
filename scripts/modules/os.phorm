@@ -59,9 +59,26 @@ export function getenv_or(const char* name, const char* fallback) -> string {
 export #nodiscard function parse_int(const string s, int* out) -> bool {
     const char* p = data(&s);
     if (p ==@ null || *p == char(0)) { return false; }
+    #if (PLATFORM == "Wasm")
+    while (*p == ' ' || (*p >= char(9) && *p <= char(13))) { ++@p; }
+    const bool negative = *p == '-';
+    if (negative || *p == '+') { ++@p; }
+    if (*p < '0' || *p > '9') { return false; }
+    // Accumulate the magnitude so INT_MIN is representable.
+    const i64 limit = negative ? 2147483648 : 2147483647;
+    i64 magnitude = 0;
+    while (*p >= '0' && *p <= '9') {
+        magnitude = magnitude * 10 + (*p - '0');
+        if (magnitude > limit) { magnitude = limit; }
+        ++@p;
+    }
+    const int value = int(negative ? -magnitude : magnitude);
+    const char* end = p;
+    #else
     const char* end = null;
     const int value = _c_strtol(p, &end, 10);
     if (end ==@ p) { return false; }
+    #endif
     while (*end == char(32) || *end == char(9)) { ++@end; }
     if (*end != char(0)) { return false; }
     *out = value;

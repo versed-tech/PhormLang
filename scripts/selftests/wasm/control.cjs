@@ -8,6 +8,8 @@ const {execFileSync} = require('node:child_process');
     const bytes = fs.readFileSync(file);
     const w = new WebAssembly.Instance(new WebAssembly.Module(bytes)).exports;
     assert.equal(w.copied(41, 255), 87);
+    assert.equal(w.indexed(0, 1), 13);
+    assert.equal(w.indexed(1, 0), 42);
     assert.equal(w.copied(-12, 17), -7);
     assert.equal(w.flat(7, -2), 33);
     assert.equal(w.pair.length, 2);

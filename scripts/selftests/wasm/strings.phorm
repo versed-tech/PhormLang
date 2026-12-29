@@ -15,6 +15,10 @@ export function read_number(const char* src, double* dst) -> int {
     return parse_double(string(src), dst) ? 1 : 0;
 }
 
+export function read_signed(const char* src, int* dst) -> int {
+    return parse_int(string(src), dst) ? 1 : 0;
+}
+
 export function read_unsigned(const char* src, int base, u64* dst) -> int {
     return parse_uint(string(src), base, dst) ? 1 : 0;
 }

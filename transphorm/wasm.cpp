@@ -21,6 +21,7 @@
 #include <transphorm/ISymbol.h>
 #include <transphorm/module_loader.h>
 #include <transphorm/op_registry.h>
+#include <transphorm/opt_level.h>
 #include <transphorm/parallel_compiler.h>
 #include <transphorm/phorm_flags.h>
 #include <transphorm/phorm_runtime.h>
@@ -35,6 +36,7 @@
 #include <transphorm/cfg/transforms/cfg_edit.h>
 #include <transphorm/cfg/transforms/drop_elaboration.h>
 #include <transphorm/cfg/transforms/kill_unwind.h>
+#include <transphorm/cfg/transforms/licm.h>
 #include <transphorm/cfg/vreg_minter.h>
 
 #include <algorithm>
@@ -55,6 +57,14 @@
 #include <vector>
 
 namespace {
+
+Flag kWasmLicm{"wasm-licm", FlagTier::Internal, CacheImpact::ModuleOutput, false,
+               "try pre-SSA loop-invariant code motion on Wasm bodies at O2"};
+
+// Wasm consumes the virtual registers directly, without an SSA exit.
+struct WasmLicm final : LoopInvariantCodeMotion {
+    WasmLicm() { allowStorePromotion = false; }
+};
 
 constexpr uint8_t I32 = 0x7f;
 constexpr uint8_t I64 = 0x7e;
@@ -1068,18 +1078,28 @@ struct HostImports {
 
     bool discover(IR& ir, const Instruction& in) {
         const auto* ci = callTargetOf(in, ir.callables);
-        if (!ci || ci->kind != CallableInfo::ImplKind::EXTERN) return false;
-        const auto& ext = *ci->externFunc;
-        const std::string path(ext.libraryPath.c_str());
-        const std::string prefix = "wasm:host/v1/";
-        if (path.compare(0, prefix.size(), prefix) != 0) return false;
-        const auto module = path.substr(prefix.size());
-        const std::string field(ext.symbolName.c_str());
+        if (!ci) return false;
+        std::string module, field;
+        if (ci->kind == CallableInfo::ImplKind::INTRINSIC &&
+            (ci->name == ISYM("timer_start") || ci->name == ISYM("timer_elapsed_us") ||
+             ci->name == ISYM("timer_elapsed_ms") || ci->name == ISYM("sleep_ms"))) {
+            module = "phorm_clock_v1";
+            field = ci->name.c_str();
+        } else {
+            if (ci->kind != CallableInfo::ImplKind::EXTERN) return false;
+            const auto& ext = *ci->externFunc;
+            const std::string path(ext.libraryPath.c_str());
+            const std::string prefix = "wasm:host/v1/";
+            if (path.compare(0, prefix.size(), prefix) != 0) return false;
+            module = path.substr(prefix.size());
+            field = ext.symbolName.c_str();
+            if (ext.isVariadic)
+                throw std::runtime_error("Wasm host import " + module + "." + field + ": variadic calls are unsupported");
+        }
         const std::string label = "Wasm host import " + module + "." + field;
         if (module.empty() || module.find_first_not_of(
                 "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_.-") != std::string::npos)
             throw std::runtime_error(label + ": invalid module name");
-        if (ext.isVariadic) throw std::runtime_error(label + ": variadic calls are unsupported");
         if (in.callArgs.size() != size_t(ci->arity()))
             throw std::runtime_error(label + ": unsupported argument ABI");
         if (sites.count(ci)) return true;
@@ -1088,7 +1108,14 @@ struct HostImports {
         if (!result) throw std::runtime_error(label + ": unsupported result type");
         std::vector<uint8_t> params;
         for (size_t i = 0; i < in.callArgs.size(); ++i) {
-            auto type = publicParameter(ir.types, ci->signature[i + 1]);
+            const auto* arg = ci->signature[i + 1]->unwrap();
+            auto type = publicParameter(ir.types, arg);
+            // A plain one-word integer handle crosses by value. Never
+            // reinterpret an indirect aggregate's address as its contents.
+            if (!type && arg->isStruct() && arg->size == 8 && !ir.types.passByPointer(arg) &&
+                arg->fields.types.size() == 1 && arg->fields.offsets[0] == 0 &&
+                scalar(ir.types, arg->fields.types[0]) == I64 && plainElement(ir.types, arg))
+                type = I64;
             if (!type) throw std::runtime_error(label + ": unsupported parameter " + std::to_string(i + 1));
             params.push_back(type);
         }
@@ -1882,7 +1909,7 @@ struct Body {
     }
 };
 
-Bytes encode(const Sources& sources, const Runtime::ModuleCompileState& root,
+Bytes encode(const Sources& sources, const Runtime::ModuleCompileState& root, OptLevel level,
              const std::function<const CallableInfo*(bool)>& fmaHelper) {
     const auto& checker = *root.checker;
     std::map<std::string, Function*> exports;
@@ -1979,6 +2006,13 @@ Bytes encode(const Sources& sources, const Runtime::ModuleCompileState& root,
             cfg->rebuildEdges();
             const size_t originalFrame = funcs[i]->stackSize;
             paths.prepare(sources, *cfg);
+            if (level == OptLevel::O2 && kWasmLicm && !kSkipLicm) {
+                // Use the real panic exits for dominance. As in the native
+                // pipeline, refresh reachability before elaborating drops.
+                analyses.runTransform<WasmLicm>(*cfg);
+                cfg->rebuildEdges();
+                analyses.invalidate(ChangeKind::Cfg);
+            }
             analyses.runTransform<DropElaboration>(*cfg);
             expandDropsToCalls(*cfg, analyses);
             // Handle drops can add a slot after IRGen finalized the frame.
@@ -2609,6 +2643,6 @@ bool compileWasmFile(const std::filesystem::path& source, const std::filesystem:
         cached = it->second->callable;
         return cached;
     };
-    publishModule(output, encode(sources, *rt.compileState(), fmaHelper));
+    publishModule(output, encode(sources, *rt.compileState(), level, fmaHelper));
     return true;
 }

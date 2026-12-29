@@ -399,6 +399,13 @@ export function raw32(float a, float b, float c) -> float { return __fma(a, b, c
     const e = Number.EPSILON;
     assert.equal(w.raw(1+e, 1-e, -1), -e*e);
     assert.equal(w.raw32(1+2**-23, 1.5, -(2**-149)), 1.5+2**-23);
+    if (level === '-O2') {
+        // Native store promotion leaves a loop PHI in fused64. The
+        // Wasm hoisting pass has to preserve its mutable loop state.
+        run(['--flag', 'wasm-licm=1', ...args]);
+        const hoisted = new WebAssembly.Module(fs.readFileSync(target));
+        assert.equal(new WebAssembly.Instance(hoisted).exports.raw(1+e, 1-e, -1), -e*e);
+    }
     // An explicit source import and an intrinsic share one helper.
     fs.writeFileSync(source, `import wasm_fma;
 export function combined(double a, double b) -> double {

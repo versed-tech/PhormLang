@@ -4,6 +4,7 @@
 import args;
 import array;
 import fs;
+import os;
 import process;
 import result;
 import string;
@@ -39,8 +40,63 @@ function blocker(const string log) -> string {
     return "other";
 }
 
+// Verify the full ordered report, including the observed diagnostic for
+// each unsupported program. Never credit a timeout or an absent program.
+function verify_inventory(const string dir, const string[] tests, const string[] expected) -> int {
+    const string path = join(dir, "results.tsv");
+    if (!is_file(path)) { print("Missing report " + path); return 1; }
+    const string report = must(read_text(path));
+    int failed = 0;
+    int passed = 0;
+    int unsupported = 0;
+    int checks = 0;
+    size_t i = 0;
+    for split(report, '\n') : line {
+        const string row = trim(string(*line));
+        if (empty(row)) { continue; }
+        if (i >= len(tests)) { print("Unexpected result " + row); return 1; }
+        const string name = tests[i];
+        const string want = expected[i];
+        ++i;
+        const string base = join(dir, name);
+        int n = 0;
+        if (parse_int(want, &n) && n > 0) {
+            if (row == name + "\tpass" && is_file(base + ".run.log")) {
+                const string log = trim(must(read_text(base + ".run.log")));
+                const string summary = "exit=0 checks=" + want + " failures=0";
+                if (log == summary || ends_with(log, "\n" + summary)) {
+                    ++passed;
+                    checks += n;
+                    continue;
+                }
+            }
+        } else {
+            string reason;
+            string kind = "coroutine";
+            if (want == "coroutine-decl") { reason = "unsupported Wasm declaration COROUTINE_FUNCTION_DECL"; }
+            if (want == "coroutine-call") { reason = "Wasm needs a source body for __builtin__.__coro_create@"; }
+            if (want == "actor-jobs") { kind = "global"; reason = "Wasm global 'g_jobs': expected numeric storage"; }
+            if (!empty(reason) && row == name + "\tcompile\t" + kind &&
+                is_file(base + ".compile.log") && contains(must(read_text(base + ".compile.log")), reason)) {
+                ++unsupported;
+                continue;
+            }
+        }
+        ++failed;
+        print(`Mismatch for {name}, expected {want}, saw {row}. See {base} logs.`);
+    }
+    if (i != len(tests) || i == 0) {
+        print(`Incomplete inventory, found {i} of {len(tests)} results`);
+        return 1;
+    }
+    print(`{passed} passed, {checks} checks, {unsupported} expected exclusions, {failed} mismatches`);
+    return failed == 0 ? 0 : 1;
+}
+
 function main(int argc, char** argv) -> int {
     ArgSpec[] specs = [
+        flag("gate", 0, "run and verify the complete compatibility inventory"),
+        flag("verify-only", 0, "verify a completed inventory under --out without running it again"),
         with_default(str_opt("glob", 0, "match test stem including _selftest or _numtest"), "*"),
         with_default(int_opt("compile-ms", 0, "time limit per compiler process"), "45000"),
         with_default(int_opt("run-ms", 0, "time limit per Node process"), "360000"),
@@ -63,6 +119,33 @@ function main(int argc, char** argv) -> int {
         return 2;
     }
     string dir = join("trace", run_name);
+    const bool verify = get_flag(&opts, "verify-only");
+    const bool gate = get_flag(&opts, "gate");
+    if ((verify && gate) || ((verify || gate) && pattern != "*")) {
+        print("Choose either --gate or --verify-only with the full inventory");
+        return 2;
+    }
+    const string manifest = must(read_text("tools/wasm_compat.expected"));
+    string[] tests;
+    string[] expected;
+    for split(manifest, '\n') : line {
+        const string entry = trim(string(*line));
+        if (empty(entry)) { continue; }
+        const string_view[] fields = split(entry, ' ');
+        if (len(fields) != 2) { print("Invalid inventory entry " + entry); return 2; }
+        const string name = fields[0];
+        if ((!ends_with(name, "_selftest") && !ends_with(name, "_numtest")) ||
+            contains(name, "/") || contains(name, "\\") || contains(name, ":")) {
+            print("Invalid test stem " + name);
+            return 2;
+        }
+        for tests : previous {
+            if (*previous == name) { print("Duplicate test " + name); return 2; }
+        }
+        push(tests, name);
+        push(expected, string(fields[1]));
+    }
+    if (verify) { return verify_inventory(dir, tests, expected); }
     must(mkdir(dir));
     string src = "scripts/selftests";
     // Recreate the sibling module search space beside the generated roots.
@@ -71,26 +154,6 @@ function main(int argc, char** argv) -> int {
         if (!file.is_file || !ends_with(file.name, ".phorm") || ends_with(file.name, "test.phorm")) { continue; }
         must(write_text(join(dir, file.name), must(read_text(file.path))));
     }
-    string core =
-        "aho_corasick algorithm array array_from_const_enum bitset bit_cast buffers "
-        "buffer_dtor_glue buffer_literal_args buffer_nrvo callables cast_widen closures "
-        "closure_assign_capture closure_module_globals compare_result comprehension const "
-        "converting_assign converting_ctor_init converting_return copy_idiom ctor_dtor "
-        "datetime dd deque encoding enums floating_point float_decimal float_suffix "
-        "fnptr_alias fnptr_param foreach_index foreach_temp_source for_loops fp_compare "
-        "fp_default_init fp_select generics generic_default_ctor generic_union hash heap "
-        "integral json json_derive json_object json_schema lambdas math memory nested_types "
-        "omap operators optional oset pair pointer_ops priority_queue range_for_wide_bounds "
-        "result result_move ring_array rng rotate_constant sort_managed span stable_array string structs "
-        "struct_sizes switch switch_binding textdiff type_casting type_traits ufcs umap "
-        "unicode unidiff uset value_semantics";
-    string numerics =
-        "activations banded bidiag blas_gemm blas_low_bit blas colour downhill_simplex dual "
-        "eigen eigen_spectral float_decimal geom gram_schmidt householder iterative "
-        "least_squares lu matrix pca quasi_newton rng roots stats svd transformer_math";
-    string[] tests;
-    for split(core, ' ') : name { push(tests, string(*name) + "_selftest"); }
-    for split(numerics, ' ') : name { push(tests, string(*name) + "_numtest"); }
     int total = 0;
     int compiled = 0;
     int passed = 0;
@@ -134,5 +197,6 @@ function main(int argc, char** argv) -> int {
         must(write_text(join(dir, "results.tsv"), report));
     }
     print(`{total} selected, {compiled} compiled, {passed} passed`);
+    if (gate) { return verify_inventory(dir, tests, expected); }
     return total > 0 && total == passed ? 0 : 1;
 }

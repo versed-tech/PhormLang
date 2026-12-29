@@ -52,6 +52,15 @@ export function copied(int a, int index) -> int {
     return second[index] + data[index] + second[255];
 }
 
+struct Grid { int<4> cells; }
+operator [] (Grid* g, int r, int c) -> int* { return &g.cells[2 * r + c]; }
+export function indexed(int r, int c) -> int {
+    Grid g;
+    g[0, 1] = 13;
+    g[1, 0] = 42;
+    return g[r, c];
+}
+
 export struct Record { int key; double value; };
 export function update(Record* entry, int k, double factor) -> double {
     entry.key = k;

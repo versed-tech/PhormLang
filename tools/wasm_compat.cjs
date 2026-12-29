@@ -11,7 +11,9 @@ function fixture(id) {
 }
 const mod = new WebAssembly.Module(fs.readFileSync(process.argv[2]));
 const w = new WebAssembly.Instance(mod, {
+    phorm_clock_v1: require('./wasm_clock.cjs'),
     fixtures: {
+        handle_is_set(value) { return value === 0n ? 0 : 1; },
         byte_count(id) { return BigInt(fixture(id).length); },
         read_word(id, index) { return fixture(id).readBigUInt64LE(Number(index * 8n)); }
     },

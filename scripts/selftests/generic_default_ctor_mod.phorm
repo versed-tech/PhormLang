@@ -13,6 +13,11 @@ export function<K> is_null(Handle<K> h) -> bool { return h.v == 0; }
 // Any extern taking the handle in one 64-bit register, which answers 0 for a null one; its
 // answer is not the point. Windows: a window-taking call, the shape gl_kit's is. Elsewhere libc's
 // labs, the same register.
+#if (PLATFORM == "Wasm")
+#from "wasm:host/v1/fixtures" {
+    extern function handle_is_set(HA h) -> int as probe_handle;
+}
+#else
 #if (PLATFORM == "Windows")
 #from "user32" {
     extern function IsWindow(HA h) -> int as probe_handle;
@@ -21,6 +26,7 @@ export function<K> is_null(Handle<K> h) -> bool { return h.v == 0; }
 #from "libc.so.6" {
     extern function labs(HA h) -> int as probe_handle;
 }
+#endif
 #endif
 
 export struct Holder { HA a; HB b; };
