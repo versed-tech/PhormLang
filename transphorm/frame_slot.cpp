@@ -35,7 +35,7 @@ Instruction vec_rm_slot(VReg xd, FrameSlotId slot, uint8_t bytes) {
     i.rd = xd;
     i.rs1 = NO_REG;
     i.size = bytes;
-    i.operand = OpndSlot{slot};
+    i.setOperand(OpndSlot{slot});
     return i;
 }
 
@@ -44,7 +44,7 @@ Instruction vec_mr_slot(FrameSlotId slot, VReg xs, uint8_t bytes) {
     i.rd = NO_REG;
     i.rs1 = xs;
     i.size = bytes;
-    i.operand = OpndSlot{slot};
+    i.setOperand(OpndSlot{slot});
     return i;
 }
 
@@ -56,7 +56,7 @@ Instruction load_rm_slot(VReg rd, FrameSlotId slot, uint8_t size, bool isSigned)
     Instruction i{needExtend ? Op::MOVX_RM : Op::MOV_RM};
     i.rd = rd;
     i.rs1 = NO_REG;
-    i.operand = OpndSlot{slot};
+    i.setOperand(OpndSlot{slot});
     i.size = size;
     if (isSigned) i.setFlag(FLAG_SIGNED);
     return i;
@@ -73,7 +73,7 @@ Instruction load_rm_slot(VReg rd, FrameSlotId slot, uint8_t size, bool isSigned)
 Instruction mov_mr_slot_at(FrameSlotId slot, VReg src, uint8_t size,
                            int32_t byteOffset) {
     Instruction i = mov_mr_slot(slot, src, size);
-    i.operand = OpndSlot{slot, byteOffset};   // FrameFinalize folds the offset into the resolved disp
+    i.setOperand(OpndSlot{slot, byteOffset});   // FrameFinalize folds the offset into the resolved disp
     return i;
 }
 
@@ -92,7 +92,7 @@ Instruction mov_mr_slot_at(FrameSlotId slot, VReg src, uint8_t size,
 Instruction load_rm_slot_at(VReg rd, FrameSlotId slot, uint8_t size, bool isSigned,
                             int32_t byteOffset) {
     Instruction i = load_rm_slot(rd, slot, size, isSigned);
-    i.operand = OpndSlot{slot, byteOffset};   // FrameFinalize folds the offset into the resolved disp
+    i.setOperand(OpndSlot{slot, byteOffset});   // FrameFinalize folds the offset into the resolved disp
     return i;
 }
 
@@ -100,7 +100,7 @@ Instruction mov_mr_slot(FrameSlotId slot, VReg src, uint8_t size) {
     Instruction i{Op::MOV_MR};
     i.rd = NO_REG;
     i.rs1 = src;
-    i.operand = OpndSlot{slot};
+    i.setOperand(OpndSlot{slot});
     i.size = size;
     return i;
 }
@@ -109,7 +109,7 @@ Instruction lea_r_slot(VReg rd, FrameSlotId slot) {
     Instruction i{Op::LEA_R};
     i.rd = rd;
     i.rs1 = NO_REG;
-    i.operand = OpndSlot{slot};
+    i.setOperand(OpndSlot{slot});
     return i;
 }
 
@@ -117,7 +117,7 @@ Instruction movsd_rm_slot(VReg xd, FrameSlotId slot) {
     Instruction i{Op::MOVSD_RM};
     i.rd = xd;
     i.rs1 = NO_REG;
-    i.operand = OpndSlot{slot};
+    i.setOperand(OpndSlot{slot});
     return i;
 }
 
@@ -125,7 +125,7 @@ Instruction movss_rm_slot(VReg xd, FrameSlotId slot) {
     Instruction i{Op::MOVSS_RM};
     i.rd = xd;
     i.rs1 = NO_REG;
-    i.operand = OpndSlot{slot};
+    i.setOperand(OpndSlot{slot});
     i.size = 4;   // the bytes it touches, as Instr::movss_rm
     return i;
 }
@@ -134,7 +134,7 @@ Instruction movsd_mr_slot(FrameSlotId slot, VReg xs) {
     Instruction i{Op::MOVSD_MR};
     i.rd = NO_REG;
     i.rs1 = xs;
-    i.operand = OpndSlot{slot};
+    i.setOperand(OpndSlot{slot});
     return i;
 }
 
@@ -142,7 +142,7 @@ Instruction movss_mr_slot(FrameSlotId slot, VReg xs) {
     Instruction i{Op::MOVSS_MR};
     i.rd = NO_REG;
     i.rs1 = xs;
-    i.operand = OpndSlot{slot};
+    i.setOperand(OpndSlot{slot});
     i.size = 4;
     return i;
 }
@@ -151,7 +151,7 @@ Instruction kmovq_rm_slot(VReg kd, FrameSlotId slot) {
     Instruction i{Op::KMOVQ_KM};
     i.rd = kd;
     i.rs1 = NO_REG;
-    i.operand = OpndSlot{slot};
+    i.setOperand(OpndSlot{slot});
     return i;
 }
 
@@ -159,7 +159,7 @@ Instruction kmovq_mr_slot(FrameSlotId slot, VReg ks) {
     Instruction i{Op::KMOVQ_MK};
     i.rd = NO_REG;
     i.rs1 = ks;
-    i.operand = OpndSlot{slot};
+    i.setOperand(OpndSlot{slot});
     return i;
 }
 
@@ -171,7 +171,7 @@ Instruction fp_rm_slot_at(VReg xd, FrameSlotId slot, uint8_t bytes, int32_t byte
     if (bytes != 8 && bytes != 4)
         throw std::logic_error("fp_rm_slot_at: an FP scalar is 4 or 8 bytes, not " + std::to_string(bytes));
     Instruction i = bytes == 8 ? movsd_rm_slot(xd, slot) : movss_rm_slot(xd, slot);
-    i.operand = OpndSlot{slot, byteOffset};
+    i.setOperand(OpndSlot{slot, byteOffset});
     return i;
 }
 
@@ -179,7 +179,7 @@ Instruction fp_mr_slot_at(FrameSlotId slot, VReg xs, uint8_t bytes, int32_t byte
     if (bytes != 8 && bytes != 4)
         throw std::logic_error("fp_mr_slot_at: an FP scalar is 4 or 8 bytes, not " + std::to_string(bytes));
     Instruction i = bytes == 8 ? movsd_mr_slot(slot, xs) : movss_mr_slot(slot, xs);
-    i.operand = OpndSlot{slot, byteOffset};
+    i.setOperand(OpndSlot{slot, byteOffset});
     return i;
 }
 
@@ -187,7 +187,7 @@ Instruction movaps_rm_slot(VReg xd, FrameSlotId slot) {
     Instruction i{Op::MOVAPS_RM};
     i.rd = xd;
     i.rs1 = NO_REG;
-    i.operand = OpndSlot{slot};
+    i.setOperand(OpndSlot{slot});
     return i;
 }
 
@@ -195,7 +195,7 @@ Instruction movaps_mr_slot(FrameSlotId slot, VReg xs) {
     Instruction i{Op::MOVAPS_MR};
     i.rd = NO_REG;
     i.rs1 = xs;
-    i.operand = OpndSlot{slot};
+    i.setOperand(OpndSlot{slot});
     return i;
 }
 

@@ -450,7 +450,7 @@ bool keepAsmInputGroupsContiguous(CFG& cfg) {
 // low-bank seats (main of the atan2 actor test at v4 on Linux, 2026-12-14: 394 forbids, a
 // colour retry).
 static bool returnsInRegisterPair(const Instruction& I, const TypeRegistry& types) {
-    return isCallOp(I.op) && I.callReturnType && sysv::returnsInRegisterPair(types, I.callReturnType);
+    return isCallOp(I.op) && I.callReturnType() && sysv::returnsInRegisterPair(types, I.callReturnType());
 }
 #endif
 
@@ -1110,7 +1110,7 @@ PhysRegSet siteClobbers(const Function* fn, const Instruction& in, AnalysisManag
     const bool call = InstrAccess::isFullClobberCall(in.op);
     // A GPR site that is no call writes only its own implicit defs.
     if (file == RegCls::Gpr && !call) return inphorm::implicitDefs(in.core()).onlyFile(RegCls::Gpr);
-    const CallableInfo* ct = (in.op == OpRegistry::CALL) ? in.callTarget : nullptr;
+    const CallableInfo* ct = (in.op == OpRegistry::CALL) ? in.callTarget() : nullptr;
     auto decide = [&](PhysRegSet clobbers, const char* why) {
         if (compileTraceOn())
             compileTrace("[refine] site in '%s' file=%s callee='%s' clobbers=%s (%s)",
@@ -1214,7 +1214,7 @@ void computeAcrossCallClobberMasks(CFG& cfg, AnalysisManager& am, RegCls file,
             // What the ABI assumption costs a call: the values of the file live across it, each
             // held in a callee-saved register or spilled around it unless the callee's mask frees
             // a volatile one. Per site (block, index) so repeated rounds count once.
-            const CallableInfo* ct = instrs[i].op == OpRegistry::CALL ? instrs[i].callTarget : nullptr;
+            const CallableInfo* ct = instrs[i].op == OpRegistry::CALL ? instrs[i].callTarget() : nullptr;
             if (call && compileTraceOn())
                 compileTrace("[across] site in '%s' b%u:%zu callee='%s.%s' file=%s live=%zu clobbers=%s",
                              fn->name.c_str(), blk->id, i, ct ? ct->module.c_str() : "?",
@@ -2452,7 +2452,7 @@ SpillAroundCallResult emitSpillAroundCall(
                     ? gprClobbers & siteClobbers(cfg.function, instrs[i], am, RegCls::Gpr) : gprClobbers;
                 static const bool dropMaskTrace = kDropMaskTrace.asBool();
                 if (dropMaskTrace) {
-                    const CallableInfo* ct = instrs[i].callTarget;
+                    const CallableInfo* ct = instrs[i].callTarget();
                     const bool dtorCall = instrs[i].op == OpRegistry::CALL && ct &&
                         (ct->name == sym::KW_DESTRUCTOR ||
                          std::strncmp(ct->mangledName.c_str(), "__dtor_", 7) == 0);
@@ -2647,10 +2647,9 @@ static size_t lowerCallOverflowArgsSsa(CFG& cfg, [[maybe_unused]] TypeRegistry& 
     for (auto& blk : cfg.blocks) {
         if (!blk->reachable) continue;
         auto& instrs = blk->irBlock->instructions;
-        const size_t loweredBefore = lowered;
-        InstrVec out;
-        out.reserve(instrs.size() + 4);
-        for (auto& instr : instrs) {
+        InstrInsertions stores;   // each call's stack-argument stores, before the call
+        for (size_t at = 0; at < instrs.size(); ++at) {
+            Instruction& instr = instrs[at];
             const bool isCall = isCallOp(instr.op);
 #ifdef _WIN32
             const bool hasStackArg = instr.callArgs.size() > numRegSlots;
@@ -2679,11 +2678,11 @@ static size_t lowerCallOverflowArgsSsa(CFG& cfg, [[maybe_unused]] TypeRegistry& 
                     // op fixes rs1 as XMM. Assembling the four fields by hand once
                     // yielded an XMM store that read as a GPR store: `movsd
                     // [rsp+32], xmm3` was checked against gpr[3] and reported as RBX.
-                    out.push_back(isXmm ? Instr::movsd_mr(physGpr(x64::RSP), slotDisp, argReg)
-                                        : Instr::mov_mr(physGpr(x64::RSP), slotDisp, argReg, 8));
+                    stores.emplace_back(at, isXmm ? Instr::movsd_mr(physGpr(x64::RSP), slotDisp, argReg)
+                                                  : Instr::mov_mr(physGpr(x64::RSP), slotDisp, argReg, 8));
                 }
                 instr.callArgs.resize(numRegSlots);
-                instr.numStackArgs = static_cast<uint32_t>(numOverflow);
+                instr.setNumStackArgs(static_cast<uint32_t>(numOverflow));
 #else
                 // SysV: place every argument with cc_lowering's classifier (classifyCallArgs ->
                 // sysv::fillArgClass, the one IRGen staged MEMORY arguments by), so this pass,
@@ -2708,7 +2707,7 @@ static size_t lowerCallOverflowArgsSsa(CFG& cfg, [[maybe_unused]] TypeRegistry& 
                 // A call whose classified list is not its operand list (a hidden argument
                 // classified but absent from callArgs) is left whole to cc_lowering, which
                 // handles that shape: the compaction below pairs the two lists by position.
-                if (nClassify != n) { out.push_back(instr); continue; }
+                if (nClassify != n) continue;
                 size_t w = 0, numStackSlots = 0;
                 for (size_t i = 0; i < n; ++i) {
                     if (loc[i].reg >= 0) {              // register arg -> keep (compact)
@@ -2722,31 +2721,29 @@ static size_t lowerCallOverflowArgsSsa(CFG& cfg, [[maybe_unused]] TypeRegistry& 
                     const int32_t slotDisp = static_cast<int32_t>(
                         x64::SHADOW_SPACE_SIZE + loc[i].stackOrd * 8);
                     // Through the builders: Instr::movsd_mr's op fixes rs1 as XMM.
-                    out.push_back(loc[i].isFP
+                    stores.emplace_back(at, loc[i].isFP
                         ? Instr::movsd_mr(physGpr(x64::RSP), slotDisp, argReg)
                         : Instr::mov_mr(physGpr(x64::RSP), slotDisp, argReg));
                 }
                 instr.callArgs.resize(w);
                 // SLOTS, as cc_lowering counts them: the interpreter's FFI marshal copies
                 // numStackArgs eightbytes, and a by-value object occupies stackSlots of them.
-                instr.numStackArgs = static_cast<uint32_t>(numStackSlots);
+                instr.setNumStackArgs(static_cast<uint32_t>(numStackSlots));
 #endif
                 instr.setFlag(FLAG_CALL_OVERFLOW_LOWERED);
                 ++lowered;
             }
-            out.push_back(instr);
         }
-        // Commit ONLY if this block actually gained stores. The move-assign
-        // RELOCATES the block's instruction storage, so every raw
-        // `const Instruction*` a cached analysis holds into it dangles -- and
-        // the caller invalidates on a NONZERO return. Rebuilding the buffers of
-        // a function that lowered nothing therefore left those pointers stale
-        // with no invalidation behind them: MemoryLocation::rootDef inside a
-        // cached MemorySSAResult, read back by alias() from both LoadCSE and
-        // StoreToLoad later in the same pipeline (ASan heap-use-after-free,
-        // profile_selftest at -O2). Nothing in the block was mutated in place
-        // either, since the in-place edits happen only on the lowering path.
-        if (lowered != loweredBefore) instrs = std::move(out);
+        // A block that gained no store keeps its instruction storage. Inserting
+        // RELOCATES it, so every raw `const Instruction*` a cached analysis
+        // holds into it dangles -- and the caller invalidates on a NONZERO
+        // return. Rebuilding the buffers of a function that lowered nothing
+        // therefore left those pointers stale with no invalidation behind them:
+        // MemoryLocation::rootDef inside a cached MemorySSAResult, read back by
+        // alias() from both LoadCSE and StoreToLoad later in the same pipeline
+        // (ASan heap-use-after-free, profile_selftest at -O2). The in-place
+        // edits of a call happen only on the lowering path, which is counted.
+        insertAtPositions(instrs, stores);
     }
     return lowered;
 }
@@ -3237,7 +3234,7 @@ static KillTest killTestAfter(const std::vector<Instruction>& instrs, size_t i, 
     size_t at = i + 1;
     while (at < instrs.size() && (instrs[at].op == OpRegistry::NOP ||
                                   (instrs[at].op == OpRegistry::CALL && setSuspend &&
-                                   instrs[at].callTarget == setSuspend) ||
+                                   instrs[at].callTarget() == setSuspend) ||
                                   instrs[at].op == Op::MOV_RI || instrs[at].op == Op::LEA_R))
         ++at;
     if (at + 2 >= instrs.size()) return k;
@@ -3275,7 +3272,7 @@ static bool placeLateKillEdges(CFG& cfg, VRegMinter& minter, const CallableInfo*
     Function* fn = cfg.function;
     if (!checkPreempt || !killUnwindsIn(*fn)) return false;
     auto needsEdge = [&](const std::vector<Instruction>& ins, size_t i) {
-        return ins[i].op == OpRegistry::CALL && ins[i].callTarget == checkPreempt &&
+        return ins[i].op == OpRegistry::CALL && ins[i].callTarget() == checkPreempt &&
                !killTestAfter(ins, i, setSuspend).found();
     };
     bool any = false;
@@ -3324,7 +3321,7 @@ SuspendBracket suspendBracketAt(const std::vector<Instruction>& instrs, size_t i
     SuspendBracket b;
     if (!setSuspend) return b;
     auto sets = [&](const Instruction& in, int64_t* id) {
-        return in.op == OpRegistry::CALL && in.callTarget == setSuspend && !in.callArgs.empty() &&
+        return in.op == OpRegistry::CALL && in.callTarget() == setSuspend && !in.callArgs.empty() &&
                constantOf(in.callArgs[0], id);
     };
     size_t pre = i, post = i;
@@ -3365,7 +3362,7 @@ bool insertCalleeChargeChecks(CFG& cfg, AnalysisManager& am, VRegMinter& minter,
         // replaces it CANNOT hand back an id below `kFirstVirtualReg`,
         // which would silently be a machine register.
         VReg costReg = minter.mint(4, /*isSigned=*/true);
-        std::vector<VReg> args = {costReg};
+        VRegArgs args = {costReg};
         std::vector<TypeInfo::ConstPointer> argTypes = {i32Ty};
         Instruction mov = Instr::mov_ri(costReg, cost);
         Instruction call = Instr::call(checkPreempt, args, std::move(argTypes),
@@ -3480,8 +3477,8 @@ static bool stampReductionCosts(CFG& cfg, AnalysisManager& am) {
         // Identify the callee from the CALL's own resolved target rather than
         // by name: no registry access here, and no dependence on the mangling
         // ("__builtin__.__check_preempt@i32").
-        return in.op == OpRegistry::CALL && in.callTarget &&
-               in.callTarget->name == ISYM("__check_preempt") &&
+        return in.op == OpRegistry::CALL && in.callTarget() &&
+               in.callTarget()->name == ISYM("__check_preempt") &&
                !in.callArgs.empty();
     };
 
@@ -3766,14 +3763,13 @@ static size_t cseNullaryImmDefs(CFG& cfg) {
     // delegating here on the strength of this key -- so the key has to carry the
     // identity the delegation assumes.
     //
-    // funcName and globalModule share a union, so each op must read its OWN
-    // member; that is what the per-op selection below is for.
+    // The name is a FUNC_ADDR's callee; the other two ops' is half of their address.
     auto makeKey = [](const Instruction& I) -> uint64_t {
         uint64_t opBits   = static_cast<uint64_t>(I.op) & 0xFFFFull;
         int32_t  offset   = 0;
         uint64_t nameBits = 0ull;
         if (I.op == OpRegistry::FUNC_ADDR) {
-            nameBits = static_cast<uint64_t>(I.funcName.index());
+            nameBits = static_cast<uint64_t>(I.funcName().index());
         } else {
             const MemOperand a = memOperand(I);
             if (const GlobalAddr* g = std::get_if<GlobalAddr>(&a)) {
@@ -4044,7 +4040,7 @@ void PureCallCse::traceCall(const CFGBlock* blk, const Instruction& I) const {
               + std::to_string((int)r.root.num()) + ","
               + std::to_string((long long)r.delta) + "]";
     }
-    const CallableInfo* c = I.callTarget;
+    const CallableInfo* c = I.callTarget();
     CFG_DEBUG_PRINT("CsePureCalls",
         "%s %s: call '%s' purity=%s computed=%d args=[%s] def=v%d\n",
         cfg.function ? cfg.function->name.c_str() : "?", blockId(blk).c_str(),
@@ -4114,7 +4110,7 @@ void PureCallCse::notePartial(CFGBlock* blk, const Instruction& I, const CallKey
         CFG_DEBUG_PRINT("CsePureCalls",
             "%s blk%zu: PARTIAL '%s' merge=b%zu have=%s need=%s %s\n",
             cfg.function ? cfg.function->name.c_str() : "?",
-            blk->id, I.callTarget->mangledName.c_str(),
+            blk->id, I.callTarget()->mangledName.c_str(),
             (size_t)merge->id,
             names(haveIt).c_str(), names(needIt).c_str(),
             (!haveIt.empty() && !needIt.empty() && allInsertable)
@@ -4175,7 +4171,7 @@ void PureCallCse::scanBlock(CFGBlock* blk) {
             const bool storesToMemory = writesMemory(I.op);
             const bool opaqueCall =
                 (I.op == OpRegistry::CALL &&
-                 (!I.callTarget || purityOf(I.callTarget) == CallableInfo::Purity::NEITHER)) ||
+                 (!I.callTarget() || purityOf(I.callTarget()) == CallableInfo::Purity::NEITHER)) ||
                 I.op == OpRegistry::CALL_INDIRECT ||
                 I.op == OpRegistry::CORO_YIELD ||
                 isAggregateMemOp(I.op);
@@ -4193,8 +4189,8 @@ void PureCallCse::scanBlock(CFGBlock* blk) {
             if (I.op != OpRegistry::CALL) continue;
             ++seenCalls;
             if (cfgDebugActive()) traceCall(blk, I);
-            if (!I.callTarget) { ++noTarget; continue; }
-            if (purityOf(I.callTarget) == CallableInfo::Purity::NEITHER) { ++impure; continue; }
+            if (!I.callTarget()) { ++noTarget; continue; }
+            if (purityOf(I.callTarget()) == CallableInfo::Purity::NEITHER) { ++impure; continue; }
             ++candidates;
             // A call whose result is unused is not a CSE candidate; it is DCE's
             // problem, and DCE may not remove it anyway.
@@ -4206,11 +4202,11 @@ void PureCallCse::scanBlock(CFGBlock* blk) {
             std::vector<Addend> keyArgs;
             keyArgs.reserve(I.callArgs.size());
             for (VReg a : I.callArgs) keyArgs.push_back(resolveAddend(a));
-            CallKey key{I.callTarget, std::move(keyArgs), I.size,
+            CallKey key{I.callTarget(), std::move(keyArgs), I.size,
                         static_cast<uint32_t>(I.flags)};
 
             const bool isConst =
-                purityOf(I.callTarget) == CallableInfo::Purity::CONSTANT;
+                purityOf(I.callTarget()) == CallableInfo::Purity::CONSTANT;
 
             VReg reuse = NO_REG;
             if (isConst) {
@@ -4243,7 +4239,7 @@ void PureCallCse::scanBlock(CFGBlock* blk) {
             if (cfgDebugActive())
                 CFG_DEBUG_PRINT("CsePureCalls", "%s blk%zu: NOP v%d -> v%d, call '%s' (%s)\n",
                                 cfg.function ? cfg.function->name.c_str() : "?", blk->id,
-                                (int)def.num(), (int)reuse.num(), I.callTarget->mangledName.c_str(),
+                                (int)def.num(), (int)reuse.num(), I.callTarget()->mangledName.c_str(),
                                 isConst ? "CONST" : "PURE");
             replace[def] = reuse;
             I = Instr::nop();
@@ -4310,7 +4306,7 @@ size_t PureCallCse::insertPre() {
                 size_t at = insertPosBeforeTerminators(nins);
                 // Rebuild each argument as `root + delta` -- the canonical form
                 // the key already carries. A zero delta is the root itself.
-                std::vector<VReg> argRegs;
+                VRegArgs argRegs;
                 for (const Addend& a : opp.args) {
                     if (a.delta == 0) { argRegs.push_back(a.root); continue; }
                     // `root + delta` is the root's own value biased, so it takes the
@@ -4325,10 +4321,10 @@ size_t PureCallCse::insertPre() {
                     argRegs.push_back(av);
                 }
                 Instruction cl = opp.proto;
-                cl.callResult = mintForDef();
+                cl.setCallResult(mintForDef());
                 cl.callArgs   = std::move(argRegs);
                 nins.insert(nins.begin() + at, cl);
-                edges.push_back({np->irBlock, cl.callResult});
+                edges.push_back({np->irBlock, cl.callResult()});
                 ++inserted;
             }
             // The phi goes at the top of the merge, after any phis already there.
@@ -6487,7 +6483,7 @@ static bool tryIfConvertDiamond(CFG& cfg, CFGBlock& entry) {
     Instruction& jmp = ein[ein.size() - 1];
     Instruction& jcc = ein[ein.size() - 2];
     if (jmp.op != Op::X86_JMP) return false;
-    if (!jcc.targetBlock || !jmp.targetBlock) return false;
+    if (!jcc.targetBlock() || !jmp.targetBlock()) return false;
     // The compare op is expected in slot [size-3].
     Instruction& cmp = ein[ein.size() - 3];
     const CmpKlass klass = classifyIfConvCompare(cmp.op);
@@ -6505,8 +6501,8 @@ static bool tryIfConvertDiamond(CFG& cfg, CFGBlock& entry) {
     CFGBlock* elseBlk = nullptr;
     CFGBlock* thenBlk = nullptr;
     for (auto& b : cfg.blocks) {
-        if (b->irBlock == jcc.targetBlock) elseBlk = b.get();
-        if (b->irBlock == jmp.targetBlock) thenBlk = b.get();
+        if (b->irBlock == jcc.targetBlock()) elseBlk = b.get();
+        if (b->irBlock == jmp.targetBlock()) thenBlk = b.get();
     }
     if (!elseBlk || !thenBlk || elseBlk == thenBlk) return false;
     // Arms must be single-pred (entry only), single-succ (same merge block).
@@ -6610,7 +6606,7 @@ static bool tryIfConvertDiamond(CFG& cfg, CFGBlock& entry) {
     if (klass != CmpKlass::Gpr) ein.pop_back();   // dead UCOMISD/UCOMISS
     ein.push_back(op);
     Instruction newJmp{Op::X86_JMP};
-    newJmp.targetBlock = mergeBlk->irBlock;
+    newJmp.setTargetBlock(mergeBlk->irBlock);
     ein.push_back(newJmp);
     // Clear arm IR ; the caller's am.invalidate + Reachability refresh
     // walks IR-branch targets to prune the now-orphan blocks. Per
@@ -7006,7 +7002,7 @@ static bool tryIfConvertSsaDiamond(CFG& cfg, CFGBlock& entry, AnalysisManager& a
     Instruction& jcc = ein[ein.size() - 2];
     Instruction& cmp = ein[ein.size() - 3];
     if (jmp.op != Op::X86_JMP) return false;
-    if (!jcc.targetBlock || !jmp.targetBlock) return false;
+    if (!jcc.targetBlock() || !jmp.targetBlock()) return false;
     // Every refusal past the branch-shape match says why. They were all silent, so a
     // branch that stayed a branch was indistinguishable from one never considered.
     auto decline = [&](const char* why) {
@@ -7032,8 +7028,8 @@ static bool tryIfConvertSsaDiamond(CFG& cfg, CFGBlock& entry, AnalysisManager& a
     // By map, not by a scan of every block: that scan ran once per candidate, i.e.
     // blocks x blocks over the sweep.
     auto lookup = [&](BasicBlock* ir) { return cfgNode(ir, cfgOf); };
-    CFGBlock* elseBlk = lookup(jcc.targetBlock);
-    CFGBlock* thenBlk = lookup(jmp.targetBlock);
+    CFGBlock* elseBlk = lookup(jcc.targetBlock());
+    CFGBlock* thenBlk = lookup(jmp.targetBlock());
     if (!elseBlk || !thenBlk || elseBlk == thenBlk) return decline("targets not two distinct blocks");
 
     // TWO shapes qualify.
@@ -7447,7 +7443,7 @@ static bool applyIfConvDiamond(CFG& cfg, CFGBlock& entry, IfConvLiveness& L, VRe
         ein.push_back(sel);
     }
     Instruction newJmp{Op::X86_JMP};
-    newJmp.targetBlock = mergeBlk->irBlock;
+    newJmp.setTargetBlock(mergeBlk->irBlock);
     ein.push_back(newJmp);
     // Clear arm blocks (a triangle has only one).
     if (thenBlk) thenBlk->irBlock->instructions.clear();
@@ -8033,11 +8029,11 @@ static bool rematChainKey(const InstrVec& chain, const Function* fn, std::string
         std::string where;
         if (root) {
             if (ci.op == OpRegistry::GLOBAL_ADDR) {
-                const OpndGlobal* g = std::get_if<OpndGlobal>(&ci.operand);
+                const OpndGlobal* g = ci.operandIf<OpndGlobal>();
                 if (!g) return false;
                 where = "g" + std::to_string(g->module.index()) + "+" + std::to_string(g->offset);
             } else if (ci.op == OpRegistry::RODATA_ADDR) {
-                const OpndRodata* r = std::get_if<OpndRodata>(&ci.operand);
+                const OpndRodata* r = ci.operandIf<OpndRodata>();
                 if (!r) return false;
                 where = "r" + std::to_string(r->offset);
             } else if (ci.op != Op::MOV_RI) {
@@ -8425,7 +8421,7 @@ static bool loopKeepsOrdered(LoopInfo* L, VReg a, VReg b) {
         if (!isSignedOrderedJump(ins[i].op)) continue;
         const Instruction& cmp = ins[i - 1];
         if (cmp.op != Op::CMP_RR) return false;
-        const bool toHeader = ins[i].targetBlock == H->irBlock;
+        const bool toHeader = ins[i].targetBlock() == H->irBlock;
         const Op cont = toHeader ? ins[i].op : invertJccOp(ins[i].op);
         if (cmp.rs1 == an && cmp.rs2 == bn) return cont == Op::X86_JLE || cont == Op::X86_JL;
         if (cmp.rs1 == bn && cmp.rs2 == an) return cont == Op::X86_JGE || cont == Op::X86_JG;
@@ -8574,7 +8570,7 @@ static void applySdivSignFixup(CFG& cfg, const SdivSignFixup& f, VRegMinter& min
     Instruction test = Instr::test_rr(f.x, f.x);
     test.size = f.size;
     Instruction jns{Op::X86_JNS};
-    jns.targetBlock = C.ir;
+    jns.setTargetBlock(C.ir);
     ins.push_back(test);
     ins.push_back(jns);
     ins.push_back(Instr::jmp(F.ir));
@@ -8648,7 +8644,7 @@ static size_t lowerSwitchesToCompareChains(CFG& cfg) {
         // An earlier switch's lookup may have cleared this one's block.
         if (!S->reachable || ins.empty() || ins.back().op != OpRegistry::SWITCH_BR) continue;
         const Instruction sw = ins.back();
-        if (!sw.targetBlock) throw std::runtime_error("lowerSwitchesToCompareChains: null default target in " + blockId(S));
+        if (!sw.targetBlock()) throw std::runtime_error("lowerSwitchesToCompareChains: null default target in " + blockId(S));
         // Arms that only pick a constant are a lookup, not a chain.
         if (lowerSwitchOfConstants(cfg, S, minter)) continue;
         const std::vector<CFGBlock*> succs(S->successors.begin(), S->successors.end());
@@ -8656,21 +8652,21 @@ static size_t lowerSwitchesToCompareChains(CFG& cfg) {
         recordPhiFixups(succs, "lower-switch", fixups);
         const std::string lbl = S->irBlock->label.c_str();
         std::vector<BasicBlock*> chain{S->irBlock};
-        for (size_t k = 1; k < sw.switchCases.size(); ++k)
+        for (size_t k = 1; k < sw.switchCases().size(); ++k)
             chain.push_back(cfgMakeBlock(cfg, (lbl + ".case" + std::to_string(k)).c_str()).ir);
         ins.pop_back();
         // Which chain blocks branch to each target: a target named by two cases, or by a case
         // and the default, gets the switch's incoming value on every one of those edges.
         FlatMap<BasicBlock*, std::vector<BasicBlock*>> reachers;
-        for (size_t k = 0; k < sw.switchCases.size(); ++k) {
-            const SwitchCaseEntry& c = sw.switchCases[k];
+        for (size_t k = 0; k < sw.switchCases().size(); ++k) {
+            const SwitchCaseEntry& c = sw.switchCases()[k];
             if (!c.target) throw std::runtime_error("lowerSwitchesToCompareChains: case with no target in " + blockId(S));
             // The last case going where the default does is no test: `je X ; jmp X` would be two
             // edges from one block into X, which the CFG's successor SET records as one, so a
             // phi copy placed for that edge before the `jmp` would miss the `je` path (engram's
             // unit_view read an undefined value there). One `jmp X`, reached once.
-            if (k + 1 == chain.size() && c.target == sw.targetBlock) {
-                chain[k]->instructions.push_back(Instr::jmp(sw.targetBlock));
+            if (k + 1 == chain.size() && c.target == sw.targetBlock()) {
+                chain[k]->instructions.push_back(Instr::jmp(sw.targetBlock()));
                 continue;
             }
             Instruction cmp = Instr::cmp_ri(sw.rs1, c.caseValue);
@@ -8678,11 +8674,11 @@ static size_t lowerSwitchesToCompareChains(CFG& cfg) {
             auto& out = chain[k]->instructions;
             out.push_back(cmp);
             out.push_back(Instr::je(c.target));
-            out.push_back(Instr::jmp(k + 1 < chain.size() ? chain[k + 1] : sw.targetBlock));
+            out.push_back(Instr::jmp(k + 1 < chain.size() ? chain[k + 1] : sw.targetBlock()));
             reachers[c.target].push_back(chain[k]);
         }
-        if (sw.switchCases.empty()) ins.push_back(Instr::jmp(sw.targetBlock));
-        reachers[sw.targetBlock].push_back(chain.back());
+        if (sw.switchCases().empty()) ins.push_back(Instr::jmp(sw.targetBlock()));
+        reachers[sw.targetBlock()].push_back(chain.back());
         for (PhiFixup& f : fixups) {
             std::vector<std::pair<BasicBlock*, VReg>> edges;
             for (const auto& e : f.edges) {
@@ -8695,7 +8691,7 @@ static size_t lowerSwitchesToCompareChains(CFG& cfg) {
         applyPhiFixups(fixups);
         CFG_DEBUG_PRINT("LowerSwitch", "  %s: %s -> %zu-compare chain\n",
                         cfg.function ? cfg.function->name.c_str() : "?", blockId(S).c_str(),
-                        sw.switchCases.size());
+                        sw.switchCases().size());
     }
     return switchBlocks.size();
 }
@@ -8842,7 +8838,7 @@ static void applyArmSpeculation(CFG& cfg, MentionIndex& mentions, const Speculab
         if (ains[i].op != OpRegistry::NOP) moved.push_back(ains[i]);
     tins.insert(tins.begin() + static_cast<std::ptrdiff_t>(s.insertAt), moved.begin(), moved.end());
     for (size_t i = s.insertAt + moved.size(); i < tins.size(); ++i)
-        if (tins[i].targetBlock == s.A->irBlock) tins[i].targetBlock = s.M->irBlock;
+        if (tins[i].targetBlock() == s.A->irBlock) tins[i].setTargetBlock(s.M->irBlock);
     cfgRekeyPhiPred(caps, s.A, s.T);
     cfgClearDeadAfterEdit(cfg, {s.T}, {s.M}, caps, {s.A});
     mentions.noteBlock(s.T);
@@ -9933,7 +9929,7 @@ size_t eliminateLoopGuards(CFG& cfg, AnalysisManager& am) {
         const Instruction& cmp = ins[ins.size() - 3];
         // Shape: [CMP ; Jcc->exit ; jmp->preheader]. The jmp (fall-through) is
         // the ENTER edge; the Jcc is the SKIP edge to prove dead.
-        if (jmp.op != Op::X86_JMP || jmp.targetBlock != pre->irBlock) continue;
+        if (jmp.op != Op::X86_JMP || jmp.targetBlock() != pre->irBlock) continue;
         ScevPred deadIf;
         if (!skipDeadPred(jcc.op, deadIf)) continue;
         const Scev* a = nullptr; const Scev* b = nullptr;
@@ -13292,13 +13288,13 @@ static void auditOverlapClass(CFG& cfg, const VRegToInt& colors, const char* cls
                 // The live set after a block's last instruction, as the walk starts it.
                 auto walkStart = [&](CFGBlock* b, size_t tailJmp) -> BitVector {
                     if (tailJmp == SIZE_MAX) return lout[b->id];
-                    return targetLiveIn(b, b->irBlock->instructions[tailJmp].targetBlock);
+                    return targetLiveIn(b, b->irBlock->instructions[tailJmp].targetBlock());
                 };
                 // After instruction i: a Jcc's target needs its live-in from there back.
                 auto addJccNeeds = [&](CFGBlock* b, size_t tailJmp, const Instruction& in,
                                        BitVector& live) {
                     if (tailJmp == SIZE_MAX || !isCondJumpOp(in.op)) return;
-                    live |= targetLiveIn(b, in.targetBlock);
+                    live |= targetLiveIn(b, in.targetBlock());
                 };
                 auto liveInOf = [&](CFGBlock* b) -> BitVector {
                     const auto& ins = b->irBlock->instructions;
@@ -13387,10 +13383,10 @@ static void auditOverlapClass(CFG& cfg, const VRegToInt& colors, const char* cls
                             if (pinDef || atBlock) {
                                 PhysRegSet hot;
                                 if (pinDef) hot.add(d);
-                                if (atBlock && cfg.function && ins[i].asmBlockPayloadIdx >= 0) {
+                                if (atBlock && cfg.function && ins[i].asmBlockPayloadIdx() >= 0) {
                                     const auto& pls = cfg.function->asmBlockPayloads;
                                     const size_t pi =
-                                        static_cast<size_t>(ins[i].asmBlockPayloadIdx);
+                                        static_cast<size_t>(ins[i].asmBlockPayloadIdx());
                                     if (pi < pls.size())
                                         hot |= pls[pi].pinned().onlyFile(RegCls::Gpr);
                                 }

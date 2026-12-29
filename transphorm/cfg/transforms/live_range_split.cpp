@@ -122,9 +122,9 @@ static CFGBlock* mintEdgeBlock(CFG& cfg, CFGBlock* pred, CFGBlock* succ,
     // switchCases[].target (targetBlock is only the default), so a case edge
     // bypasses the new block unless rerouted too.
     for (auto& in : pred->irBlock->instructions) {
-        if (in.targetBlock == succ->irBlock) in.targetBlock = newIr;
+        if (in.targetBlock() == succ->irBlock) in.setTargetBlock(newIr);
         if (in.op == OpRegistry::SWITCH_BR)
-            for (auto& sc : in.switchCases)
+            for (auto& sc : in.switchCases())
                 if (sc.target == succ->irBlock) sc.target = newIr;
     }
     return made.cfgb;

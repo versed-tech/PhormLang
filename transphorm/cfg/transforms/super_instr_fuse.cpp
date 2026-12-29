@@ -73,7 +73,7 @@ static bool fuseBlock(InstrVec& instrs) {
                 InstrFlagBits cmpFlags = instrs[i].flags;
                 instrs[i] = Instr::cmp_ri_jcc(fusedOp, instrs[i].rs1,
                                                static_cast<int32_t>(instrs[i].imm),
-                                               instrs[i+1].targetBlock);
+                                               instrs[i+1].targetBlock());
                 // Preserve operand width and signedness so the
                 // dispatcher emits the matching sized cmp form.
                 instrs[i].size  = cmpSize;
@@ -104,7 +104,7 @@ static bool fuseBlock(InstrVec& instrs) {
                 InstrFlagBits testFlags = instrs[i].flags;
                 instrs[i] = Instr::test_rr_jcc(fusedOp, instrs[i].rs1,
                                                  instrs[i].rs2,
-                                                 instrs[i+1].targetBlock);
+                                                 instrs[i+1].targetBlock());
                 instrs[i].size  = testSize;
                 instrs[i].flags = testFlags;
                 instrs[i+1] = Instr::nop();
@@ -125,8 +125,8 @@ static void eraseFusedNops(BasicBlock& block) {
     eraseNops(block.instructions);
     for (size_t i = 0; i < block.instructions.size(); ++i) {
         Instruction& in = block.instructions[i];
-        if (in.returnPoint && (in.op == OpRegistry::CALL || in.op == OpRegistry::CALL_INDIRECT))
-            in.returnPoint->instrIdx = i + 1;
+        if (in.returnPoint() && (in.op == OpRegistry::CALL || in.op == OpRegistry::CALL_INDIRECT))
+            in.returnPoint()->instrIdx = i + 1;
     }
 }
 

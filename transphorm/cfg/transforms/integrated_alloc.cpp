@@ -218,8 +218,8 @@ static void forEachReturnRegisterValue(const CFG& cfg, F&& f) {
     for (const auto& blk : cfg.blocks) {
         if (!blk->reachable || !blk->irBlock) continue;
         for (const Instruction& in : blk->irBlock->instructions) {
-            if (isCallOp(in.op)) { if (x64::isVirtualReg(in.callResult)) f(in.callResult, blk.get()); }
-            else if (in.op == OpRegistry::RETURN) { if (x64::isVirtualReg(in.retValue)) f(in.retValue, blk.get()); }
+            if (isCallOp(in.op)) { if (x64::isVirtualReg(in.callResult())) f(in.callResult(), blk.get()); }
+            else if (in.op == OpRegistry::RETURN) { if (x64::isVirtualReg(in.retValue())) f(in.retValue(), blk.get()); }
         }
     }
 }
@@ -2561,7 +2561,7 @@ void LiveVictimRound::emitRegularUses(VRegMinter& minter) {
         if (I.rs3 == victim) I.rs3 = fresh;
         if (I.mask == victim) I.mask = fresh;
         for (auto& a : I.callArgs) if (a == victim) a = fresh;
-        if (I.op == OpRegistry::RETURN && I.retValue == victim) I.retValue = fresh;
+        if (I.op == OpRegistry::RETURN && I.retValue() == victim) I.setRetValue(fresh);
         // rd is a use for stores / DROP — see InstrAccess::isRdUse.
         if (InstrAccess::isRdUse(I.op) && I.rd == victim) I.rd = fresh;
 
@@ -5778,7 +5778,7 @@ struct RegisterValueFlow {
                     if (!callerSavedKey(key)) return;
                     if (std::find(kept.begin(), kept.end(), key) == kept.end()) val = CLOB;
                 });
-                if (x64::isVirtualReg(in.callResult)) { int k = colourKey(in.callResult); if (k >= 0) st.reg.set(k, classOf(in.callResult)); }
+                if (x64::isVirtualReg(in.callResult())) { int k = colourKey(in.callResult()); if (k >= 0) st.reg.set(k, classOf(in.callResult())); }
             } else if (in.op != OpRegistry::SPILL) {
                 VReg d = InstrAccess::getDef(in);
                 if (x64::isVirtualReg(d)) { int k = colourKey(d); if (k >= 0) st.reg.set(k, classOf(d)); }

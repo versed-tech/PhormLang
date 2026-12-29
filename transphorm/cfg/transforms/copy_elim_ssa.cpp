@@ -310,6 +310,13 @@ bool CopyEliminationSsa::run(CFG& cfg, AnalysisManager& /*am*/) {
         traceBlock_ = block.get();   // tracing only; see the member's note
 
         auto& instrs = block->irBlock->instructions;
+        // Only a copy not yet placed opens a group; a block without one stays as it is.
+        if (std::none_of(instrs.begin(), instrs.end(), [](const Instruction& in) {
+                return in.op == Op::COPY && !in.hasFlag(FLAG_PM_DONE);
+            }))
+            continue;
+        // The instructions move out of `instrs` as they are passed: resolveAndEmit reads the
+        // block only from the group's successor on.
         InstrVec newInstrs;
         newInstrs.reserve(instrs.size());
 
@@ -332,10 +339,10 @@ bool CopyEliminationSsa::run(CFG& cfg, AnalysisManager& /*am*/) {
                         modified = true;
                         copyGroup.clear();
                     }
-                    newInstrs.push_back(instr);
+                    newInstrs.push_back(std::move(instr));
                     continue;
                 }
-                copyGroup.push_back(instr);
+                copyGroup.push_back(std::move(instr));
                 continue;
             }
 
@@ -348,7 +355,7 @@ bool CopyEliminationSsa::run(CFG& cfg, AnalysisManager& /*am*/) {
             // group it belongs to); a stray PM_STORE with no open group is emitted
             // normally.
             if (instr.hasFlag(FLAG_PM_STORE) && !copyGroup.empty()) {
-                copyGroup.push_back(instr);
+                copyGroup.push_back(std::move(instr));
                 continue;
             }
 
@@ -363,7 +370,7 @@ bool CopyEliminationSsa::run(CFG& cfg, AnalysisManager& /*am*/) {
                 copyGroup.clear();
             }
 
-            newInstrs.push_back(instr);
+            newInstrs.push_back(std::move(instr));
         }
 
         // Flush final group (nothing follows it in the block)
@@ -374,9 +381,7 @@ bool CopyEliminationSsa::run(CFG& cfg, AnalysisManager& /*am*/) {
             copyGroup.clear();
         }
 
-        if (newInstrs.size() != instrs.size() || modified) {
-            instrs = std::move(newInstrs);
-        }
+        instrs = std::move(newInstrs);
     }
 
     CFG_DEBUG_PRINT("CopyElimSsa", "Eliminated %zu copies\n", eliminated);

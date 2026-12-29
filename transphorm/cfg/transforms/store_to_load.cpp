@@ -340,7 +340,7 @@ const char* StlRun::buildForward(const Instruction& st, const Instruction& ld, V
 // valueSurvives, as a single store is.
 void StlRun::forwardMemoryPhi(const MemoryAccess* U, const MemoryAccess* clob) {
     const Instruction& ld = U->block->irBlock->instructions[U->instrIndex];
-    std::vector<VReg> args;
+    VRegArgs args;
     const Instruction* firstStore = nullptr;
     std::string why;
     for (size_t k = 0; k < clob->phiOperands.size() && why.empty(); ++k) {

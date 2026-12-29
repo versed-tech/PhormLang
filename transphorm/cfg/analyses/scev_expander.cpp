@@ -559,7 +559,7 @@ VReg ScevExpander::expandAddRec(const Scev* s, CFGBlock* at) {
     }
 
     // phi in the header: callArgs positional to header->predecessors.
-    std::vector<VReg> args;
+    VRegArgs args;
     args.reserve(L->header->predecessors.size());
     for (CFGBlock* pred : L->header->predecessors) {
         if (pred == ph)         args.push_back(startReg);

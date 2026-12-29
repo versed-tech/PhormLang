@@ -316,10 +316,10 @@ std::vector<uint8_t> asmLoopAlignBudgets(const Function& fn, const AsmBlockPaylo
 }
 
 const AsmBlockPayload* Function::asmPayloadOf(const Instruction& instr) const {
-    if (instr.op != Op::ASM_BLOCK || instr.asmBlockPayloadIdx < 0 ||
-        static_cast<size_t>(instr.asmBlockPayloadIdx) >= asmBlockPayloads.size())
+    if (instr.op != Op::ASM_BLOCK || instr.asmBlockPayloadIdx() < 0 ||
+        static_cast<size_t>(instr.asmBlockPayloadIdx()) >= asmBlockPayloads.size())
         return nullptr;
-    return &asmBlockPayloads[instr.asmBlockPayloadIdx];
+    return &asmBlockPayloads[instr.asmBlockPayloadIdx()];
 }
 
 PhysRegSet Function::asmPins() const {
@@ -334,10 +334,10 @@ void namedCallees(const Function& fn, const Instruction& in, const CallableRegis
         if (const CallableInfo* ci = callTargetOf(in, callables)) out.push_back(ci);
         return;
     }
-    if (in.op != Op::ASM_BLOCK || in.asmBlockPayloadIdx < 0 ||
-        static_cast<size_t>(in.asmBlockPayloadIdx) >= fn.asmBlockPayloads.size())
+    if (in.op != Op::ASM_BLOCK || in.asmBlockPayloadIdx() < 0 ||
+        static_cast<size_t>(in.asmBlockPayloadIdx()) >= fn.asmBlockPayloads.size())
         return;
-    for (const auto& [idx, name] : fn.asmBlockPayloads[in.asmBlockPayloadIdx].callees) {
+    for (const auto& [idx, name] : fn.asmBlockPayloads[in.asmBlockPayloadIdx()].callees) {
         (void)idx;
         if (const CallableInfo* ci = callables.resolveCallName(name)) out.push_back(ci);
     }
@@ -389,7 +389,7 @@ uint64_t staticBodyHash(const Function& fn) {
     mix(static_cast<uint64_t>(fn.stackSize));
     for (const auto& bp : fn.blocks) if (bp) for (const auto& in : bp->instructions) {
         mix(static_cast<uint32_t>(in.op)); mix(in.rd.num()); mix(in.rs1.num()); mix(in.rs2.num());
-        mix(static_cast<uint64_t>(in.imm)); mix(operandDigest(in.operand));
+        mix(static_cast<uint64_t>(in.imm)); mix(operandDigest(in.operand()));
     }
     return bh;
 }
@@ -475,7 +475,7 @@ void canonicalizeRodata(IR& ir) {
         for (auto& blk : f->blocks) {
             if (!blk) continue;
             for (Instruction& in : blk->instructions)
-                if (OpndRodata* r = std::get_if<OpndRodata>(&in.operand))
+                if (OpndRodata* r = in.operandIf<OpndRodata>())
                     r->offset = static_cast<int32_t>(moved(static_cast<size_t>(r->offset)));
         }
     };
@@ -579,7 +579,7 @@ std::unique_ptr<Function> Function::clone() const {
         // ctx). It is per-body runtime metadata, never valid to inherit: null it so the clone
         // recomputes its own (buildFunctionReturnPoints when pipelined, else per-ctx stamping).
         // The clone starts with empty returnPoints + returnPointsBuilt=false (fresh Function).
-        for (auto& in : newBlock->instructions) in.returnPoint = nullptr;
+        for (auto& in : newBlock->instructions) in.setReturnPoint(nullptr);
         newBlock->successors.reserve(oldBlock->successors.size());
         newBlock->predecessors.reserve(oldBlock->predecessors.size());
         blockMap[oldBlock.get()] = newBlock.get();
@@ -597,14 +597,14 @@ std::unique_ptr<Function> Function::clone() const {
     }
     for (auto& block : f->blocks) {
         for (auto& instr : block->instructions) {
-            if (instr.targetBlock) {
-                auto it = blockMap.find(instr.targetBlock);
-                if (it != blockMap.end()) instr.targetBlock = it->second;
+            if (instr.targetBlock()) {
+                auto it = blockMap.find(instr.targetBlock());
+                if (it != blockMap.end()) instr.setTargetBlock(it->second);
             }
             // SWITCH_BR carries a side-table of case targets ; remap each.
             // (The field exists on every Instruction but is empty
             // for non-SWITCH_BR, so the loop body is a no-op there.)
-            for (auto& c : instr.switchCases) {
+            for (auto& c : instr.switchCases()) {
                 if (!c.target) continue;
                 auto it = blockMap.find(c.target);
                 if (it != blockMap.end()) c.target = it->second;
@@ -641,11 +641,11 @@ static void forEachInstrSuccessor(const BasicBlock& block, const Visit& visit) {
     for (const auto& instr : block.instructions) {
         if (instr.op == OpRegistry::SWITCH_BR) {
             // Multi-target dispatch : default + each case target.
-            if (instr.targetBlock) visit(instr.targetBlock);
-            for (const auto& c : instr.switchCases)
+            if (instr.targetBlock()) visit(instr.targetBlock());
+            for (const auto& c : instr.switchCases())
                 if (c.target) visit(c.target);
-        } else if (isJumpOp(instr.op) && instr.targetBlock) {
-            visit(instr.targetBlock);
+        } else if (isJumpOp(instr.op) && instr.targetBlock()) {
+            visit(instr.targetBlock());
         }
         if (endsBlockUnconditionally(instr.op)) break;
     }
@@ -1197,7 +1197,7 @@ static void forEachDirectCallee(const Function& f, TypeRegistry& types,
                                 const std::function<void(const CallableInfo*, bool viaDrop)>& visit) {
     for (const auto& blk : f.blocks)
         for (const auto& instr : blk->instructions)
-            if (instr.op == OpRegistry::CALL && instr.callTarget) visit(instr.callTarget, false);
+            if (instr.op == OpRegistry::CALL && instr.callTarget()) visit(instr.callTarget(), false);
     forEachDropImpliedCallee(f, types, [&](const CallableInfo* d) { visit(d, true); });
 }
 
@@ -1391,8 +1391,8 @@ BuiltinSuspend builtinSuspendKind(const CallableInfo* c, const CallableRegistry&
 }
 
 const Function* coroutineBodyAddressed(const Instruction& instr) {
-    if (instr.op != OpRegistry::FUNC_ADDR || !instr.callTarget) return nullptr;
-    const Function* f = linkedFunction(instr.callTarget);
+    if (instr.op != OpRegistry::FUNC_ADDR || !instr.callTarget()) return nullptr;
+    const Function* f = linkedFunction(instr.callTarget());
     return f && f->isCoroutine() ? f : nullptr;
 }
 
@@ -1413,17 +1413,17 @@ static void directSuspendPoints(const Function& f, const CallableRegistry& calla
         for (const auto& instr : blk->instructions) {
             if (instr.op == OpRegistry::CORO_YIELD) note(true, "coro-yield", "");
             else if (instr.op == OpRegistry::PREEMPT_CHECK) note(true, "preempt-check-op", "");
-            if (instr.op != OpRegistry::CALL || !instr.callTarget) continue;
-            const char* name = instr.callTarget->mangledName.c_str();
-            switch (builtinSuspendKind(instr.callTarget, callables)) {
+            if (instr.op != OpRegistry::CALL || !instr.callTarget()) continue;
+            const char* name = instr.callTarget()->mangledName.c_str();
+            switch (builtinSuspendKind(instr.callTarget(), callables)) {
             case BuiltinSuspend::Always:      note(true, "calls-yielder", name); break;
             case BuiltinSuspend::InActorOnly: note(false, "calls-actor-io", name); break;
             case BuiltinSuspend::None:        break;
             default: throw std::logic_error("directSuspendPoints: unhandled BuiltinSuspend");
             }
-            if (instr.callTarget->inStaticLibrary) {
-                if (instr.callTarget->libraryMaySuspend) note(true, "static-library", name);
-                else if (instr.callTarget->libraryMaySuspendInActor) note(false, "static-library", name);
+            if (instr.callTarget()->inStaticLibrary) {
+                if (instr.callTarget()->libraryMaySuspend) note(true, "static-library", name);
+                else if (instr.callTarget()->libraryMaySuspendInActor) note(false, "static-library", name);
             }
         }
     }
@@ -1547,9 +1547,9 @@ void finishSuspendFacts(Function& f, const CallableRegistry& callables) {
         if (!blk) continue;
         for (const auto& instr : blk->instructions) {
             if (may) break;
-            if ((instr.op != OpRegistry::CALL && instr.op != OpRegistry::TAIL_JMP) || !instr.callTarget) continue;
-            if (opaqueChargingCallee(instr.callTarget)) { may = inActor = true; continue; }
-            const Function* callee = linkedFunction(instr.callTarget);
+            if ((instr.op != OpRegistry::CALL && instr.op != OpRegistry::TAIL_JMP) || !instr.callTarget()) continue;
+            if (opaqueChargingCallee(instr.callTarget())) { may = inActor = true; continue; }
+            const Function* callee = linkedFunction(instr.callTarget());
             if (!callee || callee == &f) continue;
             if (calleeMaySuspend(f, *callee, false)) may = inActor = true;
             else if (calleeMaySuspend(f, *callee, true)) inActor = true;
@@ -1574,9 +1574,9 @@ void finishSuspendFacts(Function& f, const CallableRegistry& callables) {
             // call the drive orders before f: never inert, so actor code calls the version whose
             // coroutine is the charging body.
             if (coroutineBodyAddressed(instr)) { inert = false; why = "creates-coroutine"; break; }
-            if ((instr.op != OpRegistry::CALL && instr.op != OpRegistry::TAIL_JMP) || !instr.callTarget) continue;
-            if (instr.callTarget->kind != CallableInfo::ImplKind::FUNCTION) continue;   // extern / intrinsic / native
-            const CallableInfo* t = instr.callTarget;
+            if ((instr.op != OpRegistry::CALL && instr.op != OpRegistry::TAIL_JMP) || !instr.callTarget()) continue;
+            if (instr.callTarget()->kind != CallableInfo::ImplKind::FUNCTION) continue;   // extern / intrinsic / native
+            const CallableInfo* t = instr.callTarget();
             const Function* callee = linkedFunction(t);
             // A plain function a call was moved to from its inert charging version
             // (retargetInertChargingCalls) has that version's verdict: the version is the callee

@@ -3048,8 +3048,8 @@ static bool runsFirstInLoop(const LoopInfo* loop, const CFGBlock* preheader, con
             continue;
         if (op == Op::COPY || op == Op::MOV_RR || op == Op::MOV_RI || op == Op::LEA_R) continue;
         if (isSpeculativeHoistOp(op) || isTrapFreeXmmOp(op)) continue;
-        if (op == OpRegistry::CALL && before.callTarget &&
-            before.callTarget->purity != CallableInfo::Purity::NEITHER)
+        if (op == OpRegistry::CALL && before.callTarget() &&
+            before.callTarget()->purity != CallableInfo::Purity::NEITHER)
             continue;
         return false;
     }
@@ -3112,22 +3112,22 @@ bool LoopInvariantCodeMotion::isLoopInvariant(
     static const bool licmPureCalls = kLicmPureCalls.asBool();
     static const bool firstPureCalls = kLicmFirstPureCalls.asBool();
     const bool pureCallee =
-        licmPureCalls && instr.op == OpRegistry::CALL && instr.callTarget &&
-        instr.callTarget->purity != CallableInfo::Purity::NEITHER;
-    const bool runsFirst = pureCallee && !instr.callTarget->alwaysTerminates && firstPureCalls &&
+        licmPureCalls && instr.op == OpRegistry::CALL && instr.callTarget() &&
+        instr.callTarget()->purity != CallableInfo::Purity::NEITHER;
+    const bool runsFirst = pureCallee && !instr.callTarget()->alwaysTerminates && firstPureCalls &&
                            runsFirstInLoop(loop, preheader, useBlock, useIdx);
-    const bool isPureCall = pureCallee && (instr.callTarget->alwaysTerminates || runsFirst);
+    const bool isPureCall = pureCallee && (instr.callTarget()->alwaysTerminates || runsFirst);
     // Only a PURE callee reads memory; a CONST one reads nothing, so no store
     // in the loop can change its answer and the clobber walk below is moot.
     const bool pureCallReadsMemory =
-        isPureCall && instr.callTarget->purity == CallableInfo::Purity::PURE;
+        isPureCall && instr.callTarget()->purity == CallableInfo::Purity::PURE;
 
     // Trace the CALL decision at the point it is made. The candidate line at the
     // end of this function only prints once every later gate has passed, so a
     // call rejected here would produce no output at all -- indistinguishable from
     // one LICM never looked at.
     if (instr.op == OpRegistry::CALL && cfgDebugActive()) {
-        const CallableInfo* c = instr.callTarget;
+        const CallableInfo* c = instr.callTarget();
         CFG_DEBUG_PRINT("LICM", "      call '%s' purity=%s terminates=%d first-in-loop=%d -> %s\n",
                         c ? c->mangledName.c_str() : "(no target)",
                         !c ? "?"
@@ -3286,7 +3286,7 @@ bool LoopInvariantCodeMotion::isLoopInvariant(
     }
     if (isPureCall)
         CFG_DEBUG_PRINT("LICM", "      pure-call hoist candidate '%s' (%s)\n",
-                        instr.callTarget->mangledName.c_str(),
+                        instr.callTarget()->mangledName.c_str(),
                         pureCallReadsMemory ? "PURE" : "CONST");
 
     CFG_DEBUG_PRINT("LICM", "      INVARIANT %s\n", renderInstr(instr).c_str());
@@ -3513,9 +3513,9 @@ HoistSafety LoopInvariantCodeMotion::hoistSafety(CFGBlock* block, LoopInfo* loop
     //     in this file already established; this only decides whether to act on them
     //     where dominance fails.
     static const bool speculatePureCalls = kLicmSpeculatePureCalls.asBool();
-    if (speculatePureCalls && instr.op == OpRegistry::CALL && instr.callTarget &&
-        instr.callTarget->purity != CallableInfo::Purity::NEITHER &&
-        instr.callTarget->alwaysTerminates) {
+    if (speculatePureCalls && instr.op == OpRegistry::CALL && instr.callTarget() &&
+        instr.callTarget()->purity != CallableInfo::Purity::NEITHER &&
+        instr.callTarget()->alwaysTerminates) {
         return HoistSafety::PureCall;
     }
 

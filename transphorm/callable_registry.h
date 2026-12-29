@@ -18,6 +18,7 @@
 #include <transphorm/visible_set.h>
 
 #include <algorithm>
+#include <cstdint>
 #include <span>
 #include <unordered_map>
 #include <unordered_set>
@@ -28,7 +29,7 @@
 #include <mutex>
 
 // Forward declarations
-enum class Op;
+enum class Op : uint16_t;
 class TypeRegistry;
 class CallableRegistry;
 class Interpreter;

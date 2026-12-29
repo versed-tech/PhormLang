@@ -1183,9 +1183,9 @@ void ModuleWriter::setIR(const IR& ir) {
             // Pre-register funcName and callArgTypes from instructions
             for (const auto& instr : block->instructions) {
                 if (instr.op == OpRegistry::CALL || instr.op == OpRegistry::FUNC_ADDR) {
-                    if (!instr.funcName.empty()) addString(instr.funcName);
+                    if (!instr.funcName().empty()) addString(instr.funcName());
                 }
-                for (auto argType : instr.callArgTypes) {
+                for (auto argType : instr.callArgTypes()) {
                     if (argType) addType(argType);
                 }
             }

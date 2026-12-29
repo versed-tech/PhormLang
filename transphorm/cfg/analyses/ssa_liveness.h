@@ -295,7 +295,7 @@ inline size_t edgeSplitTailJmp(const std::vector<Instruction>& instrs) {
 inline size_t edgeLeaveIndex(const std::vector<Instruction>& instrs, const BasicBlock* target) {
     if (edgeSplitTailJmp(instrs) == SIZE_MAX) return instrs.size();
     for (size_t i = 0; i < instrs.size(); ++i)
-        if (isCondJumpOp(instrs[i].op) && instrs[i].targetBlock == target) return i;
+        if (isCondJumpOp(instrs[i].op) && instrs[i].targetBlock() == target) return i;
     return instrs.size();
 }
 
@@ -336,7 +336,7 @@ void walkBlockLiveBefore(const std::vector<Instruction>& instrs, BitVector cur,
     size_t tailJmp = edgeSplitTailJmp(instrs);
     if (tailJmp != SIZE_MAX) {
         BitVector fall(numVars);
-        if (edgeNeeds(instrs[tailJmp].targetBlock, fall)) cur = fall;
+        if (edgeNeeds(instrs[tailJmp].targetBlock(), fall)) cur = fall;
         else tailJmp = SIZE_MAX;   // the caller cannot say: no refinement here
     }
     visit(n, static_cast<const BitVector&>(cur));
@@ -370,7 +370,7 @@ void walkBlockLiveBefore(const std::vector<Instruction>& instrs, BitVector cur,
             ssaStepBackwardNonPhi(cur, instr, numVars);
             if (tailJmp != SIZE_MAX && isCondJumpOp(instr.op)) {
                 BitVector taken(numVars);
-                if (!edgeNeeds(instr.targetBlock, taken))
+                if (!edgeNeeds(instr.targetBlock(), taken))
                     throw std::logic_error("walkBlockLiveBefore: edge needs for the trailing jmp "
                                            "but not for a conditional jump of the same block");
                 cur |= taken;

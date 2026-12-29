@@ -104,7 +104,7 @@ bool functionHasCall(Function* func, const char* callee) {
     ISymbol target = ISymbol::intern(callee);
     for (const auto& block : func->blocks) {
         for (const auto& instr : block->instructions) {
-            if (instr.op == OpRegistry::CALL && instr.funcName == target)
+            if (instr.op == OpRegistry::CALL && instr.funcName() == target)
                 return true;
         }
     }
@@ -755,7 +755,7 @@ bool hasCall(const IR& ir, ISymbol funcName) {
         if (!func) continue;
         for (const auto& block : func->blocks) {
             for (const auto& instr : block->instructions) {
-                if (instr.op == OpRegistry::CALL && instr.funcName == funcName) {
+                if (instr.op == OpRegistry::CALL && instr.funcName() == funcName) {
                     return true;
                 }
             }
@@ -789,8 +789,8 @@ bool mainHasCall(const IR& ir, ISymbol funcName) {
     for (const auto& block : ir.mainFunction->blocks) {
         for (const auto& instr : block->instructions) {
             if (instr.op != OpRegistry::CALL) continue;
-            if (instr.funcName == funcName) return true;
-            std::string fname(instr.funcName.c_str());
+            if (instr.funcName() == funcName) return true;
+            std::string fname(instr.funcName().c_str());
             if (fname.compare(0, prefix.size(), prefix) == 0) return true;
         }
     }
@@ -817,7 +817,7 @@ size_t countCalls(const IR& ir, ISymbol funcName) {
         if (!func) continue;
         for (const auto& block : func->blocks) {
             for (const auto& instr : block->instructions) {
-                if (instr.op == OpRegistry::CALL && instr.funcName == funcName) {
+                if (instr.op == OpRegistry::CALL && instr.funcName() == funcName) {
                     ++count;
                 }
             }
@@ -924,7 +924,7 @@ TypeInfo::ConstPointer droppedType(const Instruction& in) {
     if (!isDropSite(in)) return nullptr;
     if (in.op == OpRegistry::DROP) return in.dropType();
     {
-        const CallableInfo* dtor = in.callTarget;
+        const CallableInfo* dtor = in.callTarget();
         if (!dtor || dtor->signature.size() < 2 || !dtor->signature[1] || !dtor->signature[1]->isPointer())
             return nullptr;
         return dtor->signature[1]->base;

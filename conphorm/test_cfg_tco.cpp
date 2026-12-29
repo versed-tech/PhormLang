@@ -456,7 +456,7 @@ TEST_CASE("TCO Exec: TAIL_JMP materializes an unlinked callee through the lazy h
     const Instruction* tailJmp =
         findInstr(*ir, [](const Instruction& in) { return in.op == OpRegistry::TAIL_JMP; });
     REQUIRE(tailJmp);
-    CallableInfo* target = const_cast<CallableInfo*>(tailJmp->callTarget);
+    CallableInfo* target = const_cast<CallableInfo*>(tailJmp->callTarget());
     REQUIRE(target);
     Function* body = target->function;
     REQUIRE(body);

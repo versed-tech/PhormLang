@@ -1,8 +1,9 @@
 #pragma once
 
-#include <algorithm>    // std::max, std::rotate
+#include <algorithm>    // std::equal, std::max, std::rotate
 #include <cstddef>
 #include <cstdint>
+#include <initializer_list>
 #include <iterator>
 #include <memory>      // std::destroy, std::uninitialized_move
 #include <new>
@@ -29,6 +30,15 @@ struct ThinVector {
     ThinVector(ThinVector&& other) noexcept : elems_(std::exchange(other.elems_, nullptr)) {}
     ThinVector(const ThinVector& other) requires std::is_copy_constructible_v<T> {
         assign(other.begin(), other.end());
+    }
+    ThinVector(std::initializer_list<T> values) requires std::is_copy_constructible_v<T> {
+        assign(values.begin(), values.end());
+    }
+    template <std::input_iterator It>
+    ThinVector(It first, It last) { assign(first, last); }
+    ThinVector(size_t n, const T& v) requires std::is_copy_constructible_v<T> {
+        reserve(n);
+        while (size() < n) emplace_back(v);
     }
     ThinVector& operator=(ThinVector&& other) noexcept {
         if (this != &other) {
@@ -60,6 +70,17 @@ struct ThinVector {
 
     T& operator[](size_t i) { return elems_[i]; }
     const T& operator[](size_t i) const { return elems_[i]; }
+    T& at(size_t i) {
+        checkIndex(i);
+        return elems_[i];
+    }
+    const T& at(size_t i) const {
+        checkIndex(i);
+        return elems_[i];
+    }
+    void checkIndex(size_t i) const {
+        if (i >= size()) throw std::out_of_range("ThinVector::at: past the end");
+    }
     T& front() { return elems_[0]; }
     const T& front() const { return elems_[0]; }
     T& back() { return elems_[head()->size - 1]; }
@@ -97,10 +118,26 @@ struct ThinVector {
         head()->size = 0;
     }
 
-    template <class It>
+    // Grown elements are value-initialized, as std::vector's are.
+    void resize(size_t n) {
+        if (n < size()) {
+            std::destroy(begin() + n, end());
+            head()->size = static_cast<uint32_t>(n);
+            return;
+        }
+        reserve(n);
+        while (size() < n) emplace_back();
+    }
+
+    template <std::input_iterator It>
     void assign(It first, It last) {
         clear();
+        if constexpr (std::random_access_iterator<It>) reserve(static_cast<size_t>(last - first));
         for (; first != last; ++first) emplace_back(*first);
+    }
+
+    bool operator==(const ThinVector& other) const {
+        return std::equal(begin(), end(), other.begin(), other.end());
     }
 
     // Each returns the position of the first element inserted, or the one after those erased.

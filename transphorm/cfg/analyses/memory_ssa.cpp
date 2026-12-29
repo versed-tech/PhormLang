@@ -395,8 +395,8 @@ bool SlotEscapeRun::track(const Instruction& in, int32_t slot) {
 bool SlotEscapeRun::isSretDestArg(const Instruction& in, VReg u) {
             if (!InstrAccess::entersOtherCode(in.op)) return false;
             if (in.callArgs.empty() || in.callArgs[0] != u) return false;
-            if (!in.callTarget) return false;
-            TypeInfo::ConstPointer rt = in.callTarget->returnType();
+            if (!in.callTarget()) return false;
+            TypeInfo::ConstPointer rt = in.callTarget()->returnType();
             return rt && rt->returnByAddress();
 }
 
@@ -729,19 +729,19 @@ void MssaBuild::collect() {
                 // callee writes nothing, not what it reads.
                 static const bool pureCallsAreUses = kMssaPureCallUse.asBool();
                 const bool writesMemory =
-                    !pureCallsAreUses || !in.callTarget ||
-                    in.callTarget->purity == CallableInfo::Purity::NEITHER;
+                    !pureCallsAreUses || !in.callTarget() ||
+                    in.callTarget()->purity == CallableInfo::Purity::NEITHER;
                 // A callee of this function's own module whose purity inferPurity has not
                 // published yet reads NEITHER. An import's facts are final before any
                 // backend starts (from its image, or ModuleLoader::applyImportedFacts), and
                 // an import never has `purityComputed` set, so it is not asked here.
                 static const bool purityReport = kPurityReport.asBool();
-                if (purityReport && in.callTarget && !in.callTarget->purityComputed &&
+                if (purityReport && in.callTarget() && !in.callTarget()->purityComputed &&
                     cfg.function && cfg.function->callable &&
-                    in.callTarget->module == cfg.function->callable->module)
+                    in.callTarget()->module == cfg.function->callable->module)
                     std::fprintf(stderr, "[mssa-unpublished] %s calls %s.%s\n",
                                  cfg.function ? cfg.function->name.c_str() : "?",
-                                 in.callTarget->module.c_str(), in.callTarget->mangledName.c_str());
+                                 in.callTarget()->module.c_str(), in.callTarget()->mangledName.c_str());
                 acc = mkAccess(writesMemory ? MemoryAccessKind::Def
                                             : MemoryAccessKind::Use, b, idx);
                 acc->loc.wildcard = true;

@@ -41,7 +41,9 @@
 // references a late-registered runtime op (CALL / DROP / SWITCH_BR).
 using SerializedOp = uint16_t;
 
-enum class Op {
+// In memory an Op is as wide as on the wire: with four bytes it would push the two tag bytes
+// beside it in InstrCore (encoder_instruction.h) into a slot of their own.
+enum class Op : uint16_t {
     // NOP / PHI / SPILL / RELOAD / RETURN are runtime-registered through
     // OpRegistry. Their runtime
     // IDs sit in [RUNTIME_OPS_BEGIN, MAX_OPS).

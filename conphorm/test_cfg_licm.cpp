@@ -914,7 +914,7 @@ function main() -> int {
     for (auto& b : cfg->function->blocks) {
         if (!b || b->instructions.size() != 1) continue;
         const Instruction& in = b->instructions.back();
-        if (in.op == Op::X86_JMP && in.targetBlock == b.get()) blind = true;
+        if (in.op == Op::X86_JMP && in.targetBlock() == b.get()) blind = true;
     }
     REQUIRE_FALSE(blind);
 }

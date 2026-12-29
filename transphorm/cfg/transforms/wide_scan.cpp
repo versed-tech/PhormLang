@@ -260,8 +260,8 @@ const char* readScanLatch(const BasicBlock* again, const CFGBlock* Lt, VReg iv, 
     const Instruction& lcmp = lins[lins.size() - 3];
     if (ljmp.op != Op::X86_JMP || lcmp.op != Op::CMP_RR || lcmp.operandBytes() != 8)
         return "the latch is not a full-width `cmp; jcc; jmp`";
-    const bool contJbe = ljcc.op == Op::X86_JBE && ljcc.targetBlock == again;
-    const bool exitJa  = ljcc.op == Op::X86_JA && ljmp.targetBlock == again;
+    const bool contJbe = ljcc.op == Op::X86_JBE && ljcc.targetBlock() == again;
+    const bool exitJa  = ljcc.op == Op::X86_JA && ljmp.targetBlock() == again;
     if (!contJbe && !exitJa) return "the latch does not continue on `<=u`";
     if (!ivPlus(lcmp.rs1, out.latchOff)) return "the latch does not compare the IV plus a constant";
     out.bound = lcmp.rs2;
@@ -875,12 +875,12 @@ void WideScanBuild::buildCandidateLoop() {
             }
             if (isLatch && isJumpOp(in.op)) continue;   // the latch's branches become WKL's
             Instruction c = cfgCloneRemap(in, MC);
-            if (c.targetBlock) {
-                auto t = CB.find(c.targetBlock);
+            if (c.targetBlock()) {
+                auto t = CB.find(c.targetBlock());
                 if (t == CB.end())
                     throw std::logic_error(std::string("wide-scan: ") + cfg.function->name.c_str() +
                                            ": the candidate path jumps out of its own blocks at " + blockId(b));
-                c.targetBlock = t->second;
+                c.setTargetBlock(t->second);
             }
             nb->instructions.push_back(c);
         }
@@ -925,7 +925,7 @@ void WideScanBuild::buildSerialAndBound() {
     }
     for (const Instruction& in : p.latch->irBlock->instructions) {
         Instruction c = cfgCloneRemap(in, ML);
-        if (c.targetBlock == hdr) c.targetBlock = LJ.ir;
+        if (c.targetBlock() == hdr) c.setTargetBlock(LJ.ir);
         WXL.ir->instructions.push_back(c);
     }
     exits.push_back({ WXL.ir, cfgRemapReg(p.ivNext, ML) });
@@ -965,9 +965,9 @@ void WideScanBuild::buildEntry() {
         lcmp.rs2 = bdE;
         BasicBlock* realExit = nullptr;
         for (size_t k = lins.size() - 2; k < lins.size(); ++k)
-            if (lins[k].targetBlock && lins[k].targetBlock != hdr) {
-                realExit = lins[k].targetBlock;
-                lins[k].targetBlock = LC.ir;
+            if (lins[k].targetBlock() && lins[k].targetBlock() != hdr) {
+                realExit = lins[k].targetBlock();
+                lins[k].setTargetBlock(LC.ir);
             }
         if (realExit != p.exit->irBlock)
             throw std::logic_error(std::string("wide-scan: ") + cfg.function->name.c_str() +
@@ -988,7 +988,7 @@ void WideScanBuild::buildEntry() {
         LJ.ir->instructions.push_back(full(Instr::mov_ri(cntZero, 0)));
         bool retargeted = false;
         for (Instruction& in : p.latch->irBlock->instructions)
-            if (in.targetBlock == hdr) { in.targetBlock = LC.ir; retargeted = true; }
+            if (in.targetBlock() == hdr) { in.setTargetBlock(LC.ir); retargeted = true; }
         if (!retargeted)
             throw std::logic_error(std::string("wide-scan: ") + cfg.function->name.c_str() +
                                    ": the scan latch has no edge to its header at " + blockId(p.latch));
@@ -1028,7 +1028,7 @@ void WideScanBuild::wire() {
         throw std::logic_error(std::string("wide-scan: ") + cfg.function->name.c_str() +
                                ": the IV phi has no preheader edge at " + blockId(p.header));
     for (Instruction& in : pre->instructions)
-        if (in.targetBlock == hdr) in.targetBlock = lFirst ? LJ.ir : WG.ir;
+        if (in.targetBlock() == hdr) in.setTargetBlock(lFirst ? LJ.ir : WG.ir);
 
     cfg.rebuildEdges();
     applyPhiFixups(fixups);

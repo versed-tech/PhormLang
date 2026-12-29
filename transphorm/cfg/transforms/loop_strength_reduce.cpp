@@ -2147,7 +2147,7 @@ void osrRewriteUses(LoopInfo* L, const std::vector<std::pair<VReg, VReg>>& remap
                 continue;
             }
             I.rs1 = sub(I.rs1); I.rs2 = sub(I.rs2); I.rs3 = sub(I.rs3); I.mask = sub(I.mask);
-            I.retValue = sub(I.retValue);
+            I.setRetValue(sub(I.retValue()));
             for (auto& a : I.callArgs) a = sub(a);
             // A store's base is carried in rd (memBasePos == Rd) -- a use, not a def.
             if (memBasePos(I.op) == MemBasePos::Rd)
@@ -2644,7 +2644,7 @@ void ExitTestRun::rewriteCompare() {
     Instruction& jcc = iv.exitingBlock->irBlock->instructions[cmpAt + 1];
     bool continueTaken = false;
     for (CFGBlock* b : L->blocks)
-        if (b->irBlock && b->irBlock == jcc.targetBlock) continueTaken = true;
+        if (b->irBlock && b->irBlock == jcc.targetBlock()) continueTaken = true;
     CFG_DEBUG_PRINT("LSR", "  exit-replace %s loop@%s: `%s` -> cmp v%d, v%d; %s (8 bytes; R = %s, K=%lld)\n",
                     fn, blockId(L->header).c_str(), renderInstr(cmp).c_str(),
                     (int)rUse.num(), (int)endV.num(), continueTaken ? "jne" : "je",

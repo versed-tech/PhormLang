@@ -380,8 +380,8 @@ CFGBlock* CorrelatedMergeScan::resolveByGuard(const GuardOf& g, CFGBlock* P, CFG
     else if (ga == scC && gb == sci) gTakenO = jtSwapPred(gTaken);
     else return nullptr;
     gTaken = gTakenO;
-    CFGBlock* gTakenTgt = G->successorFor(gjcc.targetBlock);
-    CFGBlock* gFallTgt  = G->successorFor(gjmp.targetBlock);
+    CFGBlock* gTakenTgt = G->successorFor(gjcc.targetBlock());
+    CFGBlock* gFallTgt  = G->successorFor(gjmp.targetBlock());
     ScevPred edgePred;
     if (G == P) {
         // P's OWN terminator. The fact that holds on the edge we are
@@ -463,8 +463,8 @@ void CorrelatedMergeScan::scanMerge(CFGBlock* B) {
     for (auto& in : ins)
         if (in.rd != NO_REG) defsInB.insert(in.rd);
 
-    CFGBlock* Ttaken = B->successorFor(jcc.targetBlock);
-    CFGBlock* Tfall  = B->successorFor(jmp.targetBlock);
+    CFGBlock* Ttaken = B->successorFor(jcc.targetBlock());
+    CFGBlock* Tfall  = B->successorFor(jmp.targetBlock());
     if (!Ttaken || !Tfall) return;
     if (!sev) sev = am.getResult<ScalarEvolutionAnalysis>(cfg);
 
@@ -993,8 +993,8 @@ GuardShape KnownPathScan::shapeOf(CFGBlock* G) {
         else if (constOf(gcmp.rs1, k)) x = gcmp.rs2;
     }
     if (x == NO_REG) return s;
-    CFGBlock* taken = G->successorFor(gjcc.targetBlock);
-    CFGBlock* fall = G->successorFor(gjmp.targetBlock);
+    CFGBlock* taken = G->successorFor(gjcc.targetBlock());
+    CFGBlock* fall = G->successorFor(gjmp.targetBlock());
     if (!taken || !fall || taken == fall) return s;
     return GuardShape{G, copyRoot(x), k, taken, fall, gjcc.op == Op::X86_JE};
 }
@@ -1077,8 +1077,8 @@ bool KnownPathScan::sameCompareFact(const Instruction& cmp, CFGBlock* P, CFGBloc
         if (gcmp.op != cmp.op || gcmp.rs1 != cmp.rs1 || gcmp.rs2 != cmp.rs2 || gcmp.imm != cmp.imm ||
             gcmp.size != cmp.size)
             continue;
-        CFGBlock* tk = G->successorFor(gjcc.targetBlock);
-        CFGBlock* fall = G->successorFor(gjmp.targetBlock);
+        CFGBlock* tk = G->successorFor(gjcc.targetBlock());
+        CFGBlock* fall = G->successorFor(gjmp.targetBlock());
         if (!tk || !fall || tk == fall) return false;
         CFGBlock* side = nullptr;
         if (G == P) side = (B == tk || B == fall) ? B : nullptr;
@@ -1345,7 +1345,7 @@ void KnownPathEdge::walk(CFGBlock* arm) {
         CFGBlock* next = nullptr;
         for (const Instruction& in : ins) {
             if (in.op == OpRegistry::PHI || in.op == OpRegistry::NOP) continue;
-            if (in.op == Op::X86_JMP) { next = cur->successorFor(in.targetBlock); break; }
+            if (in.op == Op::X86_JMP) { next = cur->successorFor(in.targetBlock()); break; }
             if (InstrAccess::isCompareOnly(in.op) || InstrAccess::isFpCompareOnly(in.op)) {
                 // Only operands from above P: a path value is not the guard's.
                 sameJcc = OpRegistry::NOP;
@@ -1375,7 +1375,7 @@ void KnownPathEdge::walk(CFGBlock* arm) {
                     break;
                 }
                 decidedHere = true;
-                if (tk) { next = cur->successorFor(in.targetBlock); break; }
+                if (tk) { next = cur->successorFor(in.targetBlock()); break; }
                 continue;                              // not taken: on to the JMP
             }
             if (in.op == Op::MOV_RI) {

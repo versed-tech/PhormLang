@@ -214,7 +214,7 @@ ConstRowBuilder& IRGen::constRowBuilder(CallableInfo* ctor, TypeInfo::ConstPoint
     setupParams(func->params);
     const VReg result = func->paramVirtRegs[0];
     const VReg args = func->paramVirtRegs[1];
-    std::vector<VReg> regs;
+    VRegArgs regs;
     std::vector<TypeInfo::ConstPointer> argTypes;
     size_t at = 0;
     for (size_t i = 1; i < ctor->signature.size(); ++i) {
@@ -246,7 +246,7 @@ ConstRowBuilder& IRGen::constRowBuilder(CallableInfo* ctor, TypeInfo::ConstPoint
     FlatSet<Function*> reached = {b.wrapper};
     bool calls = false;
     for (const auto& blk : b.wrapper->blocks)
-        for (const Instruction& in : blk->instructions) calls |= in.callTarget == ctor;
+        for (const Instruction& in : blk->instructions) calls |= in.callTarget() == ctor;
     if (calls) {
         Function* body = demandBody(ctor);
         if (!body) body = materializeImportedFunction(ctor);

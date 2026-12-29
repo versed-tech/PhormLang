@@ -99,12 +99,12 @@ static bool isAndChainRegion(const std::vector<BasicBlock*>& region, const Basic
     const BasicBlock* H = region[0];
     if (H->instructions.size() < 2) return false;
     if (H->instructions.back().op != Op::X86_JMP) return false;
-    if (H->instructions.back().targetBlock != region[1]) return false;
+    if (H->instructions.back().targetBlock() != region[1]) return false;
     for (const BasicBlock* b : region) {
         const size_t n = b->instructions.size();
         if (n < 2) return false;
         if (b->instructions[n - 1].op != Op::X86_JMP) return false;
-        if (b->instructions[n - 2].targetBlock != end) return false;
+        if (b->instructions[n - 2].targetBlock() != end) return false;
         if (invertJccOp(b->instructions[n - 2].op) == OpRegistry::NOP) return false;
     }
     return true;
@@ -129,7 +129,7 @@ static bool analyze(CFG& cfg, const CfgOfMap& cbOf, BasicBlock* H, RotSite& out)
     // Loop membership is the sound question instead: a region successor inside H's loop is
     // the body, one outside it is the exit. For the one-block condition this gives the same
     // answer the Jcc does.
-    BasicBlock* end = hins[hins.size() - 2].targetBlock;      // provisional; fixed below
+    BasicBlock* end = hins[hins.size() - 2].targetBlock();      // provisional; fixed below
     if (!end) LR_BAIL("no-end");
     auto hIt = cbOf.find(H);
     if (hIt == cbOf.end()) LR_BAIL("no-cfgblock");
@@ -250,7 +250,7 @@ static bool analyze(CFG& cfg, const CfgOfMap& cbOf, BasicBlock* H, RotSite& out)
     if (!entry || !sawBackEdge) LR_BAIL("no-entry-or-backedge");
     BasicBlock* ep = entry->irBlock;
     if (ep->instructions.empty() || ep->instructions.back().op != Op::X86_JMP ||
-        ep->instructions.back().targetBlock != H) LR_BAIL("entrypred-not-jmp");
+        ep->instructions.back().targetBlock() != H) LR_BAIL("entrypred-not-jmp");
 
     out.region = std::move(region);
     out.entryPred = ep;
@@ -272,7 +272,7 @@ static void addDedicatedExit(CFG& cfg, const std::string& prefix, BasicBlock* en
     size_t retargeted = 0;
     for (BasicBlock* b : exitBlocks)
         for (auto& in : b->instructions)
-            if (in.targetBlock == end) { in.targetBlock = d; ++retargeted; }
+            if (in.targetBlock() == end) { in.setTargetBlock(d); ++retargeted; }
     CFG_DEBUG_PRINT("LoopRotate",
         "%s: dedicated exit %s inserted before %s, %zu edge(s) retargeted from %zu exit block(s)\n",
         cfg.function->name.c_str(), blockId(cfg, d).c_str(), blockId(cfg, end).c_str(),
@@ -302,7 +302,7 @@ static void apply(CFG& cfg, const RotSite& s) {
 
         // [Jcc end; JMP body] -> [Jcc' body; JMP end].
         if (!invertJccInPlace(hins[sz - 2], hins[sz - 1]) ||
-            hins[sz - 2].targetBlock != s.body || hins[sz - 1].targetBlock != s.end)
+            hins[sz - 2].targetBlock() != s.body || hins[sz - 1].targetBlock() != s.end)
             throw std::logic_error(std::string("loop-rotation: ") + cfg.function->name.c_str() +
                                    ": the simple header is not [Jcc end; JMP body] at " + blockId(cfg, H));
         H->label = ISymbol::intern((prefix + ".latch").c_str());
@@ -339,10 +339,10 @@ static void apply(CFG& cfg, const RotSite& s) {
             for (BasicBlock* b : s.region) {
                 rd += " ["; rd += blockId(cfg, b); rd += ":";
                 size_t n = b->instructions.size();
-                if (n >= 1 && b->instructions[n-1].targetBlock)
-                    { rd += "jmp->"; rd += blockId(cfg, b->instructions[n-1].targetBlock); }
-                if (n >= 2 && b->instructions[n-2].targetBlock)
-                    { rd += ",jcc->"; rd += blockId(cfg, b->instructions[n-2].targetBlock); }
+                if (n >= 1 && b->instructions[n-1].targetBlock())
+                    { rd += "jmp->"; rd += blockId(cfg, b->instructions[n-1].targetBlock()); }
+                if (n >= 2 && b->instructions[n-2].targetBlock())
+                    { rd += ",jcc->"; rd += blockId(cfg, b->instructions[n-2].targetBlock()); }
                 rd += "]";
             }
             CFG_DEBUG_PRINT("LoopRotate", "%s: region body=%s end=%s%s\n",
@@ -359,10 +359,10 @@ static void apply(CFG& cfg, const RotSite& s) {
             BasicBlock* guard = cfgMakeBlock(cfg, (prefix + ".guard").c_str()).ir;
             guard->instructions = H->instructions;             // clone head verbatim
             for (auto& in : guard->instructions)
-                if (in.targetBlock == rm1) in.targetBlock = pre;
-            pre->instructions.back().targetBlock = rm1;         // preheader -> loop top
+                if (in.targetBlock() == rm1) in.setTargetBlock(pre);
+            pre->instructions.back().setTargetBlock(rm1);         // preheader -> loop top
             for (auto& in : s.entryPred->instructions)
-                if (in.targetBlock == H) in.targetBlock = guard;
+                if (in.targetBlock() == H) in.setTargetBlock(guard);
             exitBlocks.push_back(guard);
             CFG_DEBUG_PRINT("LoopRotate",
                 "%s: LEAN guard %s = clone of head %s (%zu instr); preheader %s -> loop top %s; "
@@ -388,14 +388,14 @@ static void apply(CFG& cfg, const RotSite& s) {
             }
             for (BasicBlock* b : s.region) {
                 for (auto& in : cloneOf[b]->instructions) {
-                    if (!in.targetBlock) continue;
-                    if (in.targetBlock == s.body) in.targetBlock = pre;
-                    else { auto it = cloneOf.find(in.targetBlock);
-                           if (it != cloneOf.end()) in.targetBlock = it->second; }
+                    if (!in.targetBlock()) continue;
+                    if (in.targetBlock() == s.body) in.setTargetBlock(pre);
+                    else { auto it = cloneOf.find(in.targetBlock());
+                           if (it != cloneOf.end()) in.setTargetBlock(it->second); }
                 }
             }
             for (auto& in : s.entryPred->instructions)
-                if (in.targetBlock == H) in.targetBlock = cloneOf[H];
+                if (in.targetBlock() == H) in.setTargetBlock(cloneOf[H]);
             for (auto& kv : cloneOf) exitBlocks.push_back(kv.second);   // guard clones
             if (cfgDebugActive()) {
                 std::string cl;
@@ -423,8 +423,8 @@ static void apply(CFG& cfg, const RotSite& s) {
             const char* skip = nullptr;
             if (in.size() < 2) skip = "fewer than 2 instrs";
             else if (in.back().op != Op::X86_JMP) skip = "no terminal jmp";
-            else if (in.back().targetBlock != s.body) skip = "terminal jmp is not -> body";
-            else if (in[in.size() - 2].targetBlock != s.end) skip = "jcc is not -> end";
+            else if (in.back().targetBlock() != s.body) skip = "terminal jmp is not -> body";
+            else if (in[in.size() - 2].targetBlock() != s.end) skip = "jcc is not -> end";
             else if (invertJccOp(in[in.size() - 2].op) == OpRegistry::NOP) skip = "jcc not invertible";
             if (!skip) {
                 invertJccInPlace(in[in.size() - 2], in.back());   // invertibility checked above

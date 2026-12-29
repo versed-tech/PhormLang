@@ -43,8 +43,8 @@ size_t cfgRetargetEdges(BasicBlock& blk, const BasicBlock* from, BasicBlock* to)
     size_t n = 0;
     for (Instruction& in : blk.instructions) {
         if (!isJumpOp(in.op) && in.op != OpRegistry::SWITCH_BR) continue;
-        if (in.targetBlock == from) { in.targetBlock = to; ++n; }
-        for (SwitchCaseEntry& sc : in.switchCases)
+        if (in.targetBlock() == from) { in.setTargetBlock(to); ++n; }
+        for (SwitchCaseEntry& sc : in.switchCases())
             if (sc.target == from) { sc.target = to; ++n; }
     }
     return n;
@@ -84,7 +84,7 @@ size_t cfgEdgeInsertPoint(const BasicBlock& pred, const BasicBlock* succ) {
     const auto& instrs = pred.instructions;
     for (size_t i = instrs.size(); i-- > 0; ) {
         const Instruction& in = instrs[i];
-        if (isJumpOp(in.op) && in.targetBlock == succ) return i;
+        if (isJumpOp(in.op) && in.targetBlock() == succ) return i;
     }
     throw std::runtime_error(std::string("cfgEdgeInsertPoint: block '") + pred.label.c_str()
         + "' has no branch to its successor '" + (succ ? succ->label.c_str() : "(null)") + "'");
@@ -372,15 +372,15 @@ bool cloneBodyRegionCopy(CFG& cfg,
         for (auto& instr : B->irBlock->instructions) {
             if (B == headerCfg && instr.op == OpRegistry::PHI) continue;
             Instruction cl = cfgCloneRemap(instr, M);
-            if (cl.targetBlock) {
-                auto it = irClone.find(cl.targetBlock);
-                if (it != irClone.end()) cl.targetBlock = it->second;  // body edge -> clone
+            if (cl.targetBlock()) {
+                auto it = irClone.find(cl.targetBlock());
+                if (it != irClone.end()) cl.setTargetBlock(it->second);  // body edge -> clone
                 // else (leaves the region): left for the caller to rewire.
             }
             // SWITCH_BR carries its case targets in switchCases[].target, not
             // just targetBlock -- remap those to the clones too, else a switch
             // in the loop body keeps its arms pointing at the original blocks.
-            for (auto& sc : cl.switchCases) {
+            for (auto& sc : cl.switchCases()) {
                 if (!sc.target) continue;
                 auto it2 = irClone.find(sc.target);
                 if (it2 != irClone.end()) sc.target = it2->second;

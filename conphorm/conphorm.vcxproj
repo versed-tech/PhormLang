@@ -163,6 +163,7 @@
     <ClCompile Include="test_cfg_induction_vars.cpp" />
     <ClCompile Include="test_cfg_bitvector.cpp" />
     <ClCompile Include="test_flat_map.cpp" />
+    <ClCompile Include="test_thin_vector.cpp" />
     <ClCompile Include="test_cfg_escape.cpp" />
     <ClCompile Include="test_cfg_loops.cpp" />
     <ClCompile Include="test_cfg_safety.cpp" />

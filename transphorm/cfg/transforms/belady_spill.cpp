@@ -2977,7 +2977,7 @@ void BeladyRun::insertPending(PendingStores& pending) {
     for (auto& [blk, items] : pending) {
         std::sort(items.begin(), items.end(),
                   [](const PendingStore& a, const PendingStore& b) { return a.pos > b.pos; });
-        std::vector<std::pair<size_t, Instruction>> at;
+        InstrInsertions at;
         at.reserve(items.size());
         for (auto it = items.rbegin(); it != items.rend(); ++it)
             at.emplace_back(it->pos, std::move(it->instr));

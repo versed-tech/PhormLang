@@ -12,6 +12,7 @@
 #include <transphorm/type_registry.h>
 
 #include <cstring>
+#include <memory>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -19,6 +20,176 @@
 
 bool Instruction::isRdFP() const { return opshape::rdIsXmm(*this); }
 bool Instruction::isRsFP() const { return opshape::rs1IsXmm(*this); }
+
+// ============================================================================
+// Copy, move and the owned record
+// ============================================================================
+
+Instruction::Instruction(const Instruction& other)
+    : InstrCore(other), slot_(other.slot_), callArgs(other.callArgs) {
+    std::memcpy(operandStorage_, other.operandStorage_, kOperandBytes);
+    if (detail() == InstrDetail::Call) slot_.call = new InstrCallData(*other.slot_.call);
+    if (detail() == InstrDetail::Switch) slot_.switchData = new InstrSwitchData(*other.slot_.switchData);
+}
+
+Instruction& Instruction::operator=(const Instruction& other) {
+    if (this != &other) *this = Instruction(other);
+    return *this;
+}
+
+Instruction& Instruction::operator=(Instruction&& other) noexcept {
+    if (this == &other) return *this;
+    if (ownsRecord()) deleteRecord();
+    InstrCore::operator=(other);
+    std::memcpy(operandStorage_, other.operandStorage_, kOperandBytes);
+    slot_ = other.slot_;
+    callArgs = std::move(other.callArgs);
+    if (other.ownsRecord()) other.forgetRecord();
+    return *this;
+}
+
+void Instruction::deleteRecord() {
+    if (detail() == InstrDetail::Call) delete slot_.call;
+    if (detail() == InstrDetail::Switch) delete slot_.switchData;
+    forgetRecord();
+}
+
+size_t Instruction::heapBytes() const {
+    size_t bytes = callArgs.capacity() * sizeof(VReg);
+    if (const InstrCallData* call = callData())
+        bytes += sizeof(InstrCallData) + call->argTypes.capacity() * sizeof(const TypeInfo*);
+    if (detail() == InstrDetail::Switch)
+        bytes += sizeof(InstrSwitchData) + slot_.switchData->cases.capacity() * sizeof(SwitchCaseEntry);
+    return bytes;
+}
+
+// ============================================================================
+// The detail slot
+// ============================================================================
+
+static const char* detailName(InstrDetail d) {
+    switch (d) {
+        case InstrDetail::None:       return "nothing";
+        case InstrDetail::Block:      return "a jump target";
+        case InstrDetail::RetValue:   return "a return value";
+        case InstrDetail::FieldTag:   return "a field tag";
+        case InstrDetail::AsmPayload: return "an asm payload";
+        case InstrDetail::DropType:   return "a dropped type";
+        case InstrDetail::Call:       return "call data";
+        case InstrDetail::Switch:     return "switch targets";
+        default: throw std::logic_error("detailName: no such detail kind");
+    }
+}
+
+// Gives the slot `kind`, whose field the caller then writes. False when there is nothing to
+// write: the value is the field's default (`setsDefault`), which an empty slot already reads as.
+static bool claimDetail(Instruction& in, InstrDetail kind, bool setsDefault) {
+    const InstrDetail held = in.detail();
+    if (setsDefault) {
+        if (held == kind) in.forgetRecord();
+        return false;
+    }
+    if (held != InstrDetail::None && held != kind)
+        throw std::logic_error(std::string("Instruction: given ") + detailName(kind) + " while it holds " +
+                               detailName(held) + ": " + renderInstr(in));
+    in.core().detailKind = static_cast<uint8_t>(kind);
+    return true;
+}
+
+void Instruction::setTargetBlock(BasicBlock* target) {
+    if (detail() == InstrDetail::Switch) slot_.switchData->defaultTarget = target;
+    else if (claimDetail(*this, InstrDetail::Block, target == nullptr)) slot_.block = target;
+}
+
+void Instruction::setSwitchCases(SwitchCaseVec cases) {
+    if (detail() != InstrDetail::Switch) {
+        // The default block may have been set first, as a jump's target.
+        BasicBlock* const defaultTarget = targetBlock();
+        setTargetBlock(nullptr);
+        auto record = std::make_unique<InstrSwitchData>();
+        record->defaultTarget = defaultTarget;
+        claimDetail(*this, InstrDetail::Switch, false);
+        slot_.switchData = record.release();
+    }
+    slot_.switchData->cases = std::move(cases);
+}
+
+void Instruction::setRetValue(VReg value) {
+    if (claimDetail(*this, InstrDetail::RetValue, value == NO_REG)) slot_.retValue = value;
+}
+
+void Instruction::setFieldTag(uint32_t tag) {
+    if (claimDetail(*this, InstrDetail::FieldTag, tag == 0)) slot_.fieldTag = tag;
+}
+
+void Instruction::setAsmBlockPayloadIdx(int index) {
+    if (claimDetail(*this, InstrDetail::AsmPayload, index == -1)) slot_.asmPayload = index;
+}
+
+InstrCallData& Instruction::needCallData() {
+    if (detail() != InstrDetail::Call) {
+        auto record = std::make_unique<InstrCallData>();
+        claimDetail(*this, InstrDetail::Call, false);
+        slot_.call = record.release();
+    }
+    return *slot_.call;
+}
+
+const CallArgTypes& Instruction::callArgTypes() const {
+    static const CallArgTypes none;
+    return callData() ? slot_.call->argTypes : none;
+}
+
+void Instruction::setCallTarget(const CallableInfo* target) {
+    if (target || callData()) needCallData().target = target;
+}
+void Instruction::setFuncName(ISymbol name) {
+    if (!name.empty() || callData()) needCallData().name = name;
+}
+void Instruction::setCallArgTypes(CallArgTypes types) {
+    if (!types.empty() || callData()) needCallData().argTypes = std::move(types);
+}
+void Instruction::setCallResult(VReg result) {
+    if (result != NO_REG || callData()) needCallData().result = result;
+}
+void Instruction::setNumStackArgs(uint32_t count) {
+    if (count != 0 || callData()) needCallData().numStackArgs = count;
+}
+void Instruction::setAllocScopeId(int64_t scopeId) {
+    if (scopeId != -1 || callData()) needCallData().allocScopeId = scopeId;
+}
+void Instruction::setReturnPoint(ReturnPoint* point) {
+    if (point || callData()) needCallData().returnPoint = point;
+}
+void Instruction::setCallReturnType(const TypeInfo* type) {
+    if (type || callData()) needCallData().returnType = type;
+}
+
+// ============================================================================
+// The stored operand
+// ============================================================================
+
+// The held alternative as a variant: tries each index in turn.
+template <size_t... I>
+static InstrOperand heldOperand(const Instruction& in, std::index_sequence<I...>) {
+    InstrOperand out;
+    auto take = [&]<size_t K>() {
+        using T = std::variant_alternative_t<K, InstrOperand>;
+        const T* held = in.operandIf<T>();
+        if (held) out.emplace<K>(*held);
+        return held != nullptr;
+    };
+    (take.template operator()<I>() || ...);
+    return out;
+}
+
+InstrOperand Instruction::operand() const {
+    return heldOperand(*this, std::make_index_sequence<std::variant_size_v<InstrOperand>>{});
+}
+
+void Instruction::setOperand(const InstrOperand& o) {
+    std::visit([this](const auto& v) { setOperand(v); }, o);
+}
 
 
 // ============================================================================
@@ -45,7 +216,7 @@ void eraseMarked(InstrVec& ins, const std::vector<char>& dead) {
     ins.resize(w);
 }
 
-void insertAtPositions(InstrVec& ins, std::vector<std::pair<size_t, Instruction>>& items) {
+void insertAtPositions(InstrVec& ins, InstrInsertions& items) {
     if (items.empty()) return;
     for (size_t k = 0; k < items.size(); ++k) {
         if (items[k].first > ins.size())
@@ -129,7 +300,7 @@ std::string operandText(const Instruction& in) {
         else if constexpr (std::is_same_v<T, OpndActorIds>)  return std::string("actor-ids");
         else if constexpr (std::is_same_v<T, OpndTlsBlockFn>) return std::string("tls-block-fn");
         else static_assert(kUnhandledAlternative<T>, "operandText: an InstrOperand alternative with no arm");
-    }, in.operand);
+    }, in.operand());
 }
 
 void throwOperandMismatch(const Instruction& in, const char* want) {
@@ -223,7 +394,7 @@ EncoderInstruction toEncoder(const Instruction& in) {
             noEncoderForm();
         }
         else static_assert(kUnhandledAlternative<T>, "toEncoder: an InstrOperand alternative with no arm");
-    }, in.operand);
+    }, in.operand());
     return e;
 }
 
@@ -236,7 +407,7 @@ Instruction fromEncoder(const EncoderInstruction& e) {
     if (e.ripRelative)
         throw std::runtime_error("fromEncoder: a RIP-relative operand has no compiler form");
     Instruction in(static_cast<const InstrCore&>(e));
-    in.operand = OpndAddr{e.disp, e.scale, e.segOverride};
+    in.setOperand(OpndAddr{e.disp, e.scale, e.segOverride});
     return in;
 }
 
@@ -245,34 +416,38 @@ int32_t Instruction::spillSlot() const {
 }
 void Instruction::setSpillSlot(int32_t slot) {
     requireOperandOp(*this, isSpillOp(*this), "a spill slot");
-    operand = OpndSpillSlot{slot};
+    setOperand(OpndSpillSlot{slot});
 }
 uint32_t Instruction::dropTypeId() const {
     return namedOperand<OpndDropType>(*this, op == OpRegistry::DROP, "a type id").typeId;
 }
 void Instruction::setDropTypeId(uint32_t typeId) {
     requireOperandOp(*this, op == OpRegistry::DROP, "a type id");
-    operand = OpndDropType{typeId};
+    setOperand(OpndDropType{typeId});
 }
 const TypeInfo* Instruction::dropType() const {
     requireOperandOp(*this, op == OpRegistry::DROP, "a dropped type");
-    if (!callReturnType)
+    if (!callReturnType())
         throw std::runtime_error("Instruction::dropType: a DROP without its type: " + renderInstr(*this));
-    return callReturnType;
+    return callReturnType();
+}
+void Instruction::setDropType(const TypeInfo* type) {
+    requireOperandOp(*this, op == OpRegistry::DROP, "a dropped type");
+    if (claimDetail(*this, InstrDetail::DropType, type == nullptr)) slot_.dropType = type;
 }
 int32_t Instruction::markerSlotOffset() const {
     return namedOperand<OpndMarker>(*this, isSlotMarker(*this), "a slot marker's frame offset").offset;
 }
 void Instruction::setMarkerSlotOffset(int32_t offset) {
     requireOperandOp(*this, isSlotMarker(*this), "a slot marker's frame offset");
-    operand = OpndMarker{offset};
+    setOperand(OpndMarker{offset});
 }
 int32_t Instruction::fusedCmpImm() const {
     return namedOperand<OpndFusedCmp>(*this, isFusedCmpRiJcc(op), "a fused compare's immediate").imm;
 }
 void Instruction::setFusedCmpImm(int32_t value) {
     requireOperandOp(*this, isFusedCmpRiJcc(op), "a fused compare's immediate");
-    operand = OpndFusedCmp{value};
+    setOperand(OpndFusedCmp{value});
 }
 
 // ============================================================================
@@ -310,7 +485,7 @@ Instruction Instr::mov_rm(VReg rd, VReg base, int32_t disp) {
     Instruction i{Op::MOV_RM};
     i.rd = rd;
     i.rs1 = base;
-    i.operand = OpndAddr{disp};
+    i.setOperand(OpndAddr{disp});
     i.size = 8;
     return i;
 }
@@ -321,7 +496,7 @@ Instruction Instr::mov_rm(VReg rd, VReg base, VReg index,
     i.rd    = rd;
     i.rs1   = base;
     i.rs2   = index;
-    i.operand = OpndAddr{disp, static_cast<int8_t>(scale)};
+    i.setOperand(OpndAddr{disp, static_cast<int8_t>(scale)});
     i.size  = 8;
     return i;
 }
@@ -338,7 +513,7 @@ Instruction Instr::load_rm(VReg rd, VReg base, int32_t disp,
     Instruction i{needExtend ? Op::MOVX_RM : Op::MOV_RM};
     i.rd = rd;
     i.rs1 = base;
-    i.operand = OpndAddr{disp};
+    i.setOperand(OpndAddr{disp});
     i.size = size;
     if (isSigned) i.setFlag(FLAG_SIGNED);
     return i;
@@ -348,7 +523,7 @@ Instruction Instr::mov_mr(VReg base, int32_t disp, VReg src) {
     Instruction i{Op::MOV_MR};
     i.rd = base;
     i.rs1 = src;
-    i.operand = OpndAddr{disp};
+    i.setOperand(OpndAddr{disp});
     i.size = 8;
     return i;
 }
@@ -357,7 +532,7 @@ Instruction Instr::mov_mr(VReg base, int32_t disp, VReg src, uint8_t size) {
     Instruction i{Op::MOV_MR};
     i.rd = base;
     i.rs1 = src;
-    i.operand = OpndAddr{disp};
+    i.setOperand(OpndAddr{disp});
     i.size = size;
     return i;
 }
@@ -723,7 +898,7 @@ Instruction Instr::lea_r(VReg rd, VReg base, int32_t disp) {
     Instruction i{Op::LEA_R};
     i.rd = rd;
     i.rs1 = base;
-    i.operand = OpndAddr{disp};
+    i.setOperand(OpndAddr{disp});
     return i;
 }
 
@@ -733,28 +908,28 @@ Instruction Instr::lea_r_indexed(VReg rd, VReg base, VReg index,
     i.rd = rd;
     i.rs1 = base;
     i.rs2 = index;
-    i.operand = OpndAddr{disp, scale};
+    i.setOperand(OpndAddr{disp, scale});
     return i;
 }
 
 Instruction Instr::global_addr(VReg rd, int32_t offset, ISymbol globalModule) {
     Instruction i{OpRegistry::GLOBAL_ADDR};
     i.rd = rd;
-    i.operand = OpndGlobal{globalModule, offset};   // owner resolved by the caller (sym::NO_MODULE for a no-module own)
+    i.setOperand(OpndGlobal{globalModule, offset});   // owner resolved by the caller (sym::NO_MODULE for a no-module own)
     return i;
 }
 
 Instruction Instr::tls_addr(VReg rd, int32_t offset, ISymbol tlsModule) {
     Instruction i{OpRegistry::TLS_ADDR};
     i.rd = rd;
-    i.operand = OpndTls{tlsModule, offset};
+    i.setOperand(OpndTls{tlsModule, offset});
     return i;
 }
 
 Instruction Instr::rodata_addr(VReg rd, int32_t offset) {
     Instruction i{OpRegistry::RODATA_ADDR};
     i.rd = rd;
-    i.operand = OpndRodata{offset};
+    i.setOperand(OpndRodata{offset});
     return i;
 }
 
@@ -775,7 +950,7 @@ Instruction Instr::movsd_rm(VReg xd, VReg base, int32_t disp) {
     Instruction i{Op::MOVSD_RM};
     i.rd = xd;
     i.rs1 = base;  // GPR base address
-    i.operand = OpndAddr{disp};
+    i.setOperand(OpndAddr{disp});
     return i;
 }
 
@@ -783,7 +958,7 @@ Instruction Instr::movsd_mr(VReg base, int32_t disp, VReg xs) {
     Instruction i{Op::MOVSD_MR};
     i.rd = base;   // GPR base address
     i.rs1 = xs;    // XMM source
-    i.operand = OpndAddr{disp};
+    i.setOperand(OpndAddr{disp});
     return i;
 }
 
@@ -791,7 +966,7 @@ Instruction Instr::movaps_rm(VReg xd, VReg base, int32_t disp) {
     Instruction i{Op::MOVAPS_RM};
     i.rd = xd;
     i.rs1 = base;  // GPR base address
-    i.operand = OpndAddr{disp};
+    i.setOperand(OpndAddr{disp});
     return i;
 }
 
@@ -799,7 +974,7 @@ Instruction Instr::movaps_mr(VReg base, int32_t disp, VReg xs) {
     Instruction i{Op::MOVAPS_MR};
     i.rd = base;   // GPR base address
     i.rs1 = xs;    // XMM source
-    i.operand = OpndAddr{disp};
+    i.setOperand(OpndAddr{disp});
     return i;
 }
 
@@ -852,7 +1027,7 @@ Instruction Instr::movss_rm(VReg xd, VReg base, int32_t disp) {
     Instruction i{Op::MOVSS_RM};
     i.rd = xd;
     i.rs1 = base;
-    i.operand = OpndAddr{disp};
+    i.setOperand(OpndAddr{disp});
     i.size = 4;   // the bytes it touches: alias analysis and the TBAA tag read this, not the op
     return i;
 }
@@ -861,7 +1036,7 @@ Instruction Instr::movss_mr(VReg base, int32_t disp, VReg xs) {
     Instruction i{Op::MOVSS_MR};
     i.rd = base;
     i.rs1 = xs;
-    i.operand = OpndAddr{disp};
+    i.setOperand(OpndAddr{disp});
     i.size = 4;
     return i;
 }
@@ -1094,79 +1269,79 @@ Instruction Instr::kmovq_kk(VReg kd, VReg ks) {
 
 Instruction Instr::je(BasicBlock* target) {
     Instruction i{Op::X86_JE};
-    i.targetBlock = target;
+    i.setTargetBlock(target);
     return i;
 }
 
 Instruction Instr::jne(BasicBlock* target) {
     Instruction i{Op::X86_JNE};
-    i.targetBlock = target;
+    i.setTargetBlock(target);
     return i;
 }
 
 Instruction Instr::jl(BasicBlock* target) {
     Instruction i{Op::X86_JL};
-    i.targetBlock = target;
+    i.setTargetBlock(target);
     return i;
 }
 
 Instruction Instr::jle(BasicBlock* target) {
     Instruction i{Op::X86_JLE};
-    i.targetBlock = target;
+    i.setTargetBlock(target);
     return i;
 }
 
 Instruction Instr::jg(BasicBlock* target) {
     Instruction i{Op::X86_JG};
-    i.targetBlock = target;
+    i.setTargetBlock(target);
     return i;
 }
 
 Instruction Instr::jge(BasicBlock* target) {
     Instruction i{Op::X86_JGE};
-    i.targetBlock = target;
+    i.setTargetBlock(target);
     return i;
 }
 
 Instruction Instr::jb(BasicBlock* target) {
     Instruction i{Op::X86_JB};
-    i.targetBlock = target;
+    i.setTargetBlock(target);
     return i;
 }
 
 Instruction Instr::jbe(BasicBlock* target) {
     Instruction i{Op::X86_JBE};
-    i.targetBlock = target;
+    i.setTargetBlock(target);
     return i;
 }
 
 Instruction Instr::ja(BasicBlock* target) {
     Instruction i{Op::X86_JA};
-    i.targetBlock = target;
+    i.setTargetBlock(target);
     return i;
 }
 
 Instruction Instr::jae(BasicBlock* target) {
     Instruction i{Op::X86_JAE};
-    i.targetBlock = target;
+    i.setTargetBlock(target);
     return i;
 }
 
 Instruction Instr::jmp(BasicBlock* target) {
     Instruction i{Op::X86_JMP};
-    i.targetBlock = target;
+    i.setTargetBlock(target);
     return i;
 }
 
-Instruction Instr::call_indirect(VReg funcPtrReg, std::vector<VReg> args,
+Instruction Instr::call_indirect(VReg funcPtrReg, VRegArgs args,
                                  std::vector<const TypeInfo*> argTypes,
                                  VReg result, bool resultIsFP, const TypeInfo* returnType) {
     Instruction i{OpRegistry::CALL_INDIRECT};
     i.rs1 = funcPtrReg;  // Function pointer in rs1
     i.callArgs = std::move(args);
-    i.callArgTypes = std::move(argTypes);
-    i.callResult = result;
-    i.callReturnType = returnType;
+    i.setCallArgTypes(std::move(argTypes));
+    i.setCallResult(result);
+    i.setCallReturnType(returnType);
     if (resultIsFP) i.setFlag(FLAG_RESULT_FP);
     return i;
 }
@@ -1186,8 +1361,8 @@ Instruction Instr::jmp_r(VReg target) {
 Instruction Instr::func_addr(const CallableInfo* callable, VReg rd) {
     Instruction i{OpRegistry::FUNC_ADDR};
     requireLiveCallable(callable, "Instr::func_addr");
-    i.funcName = qualifiedCallName(callable);
-    i.callTarget = callable;
+    i.setFuncName(qualifiedCallName(callable));
+    i.setCallTarget(callable);
     i.rd = rd;
     return i;
 }
@@ -1198,7 +1373,7 @@ bool namesCallable(const Instruction& instr) {
 }
 
 const CallableInfo* callTargetOf(const Instruction& instr, const CallableRegistry& callables) {
-    return instr.callTarget ? instr.callTarget : callables.resolveCallName(instr.funcName);
+    return instr.callTarget() ? instr.callTarget() : callables.resolveCallName(instr.funcName());
 }
 
 Instruction Instr::ret() {
@@ -1207,7 +1382,7 @@ Instruction Instr::ret() {
 
 Instruction Instr::ret(VReg value, bool isFP) {
     Instruction i{OpRegistry::RETURN};
-    i.retValue = value;
+    i.setRetValue(value);
     if (isFP) i.setFlag(FLAG_RESULT_FP);
     return i;
 }
@@ -1216,7 +1391,7 @@ Instruction Instr::ret(VReg value, bool isFP) {
 //
 // `inputs[i]` flows in from `block->predecessors[i]`; the caller keeps the two in
 // step. See the header for the serialization constraint.
-Instruction Instr::phi(VReg rd, std::vector<VReg> inputs) {
+Instruction Instr::phi(VReg rd, VRegArgs inputs) {
     Instruction i{OpRegistry::PHI};
     i.rd = rd;
     i.callArgs = std::move(inputs);
@@ -1289,7 +1464,7 @@ Instruction Instr::cmp_ri_jcc(Op fusedOp, VReg rs1, int32_t imm, BasicBlock* tar
     Instruction i{fusedOp};
     i.rs1 = rs1;
     i.setFusedCmpImm(imm);
-    i.targetBlock = target;
+    i.setTargetBlock(target);
     return i;
 }
 
@@ -1297,7 +1472,7 @@ Instruction Instr::test_rr_jcc(Op fusedOp, VReg rs1, VReg rs2, BasicBlock* targe
     Instruction i{fusedOp};
     i.rs1 = rs1;
     i.rs2 = rs2;
-    i.targetBlock = target;
+    i.setTargetBlock(target);
     return i;
 }
 
@@ -1306,15 +1481,15 @@ Instruction Instr::drop(VReg reg, const TypeInfo* type, int64_t traceSlot) {
     i.rd = reg;
     i.setDropTypeId(type->typeId);
     i.imm = traceSlot;
-    i.callReturnType = type;
+    i.setDropType(type);
     return i;
 }
 
 Instruction Instr::stack_alloc(int32_t stackOffset, int64_t scopeId, const TypeInfo* type) {
     Instruction i{OpRegistry::STACK_ALLOC};
     i.setMarkerSlotOffset(stackOffset);
-    i.allocScopeId = scopeId;
-    i.callArgTypes = { type };  // Carry the type for DE
+    i.setAllocScopeId(scopeId);
+    i.setCallArgTypes({ type });  // Carry the type for DE
     return i;
 }
 
@@ -1378,20 +1553,20 @@ Instruction Instr::leave_frame() {
     return Instruction{OpRegistry::LEAVE_FRAME};
 }
 
-Instruction Instr::call(const CallableInfo* callable, std::vector<VReg> args,
+Instruction Instr::call(const CallableInfo* callable, VRegArgs args,
                         std::vector<TypeInfo::ConstPointer> argTypes,
                         VReg result, bool resultIsFP, int64_t scopeId,
                         TypeInfo::ConstPointer returnTypeOverride) {
     Instruction i{OpRegistry::CALL};
     requireLiveCallable(callable, "Instr::call");
     // funcName: qualified mangled name for debug/profiling
-    i.funcName = qualifiedCallName(callable);
-    i.callTarget = callable;
+    i.setFuncName(qualifiedCallName(callable));
+    i.setCallTarget(callable);
     i.callArgs = std::move(args);
-    i.callArgTypes = std::move(argTypes);
-    i.callResult = result;
-    i.allocScopeId = scopeId;
-    i.callReturnType = returnTypeOverride ? returnTypeOverride : callable->returnType();
+    i.setCallArgTypes(std::move(argTypes));
+    i.setCallResult(result);
+    i.setAllocScopeId(scopeId);
+    i.setCallReturnType(returnTypeOverride ? returnTypeOverride : callable->returnType());
     if (resultIsFP) i.setFlag(FLAG_RESULT_FP);
     return i;
 }

@@ -536,7 +536,7 @@ static void foldBody(const Function& fn, const BodyCaller& caller, PurityBodySum
             };
             for (const BasicBlock* s : order[b]->successors) add(s);
             for (const Instruction& in : order[b]->instructions)
-                if (in.targetBlock && isBlockTerminator(in.op)) add(in.targetBlock);
+                if (in.targetBlock() && isBlockTerminator(in.op)) add(in.targetBlock());
         }
         reached[0] = true;   // the entry: nothing defined yet, every register unknown
         entryFrame[0] = caller.handedOver;
@@ -613,8 +613,8 @@ static void foldBody(const Function& fn, const BodyCaller& caller, PurityBodySum
             // leaves behind. Treating it as control flow reports every
             // tail-calling function's callee effects as nothing.
             if (in.op == OpRegistry::CALL || in.op == OpRegistry::TAIL_JMP) {
-                if (!in.callTarget) { noteUnknownCallee(n); n.complete = false; }
-                else if (called.insert(in.callTarget).second) n.callees.push_back(in.callTarget);
+                if (!in.callTarget()) { noteUnknownCallee(n); n.complete = false; }
+                else if (called.insert(in.callTarget()).second) n.callees.push_back(in.callTarget());
                 continue;
             }
             if (in.op == OpRegistry::CALL_INDIRECT || in.op == OpRegistry::CORO_YIELD) {

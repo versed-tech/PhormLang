@@ -13,7 +13,7 @@
 #include <vector>
 
 struct Instruction;
-enum class Op;
+enum class Op : uint16_t;
 class VRegMinter;
 
 // A vector op `rd = rs1 op rs2` at `size` bytes, every operand an XMM register.

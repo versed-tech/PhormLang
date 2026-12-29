@@ -668,12 +668,12 @@ const char* recognizeMaskBuild(IdiomScan& scan, LoopInfo* L, MaskSite& s) {
                                  (cmp.imm == 0x80 || (cmp.size == 1 && cmp.imm == -0x80));
         if (!highBitTest && jcc.op != Op::X86_JE && jcc.op != Op::X86_JNE)
             return "a branch that is not an equality or high-bit test";
-        BasicBlock* eqTarget = (jcc.op == Op::X86_JE) ? jcc.targetBlock : jmp.targetBlock;
-        BasicBlock* neTarget = (jcc.op == Op::X86_JE) ? jmp.targetBlock : jcc.targetBlock;
+        BasicBlock* eqTarget = (jcc.op == Op::X86_JE) ? jcc.targetBlock() : jmp.targetBlock();
+        BasicBlock* neTarget = (jcc.op == Op::X86_JE) ? jmp.targetBlock() : jcc.targetBlock();
         bool highBitSet = true;
         if (highBitTest) {
-            BasicBlock* setSide = (jcc.op == Op::X86_JAE) ? jcc.targetBlock : jmp.targetBlock;
-            BasicBlock* clearSide = (jcc.op == Op::X86_JAE) ? jmp.targetBlock : jcc.targetBlock;
+            BasicBlock* setSide = (jcc.op == Op::X86_JAE) ? jcc.targetBlock() : jmp.targetBlock();
+            BasicBlock* clearSide = (jcc.op == Op::X86_JAE) ? jmp.targetBlock() : jcc.targetBlock();
             const bool toJoin = setSide == joinBlock->irBlock || clearSide == joinBlock->irBlock;
             const bool andChain = modeKnown ? !s.anyOf : toJoin;
             BasicBlock* holds = andChain ? (setSide == joinBlock->irBlock ? clearSide : setSide)
@@ -868,7 +868,7 @@ void appendBranch(InstrVec& out, Instruction cmp, Op jcc, BasicBlock* taken, Bas
     cmp.size = 8;
     out.push_back(cmp);
     Instruction j{jcc};
-    j.targetBlock = taken;
+    j.setTargetBlock(taken);
     if (hint) j.setFlag(hint);
     out.push_back(j);
     out.push_back(Instr::jmp(otherwise));
@@ -1137,8 +1137,8 @@ CFGBlock* maskBroadcastHome(const MaskSite& s, VReg src, const DefBlockMap& defB
         const ConstOperandResolver blockOnly;   // unbuilt: the guard's own constants, mid-rewrite
         if (decideConstantBranch(*g, blockOnly, taken)) {
             const auto& gin = g->irBlock->instructions;
-            const BasicBlock* chosen = taken ? gin[gin.size() - 2].targetBlock
-                                             : gin[gin.size() - 1].targetBlock;
+            const BasicBlock* chosen = taken ? gin[gin.size() - 2].targetBlock()
+                                             : gin[gin.size() - 1].targetBlock();
             if (chosen == witness->irBlock) witness = g;
         }
     }
@@ -1297,9 +1297,9 @@ void decideMaskLoopGuards(const std::vector<MaskRewire>& rewires) {
         if (!decideConstantBranch(*g, blockOnly, taken)) continue;
         auto& gin = g->irBlock->instructions;
         const size_t n = gin.size();
-        if (gin[n - 2].targetBlock != r.pre->irBlock && gin[n - 1].targetBlock != r.pre->irBlock)
+        if (gin[n - 2].targetBlock() != r.pre->irBlock && gin[n - 1].targetBlock() != r.pre->irBlock)
             continue;
-        if (taken) gin[n - 1].targetBlock = gin[n - 2].targetBlock;
+        if (taken) gin[n - 1].setTargetBlock(gin[n - 2].targetBlock());
         gin.erase(gin.begin() + static_cast<std::ptrdiff_t>(n - 2));
         if (cfgDebugActive())
             CFG_DEBUG_PRINT("LoopIdiom", "  %s: mask loop's guard decided -> %s\n",

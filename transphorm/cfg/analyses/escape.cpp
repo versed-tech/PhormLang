@@ -112,7 +112,7 @@ void EscapeAnalysis::analyzeInstruction(const Instruction& instr) {
             }
             // RETURN (runtime-registered SKIP) -- value escapes function.
             if (instr.op == OpRegistry::RETURN) {
-                if (VarEscapeInfo* vi = localRecord(instr.retValue)) {
+                if (VarEscapeInfo* vi = localRecord(instr.retValue())) {
                     markEscape(*vi, EscapeState::Escapes);
                     vi->returnedFromFunction = true;
                 }

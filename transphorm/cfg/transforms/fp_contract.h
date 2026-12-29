@@ -29,11 +29,12 @@
 #include <transphorm/cfg/transforms/loop_invariance.h>   // DefInstrMap, VReg
 
 #include <cstddef>
+#include <cstdint>
 
 struct CFG;
 struct Function;
 class AnalysisManager;
-enum class Op;
+enum class Op : uint16_t;
 
 // The add or subtract an FMA can replace: the multiply that must feed it, and the
 // fused pseudo it becomes. Scalar (SD / SS) and packed (PD / PS, the vectorizer's).

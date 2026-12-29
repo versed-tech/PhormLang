@@ -459,7 +459,7 @@ TEST_CASE("SsaPipeline: a caller's clobber mask takes its callee's mask, not the
     bool calls = false;   // not vacuous: mid really calls leaf
     for (const auto& blk : mid->blocks)
         for (const auto& in : blk->instructions)
-            if (in.op == OpRegistry::CALL && InstrAccess::clobberMaskCallee(in.callTarget) == leaf)
+            if (in.op == OpRegistry::CALL && InstrAccess::clobberMaskCallee(in.callTarget()) == leaf)
                 calls = true;
     REQUIRE(calls);
     CHECK_FALSE(leaf->clobberMask.contains(physGpr(x64::R11)));

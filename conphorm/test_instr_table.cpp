@@ -15,6 +15,7 @@
 #include <transphorm/ir_instruction.h>     // Instr:: factories
 #include <transphorm/ir_operand_shape.h>
 #include <transphorm/ir_serialization.h>
+#include <transphorm/ISymbol.h>
 #include <transphorm/op_registry.h>
 #include <transphorm/phorm_runtime.h>       // Runtime (intFunction)
 
@@ -23,7 +24,9 @@
 
 #include <cstdint>
 #include <cstring>
+#include <stdexcept>
 #include <string>
+#include <utility>
 
 namespace {
 
@@ -187,7 +190,7 @@ TEST_CASE("operand_shape: declared operands survive the .pmod round-trip",
         // The operand is the alternative this op gives its wire word (a scale only where
         // the shape has one: 4 is a valid SIB scale). The module is what the stub string
         // table below reads back for a segment op; other ops ignore it.
-        if (sh.disp)  in.operand = operandFromWire(in, 0x2345, sh.scale ? 4 : 0, sym::NO_MODULE);
+        if (sh.disp)  in.setOperand(operandFromWire(in, 0x2345, sh.scale ? 4 : 0, sym::NO_MODULE));
         if (sh.size)  in.size  = 4;
 
         INFO("op = " << opToString(op));
@@ -204,7 +207,7 @@ TEST_CASE("operand_shape: declared operands survive the .pmod round-trip",
         if (sh.rs2.present()) CHECK(out.rs2 == in.rs2);
         if (sh.rs3.present()) CHECK(out.rs3 == in.rs3);
         if (sh.imm)   CHECK(out.imm   == in.imm);
-        if (sh.disp)  CHECK(out.operand == in.operand);
+        if (sh.disp)  CHECK(out.operand() == in.operand());
         if (sh.size)  CHECK(out.size  == in.size);
     });
 }
@@ -276,9 +279,9 @@ TEST_CASE("serialization: an access keeps the path of struct fields it lies in",
     for (uint32_t tag : {uint32_t(0), kin, mass, deep}) {
         for (size_t bytes : {1, 8, 64}) {
             Instruction in = Instr::mov_rm(physGpr(1), physGpr(2), 16);
-            in.fieldTag = fieldTagOfWidth(tag, bytes);
+            in.setFieldTag(fieldTagOfWidth(tag, bytes));
             const Instruction out = deserializeAlone(serializeAlone(in));
-            CHECK(out.fieldTag == in.fieldTag);
+            CHECK(out.fieldTag() == in.fieldTag());
         }
     }
 }
@@ -298,8 +301,10 @@ TEST_CASE("serialization: a call keeps the types of its stack arguments",
         Instruction in;
         in.op = op;
         in.callArgs = {physGpr(1), physGpr(2), physGpr(3), physGpr(4)};
-        for (uint32_t i = 0; i < 8; i++) in.callArgTypes.push_back(fake(i));
-        in.callArgTypes[5] = nullptr;
+        CallArgTypes types;
+        for (uint32_t i = 0; i < 8; i++) types.push_back(fake(i));
+        types[5] = nullptr;
+        in.setCallArgTypes(types);
 
         std::vector<uint8_t> buf;
         serializeInstruction(in, buf, [](ISymbol) { return uint32_t(0); }, idOf,
@@ -313,7 +318,7 @@ TEST_CASE("serialization: a call keeps the types of its stack arguments",
             [](ISymbol) { return static_cast<const CallableInfo*>(nullptr); });
         CHECK(off == buf.size());
         CHECK(out.callArgs.size() == 4);
-        CHECK(out.callArgTypes == in.callArgTypes);
+        CHECK(out.callArgTypes() == in.callArgTypes());
     }
 }
 
@@ -381,4 +386,50 @@ TEST_CASE("renderInstr: a legacy SSE op on xmm16..31 lists as the form it will b
     CHECK(zeroText.find("xmm16") != std::string::npos);
     CHECK(copyText.find("vmovaps") != std::string::npos);
     CHECK(copyText.find("xmm25") != std::string::npos);
+}
+
+TEST_CASE("Instruction: a copy has its own call record, a move takes it", "[instr_table]") {
+    Instruction call;
+    call.op = OpRegistry::CALL;
+    call.setFuncName(ISymbol::intern("callee"));
+    call.setNumStackArgs(3);
+    call.callArgs = {physGpr(x64::RAX), physGpr(x64::RCX)};
+
+    Instruction copy = call;
+    copy.setNumStackArgs(5);
+    copy.callArgs.push_back(physGpr(x64::RDX));
+    REQUIRE(call.numStackArgs() == 3);
+    REQUIRE(call.callArgs.size() == 2);
+    REQUIRE(copy.funcName() == ISymbol::intern("callee"));
+
+    const Instruction moved = std::move(copy);
+    REQUIRE(moved.numStackArgs() == 5);
+    REQUIRE(moved.callArgs.size() == 3);
+    REQUIRE(copy.callData() == nullptr);
+    REQUIRE(copy.callArgs.empty());
+
+    // Assigning over a record drops it, whatever the other side holds.
+    Instruction ret;
+    ret.op = OpRegistry::RETURN;
+    ret.setRetValue(physGpr(x64::RAX));
+    call = ret;
+    REQUIRE(call.callData() == nullptr);
+    REQUIRE(call.retValue() == physGpr(x64::RAX));
+    call = moved;
+    REQUIRE(call.numStackArgs() == 5);
+    REQUIRE(call.retValue() == NO_REG);
+}
+
+TEST_CASE("Instruction: a second kind of detail is refused, a field's default is not one", "[instr_table]") {
+    Instruction ret;
+    ret.op = OpRegistry::RETURN;
+    ret.setRetValue(physGpr(x64::RAX));
+    REQUIRE_THROWS_AS(ret.setNumStackArgs(1), std::logic_error);
+    REQUIRE_THROWS_AS(ret.setFieldTag(7), std::logic_error);
+    ret.setFieldTag(0);
+    ret.setTargetBlock(nullptr);
+    REQUIRE(ret.retValue() == physGpr(x64::RAX));
+    ret.setRetValue(NO_REG);
+    ret.setFieldTag(7);
+    REQUIRE(ret.fieldTag() == 7);
 }

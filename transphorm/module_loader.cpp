@@ -523,11 +523,11 @@ static std::string renderPublishedFunction(const Function& f, std::string& typeF
         out += " align=" + std::to_string(b.alignLoopHeader) + "/" + std::to_string(b.alignLoopId) + "\n";
         for (const Instruction& in : b.instructions) {
             out += "  " + renderInstr(in);
-            if (!in.callArgTypes.empty()) {
+            if (!in.callArgTypes().empty()) {
                 out += "  ; argTypes=";
-                for (TypeInfo::ConstPointer t : in.callArgTypes) out += typeName(t) + ",";
+                for (TypeInfo::ConstPointer t : in.callArgTypes()) out += typeName(t) + ",";
             }
-            if (in.callReturnType) out += "  ; retType=" + typeName(in.callReturnType);
+            if (in.callReturnType()) out += "  ; retType=" + typeName(in.callReturnType());
             out += "\n";
         }
     }
@@ -715,7 +715,7 @@ bool callsChargingVersionUnderPlainName(const Function& func) {
     for (const auto& blk : func.blocks)
         if (blk)
             for (const Instruction& in : blk->instructions)
-                if (in.op == OpRegistry::CALL && in.callTarget && isChargingName(in.callTarget->mangledName))
+                if (in.op == OpRegistry::CALL && in.callTarget() && isChargingName(in.callTarget()->mangledName))
                     return true;
     return false;
 }
@@ -1021,7 +1021,7 @@ static void publishSpecKeyed(ISymbol compilingModule, const IR& ownerIR, Functio
         if (badInstr) {
             fields = " [rd=" + std::to_string(badInstr->rd.num()) + " rs1=" + std::to_string(badInstr->rs1.num())
                    + " rs2=" + std::to_string(badInstr->rs2.num())
-                   + " callResult=" + std::to_string(badInstr->callResult.num()) + " callArgs=";
+                   + " callResult=" + std::to_string(badInstr->callResult().num()) + " callArgs=";
             for (VReg a : badInstr->callArgs) fields += std::to_string(a.num()) + ",";
             fields += "]";
         }

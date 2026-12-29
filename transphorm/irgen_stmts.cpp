@@ -555,7 +555,7 @@ void IRGen::genStructCtorInit(const VarDeclData& varDecl, const Home& home,
                 VReg structAddrReg = slotAddrReg(home);
                 emitInlineZero(structAddrReg, type->size);
 
-                std::vector<VReg> userArgs;
+                VRegArgs userArgs;
                 std::vector<TypeInfo::ConstPointer> userArgTypes;
 
                 if (constructsType(*varDecl.init, type)) {
@@ -1506,7 +1506,7 @@ void IRGen::retargetEmptyBlock(BasicBlock* from, BasicBlock* to, BasicBlock* sea
         throw std::logic_error("retargetEmptyBlock: '" + std::string(from->label.c_str()) + "' is not empty");
     auto retarget = [&](BasicBlock* b) {
         for (Instruction& in : b->instructions)
-            if (in.targetBlock == from) in.targetBlock = to;
+            if (in.targetBlock() == from) in.setTargetBlock(to);
         for (BasicBlock*& s : b->successors)
             if (s == from) { s = to; to->predecessors.push_back(b); }
     };
@@ -2323,7 +2323,7 @@ void IRGen::genCoroutineForEach(const Node& stmt) {
         emit(Instr::mov_ri(offsetReg, static_cast<int64_t>(payloadOffset)));
         emit(Instr::mov_ri(sizeReg, static_cast<int64_t>(payloadSize)));
 
-        std::vector<VReg> resumeArgs = {genReg, resultSlot, offsetReg, sizeReg};
+        VRegArgs resumeArgs = {genReg, resultSlot, offsetReg, sizeReg};
         std::vector<TypeInfo::ConstPointer> resumeArgTypes = {
             types_.builtins().t_i64, types_.builtins().t_byte_ptr,
             types_.builtins().t_i64, types_.builtins().t_i64
@@ -2802,12 +2802,12 @@ void IRGen::genSwitchStmt(const Node& stmt) {
         if (cmpWidth == 0 || cmpWidth > 8) cmpWidth = 8;
         br.size = cmpWidth;
     }
-    br.targetBlock = defaultBlock;
-    br.switchCases = std::move(switchTable);
+    br.setTargetBlock(defaultBlock);
+    br.setSwitchCases(std::move(switchTable));
     // Register CFG successors before emit() ; the addSuccessor calls
     // dedupe internally, so a default-also-as-case doesn't double-list.
     addSuccessor(currentBlock_, defaultBlock);
-    for (const auto& c : br.switchCases) addSuccessor(currentBlock_, c.target);
+    for (const auto& c : br.switchCases()) addSuccessor(currentBlock_, c.target);
     emit(std::move(br));
 
     // Free comparison registers
@@ -3439,15 +3439,15 @@ void IRGen::checkNoFallOffEnd(const Function& func) {
         work.pop_back();
         bool ended = false;         // an exit or an unconditional jump: nothing falls through
         for (const Instruction& in : b->instructions) {
-            if (in.op == OpRegistry::CALL && in.callTarget && in.callTarget->noReturn) {
+            if (in.op == OpRegistry::CALL && in.callTarget() && in.callTarget()->noReturn) {
                 ended = true;
                 break;
             }
-            if (isCondJumpOp(in.op)) { reach(b, in.targetBlock); continue; }
+            if (isCondJumpOp(in.op)) { reach(b, in.targetBlock()); continue; }
             if (endsBlockUnconditionally(in.op)) {
                 if (in.op == Op::X86_JMP || in.op == OpRegistry::SWITCH_BR) {
-                    reach(b, in.targetBlock);
-                    for (const auto& c : in.switchCases) reach(b, c.target);
+                    reach(b, in.targetBlock());
+                    for (const auto& c : in.switchCases()) reach(b, c.target);
                 }
                 ended = true;
                 break;
@@ -4411,7 +4411,7 @@ void IRGen::emitAsmBlockMarshal(int payloadIdx,
 
     Instruction asmInstr;
     asmInstr.op = Op::ASM_BLOCK;
-    asmInstr.asmBlockPayloadIdx = payloadIdx;
+    asmInstr.setAsmBlockPayloadIdx(payloadIdx);
     // Surface named INPUT physregs as uses of the ASM_BLOCK. The input
     // marshal-COPY ("COPY rcx, x_color" above) writes rcx ; the asm
     // body's actual read of rcx lives in payload.instructions[*].rs1/rs2,

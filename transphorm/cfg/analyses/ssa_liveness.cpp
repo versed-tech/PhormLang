@@ -49,7 +49,7 @@ void StreamSig::step(const Instruction& instr, VReg def, const VRegList& uses) {
         return;
     }
     if (instr.hasFlag(FLAG_PARALLEL_COPY)) mix(instr.hasFlag(FLAG_PM_LAST) ? 13 : 11);
-    if (isJumpOp(instr.op)) mix(reinterpret_cast<uintptr_t>(instr.targetBlock));
+    if (isJumpOp(instr.op)) mix(reinterpret_cast<uintptr_t>(instr.targetBlock()));
     for (VReg u : uses) mix(uint64_t(int64_t(u.num())) + 5);
     mix(0xE0Du);  // instruction boundary so [a][b] != [ab]
 }

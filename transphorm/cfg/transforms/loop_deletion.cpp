@@ -568,7 +568,7 @@ size_t deleteDeadLoops(CFG& cfg, AnalysisManager& am) {
         // parallel-edge).
         bool stripHeader = false;
         Instruction& term = pre->irBlock->instructions.back();
-        if (pre->successors.size() != 1 || term.op != Op::X86_JMP || term.targetBlock != L->header->irBlock) {
+        if (pre->successors.size() != 1 || term.op != Op::X86_JMP || term.targetBlock() != L->header->irBlock) {
             bool entersHeader = false;
             for (CFGBlock* s : pre->successors) if (s == L->header) entersHeader = true;
             if (!entersHeader) continue;          // not a shape we can rewire
@@ -600,7 +600,7 @@ size_t deleteDeadLoops(CFG& cfg, AnalysisManager& am) {
             hins.push_back(Instr::jmp(d.exit->irBlock));
         } else {
             Instruction& term = d.pre->irBlock->instructions.back();
-            term.targetBlock = d.exit->irBlock;
+            term.setTargetBlock(d.exit->irBlock);
         }
     }
 
@@ -655,10 +655,10 @@ static bool latchLeavesFirstTime(ScalarEvolution& sev, LoopInfo* L, const CFGBlo
     const Instruction& cmp = in[n - 3];
     const Instruction& jcc = in[n - 2];
     const Instruction& jmp = in[n - 1];
-    if (jmp.op != Op::X86_JMP || !isCondJumpOp(jcc.op) || !jmp.targetBlock || !jcc.targetBlock) return false;
+    if (jmp.op != Op::X86_JMP || !isCondJumpOp(jcc.op) || !jmp.targetBlock() || !jcc.targetBlock()) return false;
     if (cmp.op != Op::CMP_RI && cmp.op != Op::CMP_RR) return false;
     const BasicBlock* header = L->header->irBlock;
-    if ((jcc.targetBlock == header) == (jmp.targetBlock == header)) return false;
+    if ((jcc.targetBlock() == header) == (jmp.targetBlock() == header)) return false;
     auto firstValue = [&](VReg v, int64_t& out) {
         const Scev* s = sev.atIteration(sev.getSCEV(v), L, sev.constantExpr(0));
         if (!ScalarEvolution::isConstant(s)) return false;
@@ -670,7 +670,7 @@ static bool latchLeavesFirstTime(ScalarEvolution& sev, LoopInfo* L, const CFGBlo
     if (cmp.op == Op::CMP_RR && !firstValue(cmp.rs2, b)) return false;
     bool taken = false;
     if (!evalConstCmpJcc(jcc.op, a, b, cmp.size, taken)) return false;
-    exit = taken ? jcc.targetBlock : jmp.targetBlock;
+    exit = taken ? jcc.targetBlock() : jmp.targetBlock();
     return exit != header;
 }
 

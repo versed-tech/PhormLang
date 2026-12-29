@@ -787,7 +787,7 @@ void RegionalLivenessResult::writeRows(const CFGBlock* B) const {
         // After the trailing jmp, and before it (it reads nothing): its target's needs.
         if (tailJmp != SIZE_MAX) {
             cur.restart(n);
-            addEdgeNeeds(instrs[tailJmp].targetBlock);
+            addEdgeNeeds(instrs[tailJmp].targetBlock());
         }
         storeRow(n, cur);                  // the point after the last instruction
 
@@ -851,7 +851,7 @@ void RegionalLivenessResult::writeRows(const CFGBlock* B) const {
                 if (lid != SIZE_MAX) cur.set(lid);
             }
             markGprsLiveLocal(cur, inphorm::implicitUses(I.core()), locId, locN, true);
-            if (tailJmp != SIZE_MAX && isCondJumpOp(I.op)) addEdgeNeeds(I.targetBlock);
+            if (tailJmp != SIZE_MAX && isCondJumpOp(I.op)) addEdgeNeeds(I.targetBlock());
             storeRow(i, cur);
         }
         if (sig.value != flat.streamSig_[B->id]) w.refuse(B, "its instructions changed");

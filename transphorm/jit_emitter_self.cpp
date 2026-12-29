@@ -823,9 +823,9 @@ void SelfEmitRun::flushRecords(const Instruction* ir, bool inAsm) {
             }
             // A call or tail jump through its callee's dispatch table slot names the callee as a
             // direct one does, so a reader matches a call by its callee however it is encoded.
-            if (ir && (r.instr.op == Op::CALL_R || r.instr.op == Op::JMP_R) && ir->callTarget) {
+            if (ir && (r.instr.op == Op::CALL_R || r.instr.op == Op::JMP_R) && ir->callTarget()) {
                 text.append("  ; ");
-                text.append(callNoteText(ir->callTarget->funcId, emitCtx.callables));
+                text.append(callNoteText(ir->callTarget()->funcId, emitCtx.callables));
             }
             L->append(text);
             using FK = InstrDesc::FasmKind;
@@ -834,10 +834,10 @@ void SelfEmitRun::flushRecords(const Instruction* ir, bool inAsm) {
                 if (inAsm) {
                     L->append(" -> .L");
                     L->append(std::to_string(r.instr.imm));
-                } else if (ir && ir->targetBlock) {
+                } else if (ir && ir->targetBlock()) {
                     L->append(" -> ");
-                    L->append(ir->targetBlock->label.c_str());
-                    auto ti = blockIndex.find(ir->targetBlock);
+                    L->append(ir->targetBlock()->label.c_str());
+                    auto ti = blockIndex.find(ir->targetBlock());
                     if (ti != blockIndex.end()) {
                         L->append(".b");
                         L->append(std::to_string(ti->second));
@@ -939,7 +939,7 @@ void SelfEmitRun::padProbe(size_t bi) {
             const BasicBlock* prev = bi > 0 ? func.blocks[bi - 1].get() : nullptr;
             const Instruction* last = (prev && !prev->instructions.empty()) ? &prev->instructions.back() : nullptr;
             const bool fallsIn = !last || !endsBlockUnconditionally(last->op) ||
-                                 (last->op == Op::X86_JMP && last->targetBlock == block.get());
+                                 (last->op == Op::X86_JMP && last->targetBlock() == block.get());
             const size_t at = mb.size();
             mb.pad(pp.len);
             std::fprintf(stderr, "[PADPROBE] %s round %d bi=%zu (%s): %zu NOP bytes at 0x%zx, %s\n",
@@ -1724,7 +1724,7 @@ bool SelfEmitRun::emitMovCoalesce(const Instruction& instr, const EncoderInstruc
 
 bool SelfEmitRun::emitJcc(const Instruction& instr, const EncoderInstruction& enc) {
                 const Op op = instr.op;
-                auto it = blockIndex.find(instr.targetBlock);
+                auto it = blockIndex.find(instr.targetBlock());
                 if (it == blockIndex.end()) {
                     return fail("JCC target block not in blockIndex");
                 }
@@ -1762,7 +1762,7 @@ bool SelfEmitRun::emitJcc(const Instruction& instr, const EncoderInstruction& en
 bool SelfEmitRun::emitJmp(size_t bi, size_t ii, const Instruction& instr,
                           const EncoderInstruction& enc) {
                 const auto& block = func.blocks[bi];
-                auto it = blockIndex.find(instr.targetBlock);
+                auto it = blockIndex.find(instr.targetBlock());
                 if (it == blockIndex.end()) {
                     return fail("JMP target block not in blockIndex");
                 }
@@ -2119,9 +2119,9 @@ bool JitSelfEmitter::canEmit(Op op) {
 // diagnostic names an instruction, including the operand-mismatch one), so an unexpected
 // alternative prints as such.
 static std::string segmentOffsetText(const Instruction& in) {
-    if (const OpndGlobal* g = std::get_if<OpndGlobal>(&in.operand)) return std::to_string(g->offset);
-    if (const OpndRodata* r = std::get_if<OpndRodata>(&in.operand)) return std::to_string(r->offset);
-    if (const OpndTls* t = std::get_if<OpndTls>(&in.operand))       return std::to_string(t->offset);
+    if (const OpndGlobal* g = in.operandIf<OpndGlobal>()) return std::to_string(g->offset);
+    if (const OpndRodata* r = in.operandIf<OpndRodata>()) return std::to_string(r->offset);
+    if (const OpndTls* t = in.operandIf<OpndTls>())       return std::to_string(t->offset);
     return "<" + operandText(in) + ">";
 }
 
@@ -2139,7 +2139,7 @@ void render_tls_addr(const Instruction& in, std::string& out) {
     out.append("tls_addr ");
     out.append(inphorm::gname(in.rd, 8));
     out.append(", [tcb + base(");
-    const OpndTls* t = std::get_if<OpndTls>(&in.operand);   // never throws: see segmentOffsetText
+    const OpndTls* t = in.operandIf<OpndTls>();   // never throws: see segmentOffsetText
     out.append(!t ? "?" : t->module.empty() ? "(none)" : t->module.c_str());
     out.append(") + ");
     out.append(segmentOffsetText(in));
@@ -2151,12 +2151,12 @@ void render_func_id_imm32(const Instruction& in, std::string& out) {
     out.append("mov ");
     out.append(inphorm::gname(in.rd, 8));
     out.append(", funcId(");
-    out.append(in.funcName.c_str());
+    out.append(in.funcName().c_str());
     out.append(")");
 }
 void render_drop_listing(const Instruction& in, std::string& out) {
     out.append("; drop type=");
-    if (const OpndDropType* d = std::get_if<OpndDropType>(&in.operand))   // never throws: see segmentOffsetText
+    if (const OpndDropType* d = in.operandIf<OpndDropType>())   // never throws: see segmentOffsetText
         out.append(std::to_string(d->typeId));
     else
         out.append("<" + operandText(in) + ">");
@@ -2165,9 +2165,9 @@ void render_drop_listing(const Instruction& in, std::string& out) {
     // printing it alone cannot be read without a second trace to map it back.
     // Both producers of a DROP set `callReturnType`: drop elaboration on the
     // script side, the pmod reader's type remap on the import side.
-    if (in.callReturnType) {
+    if (in.callReturnType()) {
         out.append(" (");
-        out.append(in.callReturnType->name.c_str());
+        out.append(in.callReturnType()->name.c_str());
         out.append(")");
     }
 }
@@ -2227,14 +2227,14 @@ void render_actor_slot_listing(const Instruction& in, std::string& out) {
 }
 void render_call_direct_listing(const Instruction& in, std::string& out) {
     out.append("call ");
-    out.append(in.funcName.c_str());
+    out.append(in.funcName().c_str());
     // The explicit form of a DROP: marked, so a listing or trace still shows the drop site.
     if (in.hasFlag(FLAG_DROP_CALL)) out.append("  ; drop-call");
 }
 
 void render_tail_jmp_listing(const Instruction& in, std::string& out) {
     out.append("jmp ");          // TCO tail transfer (no return-address push)
-    out.append(in.funcName.c_str());
+    out.append(in.funcName().c_str());
 }
 void render_call_indirect_listing(const Instruction& in, std::string& out) {
     (void)in;

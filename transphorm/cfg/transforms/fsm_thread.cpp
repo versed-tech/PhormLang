@@ -301,7 +301,7 @@ struct FsmPathWalker {
         if (blockTestsReg(cur, R, *fn, k, cmpSize, jcc, jccI, jmpI)) {
             const bool taken = jccTakenForConstants(jcc, K, k, cmpSize);
             CFGBlock* next = cur->successorFor(
-                taken ? jccI->targetBlock : jmpI->targetBlock);
+                taken ? jccI->targetBlock() : jmpI->targetBlock());
             if (dbg) CFG_DEBUG_PRINT("FsmThread",
                 "      %s: %s vs %lld -> %s, go %s\n", cur->label().c_str(),
                 opToString(jcc), (long long)k, taken ? "TAKEN" : "fall",
@@ -471,8 +471,8 @@ CFGBlock* cloneFsmChain(CFG& cfg, const Cand& c, size_t& dupInstrs) {
             // still belongs to the original block (the loop exit).
             BasicBlock* wanted = cont->irBlock;
             for (Instruction& in : ins)
-                if (isJumpOp(in.op) && in.targetBlock == wanted)
-                    in.targetBlock = next->irBlock;
+                if (isJumpOp(in.op) && in.targetBlock() == wanted)
+                    in.setTargetBlock(next->irBlock);
         }
         next = nb.cfgb;
         dupInstrs += ins.size();
@@ -523,7 +523,7 @@ size_t applyFsmCandidates(CFG& cfg, const std::vector<Cand>& cands, bool DBG) {
         // a chain nothing jumps to would count a thread that never happened.
         bool edgeStillThere = false;
         for (const Instruction& in : c.a->irBlock->instructions)
-            if (isJumpOp(in.op) && in.targetBlock == c.path.front().blk->irBlock) edgeStillThere = true;
+            if (isJumpOp(in.op) && in.targetBlock() == c.path.front().blk->irBlock) edgeStillThere = true;
         if (!edgeStillThere) {
             if (DBG) CFG_DEBUG_PRINT("FsmThread",
                 "  %s: %s=%lld skipped (its edge to %s was threaded by another register)\n",

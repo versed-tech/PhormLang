@@ -141,8 +141,8 @@ VReg IRGen::genLambda(const Node& expr) {
 //
 // Primitive captures: the value's bits in a word (a small buffer's bytes), or its
 // address when over 8 bytes.
-std::vector<VReg> IRGen::emitCaptureSources(const EnvironmentLayout& envLayout) {
-    std::vector<VReg> capturedValueRegs;
+VRegArgs IRGen::emitCaptureSources(const EnvironmentLayout& envLayout) {
+    VRegArgs capturedValueRegs;
     for (size_t i = 0; i < envLayout.size(); ++i) {
         ISymbol varName = envLayout.names[i];
         auto varLookup = lookupVarOrGlobal(varName);
@@ -222,7 +222,7 @@ VReg IRGen::genClosure(const Node& expr) {
 
     // 3. Capture the current values of all captured variables BEFORE
     // switching context, while the enclosing scope's variables are visible.
-    std::vector<VReg> capturedValueRegs = emitCaptureSources(envLayout);
+    VRegArgs capturedValueRegs = emitCaptureSources(envLayout);
 
     // 4. Save current context
     auto savedContext = saveContext();
@@ -298,7 +298,7 @@ VReg IRGen::genClosure(const Node& expr) {
     emit(Instr::mov_ri(envSizeReg, envTotalSize));
 
     VReg closureReg = allocGprWord();   // closure handle (pointer-sized)
-    std::vector<VReg> createArgs = {funcPtrReg, envPtrReg, envSizeReg, envDropFnReg, envCopyFnReg};
+    VRegArgs createArgs = {funcPtrReg, envPtrReg, envSizeReg, envDropFnReg, envCopyFnReg};
     std::vector<TypeInfo::ConstPointer> createArgTypes = {
         types_.builtins().t_byte_ptr,
         types_.builtins().t_byte_ptr,
@@ -382,7 +382,7 @@ const CallableInfo* IRGen::genEnvDropFn(const std::string& baseName, const Envir
         VReg slotAddr = emitAddrAt(envReg, offset);
 
         auto* ptrType = types_.registerPointer(slotType);
-        std::vector<VReg> dtorArgs = {slotAddr};
+        VRegArgs dtorArgs = {slotAddr};
         std::vector<TypeInfo::ConstPointer> dtorArgTypes = {ptrType};
         emitVoidCall(dtor, dtorArgs, std::move(dtorArgTypes), currentScopeId());
         freeGpr(slotAddr);
@@ -484,7 +484,7 @@ const CallableInfo* IRGen::genMonitorThunkFn(TypeInfo::ConstPointer closureType,
     // (2) Invoke the closure: func_ptr(env_ptr, ref, ExitReason, msg, len).
     //     Returns void — closure body does its own send/log/route.
     {
-        std::vector<VReg> closureArgs = {
+        VRegArgs closureArgs = {
             envPtrReg, monitorRefReg, exitReasonReg, exitMessageCReg,
             exitMessageLenReg};
         std::vector<TypeInfo::ConstPointer> closureArgTypes = {
@@ -506,7 +506,7 @@ const CallableInfo* IRGen::genMonitorThunkFn(TypeInfo::ConstPointer closureType,
     if (serveDestructor(closureType)) {
         VReg closureSlot = allocStackSlot(8, 8);
         emit(Instr::mov_mr(closureSlot, 0, closureValueReg));
-        std::vector<VReg> dtorArgs = {closureSlot};
+        VRegArgs dtorArgs = {closureSlot};
         std::vector<TypeInfo::ConstPointer> dtorArgTypes = {closurePtrType};
         emitVoidCall(closureType->destructor_, dtorArgs,
                      std::move(dtorArgTypes), 0);
@@ -552,7 +552,7 @@ const CallableInfo* IRGen::genClosureEnvCopyFn(const std::string& baseName,
     emit(Instr::mov_ri(sizeReg, envTotalSize));
     VReg newEnvReg = allocGprWord();    // heap pointer
     {
-        std::vector<VReg> allocArgs = {sizeReg};
+        VRegArgs allocArgs = {sizeReg};
         std::vector<TypeInfo::ConstPointer> allocArgTypes = {types_.builtins().t_size_t};
         emit(Instr::call(callables_.builtins().env_alloc, allocArgs, std::move(allocArgTypes),
                          newEnvReg, false, currentScopeId(), nullptr));
@@ -621,7 +621,7 @@ VReg IRGen::genCoroutineLiteral(const Node& expr) {
 
     // 3. Capture the current values of all captured variables BEFORE switching context,
     // through the ONE capture routine closures use.
-    std::vector<VReg> capturedValueRegs = emitCaptureSources(envLayout);
+    VRegArgs capturedValueRegs = emitCaptureSources(envLayout);
 
     // 4. Save current context
     auto savedContext = saveContext();

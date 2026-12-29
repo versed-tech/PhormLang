@@ -455,7 +455,7 @@ static bool endsInJccJmp(BasicBlock* b, Instruction*& jcc, Instruction*& jmp) {
     if (ins.size() < 2) return false;
     jmp = &ins[ins.size() - 1];
     jcc = &ins[ins.size() - 2];
-    return jmp->op == Op::X86_JMP && jmp->targetBlock && isJccOp(jcc->op) && jcc->targetBlock;
+    return jmp->op == Op::X86_JMP && jmp->targetBlock() && isJccOp(jcc->op) && jcc->targetBlock();
 }
 
 int invertBranchesForFallthrough(Function* fn) {
@@ -469,8 +469,8 @@ int invertBranchesForFallthrough(Function* fn) {
         if (!endsInJccJmp(b, jccP, jmpP)) continue;
         Instruction& jcc = *jccP;
         Instruction& jmp = *jmpP;
-        if (jcc.targetBlock != next) continue;    // Jcc doesn't target the adjacent block
-        if (jmp.targetBlock == next) continue;     // degenerate: both -> next; leave it
+        if (jcc.targetBlock() != next) continue;    // Jcc doesn't target the adjacent block
+        if (jmp.targetBlock() == next) continue;     // degenerate: both -> next; leave it
         // Jcc' -> the old JMP target (cold); JMP -> next, which elides to fall-through.
         if (!invertJccInPlace(jcc, jmp)) continue;
         ++inverted;
@@ -496,11 +496,11 @@ int invertBranchesForLikelyJcc(Function* fn, const CfgOfMap& cfgOf) {
         if (!endsInJccJmp(b, jccP, jmpP)) continue;
         Instruction& jcc = *jccP;
         Instruction& jmp = *jmpP;
-        if (jcc.targetBlock == next || jmp.targetBlock == next) continue;
-        if (jcc.targetBlock == jmp.targetBlock) continue;
+        if (jcc.targetBlock() == next || jmp.targetBlock() == next) continue;
+        if (jcc.targetBlock() == jmp.targetBlock()) continue;
         CFGBlock* cb = cfgNode(b, cfgOf);
-        CFGBlock* toJcc = cfgNode(jcc.targetBlock, cfgOf);
-        CFGBlock* toJmp = cfgNode(jmp.targetBlock, cfgOf);
+        CFGBlock* toJcc = cfgNode(jcc.targetBlock(), cfgOf);
+        CFGBlock* toJmp = cfgNode(jmp.targetBlock(), cfgOf);
         if (!cb || !toJcc || !toJmp) continue;
         if (BranchProbabilityAnalysis::edgeProb(cb, toJcc) >=
             BranchProbabilityAnalysis::edgeProb(cb, toJmp)) continue;
@@ -520,23 +520,23 @@ void layoutAudit(Function* fn, const CfgOfMap& cfgOf,
         if (b->instructions.empty()) continue;
         const Instruction& last = b->instructions.back();
         std::string cls;
-        if (last.op == Op::X86_JMP && last.targetBlock) {
-            bool ft = (last.targetBlock == next);
+        if (last.op == Op::X86_JMP && last.targetBlock()) {
+            bool ft = (last.targetBlock() == next);
             if (ft) { ++elide; cls = "JMP->next(ELIDE)"; }
-            else    { ++takenJmp; cls = "JMP->" + blockId(cfgNode(last.targetBlock, cfgOf)) + "(TAKEN)"; }
+            else    { ++takenJmp; cls = "JMP->" + blockId(cfgNode(last.targetBlock(), cfgOf)) + "(TAKEN)"; }
             // A Jcc immediately before the trailing JMP: the conditional path.
             if (b->instructions.size() >= 2) {
                 const Instruction& j = b->instructions[b->instructions.size() - 2];
-                if (isJccOp(j.op) && j.targetBlock) {
-                    bool jn = (j.targetBlock == next);
+                if (isJccOp(j.op) && j.targetBlock()) {
+                    bool jn = (j.targetBlock() == next);
                     if (jn) { ++jccToNext; cls += " | Jcc->next(INVERT?)"; }
-                    else    { ++jccFar; cls += " | Jcc->" + blockId(cfgNode(j.targetBlock, cfgOf)) + "(taken)"; }
+                    else    { ++jccFar; cls += " | Jcc->" + blockId(cfgNode(j.targetBlock(), cfgOf)) + "(taken)"; }
                 }
             }
-        } else if (isJccOp(last.op) && last.targetBlock) {
-            bool jn = (last.targetBlock == next);
+        } else if (isJccOp(last.op) && last.targetBlock()) {
+            bool jn = (last.targetBlock() == next);
             if (jn) { ++jccToNext; cls = "Jcc->next(INVERT?)"; }
-            else    { ++jccFar; cls = "Jcc->" + blockId(cfgNode(last.targetBlock, cfgOf)) + "(taken)"; }
+            else    { ++jccFar; cls = "Jcc->" + blockId(cfgNode(last.targetBlock(), cfgOf)) + "(taken)"; }
         } else {
             continue;
         }
@@ -596,7 +596,7 @@ int countTakenJmps(const std::vector<BasicBlock*>& order) {
         BasicBlock* next = (i + 1 < order.size()) ? order[i + 1] : nullptr;
         if (!b || b->instructions.empty()) continue;
         const Instruction& last = b->instructions.back();
-        if (last.op == Op::X86_JMP && last.targetBlock && last.targetBlock != next)
+        if (last.op == Op::X86_JMP && last.targetBlock() && last.targetBlock() != next)
             ++taken;
     }
     return taken;
@@ -1327,7 +1327,7 @@ static LayoutTakenJmp takenJmpAt(Function* fn, size_t i) {
     t.N = (i + 1 < fn->blocks.size()) ? fn->blocks[i + 1].get() : nullptr;
     if (t.P->instructions.empty()) return t;
     Instruction& jmp = t.P->instructions.back();
-    if (jmp.op == Op::X86_JMP && jmp.targetBlock && jmp.targetBlock != t.N) t.jmp = &jmp;
+    if (jmp.op == Op::X86_JMP && jmp.targetBlock() && jmp.targetBlock() != t.N) t.jmp = &jmp;
     return t;
 }
 
@@ -1363,7 +1363,7 @@ static int copyOnConnect(Function* fn, CFG& cfg, AnalysisManager& am, const CfgO
         Instruction& jmp = *t.jmp;
         BasicBlock* P = t.P;
         BasicBlock* N = t.N;
-        BasicBlock* Y = jmp.targetBlock;
+        BasicBlock* Y = jmp.targetBlock();
         CFGBlock* pc = cfgNode(P, cfgOf);
         CFGBlock* yc = cfgNode(Y, cfgOf);
         if (!pc || !yc) continue;   // P unreachable: nothing runs this jump
@@ -1384,8 +1384,8 @@ static int copyOnConnect(Function* fn, CFG& cfg, AnalysisManager& am, const CfgO
         }
         // A copy between two blocks of one alignment loop is inside that loop's span.
         CFGBlock* copyNode = nullptr;
-        jmp.targetBlock = insertBlockCopy(fn, cfg, Y, ".cc", i + 1,
-            (N && N->alignLoopId == P->alignLoopId) ? P->alignLoopId : 0u, copyNode);
+        jmp.setTargetBlock(insertBlockCopy(fn, cfg, Y, ".cc", i + 1,
+            (N && N->alignLoopId == P->alignLoopId) ? P->alignLoopId : 0u, copyNode));
         --pl->second;
         CFG_DEBUG_PRINT("BlockLayout", "[BB-copy] %s: %s -jmp-> %s (next %s, edge %.0f): COPY %zu bytes as %s\n",
             fn->name.c_str(), blockId(pc).c_str(), blockId(yc).c_str(), blockId(nc).c_str(), edge, bytes,
@@ -1416,14 +1416,14 @@ static int copyJmpTails(Function* fn, CFG& cfg, const CfgOfMap& cfgOf) {
         BasicBlock* D = nullptr;
         const char* why = nullptr;
         size_t instrs = 0;
-        for (BasicBlock* y = tj.jmp->targetBlock; ; ) {
+        for (BasicBlock* y = tj.jmp->targetBlock(); ; ) {
             CFGBlock* yc = cfgNode(y, cfgOf);
             if (!yc || yc->loop != L) { why = "leaves the loop"; break; }
             bool inLoopBranch = false;
             for (const Instruction& in : y->instructions) {
                 if (isNonClonableOp(in.op)) why = "call / switch / asm";
                 if (isJccOp(in.op)) {
-                    CFGBlock* tgt = in.targetBlock ? cfgNode(in.targetBlock, cfgOf) : nullptr;
+                    CFGBlock* tgt = in.targetBlock() ? cfgNode(in.targetBlock(), cfgOf) : nullptr;
                     if (tgt && tgt->loop == L) inLoopBranch = true;
                 }
             }
@@ -1439,15 +1439,15 @@ static int copyJmpTails(Function* fn, CFG& cfg, const CfgOfMap& cfgOf) {
             if (yc->isLoopHeader) { why = "loop header"; break; }
             if (y == tj.P || std::find(run.begin(), run.end(), y) != run.end()) { why = "cycle"; break; }
             const Instruction& last = y->instructions.back();
-            if (last.op != Op::X86_JMP || !last.targetBlock) { why = "run does not end in a jump"; break; }
+            if (last.op != Op::X86_JMP || !last.targetBlock()) { why = "run does not end in a jump"; break; }
             instrs += n;
             if (instrs > kMaxInstrs) { why = "over 4 instructions"; break; }
             run.push_back(y);
-            y = last.targetBlock;
+            y = last.targetBlock();
         }
         if (!D || run.empty()) {
             CFG_DEBUG_PRINT("BlockLayout", "[BB-tailcopy] %s: %s -jmp-> %s: DECLINE (%s)\n",
-                fn->name.c_str(), blockId(pc).c_str(), blockId(cfgNode(tj.jmp->targetBlock, cfgOf)).c_str(),
+                fn->name.c_str(), blockId(pc).c_str(), blockId(cfgNode(tj.jmp->targetBlock(), cfgOf)).c_str(),
                 why ? why : "the target is the branch itself");
             continue;
         }
@@ -1458,8 +1458,8 @@ static int copyJmpTails(Function* fn, CFG& cfg, const CfgOfMap& cfgOf) {
             made.push_back(insertBlockCopy(fn, cfg, y, ".tc", at, tj.P->alignLoopId, copyNode));
             ++at;
         }
-        tj.jmp->targetBlock = made.front();
-        for (size_t k = 0; k + 1 < made.size(); ++k) made[k]->instructions.back().targetBlock = made[k + 1];
+        tj.jmp->setTargetBlock(made.front());
+        for (size_t k = 0; k + 1 < made.size(); ++k) made[k]->instructions.back().setTargetBlock(made[k + 1]);
         // The last copy's trailing jmp is the run's, so it already reaches D.
         CFG_DEBUG_PRINT("BlockLayout", "[BB-tailcopy] %s: %s -jmp-> %s: COPY %zu block(s), %zu instr(s), then -> %s\n",
             fn->name.c_str(), blockId(pc).c_str(), blockId(cfgNode(run.front(), cfgOf)).c_str(),
@@ -1896,7 +1896,7 @@ static void rotateBackedgeTails(CFG& cfg, AnalysisManager& am, Function* fn, Cfg
                 // to rescue an unconditional JMP tail stranded far from its header
                 // (the greedy pathology); a conditional back-edge is never
                 // stranded, so it must be left in place under every strategy.
-                bool isBackTail = (last.op == Op::X86_JMP && last.targetBlock == H);
+                bool isBackTail = (last.op == Op::X86_JMP && last.targetBlock() == H);
                 if (!isBackTail) continue;
                 if (BT) { multiple = true; break; }
                 BT = src->irBlock;

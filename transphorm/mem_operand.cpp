@@ -30,7 +30,7 @@ bool hasMemOperand(Op op) {
 
 std::optional<SlotAddr> slotAddress(const Instruction& in) {
     if (!hasMemOperand(in.op)) {
-        if (std::holds_alternative<OpndSlot>(in.operand))
+        if (in.holdsOperand<OpndSlot>())
             throwMemOperand("slotAddress", in, "a slot operand on an op with no memory operand");
         return std::nullopt;
     }
@@ -52,7 +52,7 @@ MemOperand memOperand(const Instruction& in) {
         return RodataAddr{operandAs<OpndRodata>(in, "a rodata offset").offset};
     if (memBasePos(in.op) == MemBasePos::None)
         throwMemOperand("memOperand", in, "no memory operand");
-    if (const OpndSlot* s = std::get_if<OpndSlot>(&in.operand)) {
+    if (const OpndSlot* s = in.operandIf<OpndSlot>()) {
         requireSlotExpressible("memOperand", in);
         if (memBaseReg(in) != NO_REG || memIndexReg(in) != NO_REG)
             throwMemOperand("memOperand", in, "a slot-form access with a base or index register");
@@ -66,19 +66,19 @@ void setMemOperand(Instruction& in, const MemOperand& addr) {
     if (const auto* g = std::get_if<GlobalAddr>(&addr)) {
         if (in.op != OpRegistry::GLOBAL_ADDR)
             throwMemOperand("setMemOperand", in, "a global address on another op");
-        in.operand = OpndGlobal{g->module, g->offset};
+        in.setOperand(OpndGlobal{g->module, g->offset});
         return;
     }
     if (const auto* t = std::get_if<TlsAddr>(&addr)) {
         if (in.op != OpRegistry::TLS_ADDR)
             throwMemOperand("setMemOperand", in, "a TLS address on another op");
-        in.operand = OpndTls{t->module, t->offset};
+        in.setOperand(OpndTls{t->module, t->offset});
         return;
     }
     if (const auto* r = std::get_if<RodataAddr>(&addr)) {
         if (in.op != OpRegistry::RODATA_ADDR)
             throwMemOperand("setMemOperand", in, "a rodata address on another op");
-        in.operand = OpndRodata{r->offset};
+        in.setOperand(OpndRodata{r->offset});
         return;
     }
     if (memBasePos(in.op) == MemBasePos::None)
@@ -87,24 +87,24 @@ void setMemOperand(Instruction& in, const MemOperand& addr) {
         requireSlotExpressible("setMemOperand", in);
         setMemBaseReg(in, NO_REG);
         setMemIndexReg(in, NO_REG);
-        in.operand = OpndSlot{s->slot, s->offset};
+        in.setOperand(OpndSlot{s->slot, s->offset});
         return;
     }
     const RegAddr& r = std::get<RegAddr>(addr);
     setMemBaseReg(in, r.base);
     setMemIndexReg(in, r.index);
-    in.operand = OpndAddr{r.disp, r.scale, r.seg};
+    in.setOperand(OpndAddr{r.disp, r.scale, r.seg});
 }
 
 void adoptLoadOperand(Instruction& to, const Instruction& load) {
     setMemOperand(to, memOperand(load));
     constexpr InstrFlagBits kTbaa = FLAG_TBAA_INT | FLAG_TBAA_FP;
     to.flags = (to.flags & ~kTbaa) | (load.flags & kTbaa);
-    to.fieldTag = load.fieldTag;
+    to.setFieldTag(load.fieldTag());
 }
 
 void dropMemOperand(Instruction& in) {
-    in.operand = OpndAddr{};
+    in.setOperand(OpndAddr{});
 }
 
 bool bytesOverlap(int64_t o1, int64_t s1, int64_t o2, int64_t s2) {

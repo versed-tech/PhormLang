@@ -55,12 +55,12 @@ size_t injectVectors(IR& ir, uint8_t width) {
     for (auto& blk : fn->blocks) {
         InstrVec out;
         for (const Instruction& in : blk->instructions) {
-            const bool isLoad = in.op == OpRegistry::CALL && startsWith(in.funcName.c_str(), "vload_mark@");
-            const bool isStore = in.op == OpRegistry::CALL && startsWith(in.funcName.c_str(), "vstore_mark@");
-            const bool isVzu = in.op == OpRegistry::CALL && startsWith(in.funcName.c_str(), "vzu_mark@");
+            const bool isLoad = in.op == OpRegistry::CALL && startsWith(in.funcName().c_str(), "vload_mark@");
+            const bool isStore = in.op == OpRegistry::CALL && startsWith(in.funcName().c_str(), "vstore_mark@");
+            const bool isVzu = in.op == OpRegistry::CALL && startsWith(in.funcName().c_str(), "vzu_mark@");
             if (isVzu) {   // a VZEROUPPER where the call was
                 out.push_back(Instruction{Op::VZEROUPPER});
-                if (in.callResult != NO_REG) out.push_back(Instr::mov_ri(in.callResult, 0));
+                if (in.callResult() != NO_REG) out.push_back(Instr::mov_ri(in.callResult(), 0));
                 continue;
             }
             if (!isLoad && !isStore) { out.push_back(in); continue; }
@@ -82,7 +82,7 @@ size_t injectVectors(IR& ir, uint8_t width) {
                 setMemOperand(st, RegAddr{base, NO_REG, 0, 0, 0});
                 out.push_back(st);
             }
-            if (in.callResult != NO_REG) out.push_back(Instr::mov_ri(in.callResult, 0));
+            if (in.callResult() != NO_REG) out.push_back(Instr::mov_ri(in.callResult(), 0));
         }
         blk->instructions.swap(out);
     }

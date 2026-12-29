@@ -1031,7 +1031,7 @@ void Interpreter::intrinsic_destroy_closure(ExecutionContext& ctx, Instruction& 
 // An intrinsic only an emitter expansion calls (__preempt_slow, __preserve_thunk): the
 // interpreter runs the op the expansion came from, so reaching one here is a broken invariant.
 void Interpreter::intrinsic_lowered_only(ExecutionContext& /*ctx*/, Instruction& instr) {
-    throw std::logic_error(std::string("interpreter: '") + instr.funcName.c_str() +
+    throw std::logic_error(std::string("interpreter: '") + instr.funcName().c_str() +
                            "' is called only from an emitter expansion, never from IR");
 }
 

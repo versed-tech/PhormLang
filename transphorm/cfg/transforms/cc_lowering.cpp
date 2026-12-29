@@ -8,6 +8,8 @@
 #include <transphorm/cfg/transforms/cfg_edit.h>   // cfgAfterAllocLocals
 #include <transphorm/cfg/transforms/stack_staged_args.h>
 
+#include <algorithm>
+#include <utility>
 
 bool CCLowering::run(CFG& cfg, AnalysisManager& am) {
     CFG_DEBUG_FUNC("CCLowering", cfg.function->name.c_str());
@@ -502,9 +504,12 @@ void CCLowering::lowerStackParam(TypeRegistry& types, Function* func, size_t i, 
 
 void CCLowering::lowerBlock(CFGBlock* block, TypeRegistry& types) {
     auto& instrs = block->irBlock->instructions;
+    if (std::none_of(instrs.begin(), instrs.end(), [](const Instruction& in) {
+            return in.op == OpRegistry::RETURN || isCallOp(in.op);
+        }))
+        return;
     InstrVec newInstrs;
     newInstrs.reserve(instrs.size() * 2);  // May grow with copies
-    bool hadLowering = false;
 
     for (size_t i = 0; i < instrs.size(); ++i) {
         Instruction& instr = instrs[i];
@@ -514,24 +519,20 @@ void CCLowering::lowerBlock(CFGBlock* block, TypeRegistry& types) {
         // come into play if a stray RETURN survives this pass.
         if (instr.op == OpRegistry::RETURN) {
             lowerReturn(instr, newInstrs);
-            hadLowering = true;
             continue;
         }
         // CALL / CALL_INDIRECT.
         if (isCallOp(instr.op)) {
             lowerCall(instr, newInstrs, types);
-            hadLowering = true;
             continue;
         }
 
         // Keep instruction as-is
-        newInstrs.push_back(instr);
+        newInstrs.push_back(std::move(instr));
     }
 
-    if (hadLowering) {
-        instrs = std::move(newInstrs);
-        modified_ = true;
-    }
+    instrs = std::move(newInstrs);
+    modified_ = true;
 }
 
 size_t classifyCallArgs(const Instruction& call, TypeRegistry& types,
@@ -555,16 +556,16 @@ size_t classifyCallArgs(const Instruction& call, TypeRegistry& types,
     // then reads that phantom reg as a live use and false-positives when an
     // earlier call has clobbered it. There is only ever one void marker, in the
     // last arg slot.
-    size_t nArgTypes = call.callArgTypes.size();
+    size_t nArgTypes = call.callArgTypes().size();
     while (nArgTypes > 0 &&
-           call.callArgTypes[nArgTypes - 1] == types.builtins().t_void)
+           call.callArgTypes()[nArgTypes - 1] == types.builtins().t_void)
         --nArgTypes;
     const size_t nClassify = std::max(nArgTypes, numRegArgs);
     if (nClassify > 64)
         throw std::runtime_error("CCLowering::lowerCall: >64 arguments unsupported");
     for (size_t i = 0; i < nClassify; ++i) {
         TypeInfo::ConstPointer at =
-            i < call.callArgTypes.size() ? call.callArgTypes[i] : nullptr;
+            i < call.callArgTypes().size() ? call.callArgTypes()[i] : nullptr;
         // An aggregate ARGUMENT diverges on SysV: 16 bytes or less rides in one
         // or two registers classified per eightbyte, where Phorm has a pointer
         // to it. Above 16 it goes on the stack BY VALUE (MEMORY class); IRGen
@@ -575,14 +576,14 @@ size_t classifyCallArgs(const Instruction& call, TypeRegistry& types,
         // Phorm callee reads the same registers a C callee does. One
         // convention, so a Phorm function is callable from C and vice versa,
         // and there is no per-callee rule to get wrong.
-        sysv::fillArgClass(types, at, call.callTarget, argCls[i]);
+        sysv::fillArgClass(types, at, call.callTarget(), argCls[i]);
     }
     x64::abiClassifyArgs(argCls, nClassify, /*hasSret=*/false, argLoc);
     return nClassify;
 }
 
 bool callHasStackArg(const Instruction& call, TypeRegistry& types) {
-    if (!isCallOp(call.op) || call.callArgs.size() > 64 || call.callArgTypes.size() > 64) return false;
+    if (!isCallOp(call.op) || call.callArgs.size() > 64 || call.callArgTypes().size() > 64) return false;
     x64::AbiArgClass cls[64]{};
     x64::AbiArgPlacement loc[64]{};
     const size_t n = classifyCallArgs(call, types, cls, loc);
@@ -597,7 +598,7 @@ uint64_t stackStagedArgMask(const Instruction& call, TypeRegistry& types) {
     return 0;   // Win64 passes an aggregate by address: the callee reads through the pointer
 #else
     if (!isCallOp(call.op) || call.hasFlag(FLAG_CALL_OVERFLOW_LOWERED)) return 0;
-    if (call.callArgs.empty() || call.callArgs.size() > 64 || call.callArgTypes.size() > 64) return 0;
+    if (call.callArgs.empty() || call.callArgs.size() > 64 || call.callArgTypes().size() > 64) return 0;
     x64::AbiArgClass cls[64]{};
     x64::AbiArgPlacement loc[64]{};
     if (classifyCallArgs(call, types, cls, loc) != call.callArgs.size()) return 0;
@@ -622,12 +623,12 @@ void markParallelCopyGroup(InstrVec& output, size_t first) {
 
 // Copies the call's result out of its return register (XMM0 / RAX) into callResult.
 void emitCallResultCopy(Instruction& call, InstrVec& output) {
-    if (call.callResult != NO_REG) {
+    if (call.callResult() != NO_REG) {
         // Copy result from appropriate physical register based on type
         // A float/double return value is in XMM0, an integer/pointer one in RAX.
         const bool fp = call.isResultFP();
-        Instruction copy = Instr::copy(call.callResult, fp ? physVec(x64::XMM_RET_REG) : physGpr(x64::RAX));
-        CFG_DEBUG_PRINT("CCLowering", "  result: v%d = COPY %s\n", static_cast<int>(call.callResult.num()), fp ? "XMM0" : "RAX");
+        Instruction copy = Instr::copy(call.callResult(), fp ? physVec(x64::XMM_RET_REG) : physGpr(x64::RAX));
+        CFG_DEBUG_PRINT("CCLowering", "  result: v%d = COPY %s\n", static_cast<int>(call.callResult().num()), fp ? "XMM0" : "RAX");
         // This result COPY is its own one-element parallel group: `dst =
         // callResult`, complete in itself, and it must not merge with a
         // following arg-marshal.
@@ -639,7 +640,7 @@ void emitCallResultCopy(Instruction& call, InstrVec& output) {
 
 void CCLowering::lowerCall(Instruction& call, InstrVec& output, TypeRegistry& types) {
     CFG_DEBUG_PRINT("CCLowering", "Lowering CALL to %s, args=%zu, argTypes=%zu\n",
-                   call.funcName.c_str(), call.callArgs.size(), call.callArgTypes.size());
+                   call.funcName().c_str(), call.callArgs.size(), call.callArgTypes().size());
 
     // IRGen uses callArgs vector for arguments (virtual register numbers)
     // callArgTypes contains type info for each argument (if available)
@@ -689,8 +690,8 @@ void CCLowering::lowerCall(Instruction& call, InstrVec& output, TypeRegistry& ty
 // first four by position, so this is also their position in the lowered callArgs.
 void setXmmArgMaskFromTypes(Instruction& call, TypeRegistry& types) {
     call.xmmArgMask = 0;
-    for (size_t i = 0; i < call.callArgTypes.size() && i < 16; ++i) {
-        if (call.callArgTypes[i] && types.isFloatingPoint(call.callArgTypes[i])) {
+    for (size_t i = 0; i < call.callArgTypes().size() && i < 16; ++i) {
+        if (call.callArgTypes()[i] && types.isFloatingPoint(call.callArgTypes()[i])) {
             call.xmmArgMask |= static_cast<uint16_t>(1u << i);
         }
     }
@@ -727,13 +728,13 @@ void CCLowering::lowerCallArgsWin64(Instruction& call, InstrVec& output, TypeReg
         if (call.callArgs[i] == NO_REG) continue;
 
         bool isXmm = false;
-        if (i < call.callArgTypes.size() && call.callArgTypes[i]) {
-            isXmm = types.isFloatingPoint(call.callArgTypes[i]);
+        if (i < call.callArgTypes().size() && call.callArgTypes()[i]) {
+            isXmm = types.isFloatingPoint(call.callArgTypes()[i]);
             CFG_DEBUG_PRINT("CCLowering", "  arg %zu type: %s, isFloatingPoint=%d\n",
-                           i, call.callArgTypes[i]->name.c_str(), isXmm);
+                           i, call.callArgTypes()[i]->name.c_str(), isXmm);
         } else {
             CFG_DEBUG_PRINT("CCLowering", "  arg %zu: no type info (argTypes.size=%zu)\n",
-                           i, call.callArgTypes.size());
+                           i, call.callArgTypes().size());
         }
 
         // Destination ABI register from the classification (positional Win64 /
@@ -760,8 +761,8 @@ void CCLowering::lowerCallArgsWin64(Instruction& call, InstrVec& output, TypeReg
         // the low 32 bits alone, which is exactly what this passes.
         if (!isXmm) {
             static const bool narrowArgCopy = kNarrowArgCopy.asBool();
-            if (narrowArgCopy && i < call.callArgTypes.size() &&
-                narrowIntCanonWidth(types, call.callArgTypes[i]) == 4)
+            if (narrowArgCopy && i < call.callArgTypes().size() &&
+                narrowIntCanonWidth(types, call.callArgTypes()[i]) == 4)
                 copy.size = 4;
         }
 
@@ -801,7 +802,7 @@ void CCLowering::lowerCallArgsWin64(Instruction& call, InstrVec& output, TypeReg
     // now-zero local numOverflow (the overflow store loop above is also a
     // no-op since numOverflow==0). See lowerCallOverflowArgsSsa.
     if (!call.hasFlag(FLAG_CALL_OVERFLOW_LOWERED))
-        call.numStackArgs = static_cast<uint32_t>(numOverflow);
+        call.setNumStackArgs(static_cast<uint32_t>(numOverflow));
 
     // Build xmmArgMask from callArgTypes (compile-time, covers all args
     // including overflow -- interpreter uses it for FFI stack arg marshaling).
@@ -822,8 +823,8 @@ void CCLowering::storeCallOverflowArgsWin64(Instruction& call, InstrVec& output,
         if (argReg == NO_REG) continue;
 
         bool isXmm = false;
-        if (idx < call.callArgTypes.size() && call.callArgTypes[idx]) {
-            isXmm = types.isFloatingPoint(call.callArgTypes[idx]);
+        if (idx < call.callArgTypes().size() && call.callArgTypes()[idx]) {
+            isXmm = types.isFloatingPoint(call.callArgTypes()[idx]);
         }
 
         // The overflow arg goes into the outgoing-arg area via slot
@@ -935,7 +936,7 @@ void CCLowering::lowerCallArgsSysVClassified(Instruction& call, InstrVec& output
         if (argLoc[i].reg >= 0) continue;
         ns += argLoc[i].stackSlots > 1 ? argLoc[i].stackSlots : 1u;
     }
-    call.numStackArgs = static_cast<uint32_t>(ns);
+    call.setNumStackArgs(static_cast<uint32_t>(ns));
 
     // Compact callArgs to the register-arg physregs (source order), xmmArgMask bit k
     // the class of the k-th: every consumer of a lowered call (the verifier, the
@@ -946,7 +947,7 @@ void CCLowering::lowerCallArgsSysVClassified(Instruction& call, InstrVec& output
     // a closure/lambda indirect call inserts a hidden env-pointer arg that is
     // classified but not present in callArgs -- so compacting in place would
     // write past the end of callArgs.
-    std::vector<VReg> compacted;
+    VRegArgs compacted;
     compacted.reserve(nClassify);
     call.xmmArgMask = 0;
     for (size_t i = 0; i < nClassify; ++i) {
@@ -967,18 +968,18 @@ void CCLowering::lowerReturn(Instruction& ret, InstrVec& output) {
     // irgen_stmts.cpp), so this path does not run for one.
     //
     // IRGen uses retValue field for the return value register
-    if (ret.retValue != NO_REG) {
+    if (ret.retValue() != NO_REG) {
         // A float/double return value goes in XMM0, an integer/pointer one in RAX.
         const bool fp = ret.isResultFP();
-        Instruction copy = Instr::copy(fp ? physVec(x64::XMM_RET_REG) : physGpr(x64::RAX), ret.retValue);
-        if (fp) { CFG_DEBUG_PRINT("CCLowering", "  XMM0 = COPY v%d (float/double)\n", static_cast<int>(ret.retValue.num())); }
+        Instruction copy = Instr::copy(fp ? physVec(x64::XMM_RET_REG) : physGpr(x64::RAX), ret.retValue());
+        if (fp) { CFG_DEBUG_PRINT("CCLowering", "  XMM0 = COPY v%d (float/double)\n", static_cast<int>(ret.retValue().num())); }
         // One-element parallel group ending here; marking it keeps an
         // unrelated following copy out of a fake cycle.
         copy.setFlag(FLAG_PM_MEMBER);
         copy.setFlag(FLAG_PM_LAST);
         output.push_back(copy);
         CFG_DEBUG_PRINT("CCLowering", "  %s = COPY v%d\n",
-                       ret.isResultFP() ? "XMM0" : "RAX", static_cast<int>(ret.retValue.num()));
+                       ret.isResultFP() ? "XMM0" : "RAX", static_cast<int>(ret.retValue().num()));
         modified_ = true;
     }
 

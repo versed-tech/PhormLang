@@ -296,7 +296,7 @@ LoopDispatch makeLoopDispatch(CFG& cfg, LoopCopy& lc, const char* dispatchLabel,
 
     // The preheader now enters the dispatch.
     for (Instruction& in : lc.preheader->irBlock->instructions)
-        if (in.targetBlock == L->header->irBlock) in.targetBlock = U.ir;
+        if (in.targetBlock() == L->header->irBlock) in.setTargetBlock(U.ir);
 
     // The header's preheader edge became the original copy's own preheader edge: hand it the
     // value the preheader carried, or the phi reads NO_REG on the edge every entry now takes.
@@ -453,7 +453,7 @@ void finishLoopCopy(CFG& cfg, AnalysisManager& am, LoopCopy& lc, const VRegMinte
             bool touched = false;
             for (auto& in : b->irBlock->instructions) {
                 if (in.op != OpRegistry::PHI) continue;
-                std::vector<VReg> kept;
+                VRegArgs kept;
                 kept.reserve(b->predecessors.size());
                 for (size_t p = 0; p < b->predecessors.size(); ++p) {
                     CFGBlock* pr = b->predecessors[p];
@@ -685,9 +685,9 @@ const char* cloneOnBackEdge(CFG& cfg, LoopInfo* L, LoopCopy& lc, VRegMinter& min
     BasicBlock* hdr = L->header->irBlock;
     BasicBlock* latch = lc.latch->irBlock;
     for (Instruction& in : latch->instructions)
-        if (in.targetBlock == hdr) in.targetBlock = lc.cloneHeader;
+        if (in.targetBlock() == hdr) in.setTargetBlock(lc.cloneHeader);
     for (Instruction& in : lc.cloneLatch->instructions)
-        if (in.targetBlock == lc.cloneHeader) in.targetBlock = hdr;
+        if (in.targetBlock() == lc.cloneHeader) in.setTargetBlock(hdr);
     // The header's back edge comes from the copy's latch now, with the copy's values.
     for (PhiFixup& f : lc.loopFix) {
         if (f.block != hdr) continue;
@@ -735,9 +735,9 @@ const char* cloneAsBoundedPrefix(CFG& cfg, LoopInfo* L, LoopCopy& lc, VRegMinter
     done.ir->instructions.push_back(Instr::jmp(hdr));
 
     for (Instruction& in : ph->instructions)
-        if (in.targetBlock == hdr) in.targetBlock = test.ir;
+        if (in.targetBlock() == hdr) in.setTargetBlock(test.ir);
     for (Instruction& in : lc.cloneLatch->instructions)
-        if (in.targetBlock == lc.cloneHeader) in.targetBlock = test.ir;
+        if (in.targetBlock() == lc.cloneHeader) in.setTargetBlock(test.ir);
     lc.cloneHeader->instructions.insert(lc.cloneHeader->instructions.begin(), Instr::add_ri(leftNext, left, -1));
     // The loop is entered from DONE with the copy's header phis.
     for (PhiFixup& fix : lc.loopFix) {

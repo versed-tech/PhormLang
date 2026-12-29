@@ -55,7 +55,7 @@ int countDropInstructions(Function* func) {
 // place, whose blocks later passes may have merged away with the names they carried.
 static bool releasesArray(const Instruction& in) {
     return isDropSite(in) ||
-           (in.op == OpRegistry::CALL && in.callTarget && in.callTarget->name == ISYM("free"));
+           (in.op == OpRegistry::CALL && in.callTarget() && in.callTarget()->name == ISYM("free"));
 }
 
 // The destructor each drop expanded inline in `func` ran, by expansion id: its blocks are named
@@ -2775,7 +2775,7 @@ static Function* requireEnumDtor(IR* ir, const char* name, int minDrops) {
 static bool blockCallsNamed(const BasicBlock* block, const char* part) {
     for (const auto& instr : block->instructions)
         if (instr.op == OpRegistry::CALL &&
-            std::string(instr.funcName.c_str()).find(part) != std::string::npos)
+            std::string(instr.funcName().c_str()).find(part) != std::string::npos)
             return true;
     return false;
 }

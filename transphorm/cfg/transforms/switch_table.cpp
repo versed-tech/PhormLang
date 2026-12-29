@@ -40,7 +40,7 @@ static int64_t movImmValue(const Instruction& mv) {
 static bool constantArm(const CFGBlock* A, const CFGBlock* S, const CFGBlock* M) {
     if (!A->irBlock || A->predecessors.size() != 1 || A->predecessors[0] != S) return false;
     const auto& ins = A->irBlock->instructions;
-    if (ins.empty() || ins.back().op != Op::X86_JMP || ins.back().targetBlock != M->irBlock) return false;
+    if (ins.empty() || ins.back().op != Op::X86_JMP || ins.back().targetBlock() != M->irBlock) return false;
     for (size_t i = 0; i + 1 < ins.size(); ++i)
         if (ins[i].op != OpRegistry::NOP && (ins[i].op != Op::MOV_RI || !x64::isVirtualReg(ins[i].rd))) return false;
     return true;
@@ -172,7 +172,7 @@ bool lowerSwitchOfConstants(CFG& cfg, CFGBlock* S, VRegMinter& minter) {
 
     // Each case's arm, by value. Two cases may share an arm.
     std::map<int64_t, CFGBlock*> armOf;
-    for (const SwitchCaseEntry& c : sw.switchCases) {
+    for (const SwitchCaseEntry& c : sw.switchCases()) {
         CFGBlock* arm = successor(c.target);
         if (!arm || !armOf.emplace(c.caseValue, arm).second) return decline("a case with no arm, or named twice");
     }
@@ -190,7 +190,7 @@ bool lowerSwitchOfConstants(CFG& cfg, CFGBlock* S, VRegMinter& minter) {
         return decline("a narrow scrutinee with a case outside its non-negative half");
     const uint8_t width = narrow ? 4 : sw.size;
 
-    CFGBlock* defaultArm = successor(sw.targetBlock);
+    CFGBlock* defaultArm = successor(sw.targetBlock());
     if (!defaultArm) return decline("no default block");
 
     // Where the constants go. JOINING arms (`case k: v = c;`) each jump to one merge, whose

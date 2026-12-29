@@ -50,8 +50,8 @@ static BasicBlock* notEqualTargetOf(const BasicBlock* b) {
     const Instruction& jcc = ins[ins.size() - 2];
     const Instruction& jmp = ins.back();
     if (jmp.op != Op::X86_JMP) return nullptr;
-    if (jcc.op == Op::X86_JNE) return jcc.targetBlock;
-    if (jcc.op == Op::X86_JE) return jmp.targetBlock;
+    if (jcc.op == Op::X86_JNE) return jcc.targetBlock();
+    if (jcc.op == Op::X86_JE) return jmp.targetBlock();
     return nullptr;
 }
 
@@ -177,7 +177,7 @@ static bool buildPrologue(CFG& cfg, AnalysisManager& am, LoopInfo* L, const EqEx
     NewCfgBlock PC = cfgMakeBlock(cfg, "eqexit.count");
     NewCfgBlock RP = cfgMakeBlock(cfg, "eqexit.ring.pre");
     for (Instruction& in : pre->instructions)
-        if (in.targetBlock == hdr) in.targetBlock = G.ir;
+        if (in.targetBlock() == hdr) in.setTargetBlock(G.ir);
 
     // guard: r = ((init - c) >>u shift) & (U-1), or (c - init) for an upward step.
     InstrVec& g = G.ir->instructions;
@@ -206,7 +206,7 @@ static bool buildPrologue(CFG& cfg, AnalysisManager& am, LoopInfo* L, const EqEx
     g.push_back(at(Instr::mov_ri(k0, 0)));
     g.push_back(at(Instr::cmp_ri(r, 0)));
     Instruction toRing{ Op::X86_JE };
-    toRing.targetBlock = RP.ir;
+    toRing.setTargetBlock(RP.ir);
     g.push_back(toRing);
     g.push_back(Instr::jmp(pHdr));
 
@@ -225,12 +225,12 @@ static bool buildPrologue(CFG& cfg, AnalysisManager& am, LoopInfo* L, const EqEx
 
     // P continues through the counter, which leaves for the ring after r iterations.
     for (Instruction& in : pLatch->instructions)
-        if (in.targetBlock == pHdr) in.targetBlock = PC.ir;
+        if (in.targetBlock() == pHdr) in.setTargetBlock(PC.ir);
     InstrVec& pc = PC.ir->instructions;
     pc.push_back(at(Instr::add_ri(k1, k, 1)));
     pc.push_back(at(Instr::cmp_rr(k1, r)));
     Instruction leave{ Op::X86_JE };
-    leave.targetBlock = RP.ir;
+    leave.setTargetBlock(RP.ir);
     pc.push_back(leave);
     pc.push_back(Instr::jmp(pHdr));
 

@@ -261,7 +261,7 @@ static bool canonicalizeOffsetLatchCompare(CFG& cfg, LoopInfo* L, VRegMinter& mi
         qstep.size = width;
         lat.insert(lat.begin() + static_cast<std::ptrdiff_t>(jcc - 1), qstep);
         lat[jcc].rs1 = qn;                                    // the cmp, one slot later
-        std::vector<VReg> args;
+        VRegArgs args;
         for (CFGBlock* hp : header->predecessors) args.push_back(hp == latch ? qn : q0);
         Instruction ph = Instr::phi(q, args);
         ph.size = width;
@@ -369,7 +369,7 @@ static size_t canonicalizeLiveOutExitPhis(CFG& cfg, LoopInfo* L, VRegMinter& min
             skip(in.rd, body, "seed does not dominate the header"); continue;
         }
 
-        std::vector<VReg> args(header->predecessors.size(), NO_REG);
+        VRegArgs args(header->predecessors.size(), NO_REG);
         args[preIdx]   = init;
         args[latchIdx] = body;
         inserted.push_back(Instr::phi(minter.mintLike(body), args));
@@ -1066,7 +1066,7 @@ static std::vector<char> unrollPerCopyWork(const InstrVec& work, const Function*
 // (op_registry.h), so the table exists in one place.
 static Instruction unrollJccTo(Op op, BasicBlock* t) {
     Instruction i{op};
-    i.targetBlock = t;
+    i.setTargetBlock(t);
     return i;
 }
 
@@ -1917,11 +1917,13 @@ static BasicBlock* buildPeeledRemainder(CFG& cfg, const UnrollInfo& info, const 
         sw.op = OpRegistry::SWITCH_BR;
         sw.rs1 = r;
         sw.size = 8;
+        SwitchCaseVec cases;
         for (int k = 1; k <= U - 2; ++k) {
-            sw.switchCases.push_back({k, peel[static_cast<size_t>(k)]});
+            cases.push_back({k, peel[static_cast<size_t>(k)]});
             startPreds[static_cast<size_t>(k)].push_back(count);
         }
-        sw.targetBlock = peel[static_cast<size_t>(U - 1)];
+        sw.setSwitchCases(std::move(cases));
+        sw.setTargetBlock(peel[static_cast<size_t>(U - 1)]);
         startPreds[static_cast<size_t>(U - 1)].push_back(count);
         ci.push_back(sw);
     }
@@ -2217,8 +2219,8 @@ static void remapUsesPastUnrolledLoop(CFG& cfg, MentionIndex& mentions,
             if (!remapsHere(b.get(), in)) continue;
             const Instruction again = cfgCloneRemap(in, lastM);
             if (again.rd != in.rd || again.rs1 != in.rs1 || again.rs2 != in.rs2 ||
-                again.rs3 != in.rs3 || again.mask != in.mask || again.callResult != in.callResult ||
-                again.retValue != in.retValue || again.callArgs != in.callArgs)
+                again.rs3 != in.rs3 || again.mask != in.mask || again.callResult() != in.callResult() ||
+                again.retValue() != in.retValue() || again.callArgs != in.callArgs)
                 throw std::logic_error(std::string(who) + ": the mention index missed a "
                                        "post-loop use in block " + blockId(b.get()));
         }
@@ -2639,8 +2641,8 @@ static const char* regionUnrollPreflight(CFG& cfg, const UnrollInfo& info, VRegM
     bool toLatch = false, toEeTarget = false;
     for (CFGBlock* B : r.bodyBlocks)
         for (const Instruction& in : B->irBlock->instructions) {
-            if (in.targetBlock == r.latch) toLatch = true;
-            if (r.hasEe && in.targetBlock == r.eeTarget) toEeTarget = true;
+            if (in.targetBlock() == r.latch) toLatch = true;
+            if (r.hasEe && in.targetBlock() == r.eeTarget) toEeTarget = true;
             if (B == r.headerCfg || in.op != OpRegistry::PHI) continue;
             for (CFGBlock* pred : B->predecessors)
                 if (!region.count(pred)) return "internal phi predecessor outside the body region";
@@ -3108,7 +3110,7 @@ static void mergeRegionEarlyExit(CFG& cfg, const RegionUnroll& r, RegionCopies& 
     // the def-less PHI args VERIFY reported as `strict-ssa-undef`.
     for (VReg v : needMerge) {
         VReg merged = minter.mintLike(v);
-        std::vector<VReg> args(static_cast<size_t>(U) + 1, v);
+        VRegArgs args(static_cast<size_t>(U) + 1, v);
         newPhis.push_back(Instr::phi(merged, args));
         useRewrite[v] = merged;
     }
@@ -3197,8 +3199,8 @@ static void orphanRegionLoop(const RegionUnroll& r) {
     for (CFGBlock* B : r.info->loop->blocks) loopIr.insert(B->irBlock);
     for (CFGBlock* B : r.info->loop->blocks)
         for (Instruction& in : B->irBlock->instructions) {
-            if (in.targetBlock && !loopIr.count(in.targetBlock)) in.targetBlock = r.header;
-            for (auto& sc : in.switchCases)
+            if (in.targetBlock() && !loopIr.count(in.targetBlock())) in.setTargetBlock(r.header);
+            for (auto& sc : in.switchCases())
                 if (sc.target && !loopIr.count(sc.target)) sc.target = r.header;
         }
 }
@@ -4256,7 +4258,7 @@ static bool holdsLocalSlotAddr(VReg v, const MentionIndex& mentions, VRegMap<boo
             for (const Instruction& in : b->irBlock->instructions) {
                 if (InstrAccess::getDef(in) != x) continue;
                 if (in.op == Op::LEA_R)
-                    if (const OpndSlot* s = std::get_if<OpndSlot>(&in.operand))
+                    if (const OpndSlot* s = in.operandIf<OpndSlot>())
                         if (isLocalFrameSlot(s->slot)) { found = true; break; }
                 const VReg src = InstrAccess::copySource(in);
                 if (src != NO_REG && seen.insert(src).second) work.push_back(src);
@@ -4665,7 +4667,7 @@ static bool collapseLoopBodyChains(CFG& cfg) {
                 }
                 break;
             }
-            BasicBlock* tgtIr = hins.back().targetBlock;
+            BasicBlock* tgtIr = hins.back().targetBlock();
             if (!tgtIr) break;
             CFGBlock* B = cfgNode(tgtIr, irToCfg);
             if (!B) break;
@@ -4971,7 +4973,7 @@ static bool dedicateLatchExitEdges(CFG& cfg) {
         const size_t first = firstJumpIndex(*latch->irBlock);
         auto jumpsTo = [&](const BasicBlock* t) {
             size_t n = 0;
-            for (size_t i = first; i < ins.size(); ++i) n += isJumpOp(ins[i].op) && ins[i].targetBlock == t;
+            for (size_t i = first; i < ins.size(); ++i) n += isJumpOp(ins[i].op) && ins[i].targetBlock() == t;
             return n;
         };
         InstrVec kept(ins.begin(), ins.begin() + static_cast<std::ptrdiff_t>(first));
@@ -4982,7 +4984,7 @@ static bool dedicateLatchExitEdges(CFG& cfg) {
                 if (in.op != OpRegistry::NOP) run.push_back(in);
                 continue;
             }
-            BasicBlock* T = in.targetBlock;
+            BasicBlock* T = in.targetBlock();
             if (run.empty() || jumpsTo(T) != 1) {
                 kept.insert(kept.end(), run.begin(), run.end());
                 run.clear();
@@ -5009,7 +5011,7 @@ static bool dedicateLatchExitEdges(CFG& cfg) {
                 for (auto& [pred, v] : fixups[f].edges)
                     if (pred == latch->irBlock) pred = E.ir;
             Instruction j = in;
-            j.targetBlock = E.ir;
+            j.setTargetBlock(E.ir);
             kept.push_back(j);
             any = true;
         }
@@ -5113,7 +5115,7 @@ static bool closeLoopLiveOuts(CFG& cfg, VRegMinter& minter) {
         for (VReg x : live) {
             const VReg c = minter.mintLike(x);
             closed[x] = c;
-            phis.push_back(Instr::phi(c, std::vector<VReg>{x}));
+            phis.push_back(Instr::phi(c, VRegArgs{x}));
             if (report)
                 std::printf("[UNROLL-CLOSE] %s loop@%s v%d read past the loop -> exit phi v%d at %s\n",
                             fnName, blockId(L->header).c_str(), (int)x.num(), (int)c.num(), blockId(exit).c_str());
@@ -5927,8 +5929,8 @@ size_t foldConstantBranches(CFG& cfg) {
         }
         bool taken = false;
         if (!evalConstCmpJcc(jcc.op, lhs, rhs, cmp.size, taken)) continue;
-        if (!jcc.targetBlock || !jmp.targetBlock) continue;
-        BasicBlock* tgt = taken ? jcc.targetBlock : jmp.targetBlock;
+        if (!jcc.targetBlock() || !jmp.targetBlock()) continue;
+        BasicBlock* tgt = taken ? jcc.targetBlock() : jmp.targetBlock();
         ins.resize(ins.size() - 3);
         ins.push_back(Instr::jmp(tgt));
         ++folded;
@@ -5990,7 +5992,7 @@ size_t mergeStraightLineBlocks(CFG& cfg) {
             // trailing `jmp B` to be its ONLY control-flow
             // instruction -- mirror of mergeBlockIntoPredecessor's cleanPred guard.
             if (!endsWithSoleTerminator(blkA->irBlock)) break;
-            BasicBlock* tgt = insA.back().targetBlock;
+            BasicBlock* tgt = insA.back().targetBlock();
             if (!tgt) break;
             CFGBlock* B = cfgNode(tgt, irToCfg);
             if (!B) break;
@@ -6154,7 +6156,7 @@ static bool reverseLoop(CFG& cfg, const UnrollInfo& info, const MentionIndex& me
     // orientation). Decided here, before the first mutation below.
     const Op contOp = latchContinueJcc(info.latch->irBlock, info.header->irBlock);
     if (contOp != Op::X86_JL && contOp != Op::X86_JB) return bail("continue-not-<");
-    const bool jccToHeader = latIns[jccIdx].targetBlock == info.header->irBlock;
+    const bool jccToHeader = latIns[jccIdx].targetBlock() == info.header->irBlock;
     size_t preIdx = info.header->predecessors.size();
     for (size_t p = 0; p < info.header->predecessors.size(); ++p)
         if (info.header->predecessors[p] == info.preheader) { preIdx = p; break; }

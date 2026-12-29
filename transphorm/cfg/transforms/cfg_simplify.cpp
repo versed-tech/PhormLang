@@ -100,7 +100,7 @@ static bool hoistIdenticalEdgeCopies(CFG& cfg) {
             if (n < 1) return SIZE_MAX;
             // Last instr must be `JMP expectedTarget`.
             const Instruction& last = b->instructions[n - 1];
-            if (last.op != Op::X86_JMP || last.targetBlock != expectedTarget)
+            if (last.op != Op::X86_JMP || last.targetBlock() != expectedTarget)
                 return SIZE_MAX;
             // All other instrs must be safe copies.
             for (size_t i = 0; i + 1 < n; ++i) {
@@ -224,17 +224,14 @@ static bool foldEmptyJumpBlocks(CFG& cfg) {
     if (!fn || fn->blocks.size() < 2) return false;
     BasicBlock* entry = fn->blocks.front().get();
 
-    // `targetBlock` shares a union with imm/funcName/funcPtr, so it is only a
-    // valid pointer on jump instructions -- hence the isJumpOp guards below.
-
     // A trampoline = exactly one instruction, an unconditional X86_JMP to some
     // OTHER block. Never the entry block (must stay first), never a self-jump.
     auto trampTarget = [&](BasicBlock* b) -> BasicBlock* {
         if (b == entry || b->instructions.size() != 1) return nullptr;
         const Instruction& in = b->instructions[0];
-        if (in.op != Op::X86_JMP || !in.targetBlock || in.targetBlock == b)
+        if (in.op != Op::X86_JMP || !in.targetBlock() || in.targetBlock() == b)
             return nullptr;
-        return in.targetBlock;
+        return in.targetBlock();
     };
     // Follow a chain of trampolines to the first non-trampoline block; a cycle
     // of all-trampolines (degenerate infinite loop) stops at its entry.
@@ -249,20 +246,20 @@ static bool foldEmptyJumpBlocks(CFG& cfg) {
     bool changed = false;
     for (auto& bb : fn->blocks)
         for (Instruction& in : bb->instructions) {
-            if (isJumpOp(in.op) && in.targetBlock) {
-                BasicBlock* r = resolve(in.targetBlock);
-                if (r != in.targetBlock) { in.targetBlock = r; changed = true; }
+            if (isJumpOp(in.op) && in.targetBlock()) {
+                BasicBlock* r = resolve(in.targetBlock());
+                if (r != in.targetBlock()) { in.setTargetBlock(r); changed = true; }
             }
             // SWITCH_BR carries default in targetBlock + N case targets in
             // switchCases. Resolve all of them through trampolines too --
             // otherwise the trampoline cleanup below deletes a case body's
             // intermediate JMP block, leaving switchCases[k].target dangling.
             if (in.op == OpRegistry::SWITCH_BR) {
-                if (in.targetBlock) {
-                    BasicBlock* r = resolve(in.targetBlock);
-                    if (r != in.targetBlock) { in.targetBlock = r; changed = true; }
+                if (in.targetBlock()) {
+                    BasicBlock* r = resolve(in.targetBlock());
+                    if (r != in.targetBlock()) { in.setTargetBlock(r); changed = true; }
                 }
-                for (auto& c : in.switchCases) {
+                for (auto& c : in.switchCases()) {
                     if (!c.target) continue;
                     BasicBlock* r = resolve(c.target);
                     if (r != c.target) { c.target = r; changed = true; }
@@ -276,10 +273,10 @@ static bool foldEmptyJumpBlocks(CFG& cfg) {
     FlatSet<BasicBlock*> referenced{entry};
     for (auto& bb : fn->blocks)
         for (Instruction& in : bb->instructions) {
-            if (isJumpOp(in.op) && in.targetBlock) referenced.insert(in.targetBlock);
+            if (isJumpOp(in.op) && in.targetBlock()) referenced.insert(in.targetBlock());
             if (in.op == OpRegistry::SWITCH_BR) {
-                if (in.targetBlock) referenced.insert(in.targetBlock);
-                for (const auto& c : in.switchCases)
+                if (in.targetBlock()) referenced.insert(in.targetBlock());
+                for (const auto& c : in.switchCases())
                     if (c.target) referenced.insert(c.target);
             }
         }
@@ -409,7 +406,7 @@ static bool tailMergeBlocks(CFG& cfg) {
                     // One access now stands for both: it names a field only if both did. (The
                     // registers may hold another field's address on the victim's paths.)
                     inLockstep(group[i], group[j], [](Instruction& kept, const Instruction& gone) {
-                        if (kept.fieldTag != gone.fieldTag) kept.fieldTag = 0;
+                        if (kept.fieldTag() != gone.fieldTag()) kept.setFieldTag(0);
                         return true;
                     });
                 }
@@ -425,10 +422,10 @@ static bool tailMergeBlocks(CFG& cfg) {
     };
     for (auto& bb : fn->blocks)
         for (Instruction& in : bb->instructions) {
-            if (isJumpOp(in.op) && in.targetBlock) in.targetBlock = resolve(in.targetBlock);
+            if (isJumpOp(in.op) && in.targetBlock()) in.setTargetBlock(resolve(in.targetBlock()));
             if (in.op == OpRegistry::SWITCH_BR) {
-                if (in.targetBlock) in.targetBlock = resolve(in.targetBlock);
-                for (auto& c : in.switchCases)
+                if (in.targetBlock()) in.setTargetBlock(resolve(in.targetBlock()));
+                for (auto& c : in.switchCases())
                     if (c.target) c.target = resolve(c.target);
             }
         }
@@ -475,7 +472,7 @@ static CFGBlock* straightLinePredecessor(CFGBlock* B, const BasicBlock* entry) {
 // straightLinePredecessor(B).
 static bool canSpliceOnto(const CFGBlock* P, const CFGBlock* B) {
     const auto& pi = P->irBlock->instructions;
-    if (pi.empty() || pi.back().op != Op::X86_JMP || pi.back().targetBlock != B->irBlock) return false;
+    if (pi.empty() || pi.back().op != Op::X86_JMP || pi.back().targetBlock() != B->irBlock) return false;
     // P's trailing `jmp B` must be its ONLY control-flow instruction. A block
     // like `... ; je B ; jmp B` (both edges to B -- a foldBranchToCommonDest
     // shape) de-dupes to a single successor B, so straightLinePredecessor
@@ -569,9 +566,9 @@ static bool foldBranchToCommonDest(CFG& cfg) {
         auto& in = bb->instructions;
         size_t n = in.size();
         if (n < 2) continue;
-        if (in[n - 1].op != Op::X86_JMP || !in[n - 1].targetBlock) continue;
+        if (in[n - 1].op != Op::X86_JMP || !in[n - 1].targetBlock()) continue;
         if (!isCondJumpOp(in[n - 2].op)) continue;
-        if (in[n - 2].targetBlock != in[n - 1].targetBlock) continue;  // both -> T
+        if (in[n - 2].targetBlock() != in[n - 1].targetBlock()) continue;  // both -> T
         in.erase(in.begin() + static_cast<std::ptrdiff_t>(n - 2));      // drop the cond branch
         folded.insert(bb.get());
     }
@@ -634,10 +631,10 @@ bool decideConstantBranch(const CFGBlock& cb, const ConstOperandResolver& consts
     const auto& in = cb.irBlock->instructions;
     const size_t n = in.size();
     if (n < 3) return false;                                  // cmp ; jcc ; jmp
-    if (in[n - 1].op != Op::X86_JMP || !in[n - 1].targetBlock) return false;
+    if (in[n - 1].op != Op::X86_JMP || !in[n - 1].targetBlock()) return false;
     const Op jcc = in[n - 2].op;
-    if (!isCondJumpOp(jcc) || !in[n - 2].targetBlock) return false;
-    if (in[n - 2].targetBlock == in[n - 1].targetBlock) return false;
+    if (!isCondJumpOp(jcc) || !in[n - 2].targetBlock()) return false;
+    if (in[n - 2].targetBlock() == in[n - 1].targetBlock()) return false;
     const Instruction& cmp = in[n - 3];
     int64_t a = 0, b = 0;
     if (cmp.op == Op::CMP_RI) {
@@ -675,12 +672,12 @@ bool foldConstantCondBranch(CFG& cfg, AnalysisManager& am) {
         auto& in = cb->irBlock->instructions;
         const size_t n = in.size();
         if (n < 3) continue;                       // cmp ; jcc ; jmp
-        if (in[n - 1].op != Op::X86_JMP || !in[n - 1].targetBlock) continue;
+        if (in[n - 1].op != Op::X86_JMP || !in[n - 1].targetBlock()) continue;
         const Op jcc = in[n - 2].op;
-        if (!isCondJumpOp(jcc) || !in[n - 2].targetBlock) continue;
+        if (!isCondJumpOp(jcc) || !in[n - 2].targetBlock()) continue;
         // Both edges already to one block is foldBranchToCommonDest's case; leave it
         // there so only one of us ever rewrites that shape.
-        if (in[n - 2].targetBlock == in[n - 1].targetBlock) continue;
+        if (in[n - 2].targetBlock() == in[n - 1].targetBlock()) continue;
 
         // NEVER TOUCH A LOOP-ENTRY BRANCH, however decidable it is. A `for 0..N` with a
         // constant N emits `cmp 0, N ; jge exit ; jmp preheader`, and deciding it is
@@ -756,7 +753,7 @@ bool foldConstantCondBranch(CFG& cfg, AnalysisManager& am) {
                 blockId(cb.get()).c_str(), renderInstr(in[n - 2]).c_str(),
                 (unsigned)in[n - 3].size, taken ? "always taken" : "never taken");
 
-        if (taken) in[n - 1].targetBlock = in[n - 2].targetBlock;
+        if (taken) in[n - 1].setTargetBlock(in[n - 2].targetBlock());
         in.erase(in.begin() + static_cast<std::ptrdiff_t>(n - 2));
         changed = true;
     }
@@ -1020,8 +1017,8 @@ static bool foldBranchOnKnownPhiInput(CFG& cfg) {
         for (size_t i = 0; i < ins.size(); ++i)
             if (ins[i].op == OpRegistry::PHI && ins[i].rd == v) { phiIdx = (int)i; break; }
         if (phiIdx < 0) continue;
-        CFGBlock* Tj = B->successorFor(jcc.targetBlock);
-        CFGBlock* Fj = B->successorFor(jmp.targetBlock);
+        CFGBlock* Tj = B->successorFor(jcc.targetBlock());
+        CFGBlock* Fj = B->successorFor(jmp.targetBlock());
         if (!Tj || !Fj) continue;
         for (size_t p = 0; p < B->predecessors.size(); ++p) {
             VReg arg = (p < ins[phiIdx].callArgs.size()) ? ins[phiIdx].callArgs[p] : NO_REG;
@@ -1081,8 +1078,8 @@ static bool foldBranchOnKnownPhiInput(CFG& cfg) {
         for (auto& in : t.pred->irBlock->instructions) {
             if ((in.op == Op::X86_JMP || isFusedJcc(in.op) ||
                  (in.op >= Op::X86_JE && in.op <= Op::X86_JNS)) &&
-                in.targetBlock == t.B->irBlock)
-                in.targetBlock = t.to->irBlock;
+                in.targetBlock() == t.B->irBlock)
+                in.setTargetBlock(t.to->irBlock);
         }
         if (DBG) CFG_DEBUG_PRINT("CfgSimplifySSA",
             "%s: fold-on-known-phi %s->%s edge threaded to %s (arg v%d == cmp rhs)\n",
@@ -1306,13 +1303,13 @@ static bool foldUnsignedCompareAgainstZero(CFG& cfg, SharedDefs& defs) {
         const bool isJb  = (jcc.op == Op::X86_JB);
         const bool isJae = (jcc.op == Op::X86_JAE);
         if (!isJb && !isJae) continue;
-        if (!jcc.targetBlock || !jmp.targetBlock) continue;
+        if (!jcc.targetBlock() || !jmp.targetBlock()) continue;
         // Both arms already lead to one place: that is foldBranchToCommonDest's
         // case, and it keeps the block's single pred entry rather than dropping
         // an edge. Leave it to the pass that does the right bookkeeping for it.
-        if (jcc.targetBlock == jmp.targetBlock) continue;
+        if (jcc.targetBlock() == jmp.targetBlock()) continue;
         if (!rhsIsZero(cmp)) continue;
-        folds.push_back({ B, isJae ? jcc.targetBlock : jmp.targetBlock, isJae });
+        folds.push_back({ B, isJae ? jcc.targetBlock() : jmp.targetBlock(), isJae });
     }
     if (folds.empty()) return false;
 
@@ -1330,7 +1327,7 @@ static bool foldUnsignedCompareAgainstZero(CFG& cfg, SharedDefs& defs) {
         // The CMP stays for DCE, which runs after this SSA driver and retires a
         // compare whose flags no successor reads (flagsDeadAfter).
         ins.erase(ins.begin() + (ins.size() - 2));
-        ins.back().targetBlock = f.keep;
+        ins.back().setTargetBlock(f.keep);
     }
     cfg.rebuildEdges();
     realignSsaPhis(cfg, caps);
@@ -1464,12 +1461,12 @@ static bool foldDominatedBranches(CFG& cfg, AnalysisManager& am, SharedDefs& def
         CFGBlock* B = cb.get();
         if (!B->irBlock || !B->reachable || B->successors.size() != 2) continue;
         auto& ins = B->irBlock->instructions;
-        if (ins.empty() || ins.back().op != Op::X86_JMP || !ins.back().targetBlock) continue;
+        if (ins.empty() || ins.back().op != Op::X86_JMP || !ins.back().targetBlock()) continue;
         const Instruction* jcc = nullptr;
         const Instruction* cmp = nullptr;
         findGuardTail(B->irBlock, jcc, cmp);
-        if (!jcc || !cmp || isFusedJcc(jcc->op) || !jcc->targetBlock) continue;
-        if (jcc->targetBlock == ins.back().targetBlock) continue;   // foldBranchToCommonDest's
+        if (!jcc || !cmp || isFusedJcc(jcc->op) || !jcc->targetBlock()) continue;
+        if (jcc->targetBlock() == ins.back().targetBlock()) continue;   // foldBranchToCommonDest's
         // The tail findGuardTail finds here is the one the table was built from.
         if (decided[B->id] < 0) continue;
         const bool taken = decided[B->id] == 1;
@@ -1479,7 +1476,7 @@ static bool foldDominatedBranches(CFG& cfg, AnalysisManager& am, SharedDefs& def
         static int seen = 0;
         if (limit >= 0 && seen >= limit) continue;
         ++seen;
-        BasicBlock* keep = taken ? jcc->targetBlock : ins.back().targetBlock;
+        BasicBlock* keep = taken ? jcc->targetBlock() : ins.back().targetBlock();
         CFG_DEBUG_PRINT("CfgSimplifySSA", "%s: #%d %s re-tests %s, decided above -> jmp %s\n",
                         fnName, seen, blockId(B).c_str(), renderInstr(*cmp).c_str(),
                         keep->label.c_str());
@@ -1492,7 +1489,7 @@ static bool foldDominatedBranches(CFG& cfg, AnalysisManager& am, SharedDefs& def
     auto caps = cfgSnapshotPhis(cfg);
     for (const Fold& f : folds) {
         auto& ins = f.B->irBlock->instructions;
-        ins.back().targetBlock = f.keep;
+        ins.back().setTargetBlock(f.keep);
         // A compare defines no register, and flags do not cross a block edge, so with its
         // Jcc gone nothing reads it. Phis sit at the head, so no snapshot index moves.
         ins.erase(ins.begin() + static_cast<std::ptrdiff_t>(f.jccIdx));
@@ -1840,7 +1837,7 @@ bool foldTwoTestBranches(CFG& cfg, const char* tag, Rewrite rewrite) {
         const Instruction& aJmp = ain[n - 1];
         const Instruction& aJcc = ain[n - 2];
         if (aJmp.op != Op::X86_JMP || !isCondJumpOp(aJcc.op)) continue;
-        if (!aJcc.targetBlock || !aJmp.targetBlock || aJcc.targetBlock == aJmp.targetBlock) continue;
+        if (!aJcc.targetBlock() || !aJmp.targetBlock() || aJcc.targetBlock() == aJmp.targetBlock()) continue;
         // Which successor is the second test?
         for (int side = 0; side < 2; ++side) {
             TwoTestPair p;
@@ -1849,8 +1846,8 @@ bool foldTwoTestBranches(CFG& cfg, const char* tag, Rewrite rewrite) {
             p.aJcc = &aJcc;
             p.aCmpIdx = n - 3;
             p.aJccToB = side == 0;
-            BasicBlock* bIr = p.aJccToB ? aJcc.targetBlock : aJmp.targetBlock;
-            p.d = p.aJccToB ? aJmp.targetBlock : aJcc.targetBlock;
+            BasicBlock* bIr = p.aJccToB ? aJcc.targetBlock() : aJmp.targetBlock();
+            p.d = p.aJccToB ? aJmp.targetBlock() : aJcc.targetBlock();
             CFGBlock* B = A->requireSuccessor(cfg, bIr);
             if (B == A || touched.count(bIr) || B->predecessors.size() != 1 || B->predecessors[0] != A)
                 continue;
@@ -1863,8 +1860,8 @@ bool foldTwoTestBranches(CFG& cfg, const char* tag, Rewrite rewrite) {
             const Instruction& bJmp = bIr->instructions[bi[2]];
             if (!isCondJumpOp(bJcc.op) || bJmp.op != Op::X86_JMP) continue;
             // One of B's targets is D, the other is S.
-            if (bJcc.targetBlock == p.d && bJmp.targetBlock != p.d) { p.s = bJmp.targetBlock; p.bJccToS = false; }
-            else if (bJmp.targetBlock == p.d && bJcc.targetBlock != p.d) { p.s = bJcc.targetBlock; p.bJccToS = true; }
+            if (bJcc.targetBlock() == p.d && bJmp.targetBlock() != p.d) { p.s = bJmp.targetBlock(); p.bJccToS = false; }
+            else if (bJmp.targetBlock() == p.d && bJcc.targetBlock() != p.d) { p.s = bJcc.targetBlock(); p.bJccToS = true; }
             else continue;
             if (!p.s || p.s == A->irBlock || p.s == bIr) continue;
             p.b = B;
@@ -2015,9 +2012,9 @@ static bool foldRangeCheckBranches(CFG& cfg, SharedDefs& defs) {
             cmp.imm = width == 8 ? static_cast<int64_t>(span) : static_cast<int64_t>(static_cast<int32_t>(span));
             cmp.size = static_cast<uint8_t>(width);
             Instruction jbe{Op::X86_JBE};
-            jbe.targetBlock = p.s;
+            jbe.setTargetBlock(p.s);
             Instruction jmp{Op::X86_JMP};
-            jmp.targetBlock = p.d;
+            jmp.setTargetBlock(p.d);
             CFG_DEBUG_PRINT("CfgSimplifySSA", "%s: %s and %s test one range -> %s ; %s\n", fnName,
                             blockId(p.a).c_str(), blockId(p.b).c_str(), renderInstr(sub).c_str(),
                             renderInstr(cmp).c_str());
@@ -2079,9 +2076,9 @@ static bool foldZeroTestBranches(CFG& cfg, AnalysisManager& am) {
             cmp.imm = 0;
             cmp.size = static_cast<uint8_t>(width);
             Instruction jne{Op::X86_JNE};
-            jne.targetBlock = p.d;
+            jne.setTargetBlock(p.d);
             Instruction jmp{Op::X86_JMP};
-            jmp.targetBlock = p.s;
+            jmp.setTargetBlock(p.s);
             CFG_DEBUG_PRINT("CfgSimplifySSA", "%s: %s and %s test two values against zero -> %s ; %s\n",
                             fnName, blockId(p.a).c_str(), blockId(p.b).c_str(), renderInstr(orI).c_str(),
                             renderInstr(cmp).c_str());
@@ -2155,10 +2152,10 @@ bool CompareChainFold::tailLink(CFGBlock* b, CompareChainLink& out) {
     const Instruction& jmp = in[in.size() - 1];
     const Instruction& jcc = in[in.size() - 2];
     const Instruction& cmp = in[in.size() - 3];
-    if (jmp.op != Op::X86_JMP || !jmp.targetBlock || !jcc.targetBlock) return false;
+    if (jmp.op != Op::X86_JMP || !jmp.targetBlock() || !jcc.targetBlock()) return false;
     if (cmp.op != Op::CMP_RI && cmp.op != Op::CMP_MI) return false;
-    if (jcc.op == Op::X86_JE)       { out.eq = jcc.targetBlock; out.ne = jmp.targetBlock; }
-    else if (jcc.op == Op::X86_JNE) { out.eq = jmp.targetBlock; out.ne = jcc.targetBlock; }
+    if (jcc.op == Op::X86_JE)       { out.eq = jcc.targetBlock(); out.ne = jmp.targetBlock(); }
+    else if (jcc.op == Op::X86_JNE) { out.eq = jmp.targetBlock(); out.ne = jcc.targetBlock(); }
     else return false;
     if (out.eq == out.ne) return false;
     out.blk = b;
@@ -2338,9 +2335,9 @@ CompareChainEdit CompareChainFold::buildEdit(CFGBlock* A, CFGBlock* B1, const Co
     rng.imm = static_cast<int64_t>(hi - lo);
     rng.size = opw;
     Instruction ja{Op::X86_JA};
-    ja.targetBlock = fIr;
+    ja.setTargetBlock(fIr);
     Instruction toB1{Op::X86_JMP};
-    toB1.targetBlock = B1->irBlock;
+    toB1.setTargetBlock(B1->irBlock);
     ain.push_back(rng);
     ain.push_back(ja);
     ain.push_back(toB1);
@@ -2350,9 +2347,9 @@ CompareChainEdit CompareChainFold::buildEdit(CFGBlock* A, CFGBlock* B1, const Co
     bin.push_back(Instr::mov_ri(m, static_cast<int64_t>(bits)));
     bin.push_back(Instr::bt_rr(m, t));
     Instruction jb{Op::X86_JB};
-    jb.targetBlock = tIr;
+    jb.setTargetBlock(tIr);
     Instruction toF{Op::X86_JMP};
-    toF.targetBlock = fIr;
+    toF.setTargetBlock(fIr);
     bin.push_back(jb);
     bin.push_back(toF);
     return edit;

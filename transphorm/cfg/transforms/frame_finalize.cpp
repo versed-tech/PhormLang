@@ -69,7 +69,7 @@ void verifyNoLeakedSlotIds(CFG& cfg) {
         if (!block || !block->reachable || !block->irBlock) continue;
         for (auto& instr : block->irBlock->instructions) {
             // Only a register address's displacement executes as one.
-            const OpndAddr* a = std::get_if<OpndAddr>(&instr.operand);
+            const OpndAddr* a = instr.operandIf<OpndAddr>();
             if (!a || a->disp == 0) continue;
             const FrameSlotId leaked{static_cast<uint32_t>(a->disp)};
             const FrameSlotKind k = frameSlotKind(leaked);

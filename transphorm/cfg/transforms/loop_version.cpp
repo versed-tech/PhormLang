@@ -928,7 +928,7 @@ static bool lvVersion(CFG& cfg, AnalysisManager& am, const LvPlan& plan) {
     }
     chk.push_back(Instr::test_rr(acc, acc));
     Instruction jne{Op::X86_JNE};
-    jne.targetBlock = D.origPh;                 // some root can leave int32: the original
+    jne.setTargetBlock(D.origPh);                 // some root can leave int32: the original
     chk.push_back(jne);
     chk.push_back(Instr::jmp(D.clonePh));
     D.dispatch->instructions = std::move(chk);

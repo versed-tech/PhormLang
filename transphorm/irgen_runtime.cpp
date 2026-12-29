@@ -166,7 +166,7 @@ VReg IRGen::genSpawnExpr(const Node& expr) {
     const size_t argCount = spawn.args.size();
     const EnvironmentLayout envLayout =
         paramEnvLayout(std::vector<ISymbol>(argCount), actorFuncType);
-    std::vector<VReg> valueRegs;
+    VRegArgs valueRegs;
     for (size_t i = 0; i < argCount; ++i) {
         const Node& arg = *spawn.args[i];
         TypeInfo::ConstPointer paramType = envLayout.types[i];
@@ -229,7 +229,7 @@ VReg IRGen::genSpawnExpr(const Node& expr) {
 
     // __actor_spawn(funcPtr, interp, env, envDrop, stackKB, name) -> int64
     auto& b = types_.builtins();
-    std::vector<VReg> callArgRegs = {funcPtrReg, interpReg, envReg, envDropReg, stackKBReg, nameReg};
+    VRegArgs callArgRegs = {funcPtrReg, interpReg, envReg, envDropReg, stackKBReg, nameReg};
     std::vector<TypeInfo::ConstPointer> callArgTypes = {b.t_byte_ptr, b.t_byte_ptr, b.t_byte_ptr, b.t_i64, b.t_i64, b.t_char_ptr};
 
     VReg resultReg = allocGprWord();   // actor<T> handle (declared int64)
@@ -242,8 +242,7 @@ VReg IRGen::genSpawnExpr(const Node& expr) {
     // Without this, an actor<T> local parked on receive() with its handle
     // out of scope would never be killed — waitForCompletion hangs.
     if (expr.spawnExpr.inferredType) {
-        currentBlock_->instructions.back().callReturnType =
-            expr.spawnExpr.inferredType;
+        currentBlock_->instructions.back().setCallReturnType(expr.spawnExpr.inferredType);
     }
 
     // Free registers
@@ -260,7 +259,7 @@ VReg IRGen::genSpawnExpr(const Node& expr) {
 VReg IRGen::genSelfExpr(const Node& /*expr*/) {
     // self() -> __actor_self()
     VReg resultReg = allocGprWord();   // actor handle
-    std::vector<VReg> argRegs = {};
+    VRegArgs argRegs = {};
     std::vector<TypeInfo::ConstPointer> argTypes = {};
     emit(Instr::call(callables_.builtins().actor_self, argRegs, std::move(argTypes), resultReg, false, 0, nullptr));
     return resultReg;
@@ -296,7 +295,7 @@ void IRGen::emitPreemptionCheck() {
         // every imported module while script-compiled actors kept working.
         VReg costReg = allocGprFor(types_.builtins().t_i32);
         emit(Instr::mov_ri(costReg, kFlatReductionCost));
-        std::vector<VReg> argRegs = {costReg};
+        VRegArgs argRegs = {costReg};
         std::vector<TypeInfo::ConstPointer> argTypes = {types_.builtins().t_i32};
         emit(Instr::call(callables_.builtins().check_preempt, argRegs, std::move(argTypes), NO_REG, false, 0, nullptr));
         freeGpr(costReg);
@@ -427,7 +426,7 @@ void IRGen::pipelineAllFunctions(IR& target, int optLevel, const FlatSet<Functio
             for (const auto& blk : f->blocks)
                 if (blk)
                     for (const auto& in : blk->instructions)
-                        if (in.op == OpRegistry::FUNC_ADDR && in.callTarget) visit(linkedFunction(in.callTarget));
+                        if (in.op == OpRegistry::FUNC_ADDR && in.callTarget()) visit(linkedFunction(in.callTarget()));
         }
         return any;
     };
@@ -1219,7 +1218,7 @@ void IRGen::synthesizeStructDestructor(TypeInfo::ConstPointer structType, IR& ta
 
     // Step 1: user destructor first (if any), while the fields are still live.
     if (structType->userDestructor_) {
-        std::vector<VReg> args = {thisReg};
+        VRegArgs args = {thisReg};
         std::vector<TypeInfo::ConstPointer> argTypes = {ptrType};
         emitVoidCall(structType->userDestructor_, args, std::move(argTypes),
                      currentScopeId());
@@ -2117,12 +2116,12 @@ void IRGen::recordComptimeRan(Function* root) {
         for (const auto& blk : fn->blocks) {
             if (!blk) continue;
             for (const Instruction& in : blk->instructions) {
-                if (in.callTarget) call(in.callTarget);
+                if (in.callTarget()) call(in.callTarget());
                 if (in.op == OpRegistry::DROP) {
-                    TypeInfo::ConstPointer t = types_.canonical(in.callReturnType);
+                    TypeInfo::ConstPointer t = types_.canonical(in.callReturnType());
                     if (t) call(t->unwrap()->destructor_);
                 }
-                const OpndGlobal* g = std::get_if<OpndGlobal>(&in.operand);
+                const OpndGlobal* g = in.operandIf<OpndGlobal>();
                 if (!g || !note(g->module)) continue;
                 for (Function* init : ir_->depInitFunctions) {
                     auto home = ir_->depHookModule.find(init);
@@ -2201,19 +2200,19 @@ FlatSet<Function*> IRGen::demandCompileRunCallees(Function* wrapper, Function* f
         worklist.pop_back();
         for (auto& blk : fn->blocks) {
             for (const auto& instr : blk->instructions) {
-                const OpndGlobal* global = std::get_if<OpndGlobal>(&instr.operand);
+                const OpndGlobal* global = instr.operandIf<OpndGlobal>();
                 if (global && (global->module.empty() || global->module == moduleName_ ||
                                global->module == comptimeUnit_)) {
                     auto held = pointerGlobals.find(static_cast<size_t>(global->offset));
                     if (held != pointerGlobals.end()) demand(held->second);
                 }
-                if ((instr.op == OpRegistry::CALL || instr.op == OpRegistry::FUNC_ADDR) && instr.callTarget) {
+                if ((instr.op == OpRegistry::CALL || instr.op == OpRegistry::FUNC_ADDR) && instr.callTarget()) {
                     // A function's address is a call to come: `apply(f, x)` reaches f through it.
-                    demand(instr.callTarget);
+                    demand(instr.callTarget());
                 } else if (instr.op == OpRegistry::DROP) {
                     // Not yet a CALL (expandDropsToCalls runs in the pipeline below): the
                     // destructor it will call, found the way that expansion finds it.
-                    TypeInfo::ConstPointer t = types_.canonical(instr.callReturnType);
+                    TypeInfo::ConstPointer t = types_.canonical(instr.callReturnType());
                     if (t && t->isConst() && t->base) t = t->base;
                     if (t && t->destructor_) demand(t->destructor_);
                 }

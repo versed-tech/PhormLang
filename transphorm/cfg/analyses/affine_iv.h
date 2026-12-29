@@ -24,6 +24,8 @@
 #include <inphorm/encoder_instruction.h>   // VReg, NO_REG
 #include <inphorm/vreg_map.h>
 
+#include <platphorm/thin_vector.h>
+
 #include <transphorm/cfg/loop_shape.h>
 
 #include <cstdint>
@@ -35,7 +37,7 @@ struct CFGBlock;
 struct BasicBlock;
 struct Instruction;
 struct MentionIndex;
-enum class Op;
+enum class Op : uint16_t;
 
 // The ordered-comparison encoding shared by AffineIV::cmpKind (a loop CONTINUE
 // test, `iv <cmp> bound`) and LoopIV::boundCmpKind (an EXIT test) -- same 0..3
@@ -104,7 +106,7 @@ struct ConstDefIndex {
         VReg copySrc = NO_REG;
         bool bitCopy = false;    // copySrc through a full-width move across register classes
         bool isPhi = false;
-        std::vector<VReg> phiArgs;
+        ThinVector<VReg> phiArgs;
     };
     explicit ConstDefIndex(CFG& cfg);
     // The facts of `v`'s one def; null when the build saw none or several.

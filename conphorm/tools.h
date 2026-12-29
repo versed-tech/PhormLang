@@ -23,7 +23,7 @@
 #include <sstream>
 #include <string>
 
-enum class Op;        // inphorm/ir_ops.h
+enum class Op : uint16_t;        // inphorm/ir_ops.h
 struct IR;            // ir_core.h -- every helper takes it by pointer / reference
 struct Function;      // ir_core.h
 struct Instruction;   // ir_instruction.h

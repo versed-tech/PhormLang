@@ -362,7 +362,7 @@ void DropElaboration::collectAllocationsWithScope(CFG& cfg,
                     alloc.dataOnHeap = true;  // Struct fields may contain heap data needing cleanup
                     alloc.defBlock = block.get();
                     alloc.defIndex = i;
-                    alloc.scopeId = instr.allocScopeId;
+                    alloc.scopeId = instr.allocScopeId();
                     // Handle types (closure, coroutine, actor, generator)
                     // stored inside a stack slot are 8-byte pointer values,
                     // not inline composites. Dropping them needs the
@@ -391,7 +391,7 @@ void DropElaboration::collectAllocationsWithScope(CFG& cfg,
             // Look for CALL instructions that allocate droppable types
             if (instr.op != OpRegistry::CALL) continue;
 
-            VReg resultReg = instr.callResult;
+            VReg resultReg = instr.callResult();
             if (resultReg == NO_REG) continue;
 
             // Check if this is an allocation that needs cleanup
@@ -422,7 +422,7 @@ void DropElaboration::collectAllocationsWithScope(CFG& cfg,
                 allocType = t;
                 isHeapAlloc = true;
                 CFG_DEBUG_PRINT("DropElaboration", "    call to %s returns droppable type %s\n",
-                               instr.funcName.c_str(), allocType->name.c_str());
+                               instr.funcName().c_str(), allocType->name.c_str());
             }
 
             if (allocType && isHeapAlloc) {
@@ -434,7 +434,7 @@ void DropElaboration::collectAllocationsWithScope(CFG& cfg,
                 alloc.defBlock = block.get();
                 alloc.defIndex = i;
                 // Use allocScopeId from instruction (set by IRGen)
-                alloc.scopeId = instr.allocScopeId;
+                alloc.scopeId = instr.allocScopeId();
 
                 // Add to scope map (use -1 for allocations without explicit scope)
                 allocsByScope[alloc.scopeId].push_back(alloc);
@@ -568,21 +568,21 @@ void DropElaboration::scanStackAddrDefs(OwnershipScanState& s, const Instruction
 void DropElaboration::scanCallConsumption(OwnershipScanState& s, CFGBlock* block, const Instruction& instr) {
     if (instr.op != OpRegistry::CALL) return;
 
-    CFG_DEBUG_PRINT("DropElaboration", "  CALL %s: args=[", instr.funcName.c_str());
+    CFG_DEBUG_PRINT("DropElaboration", "  CALL %s: args=[", instr.funcName().c_str());
     for (size_t j = 0; j < instr.callArgs.size(); ++j) {
         CFG_DEBUG_PRINT("DropElaboration", "r%d%s", static_cast<int>(instr.callArgs[j].num()),
                        j + 1 < instr.callArgs.size() ? ", " : "");
     }
-    CFG_DEBUG_PRINT("DropElaboration", "], result=r%d\n", static_cast<int>(instr.callResult.num()));
+    CFG_DEBUG_PRINT("DropElaboration", "], result=r%d\n", static_cast<int>(instr.callResult().num()));
 
-    if (consumesArgs(instr.funcName)) {
+    if (consumesArgs(instr.funcName())) {
         for (VReg arg : instr.callArgs) {
             if (arg != NO_REG) {
                 int allocId = vrInt::get(s.regToAllocId, arg);
                 if (allocId >= 0) {
                     s.consumed[allocId].push_back(block);
                     CFG_DEBUG_PRINT("DropElaboration", "    consumed: alloc_id=%d (arg r%d to %s)\n",
-                                   allocId, static_cast<int>(arg.num()), instr.funcName.c_str());
+                                   allocId, static_cast<int>(arg.num()), instr.funcName().c_str());
                 } else {
                     CFG_DEBUG_PRINT("DropElaboration", "    arg r%d not tracked\n", static_cast<int>(arg.num()));
                 }
@@ -607,7 +607,7 @@ void DropElaboration::scanAllocDefinition(OwnershipScanState& s, CFGBlock* block
 
     // This is an allocation - update register mapping
     int allocId = instrIt->second;
-    VReg resultReg = instr.callResult;
+    VReg resultReg = instr.callResult();
     if (resultReg != NO_REG) {
         s.regToAllocId[resultReg.num()] = allocId;
         CFG_DEBUG_PRINT("DropElaboration", "  defined: alloc_id=%d in r%d\n",
@@ -868,9 +868,9 @@ void DropElaboration::recordStackStore(OwnershipScanState& s, CFGBlock* block, c
 
 void DropElaboration::scanReturn(OwnershipScanState& s, CFGBlock* block, const Instruction& instr) {
     // RETURN transfers ownership to caller (legacy pattern with retValue field)
-    if (instr.op == OpRegistry::RETURN && instr.retValue != NO_REG) {
+    if (instr.op == OpRegistry::RETURN && instr.retValue() != NO_REG) {
         // First check direct register mapping
-        int allocId = vrInt::get(s.regToAllocId, instr.retValue);
+        int allocId = vrInt::get(s.regToAllocId, instr.retValue());
         if (allocId >= 0) {
             s.consumed[allocId].push_back(block);
             CFG_DEBUG_PRINT("DropElaboration", "  consumed: alloc_id=%d (returned)\n",
@@ -878,7 +878,7 @@ void DropElaboration::scanReturn(OwnershipScanState& s, CFGBlock* block, const I
         } else {
             // Check if returning a stack-inline value via LEA
             // (e.g., returning local variable via stack address)
-            auto stackIt = s.regToStackOffset.find(instr.retValue);
+            auto stackIt = s.regToStackOffset.find(instr.retValue());
             if (stackIt != s.regToStackOffset.end()) {
                 auto allocIt = s.stackOffsetToAllocId.find(stackIt->second);
                 if (allocIt != s.stackOffsetToAllocId.end()) {
@@ -2596,8 +2596,8 @@ bool DropElaboration::isSuspendOp(const Instruction& instr, bool inActor) const 
     bool isSuspend = false;
     if (instr.op == OpRegistry::CORO_YIELD) {
         isSuspend = true;
-    } else if (instr.op == OpRegistry::CALL && instr.callTarget) {
-        const CallableInfo* t = instr.callTarget;
+    } else if (instr.op == OpRegistry::CALL && instr.callTarget()) {
+        const CallableInfo* t = instr.callTarget();
         // Direct yielding builtins; the I/O ones only in an actor body (in a coroutine or plain
         // code they fall through to sync I/O).
         const BuiltinSuspend kind = builtinSuspendKind(t, *callables_);
@@ -2824,14 +2824,14 @@ void DropElaboration::SuspendRun::collectSuspendOps() {
 
             if (!isSuspendInstr(instr)) continue;
             if (actorChargeTraceOn()) {
-                const Function* callee = instr.op == OpRegistry::CALL ? linkedFunction(instr.callTarget) : nullptr;
+                const Function* callee = instr.op == OpRegistry::CALL ? linkedFunction(instr.callTarget()) : nullptr;
                 actorChargeTrace("[ACTOR-GUARD] in fn=%s@%p inActor=%d suspend=%s callee=%s@%p "
                            "calleeFacts=0x%03x calleePipelined=%d",
                            de.func_->name.c_str(), (void*)de.func_, (int)inActor,
                            instr.op == OpRegistry::CORO_YIELD ? "coro-yield"
                            : callee                           ? "callee-flag"
                                                               : "builtin",
-                           instr.callTarget ? instr.callTarget->mangledName.c_str() : "-", (void*)callee,
+                           instr.callTarget() ? instr.callTarget()->mangledName.c_str() : "-", (void*)callee,
                            callee ? (unsigned)callee->actorFacts : 0u, callee ? (int)callee->isPipelined() : -1);
             }
 
@@ -3012,19 +3012,19 @@ void DropElaboration::SuspendRun::insertSetSuspendCalls() {
             // iteration.
             Instruction& suspend = instrs[s.instrIdx];
             if (!s.isCheckpoint && setSuspend == bi.actor_set_suspend && suspend.op == OpRegistry::CALL &&
-                suspend.callTarget == bi.coro_resume) {
+                suspend.callTarget() == bi.coro_resume) {
                 VReg base = de.minter_->mint(8, /*isSigned=*/false);
                 Instruction baseLea = frameOrPtrLea(base, physGpr(x64::RBP), 0);
                 VReg ids = de.minter_->mint(8, /*isSigned=*/false);
                 const int64_t packed = (static_cast<int64_t>(s.resumeId) << 32) |
                                        static_cast<int64_t>(static_cast<uint32_t>(s.suspendId));
                 Instruction idsMov = Instr::mov_ri(ids, packed);
-                suspend.callTarget = bi.coro_resume_marked;
-                suspend.funcName = qualifiedCallName(bi.coro_resume_marked);
+                suspend.setCallTarget(bi.coro_resume_marked);
+                suspend.setFuncName(qualifiedCallName(bi.coro_resume_marked));
                 suspend.callArgs.push_back(ids);
                 suspend.callArgs.push_back(base);
-                suspend.callArgTypes.push_back(de.types_->builtins().t_i64);
-                suspend.callArgTypes.push_back(bytePtrType);
+                suspend.needCallData().argTypes.push_back(de.types_->builtins().t_i64);
+                suspend.needCallData().argTypes.push_back(bytePtrType);
                 // Six arguments: two on the stack under Win64, whose area IRGen sized for four.
                 if (suspend.callArgs.size() > x64::NUM_PARAM_REGS)
                     de.func_->outgoingArgsCount =
@@ -3194,7 +3194,7 @@ bool expandDropsToCalls(CFG& cfg, AnalysisManager& am) {
             if (ins[i].op != OpRegistry::DROP) continue;
             if (ins[i].rd == NO_REG) throw std::runtime_error(where + ": DROP without a value");
             // The type this registry owns for the DROP's type (TypeRegistry::canonical).
-            type = types.canonical(ins[i].callReturnType);
+            type = types.canonical(ins[i].callReturnType());
             if (!type) throw std::runtime_error(where + ": DROP without a type");
             if (type->isConst() && type->base) type = type->base;
             dtor = type->destructor_;
@@ -3264,7 +3264,7 @@ bool expandDropsToCalls(CFG& cfg, AnalysisManager& am) {
                 fromTemplate.insert(nb);
                 for (const Instruction& in : tpl.blocks[k]->instructions) {
                     rename(in.rd); rename(in.rs1); rename(in.rs2); rename(in.rs3);
-                    rename(in.callResult); rename(in.retValue);
+                    rename(in.callResult()); rename(in.retValue());
                     for (VReg a : in.callArgs) rename(a);
                 }
             }
@@ -3274,24 +3274,22 @@ bool expandDropsToCalls(CFG& cfg, AnalysisManager& am) {
                     Instruction c = cfgCloneRemap(in, regs);
                     // A template's call lands in this body, so it is this body's call: actor code's
                     // goes to the charging version the split recorded, as the drop itself does.
-                    if (c.op == OpRegistry::CALL && c.callTarget)
-                        if (auto m = fn->dropCallees.find(c.callTarget); m != fn->dropCallees.end())
+                    if (c.op == OpRegistry::CALL && c.callTarget())
+                        if (auto m = fn->dropCallees.find(c.callTarget()); m != fn->dropCallees.end())
                             retargetCall(c, m->second);
-                    // targetBlock is a union arm: a CALL keeps its funcName there.
-                    const bool branches = isJumpOp(c.op) || c.op == OpRegistry::SWITCH_BR;
-                    if (branches && c.targetBlock) {
-                        auto bt = blockOf.find(c.targetBlock);
+                    if (c.targetBlock()) {
+                        auto bt = blockOf.find(c.targetBlock());
                         if (bt == blockOf.end()) {
                             std::string labels;
                             for (auto& tb : tpl.blocks) labels += std::string(" ") + tb->label.c_str();
                             throw std::runtime_error(where + ": drop template for '" +
                                 dtor->mangledName.c_str() + "' jumps out of itself: " +
-                                renderInstr(in) + " -> '" + c.targetBlock->label.c_str() +
+                                renderInstr(in) + " -> '" + c.targetBlock()->label.c_str() +
                                 "'; template blocks:" + labels);
                         }
-                        c.targetBlock = bt->second;
+                        c.setTargetBlock(bt->second);
                     }
-                    for (auto& sc : c.switchCases) {
+                    for (auto& sc : c.switchCases()) {
                         auto bt = blockOf.find(sc.target);
                         if (bt == blockOf.end())
                             throw std::runtime_error(where + ": drop template switches out of itself");

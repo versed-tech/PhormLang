@@ -1474,7 +1474,7 @@ public:
     // through destAddr) types. Caller owns userArgs — this helper does
     // NOT free them, only destAddr stays untouched.
     void emitCtorToAddr(VReg destAddr, const CallableInfo* ctor,
-                         std::vector<VReg> userArgs,
+                         VRegArgs userArgs,
                          std::vector<TypeInfo::ConstPointer> userArgTypes,
                          TypeInfo::ConstPointer type);
 
@@ -2044,7 +2044,7 @@ public:
                                const std::function<void(VReg, VReg, int32_t)>& perElement);
     // CALL a void-returning callable: the IR CALL wants an rd, so mint
     // a dummy result reg and free it immediately.
-    void emitVoidCall(const CallableInfo* callable, std::vector<VReg> args,
+    void emitVoidCall(const CallableInfo* callable, VRegArgs args,
                       std::vector<TypeInfo::ConstPointer> argTypes,
                       int64_t scopeId);
     // Bind each env slot's variable. `writer`: a CLOSURE's body, which runs once per call: a plain
@@ -2063,7 +2063,7 @@ public:
     EnvironmentLayout paramEnvLayout(const std::vector<ISymbol>& paramNames,
                                      TypeInfo::ConstPointer fnType);
     VReg emitEnvAllocStore(const EnvironmentLayout& envLayout,
-                           const std::vector<VReg>& valueRegs);
+                           const VRegArgs& valueRegs);
 
     // Lambda counter for unique names
     int lambdaCounter_ = 0;
@@ -2343,7 +2343,7 @@ public:
     // `cmpType`: widened by its own signedness when narrower. Frees `v` when it widens.
     VReg widenToCompare(VReg v, TypeInfo::ConstPointer from, TypeInfo::ConstPointer cmpType);
     VReg prepareCallResult(TypeInfo::ConstPointer returnType,
-                           std::vector<VReg>& args,
+                           VRegArgs& args,
                            std::vector<TypeInfo::ConstPointer>& argTypes,
                            bool& resultIsFP, const Dest& dest, int32_t& owned);
     VReg genUnary(const Node& expr, const Dest& dest, int32_t& owned);
@@ -2363,7 +2363,7 @@ public:
     void genCalleePointers(const Node& expr, bool isDirectCall, bool isClosureCall,
                            VReg& funcPtrReg, VReg& envPtrReg);
     void genCallArguments(const Node& expr, const std::vector<TypeInfo::ConstPointer>& signature,
-                          std::vector<VReg>& argRegs, std::vector<TypeInfo::ConstPointer>& argTypes);
+                          VRegArgs& argRegs, std::vector<TypeInfo::ConstPointer>& argTypes);
     // A function literal's synthesized name: `<enclosing fn>_<kind>_L<line>_C<col>`, the
     // enclosing name reduced to identifier characters -- deterministic, so a spec built in one
     // IRGen and consumed in another agree on it. With no enclosing function (a global
@@ -2457,7 +2457,7 @@ public:
     VReg genClosure(const Node& expr);     // Closure with captures
     // The value (or source address) each captured variable contributes to a new env,
     // read in the enclosing scope; one entry per layout slot, for emitEnvAllocStore.
-    std::vector<VReg> emitCaptureSources(const EnvironmentLayout& envLayout);
+    VRegArgs emitCaptureSources(const EnvironmentLayout& envLayout);
     // The word a NON-owning variable of `type` contributes to an env slot: a
     // register-carried value's bits, a <= 8-byte buffer's bytes, or a larger value's
     // address. peer: emitEnvLoadVars.
@@ -3208,7 +3208,7 @@ public:
     // split and the call, emitCallOrInline chooses between inlining and calling,
     // and the array-intrinsic path builds its own result.
     CallConv beginCall(const CallableInfo* callee,
-                       std::vector<VReg>& args,
+                       VRegArgs& args,
                        std::vector<TypeInfo::ConstPointer>& argTypes,
                        TypeInfo::ConstPointer returnType, const Dest& dest);
 
@@ -3238,7 +3238,7 @@ public:
     // split its arguments hands `string(some_view)` a pointer where it reads two
     // eightbytes.
     VReg emitCallReturning(const CallableInfo* callee,
-                           std::vector<VReg>& args,
+                           VRegArgs& args,
                            std::vector<TypeInfo::ConstPointer>& argTypes,
                            TypeInfo::ConstPointer returnType,
                            int64_t scopeId,
@@ -3270,7 +3270,7 @@ public:
     // Phorm's own by-pointer convention, so splitting would hand it an
     // eightbyte where it wants an address.
     void splitAggregateArgs(const CallableInfo* callee,
-                            std::vector<VReg>& args,
+                            VRegArgs& args,
                             std::vector<TypeInfo::ConstPointer>& argTypes);
 
     // Copy each SysV MEMORY-class argument (an aggregate over 16 bytes) into
@@ -3287,7 +3287,7 @@ public:
     // because both build their descriptors with sysv::fillArgClass -- IRGen
     // writes at the ordinal cc_lowering skips, so they must not drift.
     void stageMemoryArgs(const CallableInfo* callee,
-                         const std::vector<VReg>& args,
+                         const VRegArgs& args,
                          const std::vector<TypeInfo::ConstPointer>& argTypes);
 
     // Move a SysV register-returned aggregate out of RAX:RDX / XMM0:XMM1 into

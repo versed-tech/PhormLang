@@ -76,7 +76,7 @@ std::unique_ptr<CFG> CFG::build(Function& func) {
                 for (size_t i = 0; i < irBlock->instructions.size(); ++i) {
                     const Instruction& in = irBlock->instructions[i];
                     if (in.op != OpRegistry::CALL) continue;
-                    if (!in.callTarget || !in.callTarget->noReturn) continue;
+                    if (!in.callTarget() || !in.callTarget()->noReturn) continue;
                     irBlock->instructions.resize(i + 1);
                     irBlock->successors.clear();
                     // TERMINATE THE BLOCK. Truncating at the call leaves it ending on a
@@ -186,10 +186,10 @@ static SmallVector<BasicBlock*, 4> jumpTargets(const BasicBlock& bb) {
     for (const Instruction& instr : bb.instructions) {
         if (instr.op == OpRegistry::SWITCH_BR) {
             // Multi-target dispatch : default + each case in source order.
-            add(instr.targetBlock);
-            for (const auto& c : instr.switchCases) add(c.target);
+            add(instr.targetBlock());
+            for (const auto& c : instr.switchCases()) add(c.target);
         } else if (isJumpOp(instr.op)) {
-            add(instr.targetBlock);
+            add(instr.targetBlock());
         }
         if (endsBlockUnconditionally(instr.op)) break;
     }

@@ -989,7 +989,7 @@ void dumpIR(const IR& ir) {
                 } catch (...) {
                     std::cout << "    [" << i << "] <CORRUPT INSTRUCTION op="
                               << static_cast<int>(instr.op) << " targetBlock="
-                              << (void*)instr.targetBlock << ">\n";
+                              << (void*)instr.targetBlock() << ">\n";
                 }
             }
         }
@@ -3454,7 +3454,7 @@ CallComponents assignCallSccIds(IR& ir) {
                     if (blk)
                         for (const auto& in : blk->instructions)
                             selfCall = selfCall || ((in.op == OpRegistry::CALL || in.op == OpRegistry::TAIL_JMP) &&
-                                                    in.callTarget && linkedFunction(in.callTarget) == fv);
+                                                    in.callTarget() && linkedFunction(in.callTarget()) == fv);
             for (size_t w : members)
                 if (ir.functions[w]) ir.functions[w]->callSccCyclic = members.size() > 1 || selfCall;
             ++scc;
@@ -3992,9 +3992,7 @@ static void reportRetainedMemory(const IR& ir) {
             instrs += bb->instructions.size();
             instrCapBytes += bb->instructions.capacity() * sizeof(Instruction);
             for (const Instruction& in : bb->instructions) {
-                vecHeapBytes += in.callArgs.capacity() * sizeof(VReg)
-                              + in.callArgTypes.capacity() * sizeof(const TypeInfo*)
-                              + in.switchCases.capacity() * sizeof(SwitchCaseEntry);
+                vecHeapBytes += in.heapBytes();
             }
         }
     }
@@ -4104,9 +4102,9 @@ static void reportRetainedMemory(const IR& ir) {
                 if (!bb) { continue; }
                 for (const Instruction& in : bb->instructions) {
                     curIn = &in;
-                    noteType(in.callReturnType, "Instr.callReturnType");
-                    for (const TypeInfo* t : in.callArgTypes) { noteType(t, "Instr.callArgTypes"); }
-                    noteCallable(in.callTarget, "Instr.callTarget");
+                    noteType(in.callReturnType(), "Instr.callReturnType");
+                    for (const TypeInfo* t : in.callArgTypes()) { noteType(t, "Instr.callArgTypes"); }
+                    noteCallable(in.callTarget(), "Instr.callTarget");
                 }
             }
         }

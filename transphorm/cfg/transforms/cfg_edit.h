@@ -153,8 +153,8 @@ inline Instruction cfgCloneRemap(const Instruction& src,
     d.rs2 = cfgRemapReg(d.rs2, M);
     d.rs3 = cfgRemapReg(d.rs3, M);
     d.mask = cfgRemapReg(d.mask, M);
-    d.callResult = cfgRemapReg(d.callResult, M);
-    d.retValue   = cfgRemapReg(d.retValue, M);
+    d.setCallResult(cfgRemapReg(d.callResult(), M));
+    d.setRetValue(cfgRemapReg(d.retValue(), M));
     for (auto& a : d.callArgs) a = cfgRemapReg(a, M);
     return d;
 }
@@ -424,7 +424,7 @@ inline void applyPhiFixups(std::vector<PhiFixup>& fixups) {
                                      where + ". The instruction list shifted after the "
                                      "fixup was recorded.");
         const auto& preds = f.block->predecessors;
-        std::vector<VReg> args(preds.size(), NO_REG);
+        VRegArgs args(preds.size(), NO_REG);
         for (size_t p = 0; p < preds.size(); ++p) {
             bool set = false;
             for (auto& e : f.edges) if (e.first == preds[p]) { args[p] = e.second; set = true; break; }
@@ -501,7 +501,7 @@ inline void cfgRealignPhis(const std::vector<PhiArgsByPred>& caps, Keep keep) {
                                      std::to_string(c.idx) + " of " +
                                      std::to_string(ins.size()) +
                                      " -- the edit moved or removed a phi it had snapshotted.");
-        std::vector<VReg> args;
+        VRegArgs args;
         args.reserve(c.blk->predecessors.size());
         for (CFGBlock* p : c.blk->predecessors) {
             auto vi = c.in.find(p);

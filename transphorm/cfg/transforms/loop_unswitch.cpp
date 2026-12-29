@@ -141,7 +141,7 @@ static void collectSiblingGuards(const Function& fn, UnswitchCandidate& C,
         if (!sameSense && jcc->op != invertJccOp(C.jccOp)) continue;
         SiblingGuard s;
         s.block = B;
-        s.taken = jcc->targetBlock;
+        s.taken = jcc->targetBlock();
         for (CFGBlock* succ : B->successors)
             if (succ->irBlock != s.taken) s.fall = succ->irBlock;
         if (!s.fall) continue;
@@ -307,7 +307,7 @@ static bool unswitchOne(CFG& cfg, AnalysisManager& am, UnswitchCandidate& C) {
     dispatchCmp.rs2 = materialize(C.cmp.rs2, C.rs2Const);
     D.dispatch->instructions.push_back(dispatchCmp);
     Instruction jcc{C.jccOp};
-    jcc.targetBlock = D.origPh;                // condition holds -> the ORIGINAL loop
+    jcc.setTargetBlock(D.origPh);                // condition holds -> the ORIGINAL loop
     D.dispatch->instructions.push_back(jcc);
     D.dispatch->instructions.push_back(Instr::jmp(D.clonePh));
 
@@ -530,7 +530,7 @@ size_t unswitchInvariantGuards(CFG& cfg, AnalysisManager& am) {
             // needs the IN-BOUNDS arm (the Jcc target, which the original folds to) inside and
             // tolerates the failure arm leaving.
             {
-                CFGBlock* takenBlk = B->successorFor(jcc->targetBlock);
+                CFGBlock* takenBlk = B->successorFor(jcc->targetBlock());
                 const bool takenInside = takenBlk && L->contains(takenBlk);
                 const bool bothInside = in0 && in1;
                 if (isRangeCheck ? !takenInside : !bothInside) {
@@ -590,7 +590,7 @@ size_t unswitchInvariantGuards(CFG& cfg, AnalysisManager& am) {
             if (!chosen.guard || L->depth() > chosen.loop->depth()) {
                 chosen.loop = L;
                 chosen.guard = B;
-                chosen.takenArm = jcc->targetBlock;
+                chosen.takenArm = jcc->targetBlock();
                 chosen.cmp = isRangeCheck ? synthCmp : *cmp;
                 chosen.jccOp = isRangeCheck ? synthJcc : jcc->op;
                 // A range check's synthesized operands are required to dominate the loop

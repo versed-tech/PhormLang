@@ -407,7 +407,7 @@ void splitPlannedLoops(CFG& cfg, VRegMinter& minter, std::vector<AccLoopPlan>& p
             splitAccumulatorChain(minter, lp, c, comb, newPhis, fnName);
         comb.ir->instructions.push_back(Instr::jmp(lp.exitTo->irBlock));
         for (Instruction& in : lp.exiting->irBlock->instructions)
-            if (in.targetBlock == lp.exitTo->irBlock) in.targetBlock = comb.ir;
+            if (in.targetBlock() == lp.exitTo->irBlock) in.setTargetBlock(comb.ir);
         splits.push_back({lp.exiting, comb.cfgb});
         lp.combine = comb.cfgb;
     }

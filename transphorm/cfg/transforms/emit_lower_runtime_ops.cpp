@@ -174,12 +174,12 @@ Instruction makeAddr(const JitEmitContext& emitCtx, VReg rd, const InstrOperand&
         Instruction lea{Op::LEA_R};   // no base, no index: the RIP form (toEncoder)
         lea.rd = rd;
         lea.size = 8;
-        lea.operand = target;
+        lea.setOperand(target);
         return lea;
     }
     Instruction mov = Instr::mov_ri(rd, 0);
     mov.size = 8;
-    mov.operand = target;
+    mov.setOperand(target);
     return mov;
 }
 
@@ -193,7 +193,7 @@ bool isSelfRegMove(const Instruction& in) {
 // jitFixupValue, or a relocation's symbol + addend).
 void lower_addr_sentinel(LowerCtx& ctx) {
     ctx.replaceInstrWith({
-        makeAddr(ctx.emitCtx, ctx.instr.rd, ctx.instr.operand),
+        makeAddr(ctx.emitCtx, ctx.instr.rd, ctx.instr.operand()),
     });
 }
 
@@ -263,14 +263,14 @@ void lower_tls_addr(LowerCtx& ctx) {
         seq.push_back(makeAddr(ctx.emitCtx, rd, OpndTlsDisp{}));
         seq.push_back(Instr::load_rm(rd, rd, 0, 8, false));
         Instruction load = Instr::load_rm(rd, rd, 0, 8, false);
-        std::get<OpndAddr>(load.operand).seg = kTcbSeg;
+        load.operandIf<OpndAddr>()->seg = kTcbSeg;
         seq.push_back(load);
     } else {
         Instruction load{Op::MOV_RM};
         load.rd  = rd;
         load.size = 8;
         // Absolute (no base): SIB.base=101 + mandatory disp32, the displacement a fixup.
-        load.operand = OpndTlsSlot{kTcbSeg};
+        load.setOperand(OpndTlsSlot{kTcbSeg});
         seq.push_back(load);
     }
 
@@ -282,14 +282,14 @@ void lower_tls_addr(LowerCtx& ctx) {
 #ifdef _WIN32
         Instruction add = Instr::add_ri(rd, rd, 0);
         add.size = 8;
-        add.operand = OpndTls{tls.module, tls.offset};
+        add.setOperand(OpndTls{tls.module, tls.offset});
         seq.push_back(add);
 #else
         Instruction add{Op::ADD_RM};   // rd = rs1 + [rip + disp32]: no base, no index
         add.rd = rd;
         add.rs1 = rd;
         add.size = 8;
-        add.operand = OpndTls{tls.module, 0};
+        add.setOperand(OpndTls{tls.module, 0});
         seq.push_back(add);
         if (tls.offset != 0) {
             Instruction off = Instr::add_ri(rd, rd, tls.offset);
@@ -329,7 +329,7 @@ void lower_func_id_imm32(LowerCtx& ctx) {
     if (targetId == UINT32_MAX) {
         throw std::runtime_error(
             std::string("lower_func_id_imm32 : target '")
-            + ctx.instr.funcName.c_str()
+            + ctx.instr.funcName().c_str()
             + "' not in dispatch table");
     }
 #ifndef _WIN32
@@ -337,14 +337,14 @@ void lower_func_id_imm32(LowerCtx& ctx) {
         Instruction load{Op::MOV_RM};
         load.rd = ctx.instr.rd;
         load.size = 4;
-        load.operand = OpndFuncId{targetId};
+        load.setOperand(OpndFuncId{targetId});
         ctx.replaceInstrWith({std::move(load)});
         return;
     }
 #endif
     Instruction mov = Instr::mov_ri(ctx.instr.rd, 0);
     mov.size = 4;
-    mov.operand = OpndFuncId{targetId};
+    mov.setOperand(OpndFuncId{targetId});
     ctx.replaceInstrWith({std::move(mov)});
 }
 
@@ -353,12 +353,12 @@ void lower_func_id_imm32(LowerCtx& ctx) {
 // split, no shadow space.
 void lower_switch_br(LowerCtx& ctx) {
     VReg tagReg = ctx.instr.rs1;
-    if (!ctx.instr.targetBlock) {
+    if (!ctx.instr.targetBlock()) {
         throw std::runtime_error("lower_switch_br : null default target");
     }
     InstrVec seq;
-    seq.reserve(ctx.instr.switchCases.size() * 2 + 1);
-    for (const auto& c : ctx.instr.switchCases) {
+    seq.reserve(ctx.instr.switchCases().size() * 2 + 1);
+    for (const auto& c : ctx.instr.switchCases()) {
         if (!c.target) {
             throw std::runtime_error("lower_switch_br : case has null target");
         }
@@ -370,7 +370,7 @@ void lower_switch_br(LowerCtx& ctx) {
         seq.push_back(cmp);
         seq.push_back(Instr::je(c.target));
     }
-    seq.push_back(Instr::jmp(ctx.instr.targetBlock));
+    seq.push_back(Instr::jmp(ctx.instr.targetBlock()));
     ctx.replaceInstrWith(std::move(seq));
 }
 
@@ -429,21 +429,21 @@ void lower_call_direct(LowerCtx& ctx) {
     if (funcId == UINT32_MAX) {
         throw std::runtime_error(
             std::string("lower_call_direct : callTarget missing or unresolved for '")
-            + ctx.instr.funcName.c_str() + "' ("
-            + (ctx.instr.callTarget ? "callTarget set, funcId=UINT32_MAX" : "callTarget=null")
+            + ctx.instr.funcName().c_str() + "' ("
+            + (ctx.instr.callTarget() ? "callTarget set, funcId=UINT32_MAX" : "callTarget=null")
             + ") in '" + ctx.func.name.c_str() + "'");
     }
-    if (ctx.instr.callTarget && ctx.instr.callTarget->kind == CallableInfo::ImplKind::INTRINSIC &&
+    if (ctx.instr.callTarget() && ctx.instr.callTarget()->kind == CallableInfo::ImplKind::INTRINSIC &&
         emitCtx.funcTable &&
-        emitCtx.funcTable->getEntry(ctx.instr.callTarget->funcId) == nullptr) {
+        emitCtx.funcTable->getEntry(ctx.instr.callTarget()->funcId) == nullptr) {
         // NAMED, because the bare message sent two readers in a row to the wrong
         // intrinsic. "An interpreter-only intrinsic" describes a class; which one it was
         // is the only part that tells you whether it needs a dispatch entry, and the
         // caller's own name is what locates the source line.
         throw std::runtime_error(
-            std::string("lower_call_direct : '") + ctx.instr.funcName.c_str()
+            std::string("lower_call_direct : '") + ctx.instr.funcName().c_str()
             + "' is an interpreter-only intrinsic (no dispatch-table entry for funcId "
-            + std::to_string(ctx.instr.callTarget->funcId) + ")");
+            + std::to_string(ctx.instr.callTarget()->funcId) + ")");
     }
     const VReg r10 = InstrAccess::kCallDispatchScratch;   // every clobber mask counts it
     VReg r11 = physGpr(x64::R11);
@@ -508,7 +508,7 @@ void lower_call_direct(LowerCtx& ctx) {
     seq.push_back(makeAddr(emitCtx, r10, OpndTableEntry{funcId, true}));
     seq.push_back(Instr::mov_rm(r10, r10, 0));
     Instruction call = Instr::call_r(r10);
-    call.callTarget = ctx.instr.callTarget;   // for the listing, which names the callee
+    call.setCallTarget(ctx.instr.callTarget());   // for the listing, which names the callee
     seq.push_back(std::move(call));
     ctx.replaceInstrWith(std::move(seq));
 }
@@ -554,11 +554,11 @@ void lower_call_indirect(LowerCtx& ctx) {
 // CALL, which would be wrong for a tail jmp.
 void lower_tail_jmp(LowerCtx& ctx) {
     const JitEmitContext& emitCtx = ctx.emitCtx;
-    if (!ctx.instr.callTarget || ctx.instr.callTarget->funcId == UINT32_MAX) {
+    if (!ctx.instr.callTarget() || ctx.instr.callTarget()->funcId == UINT32_MAX) {
         throw std::runtime_error(
             "lower_tail_jmp : callTarget missing or unresolved");
     }
-    uint32_t funcId = ctx.instr.callTarget->funcId;
+    uint32_t funcId = ctx.instr.callTarget()->funcId;
     const VReg r10 = InstrAccess::kCallDispatchScratch;   // every clobber mask counts it
     VReg r11 = physGpr(x64::R11);
 
@@ -590,7 +590,7 @@ void lower_tail_jmp(LowerCtx& ctx) {
     seq.push_back(makeAddr(emitCtx, r10, OpndTableEntry{funcId, false}));
     seq.push_back(Instr::mov_rm(r10, r10, 0));
     Instruction jmp = Instr::jmp_r(r10);
-    jmp.callTarget = ctx.instr.callTarget;   // for the listing, which names the callee
+    jmp.setCallTarget(ctx.instr.callTarget());   // for the listing, which names the callee
     seq.push_back(std::move(jmp));
     ctx.replaceInstrWith(std::move(seq));
 }
@@ -1051,10 +1051,10 @@ void lower_preempt_check(LowerCtx& ctx) {
         size_t j = 0;
         while (j < ci.size() && ci[j].op == OpRegistry::NOP) ++j;
         if (j < ci.size() && ci[j].op == Op::X86_JNE) {
-            unwind = ci[j].targetBlock;
+            unwind = ci[j].targetBlock();
             ci[j] = Instr::nop();   // in place: the tail keeps its own instructions' count
         } else if (j < ci.size() && ci[j].op == Op::X86_JE) {
-            BasicBlock* onward = ci[j].targetBlock;
+            BasicBlock* onward = ci[j].targetBlock();
             for (BasicBlock* s : origSucc)
                 if (s != onward) unwind = s;
             if (!unwind)

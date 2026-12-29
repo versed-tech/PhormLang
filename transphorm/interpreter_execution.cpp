@@ -367,7 +367,7 @@ static int64_t invokeNative(void* marshalStub, MarshalCtx& mctx, bool needsMarsh
 void Interpreter::callJitCode(ExecutionContext& ctx, Instruction& instr,
                               void* jitCode, bool managesShadow) {
     JIT_DEBUG_PRINT("CALL fn=%s jitCode=%p managesShadow=%d numArgs=%zu\n",
-            instr.funcName.c_str(), jitCode, (int)managesShadow, instr.callArgs.size());
+            instr.funcName().c_str(), jitCode, (int)managesShadow, instr.callArgs.size());
     MarshalCtx mctx = {};
     mctx.fn = jitCode;
     bool fpReturn = instr.isResultFP();
@@ -387,10 +387,10 @@ void Interpreter::callJitCode(ExecutionContext& ctx, Instruction& instr,
     mctx.xmmMask = instr.xmmArgMask;
     mctx.overflowArgs = reinterpret_cast<int64_t*>(
         ctx.cpu.gpr[x64::RSP] + x64::SHADOW_SPACE_SIZE);
-    mctx.numOverflow = instr.numStackArgs;
+    mctx.numOverflow = instr.numStackArgs();
     mctx.isVariadic = instr.hasFlag(FLAG_CALL_VARIADIC) ? 1 : 0;
 
-    bool needsMarshal = instr.xmmArgMask || fpReturn || instr.numStackArgs > 0;
+    bool needsMarshal = instr.xmmArgMask || fpReturn || instr.numStackArgs() > 0;
     result = invokeNative(getJitMarshalStub(), mctx, needsMarshal, mctx.regArgs);
 #else
     // SysV: CCLowering's COPYs already placed the classified register args in
@@ -414,8 +414,8 @@ void Interpreter::callJitCode(ExecutionContext& ctx, Instruction& instr,
     mctx.numXmm = numXmm;
     // Overflow args live where codegen stored them: [RSP + SHADOW_SPACE_SIZE]
     // (SHADOW is 0 on SysV), in stackOrd (source) order.
-    mctx.numStack = instr.numStackArgs;
-    mctx.stackArgs = instr.numStackArgs > 0
+    mctx.numStack = instr.numStackArgs();
+    mctx.stackArgs = instr.numStackArgs() > 0
         ? reinterpret_cast<int64_t*>(ctx.cpu.gpr[x64::RSP] + x64::SHADOW_SPACE_SIZE)
         : nullptr;
 
@@ -432,9 +432,9 @@ void Interpreter::callJitCode(ExecutionContext& ctx, Instruction& instr,
     // registers and the IR that follows the call reads whichever ones its own
     // classification chose.
     const bool aggPairReturn =
-        instr.callReturnType && instr.callReturnType->isPairSizedAggregate();
+        instr.callReturnType() && instr.callReturnType()->isPairSizedAggregate();
 
-    bool needsMarshal = numXmm > 0 || fpReturn || instr.numStackArgs > 0 ||
+    bool needsMarshal = numXmm > 0 || fpReturn || instr.numStackArgs() > 0 ||
                         numGpr > 4 || aggPairReturn;
     result = invokeNative(getJitMarshalStub(), mctx, needsMarshal, mctx.gpr);
 #endif
@@ -460,8 +460,8 @@ void Interpreter::callJitCode(ExecutionContext& ctx, Instruction& instr,
         ctx.cpu.vec[x64::XMM_RET_REG].i64[0] = result;
     } else {
         ctx.cpu.gpr[x64::RAX] = result;
-        if (x64::isPhysicalIndex(instr.callResult)) {
-            ctx.cpu.gpr[hwIndex(instr.callResult)] = result;
+        if (x64::isPhysicalIndex(instr.callResult())) {
+            ctx.cpu.gpr[hwIndex(instr.callResult())] = result;
         }
         canonicalizeCallResult(ctx, instr);
     }
@@ -475,8 +475,8 @@ void Interpreter::canonicalizeCallResult(ExecutionContext& ctx,
     // Safe only because every caller of THIS entry point has already copied
     // RAX into callResult; the actor intercept has not, so it canonicalizes
     // RAX alone via canonicalizeNarrowValue.
-    if (x64::isPhysicalIndex(instr.callResult))
-        canonicalizeNarrowValue(ctx.cpu.gpr[hwIndex(instr.callResult)], instr);
+    if (x64::isPhysicalIndex(instr.callResult()))
+        canonicalizeNarrowValue(ctx.cpu.gpr[hwIndex(instr.callResult())], instr);
 }
 
 // Effective address [gpr[base] + gpr[index]*scale + disp] shared by
@@ -1895,7 +1895,7 @@ void Interpreter::executeInstr(ExecutionContext& ctx, Instruction& instr) {
     case Op::X86_JA:  case Op::X86_JAE:
     case Op::X86_JS:  case Op::X86_JNS: {
         if (evalCond(ctx.cpu.flags, instr.op)) {
-            ctx.pc = instr.targetBlock;
+            ctx.pc = instr.targetBlock();
             ctx.instrIndex = 0;
             return;  // Don't increment instrIndex
         }
@@ -1950,7 +1950,7 @@ void Interpreter::executeInstr(ExecutionContext& ctx, Instruction& instr) {
     // === GPR Control Flow ===
     case Op::X86_JMP: {
         // Unconditional jump
-        ctx.pc = instr.targetBlock;
+        ctx.pc = instr.targetBlock();
         ctx.instrIndex = 0;
         return;  // Don't increment instrIndex
     }

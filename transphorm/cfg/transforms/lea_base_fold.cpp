@@ -89,7 +89,7 @@ size_t foldLeaBaseIntoMem(Function& fn, LeaFoldStage stage, bool retInGprs) {
         if (InstrAccess::isRdUse(in.op) && in.rd == P && !in.isRdFP()) return true;   // store base
         for (size_t a = 0; a < in.callArgs.size(); ++a)
             if (in.callArgs[a] == P && !((in.xmmArgMask >> a) & 1u)) return true;
-        return in.op == OpRegistry::RETURN && in.retValue == P && !in.hasFlag(FLAG_RESULT_FP);
+        return in.op == OpRegistry::RETURN && in.retValue() == P && !in.hasFlag(FLAG_RESULT_FP);
     };
     // Can `m` take [B + C] in place of P: one of the mem ops below, P its base and
     // nowhere else, the summed displacement still an int32? The new address in `out`.

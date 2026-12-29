@@ -1445,7 +1445,7 @@ VReg IRGen::emitCallOrInline(const CallableInfo* callable,
     // decided in ONE place; a second spelling of that decision here could
     // disagree with the callee.
     const TypeInfo::ConstPointer retTy = callable ? callable->returnType() : nullptr;
-    std::vector<VReg> regs;
+    VRegArgs regs;
     std::vector<TypeInfo::ConstPointer> types;
     for (const auto& a : srcArgs) { regs.push_back(a.reg); types.push_back(a.type); }
 
@@ -2447,7 +2447,7 @@ VReg IRGen::genQuoteFillLift(const Node& expr, size_t fi) {
         liftCall = callables_.builtins().syn_str_lit;
         VReg fillReg = genExpr(*fillExpr, nullptr, NO_REG);
         VReg liftReg = allocGprFor(syntaxType);
-        std::vector<VReg> liftArgs = {fillReg};
+        VRegArgs liftArgs = {fillReg};
         std::vector<TypeInfo::ConstPointer> liftArgTypes = {b.t_char_ptr};
         emit(Instr::call(liftCall, liftArgs, std::move(liftArgTypes),
                          liftReg, false, currentScopeId(), nullptr));
@@ -2524,7 +2524,7 @@ VReg IRGen::genQuoteFillLift(const Node& expr, size_t fi) {
     }
 
     VReg liftReg = allocGprFor(syntaxType);
-    std::vector<VReg> liftArgs = {fillReg};
+    VRegArgs liftArgs = {fillReg};
     std::vector<TypeInfo::ConstPointer> liftArgTypes = {liftParamType};
     emit(Instr::call(liftCall, liftArgs, std::move(liftArgTypes),
                      liftReg, false, currentScopeId(), nullptr));
@@ -2598,7 +2598,7 @@ VReg IRGen::genQuoteExpr(const Node& expr) {
     emit(Instr::mov_ri(tidReg, static_cast<int64_t>(templateHash)));
 
     // Lift each fill into a Syntax handle.
-    std::vector<VReg> liftedRegs;
+    VRegArgs liftedRegs;
     liftedRegs.reserve(q.fillExprs.size());
     for (size_t fi = 0; fi < q.fillExprs.size(); ++fi) {
         liftedRegs.push_back(genQuoteFillLift(expr, fi));
@@ -2628,7 +2628,7 @@ VReg IRGen::genQuoteExpr(const Node& expr) {
     emit(Instr::mov_ri(nReg, static_cast<int64_t>(nFills)));
 
     VReg result = allocGprFor(syntaxType);
-    std::vector<VReg> args = {tidReg, nReg, bufReg};
+    VRegArgs args = {tidReg, nReg, bufReg};
     std::vector<TypeInfo::ConstPointer> argTypes = {
         b.t_i64, b.t_size_t, types_.registerPointer(syntaxType)};
     emit(Instr::call(callables_.builtins().syn_instantiate, args,
@@ -3151,7 +3151,7 @@ VReg IRGen::genForeignPtrBind(const TypeInfo& fnPtrType, VReg addrReg) {
     emit(Instr::func_addr(site, funcIdReg));
 
     VReg resultReg = allocGprWord();
-    std::vector<VReg> args = {funcIdReg, addrReg};
+    VRegArgs args = {funcIdReg, addrReg};
     std::vector<TypeInfo::ConstPointer> argTypes = {
         types_.builtins().t_i64, types_.builtins().t_byte_ptr};
     emit(Instr::call(callables_.builtins().bind_foreign, args, std::move(argTypes),
@@ -3262,7 +3262,7 @@ VReg IRGen::genIdentifier(const Node& expr) {
 // =========================================================================
 // See the declaration.
 IRGen::CallConv IRGen::beginCall(const CallableInfo* callee,
-                                 std::vector<VReg>& args,
+                                 VRegArgs& args,
                                  std::vector<TypeInfo::ConstPointer>& argTypes,
                                  TypeInfo::ConstPointer returnType, const Dest& dest) {
     // Order is load-bearing:
@@ -3312,9 +3312,9 @@ VReg IRGen::finishCall(CallConv& conv, TypeInfo::ConstPointer returnType) {
         conv.result != NO_REG && currentBlock_ && !currentBlock_->instructions.empty()) {
         Instruction& call = currentBlock_->instructions.back();
         if (isCallOp(call.op) &&
-            call.callResult == conv.result && !call.callArgs.empty() &&
+            call.callResult() == conv.result && !call.callArgs.empty() &&
             call.callArgs[0] == conv.result) {
-            call.callResult = NO_REG;
+            call.setCallResult(NO_REG);
         }
     }
     stampCallReturnCanon(returnType, conv.aggRet);
@@ -3350,7 +3350,7 @@ VReg IRGen::finishCall(CallConv& conv, TypeInfo::ConstPointer returnType) {
 }
 
 VReg IRGen::emitCallReturning(const CallableInfo* callee,
-                              std::vector<VReg>& args,
+                              VRegArgs& args,
                               std::vector<TypeInfo::ConstPointer>& argTypes,
                               TypeInfo::ConstPointer returnType,
                               int64_t scopeId,
@@ -3373,7 +3373,7 @@ VReg IRGen::emitCallReturning(const CallableInfo* callee,
 
 // See the declaration.
 void IRGen::splitAggregateArgs([[maybe_unused]] const CallableInfo* callee,   // SysV only
-                               std::vector<VReg>& args,
+                               VRegArgs& args,
                                std::vector<TypeInfo::ConstPointer>& argTypes) {
 #ifndef _WIN32
     // See the declaration. A null callee is an INDIRECT call (closure, function
@@ -3411,7 +3411,7 @@ void IRGen::splitAggregateArgs([[maybe_unused]] const CallableInfo* callee,   //
     sysv::classifyArgList(types_, argTypes.data(), argTypes.size(), callee, /*hasSret=*/false,
                           cls, loc);
 
-    std::vector<VReg> outArgs;
+    VRegArgs outArgs;
     std::vector<TypeInfo::ConstPointer> outTypes;
     outArgs.reserve(args.size() + 2);
     outTypes.reserve(argTypes.size() + 2);
@@ -3470,7 +3470,7 @@ static Flag kTraceArgStaging{"trace-arg-staging", FlagTier::Debug, CacheImpact::
 
 // See the declaration.
 void IRGen::stageMemoryArgs(const CallableInfo* callee,
-                            const std::vector<VReg>& args,
+                            const VRegArgs& args,
                             const std::vector<TypeInfo::ConstPointer>& argTypes) {
 #ifndef _WIN32
     // Same callee gate as splitAggregateArgs, for the same reason: an INTRINSIC
@@ -3654,7 +3654,7 @@ void IRGen::emitAggregateReturnStores(VReg dest, TypeInfo::ConstPointer type) {
 }
 
 VReg IRGen::prepareCallResult(TypeInfo::ConstPointer returnType,
-                              std::vector<VReg>& args,
+                              VRegArgs& args,
                               std::vector<TypeInfo::ConstPointer>& argTypes,
                               bool& resultIsFP, const Dest& dest, int32_t& owned) {
     resultIsFP = false;
@@ -4399,7 +4399,7 @@ VReg IRGen::genUserDefinedBinaryOp(const Node& expr, const Dest& dest, int32_t& 
     // Prepare call arguments
     TypeInfo::ConstPointer lhsType = lhsExpected ? lhsExpected : getExprType(*binary.left);
     TypeInfo::ConstPointer rhsType = rhsExpected ? rhsExpected : getExprType(*binary.right);
-    std::vector<VReg> args = {lhsReg, rhsReg};
+    VRegArgs args = {lhsReg, rhsReg};
     std::vector<TypeInfo::ConstPointer> argTypes = {lhsType, rhsType};
 
     // Allocate result register (or hidden return pointer for large types)
@@ -5200,7 +5200,7 @@ VReg IRGen::genUnary(const Node& expr, const Dest& dest, int32_t& owned) {
         TypeInfo::ConstPointer operandType = expectedType ? expectedType : getExprType(*unary.operand);
 
         // Prepare call arguments (single operand)
-        std::vector<VReg> args = {operandReg};
+        VRegArgs args = {operandReg};
         std::vector<TypeInfo::ConstPointer> argTypes = {operandType};
 
         // Allocate result register (or hidden return pointer for large types)
@@ -5759,7 +5759,7 @@ VReg IRGen::genConstructorCall(const Node& expr, const Dest& dest, int32_t& owne
 
     // Evaluate user args. The new-form ctor signature is `[T, ...args]`,
     // so user arg types live at signature[1..].
-    std::vector<VReg> userArgs;
+    VRegArgs userArgs;
     std::vector<TypeInfo::ConstPointer> userArgTypes;
     for (size_t i = 0; i < call.args.size(); ++i) {
         TypeInfo::ConstPointer paramType = ctor->signature[i + 1];
@@ -5929,7 +5929,7 @@ VReg IRGen::genActorSend(const Node& expr) {
     auto msgType = (callSig.size() >= 3) ? callSig[2] : getExprType(*call.args[1]);
     auto& b = types_.builtins();
     const SentMessage msg = genSentMessage(*call.args[1], msgType, "send");
-    std::vector<VReg> argRegs = {handleReg, msg.word, msg.dropFn, msg.boxed};
+    VRegArgs argRegs = {handleReg, msg.word, msg.dropFn, msg.boxed};
     std::vector<TypeInfo::ConstPointer> argTypes = {b.t_i64, b.t_i64, b.t_byte_ptr, b.t_i64};
     VReg dummyResult = allocGprWord();   // __actor_send returns nothing
     emit(Instr::call(callables_.builtins().actor_send, argRegs, std::move(argTypes), dummyResult, false, 0, nullptr));
@@ -6099,7 +6099,7 @@ VReg IRGen::genIndexOperatorCall(const Node& expr, const Dest& dest, int32_t& ow
     TypeInfo::ConstPointer selfExpected = resolved->signature[1];
     VReg selfReg = genParamArgument(*call.callee, selfExpected, resolved, 0, false);
 
-    std::vector<VReg> args = {selfReg};
+    VRegArgs args = {selfReg};
     std::vector<TypeInfo::ConstPointer> argTypes = {selfExpected};
 
     for (size_t i = 0; i < call.args.size(); ++i) {
@@ -6210,7 +6210,7 @@ void IRGen::genCalleePointers(const Node& expr, bool isDirectCall, bool isClosur
 // For hasDestructor types, pass address (by-reference) unless calling extern
 void IRGen::genCallArguments(const Node& expr,
                              const std::vector<TypeInfo::ConstPointer>& signature,
-                             std::vector<VReg>& argRegs,
+                             VRegArgs& argRegs,
                              std::vector<TypeInfo::ConstPointer>& argTypes) {
     const auto& call = expr.call;
     bool isExternCall = call.resolvedCallable && call.resolvedCallable->kind == CallableInfo::ImplKind::EXTERN;
@@ -6269,7 +6269,7 @@ VReg IRGen::genCall(const Node& expr, const Dest& dest, int32_t& owned) {
     VReg envPtrReg = NO_REG;  // For closures: environment pointer
     genCalleePointers(expr, isDirectCall, isClosureCall, funcPtrReg, envPtrReg);
 
-    std::vector<VReg> argRegs;
+    VRegArgs argRegs;
     std::vector<TypeInfo::ConstPointer> argTypes;
     genCallArguments(expr, signature, argRegs, argTypes);
 
@@ -7307,7 +7307,7 @@ VReg IRGen::emitMonitorInstall(VReg handleReg, const Node& closureArg,
     VReg closureReg = takeOwnershipSmallHandle(closureArg, closureType);
     VReg watcherReg = allocGprWord();   // actor handle
     {
-        std::vector<VReg> selfArgs;
+        VRegArgs selfArgs;
         std::vector<TypeInfo::ConstPointer> selfArgTypes = {types_.builtins().t_void};
         emit(Instr::call(callables_.builtins().actor_self, selfArgs, std::move(selfArgTypes),
                          watcherReg, false, 0, nullptr));
@@ -7316,7 +7316,7 @@ VReg IRGen::emitMonitorInstall(VReg handleReg, const Node& closureArg,
     emit(Instr::func_addr(thunk, thunkAddrReg));
 
     VReg resultReg = allocGprWord();      // monitor ref (i64)
-    std::vector<VReg> instArgs = {handleReg, watcherReg, thunkAddrReg, closureReg};
+    VRegArgs instArgs = {handleReg, watcherReg, thunkAddrReg, closureReg};
     std::vector<TypeInfo::ConstPointer> instArgTypes = {
         types_.builtins().t_i64, types_.builtins().t_i64,
         types_.builtins().t_i64, types_.builtins().t_i64};
@@ -7957,7 +7957,7 @@ VReg IRGen::genIndex(const Node& expr, int32_t& owned) {
         TypeInfo::ConstPointer selfExpected = resolved->signature[1];
         VReg selfReg = genParamArgument(*indexData.array, selfExpected, resolved, 0, false);
 
-        std::vector<VReg> args = {selfReg};
+        VRegArgs args = {selfReg};
         std::vector<TypeInfo::ConstPointer> argTypes = {selfExpected};
 
         for (size_t i = 0; i < indexData.indices.size(); ++i) {
@@ -9157,7 +9157,7 @@ VReg IRGen::genRecvIntrinsic(TypeInfo::ConstPointer actualReturnType, int32_t& o
     // __coro_recv returns raw bits in a GPR -- declared i64, so a full word
     // whatever the coroutine's message type turns out to be.
     VReg gprReg = allocGprWord();
-    std::vector<VReg> recvArgs = {};
+    VRegArgs recvArgs = {};
     std::vector<TypeInfo::ConstPointer> recvArgTypes = {};
     emit(Instr::call(callables_.builtins().coro_recv, recvArgs, std::move(recvArgTypes), gprReg, false, 0, nullptr));
     // The result is OWNED, so whatever consumes it takes it and an unconsumed one is
@@ -9207,7 +9207,7 @@ VReg IRGen::genFpMathIntrinsic(ISymbol name, TypeInfo::ConstPointer type,
     else if (name == ISYM("__copysign")) kind = Kind::Copysign;
     else return NO_REG;
     const bool f64 = isDoubleType(type);
-    std::vector<VReg> x;
+    VRegArgs x;
     for (const auto& a : args) x.push_back(genExpr(*a, type, NO_REG));
     const int64_t sign = fpSignBit(type);
     const int64_t magnitude = f64 ? ~sign : (~sign & int64_t(0xFFFFFFFF));
@@ -9458,7 +9458,7 @@ VReg IRGen::genCoroHandleArg(const Node& argNode) {
 VReg IRGen::emitCoroStatusCall(const Node& argNode) {
     VReg coroReg = genCoroHandleArg(argNode);
     VReg statusReg = allocGprWord();   // intrinsic declared to return i64
-    std::vector<VReg> statusArgs = {coroReg};
+    VRegArgs statusArgs = {coroReg};
     std::vector<TypeInfo::ConstPointer> statusArgTypes = {types_.builtins().t_i64};
     emit(Instr::call(callables_.builtins().coro_status, statusArgs, std::move(statusArgTypes), statusReg, false, -1, nullptr));
     freeGpr(coroReg);
@@ -9534,7 +9534,7 @@ VReg IRGen::genCoroResume(const IntrinsicArgs& args) {
     emit(Instr::mov_ri(offsetReg, static_cast<int64_t>(payloadOffset)));
     emit(Instr::mov_ri(sizeReg, static_cast<int64_t>(payloadSize)));
 
-    std::vector<VReg> resumeArgs = {coroReg, resultSlot, offsetReg, sizeReg};
+    VRegArgs resumeArgs = {coroReg, resultSlot, offsetReg, sizeReg};
     std::vector<TypeInfo::ConstPointer> resumeArgTypes = {
         types_.builtins().t_i64, types_.builtins().t_byte_ptr,
         types_.builtins().t_i64, types_.builtins().t_i64
@@ -9585,7 +9585,7 @@ VReg IRGen::genActorHandleArg(const Node& argNode) {
 
 VReg IRGen::emitActorHandleCall(const CallableInfo* target, const IntrinsicArgs& args,
                                 bool hasResult) {
-    std::vector<VReg> callArgs = {genActorHandleArg(*args[0])};
+    VRegArgs callArgs = {genActorHandleArg(*args[0])};
     for (size_t i = 1; i < args.size(); ++i)
         callArgs.push_back(genExpr(*args[i], nullptr, NO_REG));
     // The intrinsics are declared to return i64; one without a result still needs a
@@ -9716,7 +9716,7 @@ VReg IRGen::genActorDemonitor(const IntrinsicArgs& args) {
 
     VReg resultReg = allocGprWord();   // intrinsic declared to return i64
     {
-        std::vector<VReg> dArgs = {handleReg, refReg, slotReg};
+        VRegArgs dArgs = {handleReg, refReg, slotReg};
         std::vector<TypeInfo::ConstPointer> dArgTypes = {
             types_.builtins().t_i64,
             types_.builtins().t_i64,
@@ -9731,7 +9731,7 @@ VReg IRGen::genActorDemonitor(const IntrinsicArgs& args) {
     // above). So we don't need an explicit branch on resultReg.
     (void)slotOff;
     {
-        std::vector<VReg> dropArgs = {slotReg};
+        VRegArgs dropArgs = {slotReg};
         std::vector<TypeInfo::ConstPointer> dropArgTypes = {
             types_.builtins().t_byte_ptr};
         emitVoidCall(callables_.builtins().destroy_closure,
@@ -9759,7 +9759,7 @@ VReg IRGen::genCoroSend(const IntrinsicArgs& args) {
     // a sent variable moved), and the runtime drops one nobody receives (the coroutine dies
     // first, or this send is rejected).
     const SentMessage msg = genSentMessage(*args[1], valueType, "send");
-    std::vector<VReg> sendArgs = {coroReg, msg.word, msg.dropFn, msg.boxed};
+    VRegArgs sendArgs = {coroReg, msg.word, msg.dropFn, msg.boxed};
     std::vector<TypeInfo::ConstPointer> sendArgTypes = {
         types_.builtins().t_i64, types_.builtins().t_i64,
         types_.builtins().t_byte_ptr, types_.builtins().t_i64};
@@ -9785,7 +9785,7 @@ VReg IRGen::genIntrinsic(const CallableInfo* resolved, const NodeList& args) {
     // Get expected parameter types from signature for auto-deref
     // signature[0] = return type, signature[1..n] = parameter types
     const auto& signature = resolved->signature;
-    std::vector<VReg> argRegs;
+    VRegArgs argRegs;
     std::vector<TypeInfo::ConstPointer> argTypes;
     for (size_t i = 0; i < args.size(); ++i) {
         // Pass expected type for auto-deref (e.g., loop variable T* -> T)
@@ -9837,8 +9837,8 @@ VReg IRGen::genIntrinsic(const CallableInfo* resolved, const NodeList& args) {
 
 void IRGen::emit(Instruction instr) {
     assert(currentBlock_ != nullptr);
-    if (!callableOwnedBy(instr.callTarget, callables_)) {
-        throwForeignCallable(instr.callTarget, callables_, std::string("IRGen::emit in '")
+    if (!callableOwnedBy(instr.callTarget(), callables_)) {
+        throwForeignCallable(instr.callTarget(), callables_, std::string("IRGen::emit in '")
             + (currentFunc_ ? currentFunc_->name.c_str() : "?") + "'");
     }
 
@@ -10039,7 +10039,7 @@ void IRGen::stampCallReturnCanon(TypeInfo::ConstPointer returnType, PendingAggRe
     if (aggRet.active && currentBlock_ && !currentBlock_->instructions.empty()) {
         Instruction& aggCall = currentBlock_->instructions.back();
         if (isCallOp(aggCall.op)) {
-            aggCall.callResult = NO_REG;
+            aggCall.setCallResult(NO_REG);
             // The LEA goes between the call and the stores when the slot is
             // ours, so the address is materialised AFTER the call and nothing
             // has to survive it.

@@ -116,7 +116,8 @@ struct InstrAccess {
         // CALL arguments or PHI's per-predecessor inputs -- both uses.
         for (auto& arg : instr.callArgs)
             if (arg != NO_REG) f(arg);
-        if (instr.op == OpRegistry::RETURN && instr.retValue != NO_REG) f(instr.retValue);
+        if (instr.op == OpRegistry::RETURN)
+            if (auto* value = instr.retValueSlot(); value && *value != NO_REG) f(*value);
         // Post-3-address, an RMW op's first source is in rs1, so rd is purely a def --
         // the invariant strict-SSA construction and chordal coloring rely on.
     }
@@ -751,14 +752,14 @@ struct InstrAccess {
     template <typename F>
     static void forEachSuccessor(const Instruction& instr, F&& f) {
         if (instr.op == OpRegistry::SWITCH_BR) {
-            if (instr.targetBlock) f(instr.targetBlock);
-            for (const auto& c : instr.switchCases) {
+            if (instr.targetBlock()) f(instr.targetBlock());
+            for (const auto& c : instr.switchCases()) {
                 if (c.target) f(c.target);
             }
             return;
         }
-        if (isJumpOp(instr.op) && instr.targetBlock) {
-            f(instr.targetBlock);
+        if (isJumpOp(instr.op) && instr.targetBlock()) {
+            f(instr.targetBlock());
         }
     }
 

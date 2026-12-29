@@ -85,10 +85,10 @@ std::string actorBodySummary(const Function& f) {
     for (const auto& blk : f.blocks)
         if (blk)
             for (const Instruction& in : blk->instructions) {
-                if (in.op != OpRegistry::CALL || !chargingCandidate(in.callTarget) || !seen.insert(in.callTarget).second)
+                if (in.op != OpRegistry::CALL || !chargingCandidate(in.callTarget()) || !seen.insert(in.callTarget()).second)
                     continue;
                 if (seen.size() > 1) out += ", ";
-                out += qualifiedCallName(in.callTarget).c_str();
+                out += qualifiedCallName(in.callTarget()).c_str();
             }
     return out + "]";
 }
@@ -141,8 +141,8 @@ CallableInfo* chargingCallable(CallableRegistry& callables, const CallableInfo* 
 }
 
 void retargetCall(Instruction& call, CallableInfo* target) {
-    call.callTarget = target;
-    call.funcName = qualifiedCallName(target);
+    call.setCallTarget(target);
+    call.setFuncName(qualifiedCallName(target));
 }
 
 void verifyPlainBodiesUncharged(const IR& ir, const std::function<bool(const Function&)>& calledFromOutside) {
@@ -167,7 +167,7 @@ void forEachChargingCallee(Function& f, TypeRegistry& types,
                            const std::function<void(const CallableInfo* callee, Instruction* call)>& visit) {
     for (auto& blk : f.blocks)
         for (Instruction& in : blk->instructions)
-            if (in.op == OpRegistry::CALL && chargingCandidate(in.callTarget)) visit(in.callTarget, &in);
+            if (in.op == OpRegistry::CALL && chargingCandidate(in.callTarget())) visit(in.callTarget(), &in);
     std::vector<const CallableInfo*> dropped;
     forEachDropImpliedCallee(f, types, [&](const CallableInfo* d) {
         if (chargingCandidate(d) && !isChargingName(d->mangledName)) dropped.push_back(d);
@@ -197,20 +197,20 @@ size_t retargetInertChargingCalls(Function& f, CallableRegistry& callables) {
     for (auto& blk : f.blocks) {
         if (!blk) continue;
         for (Instruction& in : blk->instructions) {
-            if (in.op != OpRegistry::CALL || !in.callTarget || !isChargingName(in.callTarget->mangledName)) continue;
-            const Function* version = linkedFunction(in.callTarget);
+            if (in.op != OpRegistry::CALL || !in.callTarget() || !isChargingName(in.callTarget()->mangledName)) continue;
+            const Function* version = linkedFunction(in.callTarget());
             if (!version || !version->isPipelined() || !version->has(Function::ActorFact::InertForActors)) continue;
             // Final only for a callee the drive pipelined first: one outside f's call cycle.
             if (std::find(f.sccExternalCallees.begin(), f.sccExternalCallees.end(), version) ==
                 f.sccExternalCallees.end())
                 continue;
-            CallableInfo* plain = callables.get(plainOfChargingName(in.callTarget->mangledName), in.callTarget->module);
+            CallableInfo* plain = callables.get(plainOfChargingName(in.callTarget()->mangledName), in.callTarget()->module);
             if (!plain)
                 throw std::runtime_error(std::string("retargetInertChargingCalls: '") + f.name.c_str() +
-                                         "' calls '" + in.callTarget->mangledName.c_str() +
+                                         "' calls '" + in.callTarget()->mangledName.c_str() +
                                          "', whose plain function has no callable here");
             actorChargeTrace("[ACTOR-RETARGET] in fn=%s@%p call %s -> plain why=inert-at-pipeline", f.name.c_str(),
-                             (void*)&f, in.callTarget->mangledName.c_str());
+                             (void*)&f, in.callTarget()->mangledName.c_str());
             retargetCall(in, plain);
             ++moved;
         }
@@ -405,10 +405,10 @@ bool splitSharedActorFunctions(IR& ir, CallableRegistry& callables, IRGen& gen,
             if (!f || !f->actorReachable() || f->isPipelined() || shared.count(f)) continue;
             for (auto& blk : f->blocks)
                 for (Instruction& in : blk->instructions)
-                    if (in.op == OpRegistry::CALL && shared.count(linkedFunction(in.callTarget))) {
+                    if (in.op == OpRegistry::CALL && shared.count(linkedFunction(in.callTarget()))) {
                         actorChargeTrace("[ACTOR-RETARGET] in fn=%s@%p call %s -> $actor why=shared-split",
-                                   f->name.c_str(), (void*)f, in.callTarget->mangledName.c_str());
-                        retargetCall(in, gen.chargingVersion(ir, in.callTarget));
+                                   f->name.c_str(), (void*)f, in.callTarget()->mangledName.c_str());
+                        retargetCall(in, gen.chargingVersion(ir, in.callTarget()));
                         generated = true;
                     }
             // Its drops, the same way: expandDropsToCalls calls what f.dropCallees names.
@@ -473,7 +473,7 @@ std::vector<ISymbol> chargingCalleeModules(const IR& ir, const CallableRegistry&
         if (!chargedByBuild(ir, callables, f.get())) continue;
         for (const auto& blk : f->blocks)
             for (const Instruction& in : blk->instructions)
-                if (in.op == OpRegistry::CALL) note(in.callTarget);
+                if (in.op == OpRegistry::CALL) note(in.callTarget());
         // Its drops reach other modules' destructors as its calls reach their functions.
         forEachDropImpliedCallee(*f, ir.types, note);
     }
@@ -610,19 +610,19 @@ ChargingVersions makeChargingVersions(IR& ir, CallableRegistry& callables, IRGen
             for (Instruction& in : blk->instructions) {
                 // A coroutine this charging code creates runs the charging body. (Renamed above, the
                 // plain callable holds no body now: the charging one says it is a coroutine.)
-                if (in.op == OpRegistry::FUNC_ADDR && in.callTarget) {
-                    auto it = chargingOf.find(in.callTarget);
+                if (in.op == OpRegistry::FUNC_ADDR && in.callTarget()) {
+                    auto it = chargingOf.find(in.callTarget());
                     const Function* body = it != chargingOf.end() ? linkedFunction(it->second) : nullptr;
                     if (body && body->isCoroutine()) {
                         actorChargeTrace("[ACTOR-RETARGET] charging-build %s in fn=%s@%p coroutine %s -> $actor",
-                                         module.c_str(), f->name.c_str(), (void*)f, in.callTarget->mangledName.c_str());
+                                         module.c_str(), f->name.c_str(), (void*)f, in.callTarget()->mangledName.c_str());
                         retargetCall(in, it->second);
                     }
                     continue;
                 }
-                if (in.op != OpRegistry::CALL || !in.callTarget) continue;
+                if (in.op != OpRegistry::CALL || !in.callTarget()) continue;
                 const char* why = "";
-                const CallableInfo* callee = in.callTarget;
+                const CallableInfo* callee = in.callTarget();
                 CallableInfo* target = chargingTarget(callee, false, why);
                 const Function* body = linkedFunction(callee);
                 actorChargeTrace("[ACTOR-RETARGET] charging-build %s in fn=%s@%p call %s inert=%d -> %s "
@@ -657,9 +657,9 @@ ChargingVersions makeChargingVersions(IR& ir, CallableRegistry& callables, IRGen
     for (const Function* f : charging)
         for (const auto& blk : f->blocks)
             for (const Instruction& in : blk->instructions)
-                if (in.op == OpRegistry::FUNC_ADDR && stale.count(in.callTarget))
+                if (in.op == OpRegistry::FUNC_ADDR && stale.count(in.callTarget()))
                     throw std::runtime_error(std::string("actor charging: '") + f->name.c_str() + "' points at literal '" +
-                                             qualifiedCallName(in.callTarget).c_str() +
+                                             qualifiedCallName(in.callTarget()).c_str() +
                                              "', pipelined before its module's charging build, and no generated "
                                              "version of its encloser generated it again");
     // The facts follow the calls and drops as retargeted: derived again, not added to (they are only

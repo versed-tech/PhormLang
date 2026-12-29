@@ -68,8 +68,8 @@ TEST_CASE("Enums - Clone when payload is borrowed array", "[enums][clone]") {
     for (const auto& block : ir->mainFunction->blocks) {
         for (const auto& instr : block->instructions) {
             if (instr.op == OpRegistry::CALL &&
-                (instr.funcName == ISYM("clone") ||
-                 std::string(instr.funcName.c_str()).find("Array@const Array<") != std::string::npos)) {
+                (instr.funcName() == ISYM("clone") ||
+                 std::string(instr.funcName().c_str()).find("Array@const Array<") != std::string::npos)) {
                 foundDeepCopy = true;
                 break;
             }

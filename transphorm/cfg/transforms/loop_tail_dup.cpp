@@ -132,7 +132,7 @@ static bool recognize(LoopInfo* L, DupCandidate& out) {
         // shape (conditional + uncond pair, or pure jmp) ; what matters is
         // that EVERY edge out of P goes to mergeHead.
         return ins.back().op == Op::X86_JMP &&
-               ins.back().targetBlock == mergeHead->irBlock;
+               ins.back().targetBlock() == mergeHead->irBlock;
     };
     if (!checkArm(P1)) return bail("arm0-not-jmp-only");
     if (!checkArm(P2)) return bail("arm1-not-jmp-only");

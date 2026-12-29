@@ -379,7 +379,7 @@ size_t combineBytePermutations(CFG& cfg, AnalysisManager& am) {
         auto& ins = blk->irBlock->instructions;
         // Backwards, so a wide expression is matched before the narrower ones inside it.
         for (size_t i = ins.size(); i-- > 0;) {
-            const Instruction root = ins[i];
+            const Instruction& root = ins[i];   // read until ins[i] is replaced below
             const bool rotate = root.op == Op::ROL_RI || root.op == Op::ROR_RI;
             if (root.op != Op::OR_RR && root.op != Op::XOR_RR && root.op != Op::ADD_RR && !rotate)
                 continue;

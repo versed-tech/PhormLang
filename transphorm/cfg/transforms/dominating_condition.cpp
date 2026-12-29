@@ -145,7 +145,7 @@ static bool dominatingGuardEdge(const CFGBlock* D, const Instruction& djcc, cons
                                 bool& guardTaken) {
     for (const CFGBlock* s : { D->successors[0], D->successors[1] }) {
         if (!edgeDominates(D, s, at)) continue;
-        guardTaken = s->irBlock == djcc.targetBlock;
+        guardTaken = s->irBlock == djcc.targetBlock();
         return true;
     }
     return false;
@@ -444,7 +444,7 @@ static bool boundOnEdge(const Function& fn, const CFGBlock* P, const CFGBlock* H
     const Instruction* jcc;
     const Instruction* cmp;
     if (dominatorGuard(P, jcc, cmp) &&
-        edgeBoundsSigned(fn, P, *jcc, *cmp, H->irBlock == jcc->targetBlock, x, size, b, defIns,
+        edgeBoundsSigned(fn, P, *jcc, *cmp, H->irBlock == jcc->targetBlock(), x, size, b, defIns,
                          defBlk, guards, phiDepth))
         return true;
     return boundAt(fn, P, x, size, b, defIns, defBlk, guards, phiDepth);

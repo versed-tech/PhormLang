@@ -257,7 +257,7 @@ private:
                     break;
 
                 // Determine which branch: true (targetBlock) or false (fallthrough)
-                bool isTrueBranch = (term.targetBlock == succ->irBlock);
+                bool isTrueBranch = (term.targetBlock() == succ->irBlock);
                 bool isFalseBranch = !isTrueBranch;
 
                 if (isJE) {

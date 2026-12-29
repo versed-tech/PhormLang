@@ -225,8 +225,8 @@ uint32_t computeMaxVReg(const CFG& cfg) {
             if (instr.rs2 != NO_REG && instr.rs2.num() > maxReg) maxReg = instr.rs2.num();
             if (instr.rs3 != NO_REG && instr.rs3.num() > maxReg) maxReg = instr.rs3.num();
             if (instr.mask != NO_REG && instr.mask.num() > maxReg) maxReg = instr.mask.num();
-            if (instr.callResult != NO_REG && instr.callResult.num() > maxReg) maxReg = instr.callResult.num();
-            if (instr.retValue != NO_REG && instr.retValue.num() > maxReg) maxReg = instr.retValue.num();
+            if (instr.callResult() != NO_REG && instr.callResult().num() > maxReg) maxReg = instr.callResult().num();
+            if (instr.retValue() != NO_REG && instr.retValue().num() > maxReg) maxReg = instr.retValue().num();
             for (VReg arg : instr.callArgs) {
                 if (arg != NO_REG && arg.num() > maxReg) maxReg = arg.num();
             }

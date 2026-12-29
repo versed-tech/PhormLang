@@ -186,8 +186,8 @@ bool AvailableExprsAnalysis::exprKey(const Instruction& instr, const Function& f
     // Every OTHER address op stays excluded: a rip-relative address goes to
     // cseNullaryImmDefs, and a frame-slot load/store/ARITH_RM is not `isPure`
     // anyway (memory effect), so only the LEA reaches this carve-out.
-    const OpndSlot* slot = std::get_if<OpndSlot>(&instr.operand);
-    const OpndAddr* addr = std::get_if<OpndAddr>(&instr.operand);
+    const OpndSlot* slot = instr.operandIf<OpndSlot>();
+    const OpndAddr* addr = instr.operandIf<OpndAddr>();
     const bool frameSlotLea = (instr.op == Op::LEA_R && slot);
     if (!frameSlotLea && (!addr || addr->disp != 0)) return false;
     // Trivial copies / immediate loads are NOT worth value-numbering: CSE'ing a
@@ -243,7 +243,7 @@ void AvailableExprsAnalysis::collectExpressions(CFG& cfg) {
                 auto it = exprToId_.find(expr);
                 if (it == exprToId_.end()) {
                     const bool frameSlotLea =
-                        instr.op == Op::LEA_R && std::get_if<OpndSlot>(&instr.operand) != nullptr;
+                        instr.op == Op::LEA_R && instr.operandIf<OpndSlot>() != nullptr;
                     static const bool cheapEnds = kCseCheapEndsAtCall.asBool();
                     const bool callEnds =
                         frameSlotLea || (cheapEnds && right == NO_REG && isCheapAsAMove(instr));

@@ -50,7 +50,7 @@ bool evalConstJcc(Op op, int64_t a, int64_t b, bool& taken) {
 Op latchContinueJcc(const BasicBlock* latch, const BasicBlock* header) {
     for (const Instruction& in : latch->instructions) {
         if (!isCondJumpOp(in.op)) continue;
-        return (in.targetBlock == header) ? in.op : invertJccOp(in.op);
+        return (in.targetBlock() == header) ? in.op : invertJccOp(in.op);
     }
     return OpRegistry::NOP;
 }
@@ -568,12 +568,12 @@ bool AffineIVRun::findLatchJcc() {
     // Inversion is `invertJccOp` (op_registry.h), the one table -- never a local
     // copy; see its comment for what two copies cost.
     bool invertedLatch = false;
-    if (lat[jccIdx].targetBlock != header->irBlock) {
+    if (lat[jccIdx].targetBlock() != header->irBlock) {
         CFGBlock* jccSucc = nullptr;
         CFGBlock* other   = nullptr;
         for (CFGBlock* s : latch->successors) {
             if (!s) continue;
-            if (s->irBlock == lat[jccIdx].targetBlock) jccSucc = s;
+            if (s->irBlock == lat[jccIdx].targetBlock()) jccSucc = s;
             else                                        other = s;
         }
         const bool jccLeavesLoop = jccSucc && !L->contains(jccSucc);
@@ -587,7 +587,7 @@ bool AffineIVRun::findLatchJcc() {
             char why[160];
             std::snprintf(why, sizeof(why),
                           "latch Jcc target is %s, not the header %s",
-                          lat[jccIdx].targetBlock ? lat[jccIdx].targetBlock->label.c_str() : "<none>",
+                          lat[jccIdx].targetBlock() ? lat[jccIdx].targetBlock()->label.c_str() : "<none>",
                           blockId(header).c_str());
             return reject(why);
         }
@@ -928,16 +928,16 @@ void findIVBound(LoopInfo* L, LoopIV& iv) {
         const auto& ins = B->irBlock->instructions;
         for (size_t k = 1; k < ins.size(); ++k) {
             if (!isRecognizedOrderedJump(ins[k].op)) continue;           // ordered Jcc
-            if (!ins[k].targetBlock) continue;
+            if (!ins[k].targetBlock()) continue;
             // Which way out? Taken-exits is the common shape; taken-continues
             // means the exit is the FALL-THROUGH successor, and the recorded
             // kind must then be inverted so it still reads as the EXIT test.
-            bool continueWhenTaken = inLoop.count(ins[k].targetBlock) != 0;
+            bool continueWhenTaken = inLoop.count(ins[k].targetBlock()) != 0;
             if (continueWhenTaken) {
                 CFGBlock* fallthrough = nullptr;
                 bool ambiguous = false;
                 for (CFGBlock* s : B->successors) {
-                    if (s->irBlock == ins[k].targetBlock) continue;
+                    if (s->irBlock == ins[k].targetBlock()) continue;
                     if (fallthrough) { ambiguous = true; break; }
                     fallthrough = s;
                 }
@@ -1025,13 +1025,13 @@ bool findEqualityBranch(CFGBlock* B, EqualityBranch& out) {
     for (size_t k = 1; k < ins.size(); ++k) {
         const Op jop = ins[k].op;
         if (jop != Op::X86_JE && jop != Op::X86_JNE) continue;
-        if (!ins[k].targetBlock) return false;
+        if (!ins[k].targetBlock()) return false;
         const Instruction& cmp = ins[k - 1];
         if (cmp.op != Op::CMP_RR && cmp.op != Op::CMP_RI) return false;
         CFGBlock* taken = nullptr;
         CFGBlock* other = nullptr;
         for (CFGBlock* s : B->successors) {
-            if (!taken && s->irBlock == ins[k].targetBlock) taken = s;
+            if (!taken && s->irBlock == ins[k].targetBlock()) taken = s;
             else other = s;
         }
         if (!taken || !other) return false;     // the Jcc target is not a successor

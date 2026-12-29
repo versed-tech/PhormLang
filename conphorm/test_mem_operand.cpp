@@ -32,7 +32,7 @@ void requireSameLayout(const Instruction& a, const Instruction& b) {
     CHECK(a.rs3 == b.rs3);
     CHECK(a.flags == b.flags);
     CHECK(a.size == b.size);
-    CHECK(a.operand == b.operand);
+    CHECK(a.operand() == b.operand());
     CHECK(a.imm == b.imm);
 }
 
@@ -52,7 +52,7 @@ void requireRoundTrip(const Instruction& in) {
 
 Instruction arithRm(VReg base, VReg index, int8_t scale, int32_t disp) {
     Instruction a{Op::ADD_RM};
-    a.rd = V1; a.rs1 = V1; a.rs2 = base; a.rs3 = index; a.operand = OpndAddr{disp, scale};
+    a.rd = V1; a.rs1 = V1; a.rs2 = base; a.rs3 = index; a.setOperand(OpndAddr{disp, scale});
     return a;
 }
 
@@ -100,10 +100,10 @@ TEST_CASE("mem operand: a slot keeps its id and its offset apart", "[mem_operand
     // into the displacement.
     Instruction placed = ld;
     setMemOperand(placed, RegAddr{physGpr(x64::RBP), NO_REG, 0, -64 + 336, 0});
-    CHECK(std::holds_alternative<OpndAddr>(placed.operand));
+    CHECK(placed.holdsOperand<OpndAddr>());
     CHECK(placed.imm == 0);
     CHECK(placed.rs1 == physGpr(x64::RBP));
-    CHECK(std::get<OpndAddr>(placed.operand).disp == 272);
+    CHECK(std::get<OpndAddr>(placed.operand()).disp == 272);
 }
 
 TEST_CASE("mem operand: the stored alternative is the meaning", "[mem_operand][ir_access]") {
@@ -158,7 +158,7 @@ TEST_CASE("mem operand: what no alternative expresses is refused", "[mem_operand
 
     // A slot on an op with no memory operand has nothing to resolve it.
     Instruction add = Instr::add_ri(V1, V1, 4);
-    add.operand = OpndSlot{spill(1), 0};
+    add.setOperand(OpndSlot{spill(1), 0});
     CHECK_THROWS_AS(slotAddress(add), std::runtime_error);
 
     // A slot-form access with an index is the shape SlotAddr leaves out on purpose.

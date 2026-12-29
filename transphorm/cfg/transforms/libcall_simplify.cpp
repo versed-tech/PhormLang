@@ -85,7 +85,7 @@ size_t simplifyLibCalls(CFG& cfg, const CallableRegistry& callables, const Rodat
                     const VReg result = InstrAccess::getDef(in);
                     const Instruction* src = origin(in.callArgs[0]);
                     if (result == NO_REG || !src || src->op != OpRegistry::RODATA_ADDR) continue;
-                    const OpndRodata* ro = std::get_if<OpndRodata>(&src->operand);
+                    const OpndRodata* ro = src->operandIf<OpndRodata>();
                     size_t len = 0;
                     if (!ro || !rodata->constantCStrLen(static_cast<uint32_t>(ro->offset), len)) continue;
                     if (dbg) CFG_DEBUG_PRINT("LibcallSimplify", "%s: strlen(rodata+%d) -> %zu\n",

@@ -295,8 +295,8 @@ TEST_CASE("SsaLiveness: a value only the Jcc target needs dies at the Jcc",
         size_t jcc = SIZE_MAX;
         for (size_t i = 0; i < tail; ++i) if (isCondJumpOp(ins[i].op)) jcc = i;
         REQUIRE(jcc != SIZE_MAX);
-        const CFGBlock* taken = blk->requireSuccessor(*cfg, ins[jcc].targetBlock);
-        const CFGBlock* fall = blk->requireSuccessor(*cfg, ins[tail].targetBlock);
+        const CFGBlock* taken = blk->requireSuccessor(*cfg, ins[jcc].targetBlock());
+        const CFGBlock* fall = blk->requireSuccessor(*cfg, ins[tail].targetBlock());
         if (taken == fall) continue;
         const BitVector takenIn = gateLiveIn(*h.liveness, *cfg, h.am, taken);
         const BitVector fallIn = gateLiveIn(*h.liveness, *cfg, h.am, fall);
