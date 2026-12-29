@@ -20,7 +20,8 @@ function main() -> int {
         if (errors == 0) {
             errors += ok("control checks completed " + level, contains(output, string("204 nested control cases")));
             if (level == "-O2") {
-                errors += ok("large control flow", contains(output, string("262 dispatcher fallback cases passed")));
+                errors += ok("large structured graph", contains(output, string("262 large control cases passed")));
+                errors += ok("dispatcher fallback", contains(output, string("602 large control cases passed")));
             }
         }
         fails += errors;

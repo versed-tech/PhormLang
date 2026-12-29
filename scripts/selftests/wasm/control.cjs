@@ -41,11 +41,11 @@ const {execFileSync} = require('node:child_process');
     console.log(level, '204 nested control cases, structs, recursion and stack trap recovery passed');
 }
 
-// Force the bounded fallback with more than 512 blocks.
-if (level === '-O2') {
+// Exercise both sides of the label nesting limit.
+function checkMany(count) {
     const many = 'wasm_many.phorm';
     const file = 'wasm_many.wasm';
-    const cases = Array.from({length: 260}, (_, i) => `if (n == ${i}) { answer += ${i + 1}; }`);
+    const cases = Array.from({length: count}, (_, i) => `if (n == ${i}) { answer += ${i + 1}; }`);
     fs.writeFileSync(many, `export function many(int n) -> int {
         int answer = 0;
         ${cases.join('\n')}
@@ -55,6 +55,10 @@ if (level === '-O2') {
     execFileSync(process.argv[2], ['-O2', '--target=wasm64', many, '-o', file], {timeout: 10000});
     const bytes = fs.readFileSync(file);
     const w = new WebAssembly.Instance(new WebAssembly.Module(bytes)).exports;
-    for (let i = -1; i <= 260; ++i) assert.equal(w.many(i), i < 0 || i >= 260 ? 0 : i + 1);
-    console.log('262 dispatcher fallback cases passed');
+    for (let i = -1; i <= count; ++i) assert.equal(w.many(i), i < 0 || i >= count ? 0 : i + 1);
+    console.log(count + 2, 'large control cases passed');
+}
+if (level === '-O2') {
+    checkMany(260);
+    checkMany(600);
 }

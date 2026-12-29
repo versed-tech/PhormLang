@@ -101,9 +101,14 @@ function main(int argc, char** argv) -> int {
         ++total;
         string base = join(dir, *name);
         string program = must(read_text(join(src, *name + ".phorm")));
-        // Literal messages have type char*. This exact overload wins over
-        // builtin print(const char*) only in the generated test root.
-        program += "\n#from \"wasm:host/v1/report\" { extern function message(char* text) -> void as print; }\n"
+        // Root-local overloads route literals and interpolated strings to
+        // the test host. Keep the borrowed string alive through the call.
+        program = "import string;\n" + program;
+        program += "\n#from \"wasm:host/v1/report\" {\n"
+                   "    extern function message(char* text) -> void as print;\n"
+                   "    extern function counted(const char* text, size_t count) -> void as compat_message;\n"
+                   "}\n"
+                   "function print(string s) -> void { compat_message(data(&s), len(s)); }\n"
                    "export function compat_run() -> int { return main(); }\n"
                    "export function compat_checks() -> size_t { return wasm_checks(); }\n"
                    "export function compat_failures() -> size_t { return wasm_failures(); }\n";

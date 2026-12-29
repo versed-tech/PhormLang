@@ -293,7 +293,7 @@ TEST_CASE("Wasm panic paths through recursive calls produce deterministic module
     CHECK(readWasmTestFile(output) == bytes);
 }
 
-TEST_CASE("Wasm lowers nested control directly and bounds large graphs", "[wasm]") {
+TEST_CASE("Wasm bounds control nesting independently of block count", "[wasm]") {
     auto output = testTempDir() / "control.wasm";
     REQUIRE(compileWasmFile(repoRoot() + "scripts/selftests/wasm/control.phorm", output, g_testOptLevel));
     const auto structured = codeShape(readWasmTestFile(output));
@@ -303,13 +303,23 @@ TEST_CASE("Wasm lowers nested control directly and bounds large graphs", "[wasm]
     CHECK(structured.copies >= 1);
 
     auto source = testTempDir() / "wasmmany.phorm";
-    std::ofstream out(source);
-    out << "export function many(int n) -> int { int answer = 0;\n";
-    for (int i = 0; i < 260; ++i)
-        out << "if (n == " << i << ") { answer += " << i + 1 << "; }\n";
-    out << "return answer; }\n";
-    out.close();
-    REQUIRE(compileWasmFile(source, output, g_testOptLevel));
+    auto compileMany = [&](int count) {
+        std::ofstream out(source);
+        out << "export function many(int n) -> int { int answer = 0;\n";
+        for (int i = 0; i < count; ++i)
+            out << "if (n == " << i << ") { answer += " << i + 1 << "; }\n";
+        out << "return answer; }\n";
+        out.close();
+        REQUIRE(compileWasmFile(source, output, g_testOptLevel));
+    };
+    // Over 512 basic blocks, but fewer than 512 simultaneous exit labels.
+    compileMany(260);
+    const auto large = codeShape(readWasmTestFile(output));
+    CHECK(large.dispatchLocals == 0);
+    CHECK(large.loops == 0);
+    CHECK(large.branches >= 260);
+
+    compileMany(600);
     const auto fallback = codeShape(readWasmTestFile(output));
     CHECK(fallback.dispatchLocals == 1);
     CHECK(fallback.loops == 1);

@@ -10,6 +10,12 @@ const w = new WebAssembly.Instance(mod, {
             const end = bytes.indexOf(0, start);
             if (end < 0) throw new RangeError('unterminated message');
             console.log(bytes.toString('utf8', start, end));
+        },
+        counted(pointer, count) {
+            const bytes = Buffer.from(w.memory.buffer);
+            if (pointer < 0n || count < 0n || (pointer === 0n && count !== 0n) ||
+                pointer + count > BigInt(bytes.length)) throw new RangeError('invalid message span');
+            console.log(bytes.toString('utf8', Number(pointer), Number(pointer + count)));
         }
     }
 }).exports;

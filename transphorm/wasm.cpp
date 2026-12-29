@@ -342,18 +342,23 @@ struct Control {
     std::vector<size_t> loopEnd;
     std::vector<std::vector<size_t>> exits;
 
-    void visit(const BasicBlock* b, const std::map<const BasicBlock*, int32_t>& members) {
-        if (!members.count(b)) throw std::runtime_error("Wasm branch outside function");
-        if (!index.emplace(b, 0).second) return;
-        for (const auto& in : b->instructions)
-            if (in.op == Op::X86_JMP || comparison(in.op)) visit(in.targetBlock, members);
-        order.push_back(b);
-    }
-
     bool plan(const Function& fn, const std::map<const BasicBlock*, int32_t>& members) {
-        // Bound recursive traversal and Wasm nesting on very large functions.
-        if (members.size() > 512) return false;
-        visit(fn.entryOrFirst(), members);
+        // Large inlined loops can have thousands of blocks but shallow nesting.
+        // Keep the DFS off the C++ stack and preserve successor visit order.
+        std::vector<std::pair<const BasicBlock*, bool>> work{{fn.entryOrFirst(), false}};
+        while (!work.empty()) {
+            auto [b, done] = work.back();
+            work.pop_back();
+            if (done) {
+                order.push_back(b);
+                continue;
+            }
+            if (!members.count(b)) throw std::runtime_error("Wasm branch outside function");
+            if (!index.emplace(b, 0).second) continue;
+            work.emplace_back(b, true);
+            for (auto it = b->instructions.rbegin(); it != b->instructions.rend(); ++it)
+                if (it->op == Op::X86_JMP || comparison(it->op)) work.emplace_back(it->targetBlock, false);
+        }
         std::reverse(order.begin(), order.end());
         const size_t n = order.size();
         loopEnd.resize(n);
@@ -382,6 +387,22 @@ struct Control {
                 if (!loops.empty() && loopEnd[i] > loopEnd[loops.back()]) return false;
                 loops.push_back(i);
             }
+        }
+        // Mirror sequence(): forward labels close at their target, loop
+        // labels close after the last back edge. Bound simultaneous labels.
+        size_t depth = exits[0].size();
+        loops.clear();
+        for (size_t i = 0; i < n; ++i) {
+            while (!loops.empty() && loopEnd[loops.back()] == i) {
+                loops.pop_back();
+                --depth;
+            }
+            if (first[i] != n) --depth;
+            if (loopEnd[i]) {
+                loops.push_back(i);
+                depth += 1 + exits[i + 1].size();
+            }
+            if (depth > 512) return false;
         }
         return true;
     }
