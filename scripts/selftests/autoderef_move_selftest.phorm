@@ -152,6 +152,14 @@ function main() -> int {
         w = letters();
         fails += eq_i("an array", int(len(words)), 3);
         fails += eq_s("and its last", words[2], "c");
+        w = ["d", "e"];
+        fails += ok("an array from a list", len(words) == 2 && words[1] == "e");
+        w = [words[1], words[0], "f"];
+        fails += ok("a list of what it replaces", len(words) == 3 && words[0] == "e" && words[1] == "d" && words[2] == "f");
+        int[][] rows;
+        int[][]* r = &rows;
+        r = [[1, 2], [3]];
+        fails += ok("a list of lists", len(rows) == 2 && rows[0][1] == 2 && rows[1][0] == 3);
     }
     return fails;
 }
