@@ -2,6 +2,8 @@ aho_corasick_selftest 5
 algorithm_selftest 35
 array_selftest 130
 array_from_const_enum_selftest 3
+assign_overlap_selftest 24
+inline_temp_argument_selftest 11
 bitset_selftest 185
 bit_cast_selftest 27
 buffers_selftest 83

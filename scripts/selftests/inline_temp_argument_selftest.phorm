@@ -1,0 +1,55 @@
+// `push(v, made(3))` for a type of 8 bytes with a destructor, both calls expanded inline: the
+// value went to push in a copy, push emptied the copy, and the slot made() had built it in was
+// still destroyed. The array was left holding a freed pointer. A parameter the body assigns to
+// (`c = next(c)`) lost its value the same way. Counted, so neither a leak nor a second free
+// passes unseen.
+import array;
+import testkit;
+
+int g_live = 0;
+struct Counted { int* at; };
+
+function made(int v) -> Counted {
+    Counted c;
+    c.at =@ malloc(sizeof<int>());
+    *c.at = v;
+    ++g_live;
+    return c;
+}
+function Counted(const Counted* from) -> Counted { return made(*from.at); }
+destructor Counted {
+    if (this.at !=@ null) {
+        free(this.at);
+        --g_live;
+    }
+}
+
+function next(const Counted c) -> Counted { return made(*c.at + 1); }
+function read(const Counted c) -> int { return *c.at; }
+function replaced(Counted c) -> int { c = next(c); return *c.at; }
+#noinline function replaced_by_call(Counted c) -> int { c = next(c); return *c.at; }
+function taken(Counted&& c) -> int { Counted mine = move(c); return *mine.at; }
+#noinline function taken_by_call(Counted&& c) -> int { Counted mine = move(c); return *mine.at; }
+
+function main() -> int {
+    expect_checks(11);
+    int fails = 0;
+    {
+        Counted[] v;
+        push(v, made(3));
+        push(v, made(4));
+        fails += eq_i("the pushed values", *v[0].at * 10 + *v[1].at, 34);
+        fails += eq_i("two alive", g_live, 2);
+        for 0..20 : i { push(v, made(int(i))); }
+        fails += eq_i("pushed in a loop", *v[21].at, 19);
+        fails += eq_i("22 alive", g_live, 22);
+    }
+    fails += eq_i("none left of the array", g_live, 0);
+    fails += eq_i("read", read(made(7)), 7);
+    fails += eq_i("assigned to in the body", replaced(made(3)), 4);
+    fails += eq_i("the same, called", replaced_by_call(made(5)), 6);
+    fails += eq_i("moved out of", taken(made(8)), 8);
+    fails += eq_i("the same, called", taken_by_call(made(9)), 9);
+    fails += eq_i("none left", g_live, 0);
+    return fails;
+}

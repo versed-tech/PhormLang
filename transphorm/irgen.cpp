@@ -5355,17 +5355,6 @@ void IRGen::emitFieldCopy(VReg destReg, VReg srcReg, int32_t offset, TypeInfo::C
     }
 }
 
-int32_t IRGen::emitSaveOldValue(VReg addrReg, TypeInfo::ConstPointer type) {
-    // Only types that own resources AND get rewritten in-place by a copy
-    // ctor need a save-old. POD types and types without a copy ctor either
-    // have nothing to destroy or are handled by destructive-move paths
-    // elsewhere (which destroy the dest first, not after).
-    if (!type || !types_.needsCleanup(type) || !serveCopyCtor(type)) {
-        return INT32_MIN;
-    }
-    return emitMoveAside(addrReg, type);
-}
-
 int32_t IRGen::emitMoveAside(VReg addrReg, TypeInfo::ConstPointer type) {
     int32_t oldSlot = allocSlotFor(type);
     // WIDTH-TEST: both arms copy `size` bytes from the address; this picks the copy.
@@ -5630,40 +5619,33 @@ void IRGen::copyValueIntoSlot(VReg destAddr, VReg srcReg, TypeInfo::ConstPointer
     }
 }
 
-void IRGen::assignCopyCtorValue(VReg addrReg, VReg valueReg, TypeInfo::ConstPointer type,
-                                bool rhsMayAlias) {
-    // Overwrite the value at addrReg with valueReg, for a needsCleanup type that
-    // HAS a copy constructor. Shared by every assignable lvalue (element, field,
-    // deref).
-    //
-    // Fast path (RHS cannot alias -- a fresh owned rvalue: `x = T(...)`, a call
-    // result): save the old value, copy-construct the new one over it in place,
-    // destroy the saved old. One copy.
-    //
-    // Aliasing path (any lvalue RHS that might BE the destination -- the
-    // self-assignment `x = x`): the in-place copy is a use-after-free (the copy
-    // ctor reads the very bytes it overwrites; the generated copy glue is not
-    // self-assignment-safe). Clone the RHS into an INDEPENDENT temp FIRST (reads
-    // valueReg while intact), keep the SAME save-old/destroy-saved handling for
-    // the old value (destroys a COPY, so a fresh/uninitialized target is safe),
-    // then move the clone in.
-    if (rhsMayAlias) {
-        VReg clone = emitCloneValue(valueReg, type);   // value / address, by carriage
-        int32_t oldSlot = emitSaveOldValue(addrReg, type);
-        if (!type->isAddressCarried()) {
-            emitStore(addrReg, 0, clone, static_cast<uint8_t>(type->size));
-            freeGpr(clone);
-        } else {
-            emitMemcpy(addrReg, clone, type->size);
-            emitInlineZero(clone, type->size);         // managed fields moved into dest
-            freeGpr(clone);
-        }
-        emitDestroySavedValue(oldSlot, type);
+void IRGen::assignCopy(VReg addrReg, VReg valueReg, TypeInfo::ConstPointer type, bool separate) {
+    if (separate) {
+        emitFieldDestructors(addrReg, 0, type);
+        copyValueIntoSlot(addrReg, valueReg, type);
         return;
     }
-    int32_t oldSlot = emitSaveOldValue(addrReg, type);
-    emitCopyConstruct(addrReg, valueReg, type);
+    // A copy built over the bytes it reads would lose them: the same address is left alone.
+    // A register-carried value was read out of its storage already.
+    BasicBlock* doneBlock = nullptr;
+    if (type->isAddressCarried()) {
+        BasicBlock* copyBlock = createBlock(ISYM("assign.copy"));
+        doneBlock = createBlock(ISYM("assign.done"));
+        emit(Instr::cmp_rr(addrReg, valueReg));
+        emit(Instr::je(doneBlock));
+        emit(Instr::jmp(copyBlock));
+        addSuccessor(currentBlock_, doneBlock);
+        addSuccessor(currentBlock_, copyBlock);
+        setCurrentBlock(copyBlock);
+    }
+    const int32_t oldSlot = emitMoveAside(addrReg, type);
+    copyValueIntoSlot(addrReg, valueReg, type);
     emitDestroySavedValue(oldSlot, type);
+    if (doneBlock) {
+        emit(Instr::jmp(doneBlock));
+        addSuccessor(currentBlock_, doneBlock);
+        setCurrentBlock(doneBlock);
+    }
 }
 
 VReg IRGen::emitCloneValue(VReg srcReg, TypeInfo::ConstPointer type) {

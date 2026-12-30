@@ -1371,7 +1371,7 @@ void IRGen::synthesizeEnumCopyCtor(TypeInfo::ConstPointer enumType, IR& target) 
 // ONCE — bytewise memcpy of the whole struct, then emitFieldCopy to deep-copy the
 // managed sub-fields via their own copy ctors (Array / string / nested copyable
 // structs). Every copy/assign site then emits a single CALL instead of open-coding the
-// field copies, AND the copy/assign machinery (emitSaveOldValue, gated on type->copyCtor)
+// field copies, AND the copy/assign machinery (assignCopy, gated on type->copyCtor)
 // has a real copy ctor to drive the old-value save + drop. registerStructLifecycle only
 // synthesizes this for structs that isMemberwiseCopyable, so emitFieldCopy never reaches a
 // non-copyable field here.
