@@ -1,10 +1,9 @@
 // Compile bench/wasm_apps.phorm (0) and scripts/selftests/wasm/provider.phorm (1)
-// at -O2 --target wasm64 with --flag wasm-heap-cursor=X --flag wasm-heap-hint=Y.
-// Use 0/0 for base, 1/0 for cursor and 1/1 (default) for hint. Pass the prefix,
-// e.g. node bench/wasm_apps.cjs trace/wa2 loads trace/wa20base.wasm etc.
+// at -O2 --target wasm64 with the two compilers to compare. Pass the prefix,
+// e.g. node bench/wasm_apps.cjs trace/wa2 loads trace/wa20base.wasm, trace/wa20new.wasm etc.
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
-const arms = ['base', 'cursor', 'hint'];
+const arms = ['base', 'new'];
 const sample = process.argv.includes('--sample');
 const modules = [0, 1].map(i => arms.map(arm => new WebAssembly.Module(
     fs.readFileSync(process.argv[2] + i + arm + '.wasm'))));
@@ -95,7 +94,7 @@ function stats(a) {
     return [mean, 100 * sd / mean].map(x => +x.toFixed(3));
 }
 
-console.log(process.version, 'trimmed us per call and CV% in base, cursor, hint order');
+console.log(process.version, 'trimmed us per call and CV% in base, new order');
 for (const [name, group, make] of cases) {
     const peers = modules[group].map(mod => {
         const w = new WebAssembly.Instance(mod, {phlux: {register() {}}}).exports;
@@ -118,9 +117,8 @@ for (const [name, group, make] of cases) {
         return {w, job, warm, time, bytes: w.memory.buffer.byteLength, us: []};
     });
     const reps = Math.max(1, Math.ceil(20000 / Math.min(...peers.map(p => p.warm))));
-    const orders = ['012', '210', '120', '021', '201', '102'];
     for (let i = 0; i < (sample ? 1 : 12); ++i) {
-        for (const j of orders[i % orders.length]) {
+        for (const j of [i % 2, 1 - i % 2]) {
             const p = peers[j];
             p.us.push(p.time(reps));
         }
@@ -130,7 +128,6 @@ for (const [name, group, make] of cases) {
         assert.equal(p.w.memory.buffer.byteLength, p.bytes, name);
     }
     const sizes = peers.map(p => p.w.memory.buffer.byteLength);
-    assert.equal(new Set(sizes).size, 1, name);
     console.log(name, reps, JSON.stringify(peers.map(p => p.us)));
-    console.log('result', name, sizes[0], JSON.stringify(peers.map(p => sample ? p.us : stats(p.us))));
+    console.log('result', name, ...sizes, JSON.stringify(peers.map(p => sample ? p.us : stats(p.us))));
 }

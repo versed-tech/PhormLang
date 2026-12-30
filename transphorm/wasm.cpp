@@ -66,10 +66,6 @@ Flag kWasmLicm{"wasm-licm", FlagTier::Internal, CacheImpact::ModuleOutput, false
                "try pre-SSA loop-invariant code motion on Wasm bodies at O2"};
 Flag kWasmConstProp{"wasm-const-prop", FlagTier::Internal, CacheImpact::ModuleOutput, false,
                     "try pre-SSA constant propagation and branch folding on Wasm bodies at O2"};
-Flag kWasmHeapCursor{"wasm-heap-cursor", FlagTier::Internal, CacheImpact::ModuleOutput, true,
-                     "skip the allocated prefix of the Wasm heap (disable both heap flags for a full scan)"};
-Flag kWasmHeapHint{"wasm-heap-hint", FlagTier::Internal, CacheImpact::ModuleOutput, true,
-                   "remember a first-fit search boundary by request size (includes heap cursor)"};
 
 // Wasm consumes the virtual registers directly, without an SSA exit.
 struct WasmLicm final : LoopInvariantCodeMotion {
@@ -518,7 +514,7 @@ struct StaticData {
         return variantOffset;
     }
 
-    int64_t bufferStart() const {
+    int64_t end() const {
         return base + ((int64_t(bytes.data.size()) + 15) & ~int64_t(15));
     }
 
@@ -653,30 +649,69 @@ struct ClosureCode : Bytes {
 };
 
 // Private Wasm helper (old pointer, requested bytes, operation) -> pointer.
-// Each 16-byte header holds the aligned span including the header, then
-// requested bytes + 1 (zero marks a free block). No process addresses.
-// Global 1 is the host buffer limit and global 2 the end of the block list.
+// The heap is a run of blocks. A block starts with a 16-byte header: its span, header
+// included, then the bytes asked for. A span is a multiple of 16, and its low bits say
+// whether the block is free and whether the one before it is. A free block holds the links
+// of its list instead, and its span again in its last word, where its successor finds it.
+//
+// Free blocks never touch each other or the end of the heap: a release merges them or moves
+// the end back. So neither an allocation nor a release has to visit a live block to find
+// a free one.
+//
+// The free lists are by span: one for each multiple of 16 below 512, then four for each
+// power of two. Their array lies below buffer_start. No block has a span of 0 or 16, and
+// those two words are the bitmap of the lists that hold a block.
+// Global 1 is the host buffer limit and global 2 the end of the heap.
 struct HeapCode : Bytes {
-    enum Local { Old, Size, Action, Pos, Need, Span, End, Previous, Next, FirstHole };
-    // Global zero is buffer_start. A zero index here disables the cursor.
-    const size_t cursor;
-    const size_t hint;
+    enum Local { Old, Size, Action, Pos, Need, Span, Next, List, Left, Right, Tries };
+    enum Field { Head = 0, Asked = 8, LeftLink = 8, RightLink = 16 };
+    static constexpr int64_t Free = 1, LeftFree = 2, minSpan = 32;
+    static constexpr int64_t lastList = 126; // a search looks at the word of the one after
+    static constexpr int64_t listBytes = 1024;
+    const int64_t lists;
+
     void get(Local n) { local(0x20, n); }
     void set(Local n) { local(0x21, n); }
     void number(int64_t n) { byte(0x42); literal(n); }
-    void plus(int64_t n) { number(n); byte(0x7c); }
-    void read(Local base, uint8_t offset) { get(base); byte(0x29); byte(3); byte(offset); }
-    void store(uint8_t offset) { byte(0x37); byte(3); byte(offset); }
+    void add() { byte(0x7c); }
+    void sub() { byte(0x7d); }
+    void both() { byte(0x83); }
+    void either() { byte(0x84); }
+    void shiftLeft() { byte(0x86); }
+    void shiftRight() { byte(0x88); }
+    void isZero() { byte(0x50); }
+    void isSet() { isZero(); byte(0x45); }
+    void equal() { byte(0x51); }
+    void below() { byte(0x54); }
+    void above() { byte(0x56); }
+    void notAbove() { byte(0x58); }
+    void notBelow() { byte(0x5a); }
+    void plus(int64_t n) { number(n); add(); }
+    void load(int64_t offset) { byte(0x29); byte(3); count(size_t(offset)); }
+    void store(int64_t offset) { byte(0x37); byte(3); count(size_t(offset)); }
+    void read(Local base, Field f) { get(base); load(f); }
+    void span(Local base) { read(base, Head); number(-16); both(); }
+    void hasFlag(Local base, int64_t flag) { read(base, Head); number(flag); both(); isSet(); }
+    void addFlag(Local base, int64_t flag) {
+        get(base); read(base, Head); number(flag); either(); store(Head);
+    }
     void frontier() { byte(0x23); byte(2); }
+    void setFrontier() { byte(0x24); byte(2); }
+    void block() { byte(0x02); byte(Void); }
     void when() { byte(0x04); byte(Void); }
+    void otherwise() { byte(0x05); }
     void end() { byte(0x0b); }
+    void leave(uint8_t blocks) { byte(0x0c); byte(blocks); }
+    void leaveIf(uint8_t blocks) { byte(0x0d); byte(blocks); }
+    void answer() { byte(0x0f); }
     void trapIf() { when(); byte(0x00); end(); }
     void is(HeapOp op) { get(Action); constant(int32_t(op)); byte(0x46); }
+    void listSlot() { get(List); number(3); shiftLeft(); }
 
     void checkSpan(Local base) {
-        read(base, 0); number(32); byte(0x54); trapIf();
-        read(base, 0); number(15); byte(0x83); byte(0x50); byte(0x45); trapIf();
-        read(base, 0); frontier(); get(base); byte(0x7d); byte(0x56); trapIf();
+        span(base); number(minSpan); below(); trapIf();
+        hasFlag(base, 12); trapIf();
+        span(base); frontier(); get(base); sub(); above(); trapIf();
     }
 
     void changeCount(int delta) {
@@ -684,151 +719,192 @@ struct HeapCode : Bytes {
         byte(0x24); count(liveCountGlobal);
     }
 
-    void releaseOld() {
-        get(Old); number(0); store(8);
-        if (hint) {
-            // Freeing even a small predecessor can create a larger merged fit.
-            get(Old); byte(0x23); count(hint); byte(0x54); when();
-                number(0); byte(0x24); count(hint);
-            end();
-        }
-        if (cursor) {
-            get(Old); byte(0x23); count(cursor); byte(0x54); when();
-                get(Old); byte(0x24); count(cursor);
-            end();
-        }
-    }
-
-    void releaseOrResize(bool track) {
-        get(Old); byte(0x50); byte(0x45); when();
-            get(Old); number(15); byte(0x83); byte(0x50); byte(0x45); trapIf();
-            get(Old); byte(0x23); byte(1); plus(16); byte(0x54); trapIf(); // below heap
-            get(Old); frontier(); byte(0x5a); trapIf();
-            get(Old); plus(-16); set(Old);
-            checkSpan(Old);
-            read(Old, 8); byte(0x50); trapIf(); // already free
-            read(Old, 8); plus(-1); set(Previous);
-            get(Previous); read(Old, 0); plus(-16); byte(0x56); trapIf();
-            get(Size); byte(0x50); when();
-                releaseOld();
-                if (track) changeCount(-1);
-                number(0); byte(0x0f);
-            end();
-            get(Need); read(Old, 0); byte(0x58); when(); // fits in place
-                get(Old); get(Size); plus(1); store(8);
-                get(Old); plus(16); byte(0x0f);
-            end();
-        end();
-        is(HeapOp::Free); when(); // free(null)
-            number(0); byte(0x0f);
+    void chooseList(Local size) {
+        get(size); number(4); shiftRight(); set(List);
+        get(List); number(32); notBelow(); when();
+            number(63); get(size); byte(0x79); sub(); set(List); // its power of two, 9 or more
+            get(size); get(List); plus(-2); shiftRight(); number(3); both();
+            get(List); number(2); shiftLeft(); add(); plus(32 - 9 * 4); set(List);
+            get(List); number(lastList); above(); when(); number(lastList); set(List); end();
         end();
     }
 
-    void findSpace() {
-        byte(0x23); count(cursor ? cursor : 1); set(Pos);
-        if (hint) {
-            // Keep the ordinary cursor for smaller requests. It can advance
-            // past the hint when a smaller allocation consumes the last hole.
-            get(Pos); byte(0x23); count(hint); byte(0x54);
-            get(Need); byte(0x23); count(hint + 1); byte(0x5a); byte(0x71); when();
-                get(Pos); set(FirstHole);
-                byte(0x23); count(hint); set(Pos);
-            end();
-        }
-        byte(0x02); byte(Void); // exit with Pos and Span chosen
-        byte(0x03); byte(Void);
-            get(Pos); frontier(); byte(0x51); when();
-                // Append. Publish the new frontier only after growth succeeds.
-                get(Pos); get(Need); byte(0x7c); set(End);
-                get(End); get(Pos); byte(0x54); trapIf();
-                get(End); plus(-1); number(16); byte(0x88); plus(1); set(Next);
-                get(Next); byte(0x3f); byte(0); byte(0x56); when();
-                    get(Next); byte(0x3f); byte(0); byte(0x7d);
-                    byte(0x40); byte(0); number(-1); byte(0x51); trapIf();
-                end();
-                get(End); byte(0x24); byte(2);
-                get(Need); set(Span);
-                byte(0x0c); byte(2);
-            end();
-            checkSpan(Pos);
-            read(Pos, 0); set(Span);
-            read(Pos, 8); byte(0x50); when();
-                // Merge consecutive free spans while searching for a fit.
-                get(Span); get(Need); byte(0x5a);
-                if (hint) {
-                    when();
-                        // Only cache a reused span. Its predecessor must be
-                        // live because the scan merges adjacent free spans.
-                        // Appends can instead follow an undersized free tail.
-                        get(FirstHole); byte(0x50); byte(0x45); when();
-                            get(Pos); byte(0x24); count(hint);
-                            get(Need); byte(0x24); count(hint + 1);
-                        end();
-                        byte(0x0c); byte(3);
-                    end();
-                } else {
-                    byte(0x0d); byte(2);
-                }
-                get(Pos); get(Span); byte(0x7c); set(Next);
-                get(Next); frontier(); byte(0x54); when();
-                    read(Next, 8); byte(0x50); when();
-                        checkSpan(Next);
-                        get(Pos); get(Span); read(Next, 0); byte(0x7c); store(0);
-                        byte(0x0c); byte(3);
-                    end();
-                end();
-                // A smaller request can still use this span. Remember the
-                // first such hole after exhausting any adjacent free spans.
-                if (cursor) {
-                    get(FirstHole); byte(0x50); when();
-                        get(Pos); set(FirstHole);
-                    end();
-                }
-            end();
-            get(Pos); get(Span); byte(0x7c); set(Pos);
-            byte(0x0c); byte(0);
+    // The list became empty, or stopped being it.
+    void flipOccupied() {
+        get(List); number(6); shiftRight(); number(3); shiftLeft(); set(Right);
+        get(Right);
+        get(Right); load(lists); number(1); get(List); shiftLeft(); byte(0x85);
+        store(lists);
+    }
+
+    void unlink(Local base, Local size) {
+        chooseList(size);
+        read(base, LeftLink); set(Left);
+        read(base, RightLink); set(Right);
+        get(Right); isSet(); when(); get(Right); get(Left); store(LeftLink); end();
+        get(Left); isSet(); when();
+            get(Left); get(Right); store(RightLink);
+        otherwise();
+            listSlot(); get(Right); store(lists);
+            get(Right); isZero(); when(); flipOccupied(); end();
+        end();
+    }
+
+    // Both neighbours are live.
+    void link(Local base, Local size) {
+        get(base); get(size); number(Free); either(); store(Head);
+        get(base); get(size); add(); set(Left);
+        get(Left); plus(-8); get(size); store(0);
+        addFlag(Left, LeftFree);
+        chooseList(size);
+        listSlot(); load(lists); set(Right);
+        get(base); number(0); store(LeftLink);
+        get(base); get(Right); store(RightLink);
+        listSlot(); get(base); store(lists);
+        get(Right); isSet(); when();
+            get(Right); get(base); store(LeftLink);
+        otherwise();
+            flipOccupied();
+        end();
+    }
+
+    void checkOld() {
+        get(Old); number(15); both(); isSet(); trapIf();
+        get(Old); byte(0x23); byte(1); plus(16); below(); trapIf(); // below heap
+        get(Old); frontier(); notBelow(); trapIf();
+        get(Old); plus(-16); set(Old);
+        checkSpan(Old);
+        hasFlag(Old, Free); trapIf();
+        read(Old, Asked); span(Old); plus(-16); above(); trapIf();
+    }
+
+    void append() {
+        frontier(); set(Pos);
+        get(Pos); get(Need); add(); set(Span);
+        get(Span); get(Pos); below(); trapIf();
+        get(Span); plus(-1); number(16); shiftRight(); plus(1); set(Next);
+        get(Next); byte(0x3f); byte(0); above(); when();
+            get(Next); byte(0x3f); byte(0); sub();
+            byte(0x40); byte(0); number(-1); equal(); trapIf();
+        end();
+        // Publish the new end only after growth succeeds.
+        get(Span); setFrontier();
+        get(Pos); get(Need); store(Head);
+    }
+
+    // Leaves the block around it with a free block that fits in Pos, or falls through.
+    void search() {
+        chooseList(Need);
+        // Below 512 every block of the list fits. Above, some may be short: try a few.
+        listSlot(); load(lists); set(Pos);
+        number(8); set(Tries);
+        block(); byte(0x03); byte(Void);
+            get(Pos); isZero(); leaveIf(1);
+            span(Pos); get(Need); notBelow(); leaveIf(2);
+            read(Pos, RightLink); set(Pos);
+            get(Tries); plus(-1); set(Tries);
+            get(Tries); isSet(); leaveIf(0);
         end(); end();
+        // Any block of a later list fits. Take the first list that has one.
+        get(List); plus(1); set(Next);
+        get(Next); number(6); shiftRight(); set(List);
+        listSlot(); load(lists); number(-1); get(Next); shiftLeft(); both(); set(Left);
+        get(Left); get(List); either(); isZero(); when();
+            number(1); set(List);
+            number(0); load(lists + 8); set(Left);
+        end();
+        get(Left); isSet(); when();
+            get(List); number(6); shiftLeft(); get(Left); byte(0x7a); add(); set(List);
+            listSlot(); load(lists); set(Pos);
+            leave(1);
+        end();
     }
 
-    HeapCode(bool track, size_t cursorIndex, size_t hintIndex) : cursor(cursorIndex), hint(hintIndex) {
-        byte(1); byte(cursor ? 7 : 6); byte(I64);
-        const int mb = kAllocLimitMb.asInt();
-        get(Size); number(mb > 0 ? int64_t(mb) << 20 : int64_t(1) << 32); byte(0x56); trapIf();
-        get(Size); plus(31); number(-16); byte(0x83); set(Need);
-        get(Size); byte(0x50); when(); number(32); set(Need); end();
-        releaseOrResize(track);
-        findSpace();
-        // Split a large free block if the tail can hold another allocation.
-        get(Span); get(Need); plus(32); byte(0x5a); when();
-            get(Pos); get(Need); byte(0x7c); set(Next);
-            get(Next); get(Span); get(Need); byte(0x7d); store(0);
-            get(Next); number(0); store(8);
-            get(Need); set(Span);
+    void reuse() {
+        checkSpan(Pos);
+        span(Pos); set(Span);
+        unlink(Pos, Span);
+        get(Pos); get(Need); add(); set(Next);
+        get(Span); get(Need); sub(); set(Span); // what is left over
+        get(Span); number(minSpan); notBelow(); when();
+            get(Pos); get(Need); store(Head);
+            link(Next, Span);
+        otherwise();
+            get(Pos); get(Need); get(Span); add(); store(Head);
+            get(Next); get(Span); add(); set(Next);
+            get(Next); read(Next, Head); number(~LeftFree); both(); store(Head);
         end();
-        get(Pos); get(Span); store(0);
-        get(Pos); get(Size); plus(1); store(8);
-        if (cursor) {
-            // Every span before this boundary is live. Advance only after
-            // successful growth and use the actual span after splitting.
-            get(FirstHole); byte(0x50); when();
-                get(Pos); get(Span); byte(0x7c); set(FirstHole);
+    }
+
+    void release() {
+        // A block that is merged leaves its header behind. Mark it for a second release.
+        addFlag(Old, Free);
+        span(Old); set(Span);
+        get(Old); get(Span); add(); set(Next);
+        get(Next); frontier(); below(); when();
+            checkSpan(Next);
+            hasFlag(Next, Free); when();
+                span(Next); set(Need);
+                unlink(Next, Need);
+                get(Span); get(Need); add(); set(Span);
             end();
-            get(FirstHole); byte(0x24); count(cursor);
-        }
-        get(Pos); plus(16); set(Pos);
-        is(HeapOp::Alloc); when();
-            get(Pos); constant(0); get(Size); byte(0xfc); byte(11); byte(0);
         end();
-        get(Old); byte(0x50); byte(0x45); when();
-            // Only growth that exceeded the old capacity reaches this path.
-            get(Pos); get(Old); plus(16); get(Previous);
+        hasFlag(Old, LeftFree); when();
+            get(Old); plus(-8); load(0); set(Need);
+            get(Old); get(Need); sub(); set(Next);
+            read(Next, Head); get(Need); number(Free); either(); equal(); byte(0x45); trapIf();
+            unlink(Next, Need);
+            get(Next); set(Old);
+            get(Span); get(Need); add(); set(Span);
+        end();
+        get(Old); get(Span); add(); frontier(); equal(); when();
+            get(Old); setFrontier();
+        otherwise();
+            link(Old, Span);
+        end();
+    }
+
+    HeapCode(bool track, int64_t listAddress) : lists(listAddress) {
+        byte(1); byte(Tries - Action); byte(I64);
+        const int mb = kAllocLimitMb.asInt();
+        get(Size); number(mb > 0 ? int64_t(mb) << 20 : int64_t(1) << 32); above(); trapIf();
+        get(Size); plus(31); number(-16); both(); set(Need);
+        get(Size); isZero(); when(); number(minSpan); set(Need); end();
+        get(Old); isSet(); when();
+            checkOld();
+        otherwise();
+            is(HeapOp::Free); when(); number(0); answer(); end(); // free(null)
+        end();
+        // An old pointer and no bytes is a release, which answers Pos, still null.
+        get(Old); isZero(); get(Size); isSet(); byte(0x72); when();
+            get(Old); isSet(); when();
+                get(Need); span(Old); notAbove(); when(); // fits in place
+                    get(Old); get(Size); store(Asked);
+                    get(Old); plus(16); answer();
+                end();
+            end();
+            block(); block();
+                search();
+                append();
+                leave(1);
+            end();
+                reuse();
+            end();
+            get(Pos); get(Size); store(Asked);
+            get(Pos); plus(16); set(Pos);
+            is(HeapOp::Alloc); when();
+                get(Pos); constant(0); get(Size); byte(0xfc); byte(11); byte(0);
+            end();
+            get(Old); isZero(); when();
+                if (track) changeCount(1);
+                get(Pos); answer();
+            end();
+            get(Pos); get(Old); plus(16); read(Old, Asked);
             byte(0xfc); byte(10); byte(0); byte(0);
-            releaseOld();
-        if (track) {
-            byte(0x05); // fresh allocation, not a move
-            changeCount(1);
-        }
+        otherwise();
+            if (track) changeCount(-1);
         end();
+        release();
         get(Pos); end();
     }
 };
@@ -2262,14 +2338,13 @@ Bytes encode(const Sources& sources, const Runtime::ModuleCompileState& root, Op
 
     Bytes module{{0, 'a', 's', 'm', 1, 0, 0, 0}};
     const auto hostBytes = stack ? page : page - lowGuard;
-    const auto pages = (storage.bufferStart() + hostBytes + page - 1) / page;
+    const int64_t heapLists = storage.end();
+    const int64_t bufferStart = heapLists + (heap ? HeapCode::listBytes : 0);
+    const auto pages = (bufferStart + hostBytes + page - 1) / page;
     Bytes globals;
-    const size_t globalCount = host.busy + (imported ? 1 : 0);
-    const size_t heapCursor = heap && (kWasmHeapCursor || kWasmHeapHint) ? globalCount : 0;
-    const size_t heapHint = heap && kWasmHeapHint ? globalCount + 1 : 0;
-    globals.count(globalCount + (heapCursor ? 1 : 0) + (heapHint ? 2 : 0));
+    globals.count(host.busy + (imported ? 1 : 0));
     globals.byte(I64); globals.byte(0); globals.byte(0x42);
-    globals.literal(storage.bufferStart());
+    globals.literal(bufferStart);
     globals.byte(0x0b);
     Bytes names;
     names.count(exports.size() + (heap ? 3 : 2) + (panic ? 1 : 0) + (shutdown ? 1 : 0));
@@ -2280,7 +2355,7 @@ Bytes encode(const Sources& sources, const Runtime::ModuleCompileState& root, Op
         types.byte(0x60); types.count(3); types.byte(I64); types.byte(I64); types.byte(I32);
         types.count(1); types.byte(I64);
         functions.count(wrapper++);
-        bodies.sized(HeapCode(trackHeap, heapCursor, heapHint));
+        bodies.sized(HeapCode(trackHeap, heapLists));
         for (uint8_t mut = 0; mut < 2; ++mut) {
             globals.byte(I64); globals.byte(mut); globals.byte(0x42);
             globals.literal(pages * page); globals.byte(0x0b);
@@ -2396,16 +2471,6 @@ Bytes encode(const Sources& sources, const Runtime::ModuleCompileState& root, Op
     }
     if (imported) {
         globals.byte(I32); globals.byte(1); globals.constant(0); globals.byte(0x0b);
-    }
-    if (heapCursor) {
-        globals.byte(I64); globals.byte(1); globals.byte(0x42);
-        globals.literal(pages * page); globals.byte(0x0b);
-    }
-    if (heapHint) {
-        for (int i = 0; i < 2; ++i) {
-            globals.byte(I64); globals.byte(1); globals.byte(0x42);
-            globals.literal(0); globals.byte(0x0b);
-        }
     }
     Bytes start;
     if (needsStart) {

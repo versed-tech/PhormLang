@@ -1,6 +1,5 @@
-// Compile bench/wasm_heap.phorm twice at -O2 --target wasm64 with
-// --flag wasm-heap-cursor=X --flag wasm-heap-hint=Y. Use 0/0 for full scan,
-// 1/0 for cursor only or 1/1 for the default size-aware search.
+// Compile bench/wasm_heap.phorm at -O2 --target wasm64 with the two compilers to compare.
+// They may place blocks differently, and buffer_end may differ.
 // node bench/wasm_heap.cjs trace/frag0.wasm trace/frag1.wasm [--sample]
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
@@ -46,7 +45,7 @@ function prepare(mod, count, hole, size, stride) {
                 : () => w.refill(start, batch, size);
     if (split) {
         assert.equal(w.refill(start, batch, size), sum);
-        const merged = new BigUint64Array(w.memory.buffer, Number(start), batch);
+        const merged = new BigUint64Array(w.memory.buffer, Number(start), batch).slice().sort();
         for (let i = 0; i < batch; ++i) assert.equal(merged[i], address(i * stride));
     }
     const initial = run();
@@ -60,7 +59,7 @@ function prepare(mod, count, hole, size, stride) {
         assert.equal(w.memory.buffer.byteLength, length);
         for (const p of guards) assert.equal(memory[p], 173);
         if (stride) {
-            const slots = new BigUint64Array(memory.buffer, Number(start), split ? batch * 2 : batch);
+            const slots = new BigUint64Array(memory.buffer, Number(start), split ? batch * 2 : batch).slice().sort();
             for (let i = 0; i < slots.length; ++i)
                 assert.equal(slots[i], address(split ? i + Math.floor(i / 2) : i * stride));
         }
@@ -84,7 +83,7 @@ function prepare(mod, count, hole, size, stride) {
         w.release_bytes(first);
         assert.equal(w.live(), 0n);
     }
-    return { measure: () => time(reps), length, first, reps, finish };
+    return { measure: () => time(reps), reps, finish };
 }
 
 function summary(values) {
@@ -97,8 +96,6 @@ function summary(values) {
 console.log(process.version, 'ns per allocation/free pair, trimmed mean, CV%, min, max');
 for (const [name, ...params] of cases) {
     const peers = modules.map(mod => prepare(mod, ...params));
-    assert.equal(peers[0].length, peers[1].length);
-    assert.equal(peers[0].first, peers[1].first);
     const times = [[], []];
     for (let i = 0; i < (sample ? 1 : 10); ++i)
         for (const j of [i % 2, 1 - i % 2]) times[j].push(peers[j].measure());
@@ -116,17 +113,18 @@ function random(n) {
     return (state >>> 8) % n;
 }
 const peers = modules.map(mod => new WebAssembly.Instance(mod).exports);
-const base = peers[0].buffer_start.value;
-const requests = base + BigInt(slots * 8);
-const log = requests + BigInt(batch * 8);
-const pointers = w => new BigUint64Array(w.memory.buffer, Number(base), slots);
+const base = w => w.buffer_start.value;
+const requests = w => base(w) + BigInt(slots * 8);
+const log = w => requests(w) + BigInt(batch * 8);
+const pointers = w => new BigUint64Array(w.memory.buffer, Number(base(w)), slots);
 const lengths = new Array(slots);
-assert.ok(log + BigInt(batch * 8) <= peers[0].buffer_end.value);
+for (const w of peers) assert.ok(log(w) + BigInt(batch * 8) <= w.buffer_end.value);
 for (let i = 0; i < slots; ++i) {
     lengths[i] = random(256) + 1;
-    const addresses = peers.map(w => w.take(BigInt(lengths[i])));
-    assert.equal(addresses[0], addresses[1]);
-    peers.forEach((w, j) => { pointers(w)[i] = addresses[j]; });
+    for (const w of peers) {
+        const p = w.take(BigInt(lengths[i]));
+        pointers(w)[i] = p;
+    }
 }
 const rounds = sample ? 1 : 10;
 const batches = 12;
@@ -141,9 +139,9 @@ for (let r = -batches; r < rounds * batches; ++r) {
     }
     for (const j of [round & 1, 1 - (round & 1)]) {
         const w = peers[j];
-        new Int32Array(w.memory.buffer, Number(requests), stream.length).set(stream);
+        new Int32Array(w.memory.buffer, Number(requests(w)), stream.length).set(stream);
         const begin = performance.now();
-        w.replace_batch(base, requests, log, batch);
+        w.replace_batch(base(w), requests(w), log(w), batch);
         const elapsed = performance.now() - begin;
         if (round >= 0) mixed[j][round] += elapsed * 1e6 / (batch * batches);
         assert.equal(w.live(), BigInt(slots));
@@ -155,13 +153,10 @@ for (let r = -batches; r < rounds * batches; ++r) {
         }
         assert.ok(end <= w.memory.buffer.byteLength);
     }
-    assert.equal(peers[0].memory.buffer.byteLength, peers[1].memory.buffer.byteLength);
-    assert.deepEqual(...peers.map(w => new BigUint64Array(w.memory.buffer, Number(log), batch)));
-    assert.deepEqual(...peers.map(pointers));
 }
 for (const w of peers) {
     for (const p of pointers(w)) w.release_bytes(p);
     assert.equal(w.live(), 0n);
 }
-console.log('mixed', JSON.stringify(mixed), peers[0].memory.buffer.byteLength);
+console.log('mixed', JSON.stringify(mixed), ...peers.map(w => w.memory.buffer.byteLength - Number(w.buffer_end.value)));
 if (!sample) console.log('result mixed', ...mixed.map(summary));
