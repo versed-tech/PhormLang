@@ -33,6 +33,27 @@ export function root32(float x) -> float { return sqrt(x); }
 export function expo(double x) -> double { return exp(x); }
 export function ln(double x) -> double { return log(x); }
 export function power(double x, double y) -> double { return pow(x, y); }
+export function expo_less_one(double x) -> double { return expm1(x); }
+export function ln_ten(double x) -> double { return log10(x); }
+export function ln_one_plus(double x) -> double { return log1p(x); }
+export function sine(double x) -> double { return sin(x); }
+export function sine_acc(double x) -> double { return sin_acc(x); }
+export function cosine(double x) -> double { return cos(x); }
+export function cosine_acc(double x) -> double { return cos_acc(x); }
+export function tangent(double x) -> double { return tan(x); }
+export function tangent_acc(double x) -> double { return tan_acc(x); }
+export function arcsine(double x) -> double { return asin(x); }
+export function arccosine(double x) -> double { return acos(x); }
+export function arctangent(double x) -> double { return atan(x); }
+export function angle(double y, double x) -> double { return atan2(y, x); }
+export function angle_acc(double y, double x) -> double { return atan2_acc(y, x); }
+export function angle32(float y, float x) -> float { return atan2(y, x); }
+export function hyperbolic_sine(double x) -> double { return sinh(x); }
+export function hyperbolic_cosine(double x) -> double { return cosh(x); }
+export function hyperbolic_tangent(double x) -> double { return tanh(x); }
+export function error_function(double x) -> double { return erf(x); }
+export function error_complement(double x) -> double { return erfc(x); }
+export function cube_root(double x) -> double { return cbrt(x); }
 export function expo32(float x) -> float { return exp(x); }
 export function ln32(float x) -> float { return log(x); }
 export function rem(double x, double y) -> double { return fmod(x, y); }

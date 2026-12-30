@@ -33,6 +33,8 @@ export #inline function fma(float a, float b, float c) -> float { return __fma(a
         return __fma(a, b, c);
     #endif
 }
+// A float's is fused everywhere: Wasm works it out in double, where the product is exact.
+#inline function mul_add(float a, float b, float c) -> float { return __fma(a, b, c); }
 export #inline function floor(double x) -> double { return __floor(x); }
 export #inline function floor(float x) -> float { return __floor(x); }
 export #inline function ceil(double x) -> double { return __ceil(x); }
@@ -182,11 +184,11 @@ export #inline function exp(double x) -> double {
 // also serves e^r.
 #inline function expm1_poly(double r) -> double {
     double q = EXPM1_Q[4];
-    q = fma(q, r, EXPM1_Q[3]);
-    q = fma(q, r, EXPM1_Q[2]);
-    q = fma(q, r, EXPM1_Q[1]);
-    q = fma(q, r, EXPM1_Q[0]);
-    return fma(r * r, q, r);
+    q = mul_add(q, r, EXPM1_Q[3]);
+    q = mul_add(q, r, EXPM1_Q[2]);
+    q = mul_add(q, r, EXPM1_Q[1]);
+    q = mul_add(q, r, EXPM1_Q[0]);
+    return mul_add(r * r, q, r);
 }
 
 // e^x = s (1 + t) as exp's kernel has it (s = HI[j] 2^e, t = TAIL[j] + e^r - 1), in the fast
@@ -245,8 +247,8 @@ struct ExpPM { ExpST p; ExpST m; }
     const ExpParts n = exp_parts_neg(v);
     const double r = v.r;
     const double w = r * r;
-    const double ev = w * fma(w, fma(w, EXPM1_Q[4], EXPM1_Q[2]), EXPM1_Q[0]);
-    const double od = fma(r * w, fma(w, EXPM1_Q[3], EXPM1_Q[1]), r);
+    const double ev = w * mul_add(w, mul_add(w, EXPM1_Q[4], EXPM1_Q[2]), EXPM1_Q[0]);
+    const double od = mul_add(r * w, mul_add(w, EXPM1_Q[3], EXPM1_Q[1]), r);
     ExpPM e;
     e.p.s = bit_cast<double>(exp_scale(v));
     e.p.t = EXP_TAIL[v.j] + (od + ev);
@@ -268,7 +270,7 @@ export #inline function sinh(double x) -> double {
     const ExpST b = e.m;
     const double h = a.s - b.s;
     const double l = (a.s - h) - b.s;
-    double v = 0.5 * (h + (l + fma(a.s, a.t, -(b.s * b.t))));
+    double v = 0.5 * (h + (l + mul_add(a.s, a.t, -(b.s * b.t))));
     if (ax < 0.25) {
         const double t = expm1_of(a);
         v = 0.5 * (2.0 * t - t * t / (t + 1.0));
@@ -288,7 +290,7 @@ export #inline function cosh(double x) -> double {
     const ExpST b = e.m;
     const double h = a.s + b.s;
     const double l = (a.s - h) + b.s;
-    double v = 0.5 * (h + (l + fma(a.s, a.t, b.s * b.t)));
+    double v = 0.5 * (h + (l + mul_add(a.s, a.t, b.s * b.t)));
     if (ax > 22.0) v = exp_edge(ax, 0.0, 1022);
     return v;
 }
@@ -608,7 +610,7 @@ export #inline function log(double x) -> double {
 #inline function log10_of(LogParts s) -> double {
     const double p = s.hi * LOG10_INV_HI;
     const double e = fma(s.hi, LOG10_INV_HI, -p);
-    return p + (e + fma(s.hi, LOG10_INV_LO, s.lo * LOG10_INV_HI));
+    return p + (e + mul_add(s.hi, LOG10_INV_LO, s.lo * LOG10_INV_HI));
 }
 
 // log10 x = log x / ln 10, from log's parts: within 1 ulp; a power of ten's is exact.
@@ -642,7 +644,7 @@ struct<T> Log1pIn { T m; T e; }
     const double down = bit_cast<double>(u64(0x3FF0000000000000) - (v.t & u64(0xFFF0000000000000)));
     const double r = fma(v.z, LOG_INVC[v.i], -1.0);
     const double c = s.e * LOG_INVC[v.i] * down;   // e (1 + r) / m
-    p.lo += fma(-c, r, c);                          // e / m to e r^2 / m
+    p.lo += mul_add(-c, r, c);                          // e / m to e r^2 / m
     return p;
 }
 
@@ -1319,11 +1321,11 @@ struct<T> ErfA { T a1; T a2; T a3; T a4; T a5; T a6; }
 #inline function<T> erf_a(T r) -> ErfA<T> {
     ErfA<T> a;
     a.a1 = T(-2.0) * r;
-    a.a2 = -fma(r, a.a1, T(1.0));
-    a.a3 = T(-0.6666666666666666) * fma(r, a.a2, a.a1);
-    a.a4 = T(-0.5) * fma(r, a.a3, a.a2);
-    a.a5 = T(-0.4) * fma(r, a.a4, a.a3);
-    a.a6 = T(-0.3333333333333333) * fma(r, a.a5, a.a4);
+    a.a2 = -mul_add(r, a.a1, T(1.0));
+    a.a3 = T(-0.6666666666666666) * mul_add(r, a.a2, a.a1);
+    a.a4 = T(-0.5) * mul_add(r, a.a3, a.a2);
+    a.a5 = T(-0.4) * mul_add(r, a.a4, a.a3);
+    a.a6 = T(-0.3333333333333333) * mul_add(r, a.a5, a.a4);
     return a;
 }
 
@@ -1331,12 +1333,12 @@ struct<T> ErfA { T a1; T a2; T a3; T a4; T a5; T a6; }
 // fold), Horner in d from `top` (the higher terms' sum, 0 where there are none).
 #inline function<T> erf_q_low(const ErfA<T> a, T d, T top, int n) -> T {
     T q = top;
-    if (n >= 6) q = fma(q, d, a.a6 * T(0.14285714285714285));
-    if (n >= 5) q = fma(q, d, a.a5 * T(0.16666666666666666));
-    q = fma(q, d, a.a4 * T(0.2));
-    q = fma(q, d, a.a3 * T(0.25));
-    q = fma(q, d, a.a2 * T(0.3333333333333333));
-    return fma(q, d, a.a1 * T(0.5));
+    if (n >= 6) q = mul_add(q, d, a.a6 * T(0.14285714285714285));
+    if (n >= 5) q = mul_add(q, d, a.a5 * T(0.16666666666666666));
+    q = mul_add(q, d, a.a4 * T(0.2));
+    q = mul_add(q, d, a.a3 * T(0.25));
+    q = mul_add(q, d, a.a2 * T(0.3333333333333333));
+    return mul_add(q, d, a.a1 * T(0.5));
 }
 
 #inline function erf_q(double r, double d) -> double { return erf_q_low(erf_a(r), d, 0.0, 6); }
@@ -1352,7 +1354,7 @@ struct<T> HiLo { T hi; T lo; }
     const T pe = fma(shi, d, -ph);
     HiLo<T> p;
     p.hi = hi + ph;
-    p.lo = ((hi - p.hi) + ph) + fma(ph * d, q, pe + fma(slo, d, lo));
+    p.lo = ((hi - p.hi) + ph) + mul_add(ph * d, q, pe + mul_add(slo, d, lo));
     return p;
 }
 
@@ -1425,16 +1427,16 @@ const double ERFC_UNSCALE = 2.938735877055719e-39;  // 2^-128
 // Q of d + d^2 Q to a_11 (erf_q's recurrence, five terms further).
 #inline function erfc_q(double r, double d) -> double {
     const ErfA<double> a = erf_a(r);
-    const double a7 = -0.2857142857142857 * fma(r, a.a6, a.a5);
-    const double a8 = -0.25 * fma(r, a7, a.a6);
-    const double a9 = -0.2222222222222222 * fma(r, a8, a7);
-    const double a10 = -0.2 * fma(r, a9, a8);
-    const double a11 = -0.18181818181818182 * fma(r, a10, a9);
+    const double a7 = -0.2857142857142857 * mul_add(r, a.a6, a.a5);
+    const double a8 = -0.25 * mul_add(r, a7, a.a6);
+    const double a9 = -0.2222222222222222 * mul_add(r, a8, a7);
+    const double a10 = -0.2 * mul_add(r, a9, a8);
+    const double a11 = -0.18181818181818182 * mul_add(r, a10, a9);
     double q = a11 * 0.08333333333333333;
-    q = fma(q, d, a10 * 0.09090909090909091);
-    q = fma(q, d, a9 * 0.1);
-    q = fma(q, d, a8 * 0.1111111111111111);
-    q = fma(q, d, a7 * 0.125);
+    q = mul_add(q, d, a10 * 0.09090909090909091);
+    q = mul_add(q, d, a9 * 0.1);
+    q = mul_add(q, d, a8 * 0.1111111111111111);
+    q = mul_add(q, d, a7 * 0.125);
     return erf_q_low(a, d, q, 6);
 }
 
@@ -1514,7 +1516,7 @@ export #inline function normal_cdf(double x) -> double {
 export #inline function normal_pdf(double x) -> double {
     const double p = x * x;
     const double e = exp(-0.5 * p);
-    return 0.3989422804014327 * fma(e, -0.5 * fma(x, x, -p), e);
+    return 0.3989422804014327 * mul_add(e, -0.5 * fma(x, x, -p), e);
 }
 
 // erfc of a float in double (MATH_F32 exact), correctly rounded: the double's parts unscaled (exact:
@@ -1625,7 +1627,7 @@ struct TrigRed { double hi; double lo; u64 q; }
 // of c needs. k by the shifter: z's low bits are k's. hi + lo as they come, lo within about
 // one ulp of hi (the two-sum's error, k p3 and k p2's split): not renormalized.
 #inline function trig_reduce_by(double x, double inv, double p1, double p2, double p3) -> TrigRed {
-    const double z = fma(x, inv, SHIFTER);
+    const double z = mul_add(x, inv, SHIFTER);
     const double k = z - SHIFTER;
     const double t1 = fma(-k, p1, x);
     const double kp2 = k * p2;
@@ -1635,7 +1637,7 @@ struct TrigRed { double hi; double lo; u64 q; }
     const double err = (t1 - (hi - bb)) + (-kp2 - bb);   // two-sum: hi + err == t1 - k p2
     TrigRed r;
     r.hi = hi;
-    r.lo = err - fma(k, p3, e2);
+    r.lo = err - mul_add(k, p3, e2);
     r.q = bit_cast<u64>(z);
     return r;
 }
@@ -1674,15 +1676,15 @@ export const double COS_T4 = 4.1666666666666664e-02;
 #inline function sin_k_add(TrigRed r, i64 i, i64 j) -> double {
     const double yh = r.hi;
     const double z = yh * yh;
-    const double sl = fma(yh * z, fma(z, fma(z, SIN_T7, SIN_T5), SIN_T3), r.lo * fma(-0.5, z, 1.0));
-    const double cl = fma(z * z, fma(z, fma(z, COS_T8, COS_T6), COS_T4), fma(-0.5, z, -(yh * r.lo)));
+    const double sl = mul_add(yh * z, mul_add(z, mul_add(z, SIN_T7, SIN_T5), SIN_T3), r.lo * mul_add(-0.5, z, 1.0));
+    const double cl = mul_add(z * z, mul_add(z, mul_add(z, COS_T8, COS_T6), COS_T4), mul_add(-0.5, z, -(yh * r.lo)));
     const double sk = SIN_K_HI[i];
     const double ck = SIN_K_HI[j];
     const double p = ck * yh;
     const double pe = fma(ck, yh, -p);
     const double s = sk + p;
     const double e = (sk - s) + p;
-    return s + (e + (pe + fma(sk, cl, fma(ck, sl, fma(SIN_K_LO[j], yh, SIN_K_LO[i])))));
+    return s + (e + (pe + mul_add(sk, cl, mul_add(ck, sl, mul_add(SIN_K_LO[j], yh, SIN_K_LO[i])))));
 }
 
 // Bits off .. off + 31 of the 9-limb N (limb 0 least significant; bits below 0 are 0).
@@ -1870,8 +1872,9 @@ function tan_far(double x) -> double { return tan_acc(x); }
     const double u = fma(r, z, r * fma(r, r, -z));
     // Horner: split as E(z^2) + z O(z^2) it was slower scalar (423 vs 404 us) and 1.71 ulp (z
     // reaches 2.47, and the halves cancel).
-    const double p = fma(fma(fma(fma(fma(fma(fma(SINPI_P[7], z, SINPI_P[6]), z, SINPI_P[5]), z, SINPI_P[4]), z, SINPI_P[3]), z,
-                                     SINPI_P[2]), z, SINPI_P[1]), z, SINPI_P[0]);
+    const double p = mul_add(mul_add(mul_add(mul_add(mul_add(mul_add(mul_add(
+        SINPI_P[7], z, SINPI_P[6]), z, SINPI_P[5]), z, SINPI_P[4]), z, SINPI_P[3]), z, SINPI_P[2]), z, SINPI_P[1]), z,
+        SINPI_P[0]);
     return fma(u, p, r);
 }
 // |x| - m pi/2, m an integer of at most 2^27.
@@ -1881,7 +1884,7 @@ function tan_far(double x) -> double { return tan_acc(x); }
 
 export #inline function sin_fast(double x) -> double {
     const double ax = fabs(x);
-    const double zn = fma(ax, 0.5 * TRIG_INV_PIO2, SHIFTER);   // n = round(|x| / pi)
+    const double zn = mul_add(ax, 0.5 * TRIG_INV_PIO2, SHIFTER);   // n = round(|x| / pi)
     const double n = zn - SHIFTER;
     const double s = sinpi_kernel(pio2_reduce(ax, n + n));
     double v = bit_cast<double>(bit_cast<u64>(s) ^ (bit_cast<u64>(zn) << 63) ^ (bit_cast<u64>(x) & u64(0x8000000000000000)));
@@ -1891,7 +1894,7 @@ export #inline function sin_fast(double x) -> double {
 
 export #inline function cos_fast(double x) -> double {
     const double ax = fabs(x);
-    const double zn = fma(ax, 0.5 * TRIG_INV_PIO2, 0.5) + SHIFTER;   // n = round(|x| / pi + 1/2)
+    const double zn = mul_add(ax, 0.5 * TRIG_INV_PIO2, 0.5) + SHIFTER;   // n = round(|x| / pi + 1/2)
     const double n = zn - SHIFTER;
     const double s = sinpi_kernel(pio2_reduce(ax, n + n - 1.0));
     double v = bit_cast<double>(bit_cast<u64>(s) ^ (bit_cast<u64>(zn) << 63));
@@ -1984,13 +1987,13 @@ export #inline function cos(float x) -> float {
     const double tkl = TAN_K_LO[m];
     const double yh = r.hi;
     const double z = yh * yh;
-    const double tyl = fma(yh * z, fma(z, fma(z, fma(z, 0.021869488536155203, 0.05396825396825397),
-                                              0.13333333333333333), 0.3333333333333333), r.lo * (1.0 + z));
+    const double tyl = mul_add(yh * z, mul_add(z, mul_add(z, mul_add(z, 0.021869488536155203, 0.05396825396825397),
+                                                          0.13333333333333333), 0.3333333333333333), r.lo * (1.0 + z));
     const double n0 = tk + yh;
     const double n1 = ((tk - n0) + yh) + (tyl + tkl);
     const double p = tk * yh;
     const double d0 = 1.0 - p;
-    const double d1 = ((1.0 - d0) - p) - (fma(tk, yh, -p) + fma(tk, tyl, tkl * yh));
+    const double d1 = ((1.0 - d0) - p) - (fma(tk, yh, -p) + mul_add(tk, tyl, tkl * yh));
     const double nh = n0 + n1;
     const double nl = (n0 - nh) + n1;
     const double dh = d0 + d1;
@@ -2025,16 +2028,16 @@ export #inline function tan_acc(double x) -> double {
 // accurate form's speed vectorized.
 export #inline function tan_fast(double x) -> double {
     const double ax = fabs(x);   // tan is odd: |x|'s, then x's sign (a -0 kept)
-    const double zk = fma(ax, TRIG_INV_PIO2, SHIFTER);
+    const double zk = mul_add(ax, TRIG_INV_PIO2, SHIFTER);
     const double k = zk - SHIFTER;
     const double t1 = fma(-k, PIO2_1, ax);
     const double rh = fma(-k, PIO2_2, t1);
-    const double rl = fma(-k, PIO2_3, fma(-k, PIO2_2, t1 - rh));
+    const double rl = mul_add(-k, PIO2_3, fma(-k, PIO2_2, t1 - rh));
     const double z = rh * rh;
-    const double nt = fma(rh * z, fma(fma(fma(TAN_CF_N[4], z, TAN_CF_N[3]), z, TAN_CF_N[2]), z, TAN_CF_N[1]), rl);
+    const double nt = fma(rh * z, mul_add(mul_add(mul_add(TAN_CF_N[4], z, TAN_CF_N[3]), z, TAN_CF_N[2]), z, TAN_CF_N[1]), rl);
     const double n = rh + nt;
     const double nl = (rh - n) + nt;
-    const double dt = z * fma(fma(fma(TAN_CF_D[4], z, TAN_CF_D[3]), z, TAN_CF_D[2]), z, TAN_CF_D[1]);
+    const double dt = z * mul_add(mul_add(mul_add(TAN_CF_D[4], z, TAN_CF_D[3]), z, TAN_CF_D[2]), z, TAN_CF_D[1]);
     const double d = 1.0 + dt;
     const double dl = (1.0 - d) + dt;
     const bool odd = (bit_cast<u64>(zk) & u64(1)) != u64(0);
@@ -2044,7 +2047,7 @@ export #inline function tan_fast(double x) -> double {
     const double denl = odd ? nl : dl;
     const double rc = 1.0 / den;
     const double q = num * rc;
-    double v = bit_cast<double>(bit_cast<u64>(q + fma(-q, denl, fma(-q, den, num) + numl) * rc) ^
+    double v = bit_cast<double>(bit_cast<u64>(q + mul_add(-q, denl, fma(-q, den, num) + numl) * rc) ^
                                 (bit_cast<u64>(x) & u64(0x8000000000000000)));
     if (!(ax <= FAST_TRIG_MAX) || (fabs(rh) < 1.4901161193847656e-08 && ax > 1.0)) v = tan_far(x);
     return v;
@@ -2079,16 +2082,16 @@ export #inline function tan_exact(float x) -> float {
 // P(w), the atan fit: atan t = t + (t w) P(w).
 #inline function atan_poly(double w) -> double {
     double p = ATAN_P[10];
-    p = fma(p, w, ATAN_P[9]);
-    p = fma(p, w, ATAN_P[8]);
-    p = fma(p, w, ATAN_P[7]);
-    p = fma(p, w, ATAN_P[6]);
-    p = fma(p, w, ATAN_P[5]);
-    p = fma(p, w, ATAN_P[4]);
-    p = fma(p, w, ATAN_P[3]);
-    p = fma(p, w, ATAN_P[2]);
-    p = fma(p, w, ATAN_P[1]);
-    p = fma(p, w, ATAN_P[0]);
+    p = mul_add(p, w, ATAN_P[9]);
+    p = mul_add(p, w, ATAN_P[8]);
+    p = mul_add(p, w, ATAN_P[7]);
+    p = mul_add(p, w, ATAN_P[6]);
+    p = mul_add(p, w, ATAN_P[5]);
+    p = mul_add(p, w, ATAN_P[4]);
+    p = mul_add(p, w, ATAN_P[3]);
+    p = mul_add(p, w, ATAN_P[2]);
+    p = mul_add(p, w, ATAN_P[1]);
+    p = mul_add(p, w, ATAN_P[0]);
     return p;
 }
 
@@ -2124,15 +2127,15 @@ struct AtanRed { double t; double hi; double lo; }
         r.hi = ATAN_C_HI[2];
         r.lo = ATAN_C_LO[2];
     } else if (a >= 0.6875) {
-        r.t = fma(-1.0, ax * s, ay * s) / fma(1.0, ay * s, ax * s);
+        r.t = mul_add(-1.0, ax * s, ay * s) / mul_add(1.0, ay * s, ax * s);
         r.hi = ATAN_C_HI[1];
         r.lo = ATAN_C_LO[1];
     } else if (a >= 0.4375) {
-        r.t = fma(-0.5, ax * s, ay * s) / fma(0.5, ay * s, ax * s);
+        r.t = mul_add(-0.5, ax * s, ay * s) / mul_add(0.5, ay * s, ax * s);
         r.hi = ATAN_C_HI[0];
         r.lo = ATAN_C_LO[0];
     } else if (rounded) {
-        r.lo = fma(-(a * a), 1.0, 1.0) * (fma(-a, ax * s, ay * s) / (ax * s));
+        r.lo = mul_add(-(a * a), 1.0, 1.0) * (fma(-a, ax * s, ay * s) / (ax * s));
     }
     return r;
 }
@@ -2144,7 +2147,7 @@ struct AtanSum { double hi; double m; }
     const double w = r.t * r.t;
     AtanSum q;
     q.hi = r.hi;
-    q.m = fma(r.t * w, atan_poly(w), r.lo) + r.t;
+    q.m = mul_add(r.t * w, atan_poly(w), r.lo) + r.t;
     return q;
 }
 #inline function atan_reduced(double ay, double ax, double a, double s, bool rounded) -> double {
@@ -2237,18 +2240,20 @@ export #inline function atan2_fast(double y, double x) -> double {
     // m = 1 past 1/2, else 0, by the sign of num - den / 2 (+0 at the boundary): arithmetic, not a
     // select -- a scalar loop's selects became branches (if-conversion declined them for pressure),
     // a coin flip on shuffled data.
-    const double m = fma(0.5, copysign(1.0, fma(-0.5, den, num)), 0.5);
-    const double t = fma(-m, den, num) / fma(m, num, den);
+    const double m = mul_add(0.5, copysign(1.0, mul_add(-0.5, den, num)), 0.5);
+    const double t = mul_add(-m, den, num) / mul_add(m, num, den);
     const double w = t * t;
     // P = E(w^2) + w O(w^2): two chains of six, not one of twelve -- a scalar call waits on the
     // chain (1019 -> 836 us; four chains of three measured 1062).
     const double w2 = w * w;
-    const double pe = fma(fma(fma(fma(fma(ATAN_HALF_P[10], w2, ATAN_HALF_P[8]), w2, ATAN_HALF_P[6]), w2, ATAN_HALF_P[4]), w2,
-                              ATAN_HALF_P[2]), w2, ATAN_HALF_P[0]);
-    const double po = fma(fma(fma(fma(fma(ATAN_HALF_P[11], w2, ATAN_HALF_P[9]), w2, ATAN_HALF_P[7]), w2, ATAN_HALF_P[5]), w2,
-                              ATAN_HALF_P[3]), w2, ATAN_HALF_P[1]);
-    const double p = fma(w, po, pe);
-    const double z = m * ATAN_C_HI[1] + (fma(t * w, p, m * ATAN_C_LO[1]) + t);
+    const double pe = mul_add(mul_add(mul_add(mul_add(mul_add(
+        ATAN_HALF_P[10], w2, ATAN_HALF_P[8]), w2, ATAN_HALF_P[6]), w2, ATAN_HALF_P[4]), w2, ATAN_HALF_P[2]), w2,
+        ATAN_HALF_P[0]);
+    const double po = mul_add(mul_add(mul_add(mul_add(mul_add(
+        ATAN_HALF_P[11], w2, ATAN_HALF_P[9]), w2, ATAN_HALF_P[7]), w2, ATAN_HALF_P[5]), w2, ATAN_HALF_P[3]), w2,
+        ATAN_HALF_P[1]);
+    const double p = mul_add(w, po, pe);
+    const double z = m * ATAN_C_HI[1] + (mul_add(t * w, p, m * ATAN_C_LO[1]) + t);
     double v = below ? z : PIO2_1 - (z - PIO2_2);
     v = copysign(1.0, x) < 0.0 ? PI_HI - (v - PI_LO) : v;
     if (atan2_unusual(ay, ax)) v = atan2_special(y, x);
@@ -2296,7 +2301,7 @@ export #inline function atan2(double y, double x) -> double {
 // w = (1 - |x|) / 2 (exact), its low part by one fma. P on w either way: asin t = t + tw P(w),
 // tw = t w; asin_rest is its tail tl + tw P, one fma (no opt level differs).
 struct AsinParts { double t; double tl; double tw; double p; bool big; }
-#inline function asin_rest(AsinParts r) -> double { return fma(r.tw, r.p, r.tl); }
+#inline function asin_rest(AsinParts r) -> double { return mul_add(r.tw, r.p, r.tl); }
 #inline function asin_parts(double x) -> AsinParts {
     const double ax = fabs(x);
     AsinParts r;
@@ -2319,19 +2324,19 @@ struct AsinParts { double t; double tl; double tw; double p; bool big; }
     // a 9-deep chain where 13 held the loop, the low terms' roundings as they were.
     const double w2 = w * w;
     double e = ASIN_P[12];
-    e = fma(e, w2, ASIN_P[10]);
-    e = fma(e, w2, ASIN_P[8]);
-    e = fma(e, w2, ASIN_P[6]);
-    e = fma(e, w2, ASIN_P[4]);
+    e = mul_add(e, w2, ASIN_P[10]);
+    e = mul_add(e, w2, ASIN_P[8]);
+    e = mul_add(e, w2, ASIN_P[6]);
+    e = mul_add(e, w2, ASIN_P[4]);
     double o = ASIN_P[11];
-    o = fma(o, w2, ASIN_P[9]);
-    o = fma(o, w2, ASIN_P[7]);
-    o = fma(o, w2, ASIN_P[5]);
-    double p = fma(o, w, e);
-    p = fma(p, w, ASIN_P[3]);
-    p = fma(p, w, ASIN_P[2]);
-    p = fma(p, w, ASIN_P[1]);
-    p = fma(p, w, ASIN_P[0]);
+    o = mul_add(o, w2, ASIN_P[9]);
+    o = mul_add(o, w2, ASIN_P[7]);
+    o = mul_add(o, w2, ASIN_P[5]);
+    double p = mul_add(o, w, e);
+    p = mul_add(p, w, ASIN_P[3]);
+    p = mul_add(p, w, ASIN_P[2]);
+    p = mul_add(p, w, ASIN_P[1]);
+    p = mul_add(p, w, ASIN_P[0]);
     r.tw = r.t * w;
     r.p = p;
     return r;
@@ -2513,7 +2518,7 @@ struct Atan2fRed { double t; double w; bool below; }
 }
 // atan2 from the reduction and t's polynomial P(w).
 #inline function atan2f_of(float y, float x, Atan2fRed d, double p) -> float {
-    const double a = fma(d.t * d.w, p, d.t) + (d.below ? 0.0 : PIO2_1);
+    const double a = mul_add(d.t * d.w, p, d.t) + (d.below ? 0.0 : PIO2_1);
     const double r = bit_cast<u32>(x) >= 0x80000000 ? (PIO2_1 + PIO2_1) - a : a;
     float v = float(r);
     if ((bit_cast<u32>(fabs(x)) - 1) >= 0x7f7fffff || (bit_cast<u32>(fabs(y)) - 1) >= 0x7f7fffff) v = atan2f_special(y, x);
@@ -2523,20 +2528,20 @@ struct Atan2fRed { double t; double w; bool below; }
 export #inline function atan2_fast(float y, float x) -> float {
     const Atan2fRed d = atan2f_red(y, x);
     const double w = d.w;
-    const double p = fma(fma(fma(fma(fma(fma(fma(fma(ATAN2F_FAST_P[8], w, ATAN2F_FAST_P[7]), w, ATAN2F_FAST_P[6]), w,
-                                             ATAN2F_FAST_P[5]), w, ATAN2F_FAST_P[4]), w, ATAN2F_FAST_P[3]), w,
-                                 ATAN2F_FAST_P[2]), w, ATAN2F_FAST_P[1]), w, ATAN2F_FAST_P[0]);
+    const double p = mul_add(mul_add(mul_add(mul_add(mul_add(mul_add(mul_add(mul_add(
+        ATAN2F_FAST_P[8], w, ATAN2F_FAST_P[7]), w, ATAN2F_FAST_P[6]), w, ATAN2F_FAST_P[5]), w, ATAN2F_FAST_P[4]), w,
+        ATAN2F_FAST_P[3]), w, ATAN2F_FAST_P[2]), w, ATAN2F_FAST_P[1]), w, ATAN2F_FAST_P[0]);
     return atan2f_of(y, x, d, p);
 }
 
 export #inline function atan2_acc(float y, float x) -> float {
     const Atan2fRed d = atan2f_red(y, x);
     const double w = d.w;
-    const double hi = fma(fma(fma(fma(ATAN2F_ACC_P[12], w, ATAN2F_ACC_P[11]), w, ATAN2F_ACC_P[10]), w,
-                              ATAN2F_ACC_P[9]), w, ATAN2F_ACC_P[8]);
-    const double p = fma(fma(fma(fma(fma(fma(fma(fma(hi, w, ATAN2F_ACC_P[7]), w, ATAN2F_ACC_P[6]), w, ATAN2F_ACC_P[5]), w,
-                                             ATAN2F_ACC_P[4]), w, ATAN2F_ACC_P[3]), w, ATAN2F_ACC_P[2]), w,
-                                 ATAN2F_ACC_P[1]), w, ATAN2F_ACC_P[0]);
+    const double hi = mul_add(mul_add(mul_add(mul_add(
+        ATAN2F_ACC_P[12], w, ATAN2F_ACC_P[11]), w, ATAN2F_ACC_P[10]), w, ATAN2F_ACC_P[9]), w, ATAN2F_ACC_P[8]);
+    const double p = mul_add(mul_add(mul_add(mul_add(mul_add(mul_add(mul_add(mul_add(
+        hi, w, ATAN2F_ACC_P[7]), w, ATAN2F_ACC_P[6]), w, ATAN2F_ACC_P[5]), w, ATAN2F_ACC_P[4]), w,
+        ATAN2F_ACC_P[3]), w, ATAN2F_ACC_P[2]), w, ATAN2F_ACC_P[1]), w, ATAN2F_ACC_P[0]);
     return atan2f_of(y, x, d, p);
 }
 

@@ -167,7 +167,15 @@ assert.equal(data.toString('ascii', 0, 8), 'PHREF001');
 const tables = new Map([
     ['EXP_REF_F', [4, w.expo32]], ['LOG_REF_F', [4, w.ln32]],
     ['EXP_REF_D', [8, w.expo]], ['LOG_REF_D', [8, w.ln]],
-    ['POW_REF_D', [8, w.power, 3]],
+    ['POW_REF_D', [8, w.power, 3]], ['EXPM1_REF_D', [8, w.expo_less_one]],
+    ['LOG10_REF_D', [8, w.ln_ten]], ['LOG1P_REF_D', [8, w.ln_one_plus]],
+    ['SIN_REF_D', [8, [w.sine, w.sine_acc]]], ['COS_REF_D', [8, [w.cosine, w.cosine_acc]]],
+    ['TAN_REF_D', [8, [w.tangent, w.tangent_acc]]],
+    ['ASIN_REF_D', [8, w.arcsine]], ['ACOS_REF_D', [8, w.arccosine]], ['ATAN_REF_D', [8, w.arctangent]],
+    ['ATAN2_REF_D', [8, [w.angle, w.angle_acc], 3]], ['ATAN2_REF_F', [4, w.angle32, 3]],
+    ['SINH_REF_D', [8, w.hyperbolic_sine]], ['COSH_REF_D', [8, w.hyperbolic_cosine]],
+    ['TANH_REF_D', [8, w.hyperbolic_tangent]], ['CBRT_REF_D', [8, w.cube_root]],
+    ['ERF_REF_D', [8, w.error_function]], ['ERFC_REF_D', [8, w.error_complement]],
     ['FMOD_REF_F', [4, w.rem32, 3]], ['FMOD_REF_D', [8, w.rem, 3]]
 ]);
 const word = at => Number(data.readBigUInt64LE(at));
@@ -180,14 +188,14 @@ for (let i = 0; i < word(8) && tables.size; ++i) {
     const width = word(pos), count = word(pos + 8), start = pos + 16;
     pos = start + pad(count * width);
     if (!tables.has(name)) continue;
-    const [size, fn, columns = 2] = tables.get(name);
+    const [size, functions, columns = 2] = tables.get(name);
     assert.equal(width, size);
     assert.ok(count > 0 && count % columns === 0);
     const storage = new ArrayBuffer(width);
     const values = width === 4 ? new Float32Array(storage) : new Float64Array(storage);
     const bits = width === 4 ? new Uint32Array(storage) : new BigUint64Array(storage);
     const read = at => width === 4 ? data.readFloatLE(at) : data.readDoubleLE(at);
-    for (let j = 0; j < count; j += columns) {
+    for (const fn of [functions].flat()) for (let j = 0; j < count; j += columns) {
         const at = start + j * width;
         const x = Array.from({length: columns - 1}, (_, k) => read(at + k * width));
         const expected = read(at + (columns - 1) * width), actual = fn(...x);
