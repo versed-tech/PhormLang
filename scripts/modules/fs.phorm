@@ -49,6 +49,7 @@ const int WIN32_FIND_DATA_SIZE = 320;
 const int WIN32_FIND_FILENAME_OFFSET = 44;
 const int FILE_ATTRIBUTE_DIRECTORY = 16;
 const int FILE_ATTRIBUTE_READONLY  = 1;
+const int FILE_ATTRIBUTE_REPARSE_POINT = 1024;
 const int INVALID_HANDLE = -1;
 
 #if (PLATFORM == "Windows")
@@ -126,6 +127,7 @@ function _FindFirstFile(const char* pattern, void* findData) -> i64 {
     extern function unlink(const char* path) -> int as _c_unlink;
     extern function rename(const char* oldp, const char* newp) -> int as _c_rename;
     extern function stat(const char* path, void* buf) -> int as _c_stat;
+    extern function lstat(const char* path, void* buf) -> int as _c_lstat;
     extern function chmod(const char* path, u32 mode) -> int as _c_chmod;
     extern function access(const char* path, int mode) -> int as _c_access;
     extern function strlen(const char* s) -> size_t as _c_fs_strlen;
@@ -178,6 +180,13 @@ function _stat_mode(const char* path, u32* mode) -> bool {
     if (_c_stat(path, begin(st)) != 0) { return false; }
     *mode = *(u32*(begin(st) +@ 24));
     return true;
+}
+
+// The link itself, not what it leads to: S_IFLNK in the mode lstat fills.
+function _fs_is_symlink(const char* path) -> bool {
+    u8<160> st;   // glibc struct stat is 144 bytes on x86-64
+    if (_c_lstat(path, begin(st)) != 0) { return false; }
+    return (*(u32*(begin(st) +@ 24)) & u32(0xF000)) == u32(0xA000);
 }
 
 function _GetFileAttributes(const char* path) -> int {
@@ -302,6 +311,12 @@ function _fs_stat(const char* path, FileInfo* info) -> bool {
     info.modified.secs = secs;
     info.modified.nanos = rem * 100;
     return true;
+}
+
+// A symbolic link, a junction or another reparse point: the name does not stand for what it holds.
+function _fs_is_symlink(const char* path) -> bool {
+    const int attr = _GetFileAttributes(path);
+    return attr != -1 && (attr & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
 }
 #else
 // glibc's x86-64 struct stat (144 bytes): st_mode u32 at 24, st_size i64 at 48, st_mtim at 88
@@ -845,6 +860,13 @@ export function is_file(const string path) -> bool {
     int attr = _GetFileAttributes(data(path));
     if (attr == -1) { return false; }
     return (attr & FILE_ATTRIBUTE_DIRECTORY) == 0;
+}
+
+// Whether `path` is itself a link, which is not followed to answer. `exists`, `is_file` and `stat`
+// all answer about what a link leads to, so a reader given a name by someone else asks this first:
+// a link put where a program writes its result sends a later reader somewhere it was never told.
+export function is_symlink(const string path) -> bool {
+    return _fs_is_symlink(data(path));
 }
 
 export function stat(const string path) -> FsResult<FileInfo> {

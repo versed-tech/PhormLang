@@ -5,6 +5,7 @@ import string;
 import datetime; // now, seconds: stat's modified time against the clock
 import testkit;  // shared eq_* / ok assertion helpers
 import test_env; // scratch_dir, and current_process_id through process
+import process;  // is_symlink: `ln -s` makes the link that fs itself cannot
 
 // Poll until `name` shows up in a batch, or the tries run out.
 //
@@ -222,6 +223,39 @@ function t_watch() -> int {
     return f;
 }
 
+// is_symlink: the link itself, where exists, is_file and stat all answer about what it leads to.
+// Only POSIX makes one here: on Windows a link needs a right an ordinary account has not got.
+function t_is_symlink() -> int {
+    int f = 0;
+    const string dir = scratch_dir("fs_symlink_test");
+    const string target = join(dir, "target"), link = join(dir, "link");
+    must(write_text(target, "what the link leads to"));
+
+    f += ok("a plain file is no link", !is_symlink(target));
+    f += ok("a directory is no link", !is_symlink(dir));
+    f += ok("what is not there is no link", !is_symlink(join(dir, "absent")));
+
+    #if (PLATFORM != "Windows")
+        string[] argv = ["ln", "-s", target, link];
+        RunOpts o = RunOpts();
+        o.timeout_ms = 10000;
+        const ProcResult<ProcessResult> made = run(&argv, o);
+        f += ok("ln -s made the link", made.tag == ProcResult<ProcessResult>::ok && made.ok.exit_code == 0);
+        f += ok("a link to a file is a link", is_symlink(link));
+        f += ok("... and it leads to the file, as the others answer", exists(link) && is_file(link));
+        const FsResult<string> through = read_text(link);
+        f += ok("... whose content is read through it", through.tag == FsResult<string>::ok && through.ok == "what the link leads to");
+        must(remove(link));
+        string[] dangling = ["ln", "-s", join(dir, "absent"), link];
+        f += ok("a link to nothing was made", run(&dangling, o).tag == ProcResult<ProcessResult>::ok);
+        f += ok("a link leading nowhere is still a link", is_symlink(link));
+        f += ok("... and the others say there is nothing there", !exists(link) && !is_file(link));
+    #endif
+
+    must(remove_all(dir));
+    return f;
+}
+
 // fill_template: each placeholder replaced once, in any order, and a value that contains another
 // placeholder's name left as it is; a missing, a doubled or an unmatched placeholder is an error
 // and writes nothing.
@@ -359,6 +393,7 @@ function main() -> int {
     fails += ok("mkdir of no name fails", mkdir("").tag == FsResult<bool>::error);
     must(remove_all(dir));
 
+    fails += t_is_symlink();
     fails += t_fill_template();
     fails += t_file_map();
     fails += t_watch();
