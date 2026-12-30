@@ -3241,7 +3241,39 @@ void TypeRegistry::pushCtorDtorTemplates(
                                      instantiationSite});
     }
 
-    for (auto& dtorAst : tmpl->dtorTemplates) {
+    pushDtorTemplates(tmpl, bindings, specialized, 0);
+}
+
+// A preceding alias can have cached a concrete type before the parser reaches
+// its destructor. Queue only the new declaration for such types. Imported ASTs
+// are different: the reader still has to attach their deferred bodies.
+void TypeRegistry::addParsedGenericDtor(GenericTypeTemplate* tmpl, std::unique_ptr<Node> dtorAst) {
+    const size_t first = tmpl->dtorTemplates.size();
+    tmpl->dtorTemplates.push_back(std::move(dtorAst));
+    std::vector<TypeInfo::ConstPointer> existing;
+    for (const auto& [args, spec] : tmpl->specializations) {
+        if (spec && spec != tmpl->templateTypeInfo && !spec->hasUnresolvedTypeParams() &&
+            spec->genericTypeArgs.size() == tmpl->typeParams.size())
+            existing.push_back(spec);
+    }
+    std::sort(existing.begin(), existing.end(), [](TypeInfo::ConstPointer a, TypeInfo::ConstPointer b) {
+        return a->traceName() < b->traceName();
+    });
+    for (auto spec : existing) {
+        FlatMap<ISymbol, TypeInfo::ConstPointer> bindings;
+        for (size_t i = 0; i < tmpl->typeParams.size(); ++i) {
+            bindings[getTypeParam(i)->name] = spec->genericTypeArgs[i];
+            bindings[tmpl->typeParams[i]] = spec->genericTypeArgs[i];
+        }
+        pushDtorTemplates(tmpl, bindings, spec, first);
+    }
+}
+
+void TypeRegistry::pushDtorTemplates(GenericTypeTemplate* tmpl,
+    const FlatMap<ISymbol, TypeInfo::ConstPointer>& bindings,
+    TypeInfo::ConstPointer specialized, size_t first) {
+    for (size_t i = first; i < tmpl->dtorTemplates.size(); ++i) {
+        auto& dtorAst = tmpl->dtorTemplates[i];
         useTallyMarkUsed(UseTally::IMPORTED_AST, dtorAst.get());
         ensureGenericBody(dtorAst.get());
         auto cloned = dtorAst->clone();

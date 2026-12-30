@@ -3938,7 +3938,7 @@ std::unique_ptr<Node> Parser::parseDestructorDecl() {
                 if (ft && ft->containsTypeParam()) { hasTypeParam = true; break; }
             }
             if (hasTypeParam) {
-                types.addGenericDtor(baseName, moduleName_, node->clone());
+                types.addParsedGenericDtor(tmpl, node->clone());
             }
         }
     }

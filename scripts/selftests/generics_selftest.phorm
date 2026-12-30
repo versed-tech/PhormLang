@@ -307,6 +307,16 @@ function<T> make_from(double x) -> T { return T(x); }
 
 function main() -> int {
     int fails = 0;
+    int aliasDrops = 0;
+    {
+        LateInt a;
+        a.label = "armed";
+        a.drops =@ &aliasDrops;
+        LateDouble b;
+        b.label = "armed";
+        b.drops =@ &aliasDrops;
+    }
+    fails += eq_i("imported aliases preceding generic destructor", aliasDrops, 2);
     fails += eq_f("T(x) constructs a struct T", make_from<Meters>(1.5).v, 3.0, 0.0);
     fails += eq_f("T(x) still casts a numeric T", make_from<double>(1.5), 1.5, 0.0);
 
