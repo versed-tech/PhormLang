@@ -1,0 +1,169 @@
+// phlux_values -- the arguments and the result of a Phlux function (phlux.phorm) as ordinary
+// values: double, i64, bool, string, arrays of them, and a matrix for a table.
+//
+// Arguments are read in the manifest's order. A blank reads as 0 or as an empty text. An array
+// takes a list, or a single value as an array of one. A function worked out for each row of its
+// lists reads them with a count, `phlux_doubles(&r, &rows)`: `rows` becomes the length of the
+// longest list, and stays 0 where all are single values. `phlux_row(xs, i)` is then the value
+// of row i, a single one being that of every row.
+//
+// Results are written with `phlux_put`. A number that is not finite is written as a blank.
+import array;
+import datetime;
+import math;
+import matrix;
+import phlux;
+import result;
+import string;
+
+// Days from Excel's day 0 to 1970-01-01, where Phlux counts from.
+const i64 EXCEL_EPOCH = 25569;
+
+function text_of(PhluxText t) -> string { return string(char*(t.bytes), t.length); }
+
+function refuse(const char* wanted, const string text) -> void {
+    string message = "this wants ";
+    message << wanted << ", and is given " << text;
+    panic(message);
+}
+
+function read(PhluxReader* r, double* out) -> void {
+    const u64 tag = phlux_tag(r);
+    if (tag == PHLUX_NUMBER) { *out = phlux_number(r); }
+    else if (tag == PHLUX_INTEGER) { *out = phlux_integer(r); }
+    else if (tag == PHLUX_DATE) { *out = phlux_date(r) + EXCEL_EPOCH; }
+    else if (tag == PHLUX_BLANK) { phlux_skip(r); *out = 0.0; }
+    else if (tag == PHLUX_TEXT) { refuse("a number", text_of(phlux_text(r))); }
+    else { *out = phlux_boolean(r) ? 1.0 : 0.0; }
+}
+
+function read(PhluxReader* r, bool* out) -> void {
+    const u64 tag = phlux_tag(r);
+    if (tag == PHLUX_BLANK) { phlux_skip(r); *out = false; }
+    else if (tag == PHLUX_NUMBER) { *out = phlux_number(r) != 0.0; }
+    else { *out = phlux_boolean(r); }
+}
+
+function read(PhluxReader* r, string* out) -> void {
+    const u64 tag = phlux_tag(r);
+    if (tag == PHLUX_TEXT) { *out = text_of(phlux_text(r)); }
+    else if (tag == PHLUX_BLANK) { phlux_skip(r); *out = ""; }
+    else if (tag == PHLUX_NUMBER) { *out = to_string_shortest(phlux_number(r)); }
+    else if (tag == PHLUX_INTEGER) { *out = to_string(phlux_integer(r)); }
+    else { *out = phlux_boolean(r) ? "TRUE" : "FALSE"; }
+}
+
+// A date, as a text or as itself, by Excel's count of days.
+struct Serial { double days; };
+function read(PhluxReader* r, Serial* out) -> void {
+    if (phlux_tag(r) != PHLUX_TEXT) { read(r, &out.days); return; }
+    const string text = text_of(phlux_text(r));
+    const Result<string, Date> parsed = parse_date(text, "%Y-%m-%d");
+    switch (parsed) {
+        case Result<string, Date>::ok(day): out.days = day.rata_die + EXCEL_EPOCH;
+        case Result<string, Date>::error(_): refuse("a date", text);
+    }
+}
+
+function<T> read_all(PhluxReader* r, size_t* rows) -> T[] {
+    T[] out;
+    if (phlux_tag(r) != PHLUX_LIST) {
+        resize(out, 1);
+        read(r, &out[0]);
+        return out;
+    }
+    const size_t n = phlux_list(r);
+    resize(out, n);
+    for 0..n : i { read(r, &out[i]); }
+    if (n > *rows) { *rows = n; }
+    return out;
+}
+
+function days_of(const Serial[] all) -> double[] {
+    double[] out;
+    resize(out, len(all));
+    for all : const one, i { out[i] = one.days; }
+    return out;
+}
+
+export function phlux_double(PhluxReader* r) -> double { double x; read(r, &x); return x; }
+export function phlux_bool(PhluxReader* r) -> bool { bool x; read(r, &x); return x; }
+export function phlux_string(PhluxReader* r) -> string { string x; read(r, &x); return x; }
+export function phlux_serial(PhluxReader* r) -> double { Serial x; read(r, &x); return x.days; }
+
+export function phlux_doubles(PhluxReader* r, size_t* rows) -> double[] { return read_all<double>(r, rows); }
+export function phlux_bools(PhluxReader* r, size_t* rows) -> bool[] { return read_all<bool>(r, rows); }
+export function phlux_strings(PhluxReader* r, size_t* rows) -> string[] { return read_all<string>(r, rows); }
+export function phlux_serials(PhluxReader* r, size_t* rows) -> double[] { return days_of(read_all<Serial>(r, rows)); }
+
+export function phlux_doubles(PhluxReader* r) -> double[] { size_t rows = 0; return phlux_doubles(r, &rows); }
+export function phlux_bools(PhluxReader* r) -> bool[] { size_t rows = 0; return phlux_bools(r, &rows); }
+export function phlux_strings(PhluxReader* r) -> string[] { size_t rows = 0; return phlux_strings(r, &rows); }
+export function phlux_serials(PhluxReader* r) -> double[] { size_t rows = 0; return phlux_serials(r, &rows); }
+
+function<T> read_table(PhluxReader* r) -> matrix_base<T> {
+    if (phlux_tag(r) != PHLUX_TABLE) {
+        size_t rows = 0;
+        const T[] column = read_all<T>(r, &rows);
+        return matrix_base<T>(len(column), 1, column);
+    }
+    const PhluxTable t = phlux_table(r);
+    matrix_base<T> out = matrix_base<T>(t.rows, t.columns);
+    for 0..t.columns : j { phlux_column_name(r); }
+    for 0..t.columns : j {
+        const double* numbers = phlux_column(r, t.rows);
+        for 0..t.rows : i {
+            T* to = at(out, i, j);
+            if (numbers ==@ null) { read(r, to); } else { take_number(numbers[i], to); }
+        }
+    }
+    return out;
+}
+
+// A number of a table's column of numbers, where a blank is a NaN.
+function take_number(double x, double* out) -> void { *out = x == x ? x : 0.0; }
+function take_number(double x, string* out) -> void { *out = x == x ? to_string_shortest(x) : string(""); }
+
+export function phlux_matrix(PhluxReader* r) -> matrix { return read_table<double>(r); }
+export function phlux_string_matrix(PhluxReader* r) -> matrix_base<string> { return read_table<string>(r); }
+
+// The value of row i: the i'th, or the only one there is.
+export function<T> phlux_row(const T[] all, size_t i) -> const T* {
+    if (len(all) == 1) { return &all[0]; }
+    if (i >= len(all)) { panic("its lists are of different lengths"); }
+    return &all[i];
+}
+
+// Excel's count of days as the text a page has for a date, the way back from `phlux_serial`.
+export function phlux_day(double serial) -> string {
+    if (serial - serial != 0.0) { return ""; }
+    return to_string(from_days(int(floor(serial)) - int(EXCEL_EPOCH)));
+}
+export function phlux_days(const double[] serials) -> string[] {
+    string[] out;
+    resize(out, len(serials));
+    for serials : const serial, i { out[i] = phlux_day(*serial); }
+    return out;
+}
+
+export function phlux_put(u8[] buf, double x) -> void {
+    if (x - x == 0.0) { phlux_write_number(buf, x); } else { phlux_write_blank(buf); }
+}
+export function phlux_put(u8[] buf, i64 x) -> void { phlux_write_number(buf, x); }
+export function phlux_put(u8[] buf, bool x) -> void { phlux_write_boolean(buf, x); }
+export function phlux_put(u8[] buf, const string x) -> void { phlux_write_text(buf, data(&x), len(x)); }
+export function<T> phlux_put(u8[] buf, const T[] all) -> void {
+    phlux_write_list(buf, len(all));
+    for all : const one { phlux_put(buf, *one); }
+}
+
+// A table with these names over its columns.
+export function<T> phlux_put(u8[] buf, const matrix_base<T> m, const string[] names) -> void {
+    if (i64(len(names)) != cols(m)) { panic("the result has another number of columns than it had in the workbook"); }
+    phlux_write_table(buf, cols(m), rows(m));
+    for names : const name { phlux_write_name(buf, data(name), len(*name)); }
+    for 0..cols(m) : j {
+        phlux_write_entries(buf);
+        for 0..rows(m) : i { phlux_put(buf, *at(m, i, j)); }
+    }
+}

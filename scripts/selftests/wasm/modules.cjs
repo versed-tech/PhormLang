@@ -416,6 +416,28 @@ export function combined(double a, double b) -> double {
     assert.equal(new WebAssembly.Instance(combined).exports.combined(1+e, 1-e), -2*e*e);
 }
 
+// A generic from another module evaluates its interpolated text in the unit that instantiates
+// it. That unit has nothing of the kind itself, and imports a module with an initializer.
+function checkInterpolatedGeneric(level) {
+    fs.writeFileSync(file('wtell.phorm'), `import string;
+export function<T> told(T x) -> size_t { return len(\`it is {x}!\`); }`);
+    fs.writeFileSync(file('wnames.phorm'), `const char*<2> NAMES = ["Sunday", "Monday"];
+export function letter(int day) -> int { return NAMES[day][0]; }`);
+    fs.writeFileSync(file('wuses.phorm'), `import wtell;
+import wnames;
+export function measured(int x) -> int { return int(told<int>(x)) + letter(1); }`);
+    fs.writeFileSync(file('wdirect.phorm'), `import wtell;
+import wnames;
+export function f(int x) -> int { return int(told<int>(x)) + letter(1); }`);
+    fs.writeFileSync(file('wthrough.phorm'), `import wuses;
+export function f(int x) -> int { return measured(x); }`);
+    for (const name of ['wdirect', 'wthrough']) {
+        run([level, '--target', 'wasm64', file(name + '.phorm'), '-o', output]);
+        const told = new WebAssembly.Instance(new WebAssembly.Module(fs.readFileSync(output)));
+        assert.equal(told.exports.f(125), 10 + 77);
+    }
+}
+
 function compile(level, delta) {
     run([level, '--target', 'wasm64', file('wroot.phorm'), '-o', output]);
     const bytes = fs.readFileSync(output);
@@ -440,6 +462,7 @@ function compile(level, delta) {
     checkStartup(level, true);
     checkLiterals(level);
     checkThaw(level);
+    checkInterpolatedGeneric(level);
     run([level, '--target', 'wasm64', '--config', file('target.flags'),
          file('configured.phorm'), '-o', file('configured.wasm')]);
     const configured = new WebAssembly.Module(fs.readFileSync(file('configured.wasm')));

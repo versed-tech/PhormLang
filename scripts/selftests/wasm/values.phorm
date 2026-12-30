@@ -1,0 +1,51 @@
+// A Phlux provider written with phlux_values. It registers from #on_entry: this unit evaluates
+// interpolated text at compile time, where a global's initializer would run too.
+import array;
+import matrix;
+import phlux;
+import phlux_values;
+import string;
+
+#on_entry function register_functions() -> void {
+    phlux_register(
+        "{\"protocol\":1,\"provider\":\"Values check\",\"functions\":["
+        "{\"name\":\"Row\",\"export\":\"row_call\",\"call\":\"values\",\"output\":\"any\",\"inputs\":["
+        "{\"name\":\"name\",\"type\":\"any\"},{\"name\":\"x\",\"type\":\"any\"},{\"name\":\"day\",\"type\":\"any\"}]},"
+        "{\"name\":\"Table\",\"export\":\"table_call\",\"call\":\"values\",\"output\":\"table\",\"inputs\":["
+        "{\"name\":\"m\",\"type\":\"table\"}]}]}");
+}
+
+export function phlux_alloc(i64 bytes) -> i64 { return phlux_allocate(bytes); }
+export function phlux_free(u8* at) -> void { phlux_release(at); }
+
+function described(const string name, double x, double day) -> string {
+    return `{name}:{x}:{phlux_day(day + x)}`;
+}
+
+export function row_call(const u8* args) -> i64 {
+    PhluxReader r = phlux_arguments(args, 3);
+    size_t rows = 0;
+    const string[] names = phlux_strings(&r, &rows);
+    const double[] xs = phlux_doubles(&r, &rows);
+    const double[] days = phlux_serials(&r, &rows);
+    string[] out;
+    resize(out, rows == 0 ? 1 : rows);
+    for 0..len(out) : i { out[i] = described(*phlux_row(names, i), *phlux_row(xs, i), *phlux_row(days, i)); }
+    u8[] buf;
+    if (rows == 0) { phlux_put(buf, out[0]); } else { phlux_put(buf, out); }
+    return phlux_result(buf);
+}
+
+export function table_call(const u8* args) -> i64 {
+    PhluxReader r = phlux_arguments(args, 1);
+    const matrix m = phlux_matrix(&r);
+    matrix out = matrix(rows(m), 2);
+    for 0..rows(m) : i {
+        for 0..cols(m) : j { at(out, i, 0) += *at(m, i, j); }
+        at(out, i, 1) = 1.0 / *at(m, i, 0);
+    }
+    const string[] names = ["Sum", "Inverse"];
+    u8[] buf;
+    phlux_put(buf, out, names);
+    return phlux_result(buf);
+}

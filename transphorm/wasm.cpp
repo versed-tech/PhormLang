@@ -2644,18 +2644,32 @@ bool compileWasmFile(const std::filesystem::path& source, const std::filesystem:
                 throw std::runtime_error("Wasm host compilation failed");
         }
     };
-    auto prepare = [&](const Program& program, const std::vector<ISymbol>& imports) {
-        bool needed = false;
+    // Sources with a generic whose body evaluates something at compile time. It does so in
+    // each unit that instantiates it, so such a unit needs its own imports executable.
+    std::set<std::filesystem::path> evaluatingGenerics;
+    auto prepare = [&](const Program& program, const std::filesystem::path& unit,
+                       const std::vector<ISymbol>& imports) {
+        bool needed = false, inGeneric = false;
         std::function<void(const Node&)> scan = [&](const Node& n) {
             if (n.kind == NodeKind::GRAFT_DIRECTIVE || n.kind == NodeKind::DECORATOR_DECL ||
-                n.kind == NodeKind::RUN_EXPR) needed = true;
-            if (!needed) n.forEachChild(scan);
+                n.kind == NodeKind::RUN_EXPR) {
+                needed = true;
+                if (inGeneric) evaluatingGenerics.insert(unit);
+            }
+            const bool outer = inGeneric;
+            if (n.kind == NodeKind::FUNCTION_DECL && !n.functionDecl->typeParams.empty()) inGeneric = true;
+            n.forEachChild(scan);
+            inGeneric = outer;
         };
         for (const auto& stmt : program.statements) scan(*stmt);
+        if (!needed)
+            needed = std::any_of(imports.begin(), imports.end(), [&](ISymbol q) {
+                return evaluatingGenerics.count(std::filesystem::absolute(graph.sourceFile(q))) != 0;
+            });
         if (needed) prepareImports(imports);
     };
     auto sourceFrontEnd = [&](Runtime& target, const std::vector<ISymbol>& imports) {
-        if (!frontEnd(target, level, [&](const Program& p) { prepare(p, imports); })) return false;
+        if (!frontEnd(target, level, [&](const Program& p) { prepare(p, target.sourcePath, imports); })) return false;
         const auto& state = *target.compileState();
         // Inspect expanded declarations too. An assertion can be generated
         // by a macro and can reach the module's own globals and functions.

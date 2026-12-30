@@ -255,19 +255,23 @@ cannot run on this path and subsequent calls trap.
 
 Compile a provider with \texttt{phorm -O2 --target wasm64 provider.phorm
 -o provider.wasm}. Import \texttt{phlux} and register one protocol 1
-manifest from a global initializer. Use a literal because the host reads
-the JSON after startup returns. This scalar provider imports only
+manifest from an \texttt{\#on\_entry} function. A global's initializer
+also runs in the compiler, where there is no host, once the file
+evaluates anything at compile time, an interpolated string included.
+Use a literal because the host reads the JSON after startup returns. This scalar provider imports only
 \texttt{phlux.register} and needs no heap.
 
 \begin{lstlisting}
 import phlux;
 
-int ready = phlux_register(
-    "{\"protocol\":1,\"provider\":\"Example\",\"functions\":["
-    "{\"name\":\"Square\",\"export\":\"square\","
-    "\"call\":\"numbers\",\"output\":\"number\","
-    "\"inputs\":[{\"name\":\"x\",\"type\":\"number\","
-    "\"required\":true}]}]}");
+#on_entry function register_functions() -> void {
+    phlux_register(
+        "{\"protocol\":1,\"provider\":\"Example\",\"functions\":["
+        "{\"name\":\"Square\",\"export\":\"square\","
+        "\"call\":\"numbers\",\"output\":\"number\","
+        "\"inputs\":[{\"name\":\"x\",\"type\":\"number\","
+        "\"required\":true}]}]}");
+}
 
 export function square(double x) -> double { return x * x; }
 \end{lstlisting}
