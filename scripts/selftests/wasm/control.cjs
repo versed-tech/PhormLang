@@ -60,6 +60,28 @@ function checkMany(count) {
     for (let i = -1; i <= count; ++i) assert.equal(w.many(i), i < 0 || i >= count ? 0 : i + 1);
     console.log(count + 2, 'large control cases passed');
 }
+// It ends in a loop with no way past it, and its inner loop is entered in the middle, so it is
+// emitted through the dispatcher.
+function checkEndlessLoop() {
+    fs.writeFileSync('wasm_endless.phorm', `#noinline function open_day(int d, int shut) -> bool { return d % 7 != shut; }
+    export function settles(int date, int lag) -> int {
+        int fixing = date - lag, steps = 0;
+        while (true) {
+            int settle = fixing + lag;
+            while (!open_day(settle, 5) || !open_day(settle, 6)) { ++settle; }
+            if (settle == date) { return fixing; }
+            --fixing;
+            ++steps;
+            if (steps > 19) { return -1; }
+        }
+    }`);
+    execFileSync(process.argv[2], [level, '--target=wasm64', 'wasm_endless.phorm', '-o', 'wasm_endless.wasm'], {timeout: 10000});
+    const w = new WebAssembly.Instance(new WebAssembly.Module(fs.readFileSync('wasm_endless.wasm'))).exports;
+    assert.equal(w.settles(9, 2), 7);
+    assert.equal(w.settles(14, 2), 12);
+    assert.equal(w.settles(12, 2), -1);
+}
+checkEndlessLoop();
 if (level === '-O2') {
     checkMany(260);
     checkMany(600);

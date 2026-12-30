@@ -1,3 +1,4 @@
+// selftest-configs: jit-O0 jit-O2
 // sqlite_file against SQLite itself: SQLite writes a database, and every row and value that
 // `SELECT *` gives has to be what sqlite_file reads from the file's bytes. Then what SQLite's
 // SELECT cannot check: going to a rowid, what is refused, and damaged files.

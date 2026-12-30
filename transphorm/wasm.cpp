@@ -1907,15 +1907,17 @@ struct Body {
         if (!done) fail("missing control flow terminator");
     }
 
-    void dispatch() {
+    void dispatch(const Control& flow) {
         // A loop containing one if per block. Each taken edge writes the next
         // block number and branches to the loop head. No fall-through edges.
+        // Only the blocks an edge reaches: the one after `while (true)` is empty,
+        // with no way out of it to emit.
         code.constant(blocks.at(fn.entryOrFirst()));
         code.local(0x21, pc);
         code.byte(0x03); code.byte(0x40);
-        for (const auto& b : fn.blocks) {
+        for (const BasicBlock* b : flow.order) {
             code.local(0x20, pc);
-            code.constant(blocks.at(b.get()));
+            code.constant(blocks.at(b));
             code.byte(0x46);
             code.byte(0x04); code.byte(0x40);
             block(*b);
@@ -1984,7 +1986,7 @@ struct Body {
             writeValue(fn.paramVirtRegs[j], parameter(ir.types, fn.params[j].second));
         }
         if (structured) sequence(flow);
-        else dispatch();
+        else dispatch(flow);
         code.byte(0x0b);
         Bytes body;
         body.count((structured ? 0 : 1) + (locals.empty() ? 0 : 1));
