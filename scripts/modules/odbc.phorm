@@ -696,11 +696,11 @@ function _read_cell(Stmt* q, int col) -> Cell {
 
     switch (meta.col_type) {
         case ColType::Integer:
-            int int_val = 0;
+            i64 int_val = 0;
             size_t int_ind = 0;
-            _SQLGetData(q.handle, odbc_col, ODBC_C_SLONG, &int_val, 4, &int_ind);
+            _SQLGetData(q.handle, odbc_col, ODBC_C_SBIGINT, &int_val, 8, &int_ind);
             if (int_ind == ODBC_NULL_IND) { return Cell::Null(); }
-            return Cell::Int(int_val);
+            return integer_cell(int_val);
 
         case ColType::Float:
             double dbl_val = 0.0;

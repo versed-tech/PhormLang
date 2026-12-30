@@ -556,9 +556,10 @@ export function is_null(Stmt* q, size_t col) -> bool {
 export function get_cell(Stmt* q, size_t col) -> Cell {
     int c = c_index(col);
     int t = _sqlite3_column_type(q.handle, c);
-    if (t == SQLITE_INTEGER) { return Cell::Int(_sqlite3_column_int(q.handle, c)); }
+    if (t == SQLITE_INTEGER) { return integer_cell(_sqlite3_column_int64(q.handle, c)); }
     if (t == SQLITE_FLOAT)   { return Cell::Double(_sqlite3_column_double(q.handle, c)); }
     if (t == SQLITE_TEXT)    { return Cell::Text(get_text(q, col)); }
+    if (t == SQLITE_BLOB)    { return Cell::Bytes(get_blob(q, col)); }
     return Cell::Null();
 }
 

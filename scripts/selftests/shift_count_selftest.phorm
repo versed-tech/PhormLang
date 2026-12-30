@@ -1,0 +1,27 @@
+// The sign of `a >> n` is a's, whatever integer the count is: with a `size_t` count the shift was
+// done at the count's type, and a negative i64 shifted in zeros.
+import testkit;
+
+#noinline function by_size(i64 v, size_t n) -> i64 { return v >> n; }
+#noinline function by_u64(i64 v, u64 n) -> i64 { return v >> n; }
+#noinline function by_u32(int v, u32 n) -> int { return v >> n; }
+#noinline function int_by_size(int v, size_t n) -> i64 { return v >> n; }
+#noinline function byte_by_size(i8 v, size_t n) -> i64 { return v >> n; }
+#noinline function extended(u64 v, size_t unused) -> i64 { return i64(v << unused) >> unused; }
+#noinline function assigned(i64 v, size_t n) -> i64 { v >>= n; return v; }
+#noinline function unsigned_by_int(u64 v, int n) -> u64 { return v >> n; }
+#noinline function unsigned_by_i64(u32 v, i64 n) -> u64 { return v >> n; }
+
+function main() -> int {
+    int fails = ok("i64 >> size_t", by_size(-256, 4) == -16);
+    fails += ok("i64 >> u64", by_u64(-256, 4) == -16);
+    fails += ok("int >> u32", by_u32(-256, 4) == -16);
+    fails += ok("int >> size_t", int_by_size(-256, 4) == -16);
+    fails += ok("i8 >> size_t", byte_by_size(-128, 4) == -8);
+    fails += ok("sign extension from a byte", extended(0x80, 56) == -128);
+    fails += ok("i64 >>= size_t", assigned(-256, 4) == -16);
+    fails += ok("a positive value", by_size(256, 4) == 16);
+    fails += ok("u64 >> int shifts in zeros", unsigned_by_int(0xFFFFFFFFFFFFFF00, 4) == 0x0FFFFFFFFFFFFFF0);
+    fails += ok("u32 >> i64 shifts in zeros", unsigned_by_i64(0xFFFFFF00, 4) == 0x0FFFFFF0);
+    return fails;
+}

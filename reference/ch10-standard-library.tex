@@ -3425,6 +3425,7 @@ compression (\texttt{pmd}) \\
 \subsection*{Data, compression and cryptography}
 \begin{tabular}{p{0.24\textwidth}p{0.68\textwidth}}
 \texttt{sqlite} & SQLite databases \\
+\texttt{sqlite\_file} & A SQLite file's tables, read from its bytes \\
 \texttt{odbc} & any database with an ODBC driver (both share \texttt{sql\_proto}) \\
 \texttt{gzip} & gzip compression through zlib \\
 \texttt{sha1}, \texttt{sha256} & hashes, in Phorm \\
@@ -4486,6 +4487,40 @@ function main() -> int {
 \texttt{begin\_transaction}, \texttt{commit} and \texttt{rollback} group statements;
 \texttt{last\_insert\_rowid} gives a new row's key. The \texttt{odbc} module has the same shape
 for any database with an ODBC driver.
+
+\subsection{sqlite\_file Module}
+\label{sec:mod-sqlite-file}
+
+The tables of a SQLite database file, read from its bytes without SQLite's library. A WebAssembly
+module can read a database this way: its host gives it the bytes. The module reads tables, and
+nothing else: it has no SQL and does not write.
+
+\begin{lstlisting}
+import array;
+import fs;
+import result;
+import sql_proto;
+import sqlite_file;
+import string;
+
+function report(const string path) -> SqlResult<bool> {
+    const SqliteFile f = sqlite_file(read_bytes(path)!)!;
+    for table_names(f) : const name { print(`a table: {*name}`); }
+    SqliteScan s = scan(&f, open_table(f, "city")!);
+    while (next(s)!) {
+        const Cell people = get_cell(s, "population");
+        if (people.tag == Cell::Int) { print(`{s.rowid}: {people.Int}`); }
+    }
+    seek(s, 1000)!;                       // next() goes on from rowid 1000, or the first after it
+    return SqlResult<bool>::ok(true);
+}
+\end{lstlisting}
+
+Rows come in the order the file keeps them: by rowid, or by primary key in a \texttt{WITHOUT
+ROWID} table. \texttt{read\_table} gives a whole table as a \texttt{ResultSet}. A scan reads from
+the \texttt{SqliteFile}, which has to outlive it. A file in WAL mode is read as of its last
+checkpoint, since its later changes are in a second file. Views, virtual tables and tables with
+\texttt{VIRTUAL} generated columns are refused with an error, and so is a damaged file.
 
 \subsection{unicode Module}
 \label{sec:mod-unicode}

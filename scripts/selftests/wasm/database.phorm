@@ -1,0 +1,58 @@
+// A database's bytes given to a WebAssembly module, which reads its tables with sqlite_file.
+import array;
+import memory;
+import result;
+import sql_proto;
+import sqlite_file;
+import string;
+
+SqliteFile database;
+string answer;
+
+function told(const string text) -> i64 {
+    answer = text;
+    return bit_cast<i64>(data(answer));
+}
+
+export function answer_size() -> i64 { return i64(len(answer)); }
+export function room(i64 bytes) -> i64 { return bit_cast<i64>(malloc(bytes)); }
+
+// Takes the bytes at `at`: the names of the tables, or why it is no database.
+export function open_database(u8* at, i64 size) -> i64 {
+    u8[] bytes;
+    resize(bytes, size);
+    memcpy(begin(bytes), at, size);
+    free(at);
+    SqlResult<SqliteFile> r = sqlite_file(move(bytes));
+    if (r.tag != SqlResult<SqliteFile>::ok) { return told("error: " + r.error); }
+    database = move(r.ok);
+    return told(join(table_names(database), ','));
+}
+
+function shown(const Cell c) -> string {
+    string s;
+    switch (c) {
+        case Cell::Null(): s << "null";
+        case Cell::Int(v): s << "int " << v;
+        case Cell::I64(v): s << "int " << v;
+        case Cell::Double(v): s << "real " << to_string_shortest(v);
+        case Cell::Text(v): s << "text " << v;
+        case Cell::Bytes(v): s << "bytes"; for v : const b { s << ' ' << int(*b); }
+        default: s << "another kind of cell";
+    }
+    return s;
+}
+
+// The rows of a table, one a line, from the rowid `from` on (0: all of them).
+export function table_rows(const char* name, i64 from) -> i64 {
+    const SqlResult<SqliteTable> t = open_table(database, name);
+    if (t.tag != SqlResult<SqliteTable>::ok) { return told("error: " + t.error); }
+    SqliteScan s = scan(&database, t.ok);
+    if (from != 0) { must(seek(s, from)); }
+    string out;
+    while (must(next(s))) {
+        for 0..len(t.ok.columns) : i { out << (i == 0 ? "" : "|") << shown(get_cell(s, i)); }
+        out << '\n';
+    }
+    return told(out);
+}

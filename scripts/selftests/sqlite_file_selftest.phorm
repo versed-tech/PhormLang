@@ -1,0 +1,240 @@
+// sqlite_file against SQLite itself: SQLite writes a database, and every row and value that
+// `SELECT *` gives has to be what sqlite_file reads from the file's bytes. Then what SQLite's
+// SELECT cannot check: going to a rowid, what is refused, and damaged files.
+import array;
+import fs;
+import result;
+import sql_proto;
+import sqlite;
+import sqlite_file;
+import string;
+import test_env;
+import testkit;
+
+// A cell with its type and every digit, so that two that differ in either differ here.
+function shown(const Cell c) -> string {
+    string s;
+    switch (c) {
+        case Cell::Null(): s << "null";
+        case Cell::Int(v): s << "int " << v;
+        case Cell::I64(v): s << "i64 " << v;
+        case Cell::Double(v): s << "real " << to_string_exact(v);
+        case Cell::Text(v): s << "text " << len(v) << ' ' << v;
+        case Cell::Bytes(v): s << "bytes"; for v : const b { s << ' ' << int(*b); }
+        default: s << "another kind of cell";
+    }
+    return s;
+}
+
+// The database that `sql` makes, as its file's bytes.
+function database(const string name, const string[] sql) -> u8[] {
+    const string dir = scratch_dir("sqlite_file_" + name);
+    const string path = join(dir, "test.db");
+    {
+        Db db = must(sqlite.open(path));
+        for sql : const s { must(exec(db, *s)); }
+    }
+    u8[] bytes = must(read_bytes(path));
+    must(remove_all(dir));
+    return bytes;
+}
+
+// Every table of the database that `sql` makes, read both ways.
+function same_as_sqlite(const string name, const string[] sql, size_t least_rows) -> int {
+    const string dir = scratch_dir("sqlite_file_" + name);
+    const string path = join(dir, "test.db");
+    int fails = 0;
+    size_t total = 0;
+    {
+        Db db = must(sqlite.open(path));
+        for sql : const s { must(exec(db, *s)); }
+        SqlResult<SqliteFile> opened = sqlite_file(must(read_bytes(path)));
+        if (opened.tag != SqlResult<SqliteFile>::ok) { print(opened.error); return ok(name + " opens", false); }
+        const SqliteFile f = move(opened.ok);
+        for table_names(f) : const table {
+            SqlResult<SqliteTable> t = open_table(f, *table);
+            if (t.tag != SqlResult<SqliteTable>::ok) { print(t.error); ++fails; continue; }
+            SqliteScan got = scan(&f, t.ok);
+            // The file's order: SQLite may read a query's rows from an index in another.
+            Stmt want = must(query(db, "SELECT * FROM [" + *table + "] NOT INDEXED"));
+            const string at = name + "." + *table;
+            fails += eq_z(at + " columns", len(got.table.columns), column_count(want));
+            for got.table.columns : const c, i { fails += eq_s(at + " column", c.name, column_name(want, i)); }
+            size_t rows = 0;
+            int differ = 0;
+            while (must(sqlite.next(want))) {
+                SqlResult<bool> more = sqlite_file.next(got);
+                if (more.tag != SqlResult<bool>::ok) { print(more.error); ++differ; break; }
+                if (!more.ok) { ++differ; break; }
+                for 0..column_count(want) : i {
+                    const string a = shown(get_cell(got, i)), b = shown(get_cell(want, i));
+                    if (a != b && ++differ < 4) { print(`{at} row {rows} column {i}: {a}, and SQLite's is {b}`); }
+                }
+                ++rows;
+            }
+            fails += eq_i(at + " values as SQLite's", differ, 0);
+            if (differ == 0) { fails += ok(at + " ends where SQLite's does", !must(sqlite_file.next(got))); }
+            total += rows;
+        }
+    }
+    must(remove_all(dir));
+    fails += ok(name + " has the rows it was to have", total >= least_rows);
+    return fails;
+}
+
+// n rows by a query, numbered 1..n as x.
+function numbered(const string into, const string values, int n) -> string {
+    return `WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c WHERE x < {n}) INSERT INTO {into} SELECT {values} FROM c`;
+}
+
+function<T> refusal(const SqlResult<T> r) -> string { return r.tag == SqlResult<T>::ok ? string() : r.error; }
+
+function opened(const string name, const string[] sql) -> SqliteFile { return must(sqlite_file(database(name, sql))); }
+
+function check_values() -> int {
+    int fails = same_as_sqlite("values", [
+        "CREATE TABLE v(id INTEGER PRIMARY KEY, x, r REAL, t TEXT, b BLOB, n NUMERIC)",
+        "INSERT INTO v VALUES(1, 0, 0, '', x'', 0), (2, 1, 1, 'a', x'00', 1), (3, NULL, NULL, NULL, NULL, NULL)",
+        "INSERT INTO v VALUES(4, 127, 128, 'it''s', x'ff00ff', 32767), (5, -128, -129, '\u{e9}\u{65e5}\u{1f600}', x'01', -32768)",
+        "INSERT INTO v VALUES(6, 8388607, 8388608, 5, 'text', 2147483647), (7, -8388608, -8388609, 5.5, 7, -2147483648)",
+        "INSERT INTO v VALUES(8, 2147483648, 140737488355327, 'x', 1.5, -2147483649)",
+        "INSERT INTO v VALUES(9, 140737488355328, -140737488355328, 'x', 1.5, -140737488355329)",
+        "INSERT INTO v VALUES(10, 9223372036854775807, 9.007199254740993e15, 'x', 1e300, -9223372036854775807 - 1)",
+        "INSERT INTO v VALUES(11, 0.1, -0.1, 'x', 5e-324, 9e999), (-5, 1, 1, 'before', NULL, 1)",
+        "INSERT INTO v VALUES(9223372036854775807, 1, 1, 'last', NULL, 1), (-9223372036854775807 - 1, 1, 1, 'first', NULL, 1)",
+        "CREATE TABLE no_rows(a, b)",
+        "CREATE TABLE \"odd \"\"name\"(a)", "INSERT INTO \"odd \"\"name\" VALUES(3)"], 14);
+    // Rows over several pages, near each size at which more of one moves to the next page.
+    fails += same_as_sqlite("long", ["PRAGMA page_size = 512",
+        "CREATE TABLE l(a TEXT, b BLOB)", numbered("l", "substr(hex(zeroblob(1200)), 1, x), zeroblob(x % 7)", 1200),
+        "CREATE TABLE w(k TEXT PRIMARY KEY, a TEXT) WITHOUT ROWID",
+        numbered("w", "printf('%05d', x), substr(hex(zeroblob(400)), 1, x)", 800)], 2000);
+    fails += same_as_sqlite("long_64k", ["PRAGMA page_size = 65536", "CREATE TABLE l(a TEXT)",
+        numbered("l", "printf('%.*c', x * 5000, 'q')", 40)], 40);
+    return fails;
+}
+
+function check_shapes() -> int {
+    // Four levels of pages, then rows taken out of the middle and pages given back.
+    const string many = numbered("m", "x * 3, 'row ' || x", 60000);
+    int fails = same_as_sqlite("deep", ["PRAGMA page_size = 512", "CREATE TABLE m(id INTEGER PRIMARY KEY, t TEXT)", many,
+        "CREATE INDEX by_text ON m(t)", "DELETE FROM m WHERE id % 7 = 0 OR id BETWEEN 5000 AND 60000"], 30000);
+    fails += same_as_sqlite("keyed", ["PRAGMA page_size = 512",
+        "CREATE TABLE k(a INT, b TEXT, c REAL, d TEXT, PRIMARY KEY(d, b DESC)) WITHOUT ROWID",
+        numbered("k", "x, 'b' || x, x, 'd' || (x % 100)", 5000)], 5000);
+    // UTF-16 text, and a file that WAL mode wrote.
+    fails += same_as_sqlite("utf16le", ["PRAGMA encoding = 'UTF-16le'", "CREATE TABLE u(\"na\u{ef}ve\" TEXT, b)",
+        "INSERT INTO u VALUES('\u{e9}\u{65e5}\u{1f600}', 'abc'), ('', 1)"], 2);
+    fails += same_as_sqlite("utf16be", ["PRAGMA encoding = 'UTF-16be'", "CREATE TABLE u(a TEXT, b)",
+        "INSERT INTO u VALUES('\u{e9}\u{65e5}\u{1f600}', 'abc'), ('', 1)"], 2);
+    fails += ok("a file left by WAL mode opens",
+        len(table_names(opened("wal", ["PRAGMA journal_mode = WAL", "CREATE TABLE a(b)"]))) == 1);
+    return fails;
+}
+
+// What CREATE TABLE can say, and rows older than a column of theirs.
+function check_statements() -> int {
+    return same_as_sqlite("statements", [
+        "CREATE TABLE a([my id] INTEGER /* , not a comma */ NOT NULL PRIMARY KEY AUTOINCREMENT, -- nor (this\n"
+        "  \"a,b\" VARCHAR(10, 2) DEFAULT 'x,)y' CHECK (length(\"a,b\") < 100), `c d` DOUBLE PRECISION COLLATE nocase)",
+        "INSERT INTO a(\"c d\") VALUES(1), (2)",
+        "CREATE TABLE b(x INTEGER, y, CONSTRAINT pk PRIMARY KEY(x DESC) UNIQUE(y))", "INSERT INTO b VALUES(7, 8), (3, 4)",
+        "CREATE TABLE c(x INTEGER PRIMARY KEY DESC, y)", "INSERT INTO c VALUES(7, 8), (3, 4)",
+        "CREATE TABLE d(x INT PRIMARY KEY, y)", "INSERT INTO d VALUES(7, 8), (3, 4)",
+        "CREATE TABLE e(x INTEGER, y, PRIMARY KEY(x, y))", "INSERT INTO e VALUES(7, 8), (3, 4)",
+        "CREATE TABLE f(a ANY, r REAL, i INTEGER PRIMARY KEY) STRICT", "INSERT INTO f VALUES('5', 5, 9), (5, 6, NULL)",
+        "CREATE TABLE g(a, b AS (a + 1) STORED, c)", "INSERT INTO g VALUES(1, 2), (3, 4)",
+        "CREATE TABLE h AS SELECT 1 AS one, 'two' AS two, 3.0 AS three",
+        "CREATE TABLE late(a)", "INSERT INTO late VALUES(1), (2)",
+        "ALTER TABLE late ADD COLUMN n", "ALTER TABLE late ADD COLUMN i INTEGER DEFAULT -5",
+        "ALTER TABLE late ADD COLUMN r REAL DEFAULT 5", "ALTER TABLE late ADD COLUMN t TEXT DEFAULT 5",
+        "ALTER TABLE late ADD COLUMN u TEXT DEFAULT 1.50", "ALTER TABLE late ADD COLUMN s TEXT NOT NULL DEFAULT 'it''s'",
+        "ALTER TABLE late ADD COLUMN w INTEGER DEFAULT '12'", "ALTER TABLE late ADD COLUMN y INTEGER DEFAULT 'no'",
+        "ALTER TABLE late ADD COLUMN z NUMERIC DEFAULT 3.0", "ALTER TABLE late ADD COLUMN v DEFAULT (7)",
+        "ALTER TABLE late ADD COLUMN q DEFAULT TRUE", "ALTER TABLE late ADD COLUMN big DEFAULT 5000000000",
+        "INSERT INTO late(a) VALUES(3)",
+        "ALTER TABLE a RENAME COLUMN \"c d\" TO \"e (f\"", "ALTER TABLE g DROP COLUMN c"], 18);
+}
+
+function check_seek() -> int {
+    const SqliteFile f = opened("seek", ["PRAGMA page_size = 512", "CREATE TABLE m(id INTEGER PRIMARY KEY, t TEXT)",
+        numbered("m", "x * 3, 'row ' || x", 20000), "CREATE TABLE w(k PRIMARY KEY) WITHOUT ROWID"]);
+    SqliteScan s = scan(&f, must(open_table(f, "M")));
+    int wrong = 0;
+    for 0..i64(60002) : id {
+        if (id % 7 != 0 && id < 59990) { continue; }
+        must(seek(s, id));
+        const i64 expected = (id + 2) / 3 * 3;
+        const bool found = must(sqlite_file.next(s));
+        if (expected == 0) { wrong += s.rowid == 3 ? 0 : 1; }
+        else if (expected > 60000) { wrong += found ? 1 : 0; }
+        else if (!found || s.rowid != expected || get_cell(s, "T").Text != `row {expected / 3}`) { ++wrong; }
+    }
+    int fails = eq_i("rowids gone to", wrong, 0);
+    must(seek(s, 30001));
+    i64 sum = 0;
+    while (must(sqlite_file.next(s))) { ++sum; }
+    fails += eq_i("rows from the middle on", int(sum), 10000);
+    SqliteScan w = scan(&f, must(open_table(f, "w")));
+    fails += ok("no rowids to go to", contains(refusal(seek(w, 1)), "WITHOUT ROWID"));
+    return fails;
+}
+
+function check_refused() -> int {
+    const SqliteFile f = opened("refused", ["CREATE TABLE t(a, b AS (a + 1))", "CREATE TABLE real_one(a, b)",
+        "CREATE VIEW seen AS SELECT a FROM real_one", "INSERT INTO real_one VALUES(1, 'x'), (2, NULL)"]);
+    int fails = ok("a generated column", contains(refusal(open_table(f, "t")), "b is generated"));
+    fails += ok("a view", contains(refusal(open_table(f, "seen")), "seen is a view"));
+    fails += ok("no such table", contains(refusal(open_table(f, "other")), "no table other"));
+    const ResultSet rs = must(read_table(&f, "Real_One"));
+    fails += ok("a table whole", row_count(rs) == 2 && cell(rs, 0, "b").Text == "x" && cell(rs, 1, "b").tag == Cell::Null);
+    u8[] none;
+    fails += ok("no database", contains(refusal(sqlite_file(move(none))), "not a SQLite"));
+    return fails;
+}
+
+// Everything a file has, or the error that stops it.
+function read_all(u8[]&& bytes) -> SqlResult<size_t> {
+    const SqliteFile f = sqlite_file(move(bytes))!;
+    size_t n = 0;
+    for table_names(f) : const name { n += len(read_table(&f, *name)!.rows); }
+    return SqlResult<size_t>::ok(n);
+}
+
+// A file cut anywhere, or with any byte of it wrong, is read or refused, and never crashes.
+function check_damaged() -> int {
+    const u8[] bytes = database("damaged", ["PRAGMA page_size = 512", "CREATE TABLE a(x INTEGER PRIMARY KEY, y TEXT)",
+        numbered("a", "x, substr(hex(zeroblob(900)), 1, x * 20)", 60),
+        "CREATE TABLE b(k TEXT PRIMARY KEY, v) WITHOUT ROWID", numbered("b", "'key ' || x, x * 1.5", 100)]);
+    u8[] whole = bytes;
+    int fails = eq_z("the whole file", must(read_all(move(whole))), 160);
+    int cut_read = 0, refused = 0;
+    for (size_t n = 0; n < len(bytes); n += 131) {
+        u8[] cut = bytes;
+        resize(cut, n);
+        if (read_all(move(cut)).tag == SqlResult<size_t>::ok) { ++cut_read; }
+    }
+    fails += eq_i("files cut short that were read", cut_read, 0);
+    const u8[] wrong = [0, 1, 0x7F, 0x80, 0xFF];
+    for 0..len(bytes) : i {
+        // Every byte of the first pages, then the headers and the lists of cells.
+        if (i >= 1024 && i % 512 >= 40) { continue; }
+        for wrong : const w {
+            u8[] bad = bytes;
+            bad[i] = *w;
+            if (read_all(move(bad)).tag != SqlResult<size_t>::ok) { ++refused; }
+        }
+    }
+    fails += ok("damage is found", refused > 100);
+    return fails;
+}
+
+function main() -> int {
+    int fails = check_values();
+    fails += check_shapes();
+    fails += check_statements();
+    fails += check_seek();
+    fails += check_refused();
+    fails += check_damaged();
+    return fails;
+}

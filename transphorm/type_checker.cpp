@@ -11495,6 +11495,10 @@ TypeInfo::ConstPointer TypeChecker::checkBinaryValueOp(Node& expr, TypeInfo::Con
     if (std::find(integral_ops.begin(), integral_ops.end(), expr.binary.lexeme) != integral_ops.end()
         && types.isIntegral(l) && types.isIntegral(r)) {
         auto resultType = types.promoteArithmetic(l, r);   // both integral: FP never decides
+        // The value shifted right says whether its sign is kept, never the count: at the
+        // common type `i64 >> size_t` would shift in zeros.
+        if (expr.binary.lexeme == sym::OP_RSHIFT && types.isSigned(l) && !types.isSigned(resultType))
+            resultType = resultType->size == l->size ? l : callables.types().builtins().t_i64;
         setInferredType(expr, resultType);
         return resultType;
     }

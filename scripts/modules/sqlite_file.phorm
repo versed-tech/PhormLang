@@ -1,0 +1,848 @@
+// sqlite_file.phorm -- the tables of a SQLite database file, read from its bytes.
+//
+// For a program that has the file but not SQLite's library, a WebAssembly module first of all:
+// it needs no library, no file system and no SQL. It reads; it does not write.
+//
+//   const SqliteFile f = sqlite_file(move(bytes))!;
+//   const SqliteTable bond = open_table(f, "bond")!;
+//   SqliteScan s = scan(&f, bond);
+//   while (next(s)!) { print(`{s.rowid}`); Cell price = get_cell(s, "price"); }
+//
+//   seek(s, 1000)!;                              // go on from rowid 1000, or the next there is
+//   const ResultSet all = read_table(&f, "bond")!;
+//
+// Rows and cells are sql_proto's, and a cell reads as sqlite's get_cell reads it. Rows come in
+// the order the file keeps them: by rowid, or by primary key in a WITHOUT ROWID table.
+//
+// WHAT THE FILE ALONE CANNOT TELL: a database in WAL mode keeps its latest changes in a second
+// file until the last connection closes. These bytes are the database as of its last checkpoint.
+//
+// Not read: views and virtual tables (they have no rows of their own), and tables with VIRTUAL
+// generated columns (the file does not have their values). Each is an error that says so.
+//
+// The bytes may come from anywhere. A damaged file gives an error, never a read outside them.
+//
+// The format: https://sqlite.org/fileformat2.html
+
+import algorithm;   // min
+import array;
+import result;
+import sql_proto;
+import string;
+import umap;        // a ResultSet's columns by name
+import unicode_utf8;
+
+const size_t HEADER_SIZE = 100;
+// SQLite's own limit on a tree's depth. A deeper one is damaged.
+const size_t MAX_DEPTH = 20;
+
+export enum SqliteEncoding : u8 { Utf8, Utf16Le, Utf16Be };
+
+// What a column's declared type makes of the values stored in it.
+export enum SqliteAffinity : u8 { Integer, Text, Blob, Real, Numeric };
+
+export struct SqliteColumn {
+    string name;
+    string declared;          // its type as declared, "" for none
+    SqliteAffinity affinity;
+    bool is_rowid;            // an INTEGER PRIMARY KEY: its value is the row's id
+    size_t place;             // where a stored row has it
+    // A row written before ALTER TABLE added the column does not have it, and reads as this.
+    Cell absent;
+    bool absent_known;
+};
+
+export struct SqliteTable {
+    string name;
+    SqliteColumn[] columns;
+    u32 root;
+    bool has_rowid;
+};
+
+// A line of the file's own list of its tables, views and indexes.
+export struct SqliteEntry {
+    string kind;
+    string name;
+    u32 root;
+    string sql;
+};
+
+export struct SqliteFile {
+    u8[] bytes;
+    size_t page_size;
+    size_t usable;            // of each page, less what an extension keeps at its end
+    size_t pages;
+    SqliteEncoding encoding;
+    SqliteEntry[] schema;
+};
+
+// ---- bytes -----------------------------------------------------------------------------------
+
+function big_endian(const u8* p, size_t n) -> u64 {
+    u64 v = 0;
+    for 0..n : i { v = (v << 8) | p[i]; }
+    return v;
+}
+
+function signed_big_endian(const u8* p, size_t n) -> i64 {
+    if (n == 0) { return 0; }
+    const size_t unused = 64 - 8 * n;
+    return i64(big_endian(p, n) << unused) >> unused;
+}
+
+struct Varint {
+    u64 value;
+    size_t size;              // 0: it runs past the end
+};
+
+// SQLite's variable-length integer: seven bits a byte, and all eight of a ninth.
+function varint(const u8* p, size_t at, size_t end) -> Varint {
+    Varint v;
+    for 0..9 : i {
+        if (at + i >= end) { return Varint(); }
+        const u8 b = p[at + i];
+        if (i == 8) { v.value = (v.value << 8) | b; } else { v.value = (v.value << 7) | (b & 0x7F); }
+        if (i == 8 || b < 0x80) { v.size = i + 1; break; }
+    }
+    return v;
+}
+
+function damaged(const char* what, u64 page) -> string {
+    string e = "the database file is damaged: ";
+    e << what << " (page " << page << ")";
+    return e;
+}
+
+// ---- text ------------------------------------------------------------------------------------
+
+function text_of(SqliteEncoding encoding, const u8* p, size_t n) -> string {
+    if (encoding == SqliteEncoding::Utf8) { return string(p, n); }
+    const size_t low = encoding == SqliteEncoding::Utf16Le ? 0 : 1;
+    u16[] units;
+    resize(units, n / 2);
+    for 0..len(units) : i { units[i] = u16(p[2 * i + low] | (u32(p[2 * i + 1 - low]) << 8)); }
+    string out;
+    u8<4> encoded;
+    size_t at = 0;
+    while (at < len(units)) {
+        const DecodedChar c = utf16_decode(begin(units), len(units), at);
+        append(out, char*(begin(encoded)), utf8_encode(c.cp, begin(encoded)));
+        at += c.len;
+    }
+    return out;
+}
+
+// SQLite compares names without regard to ASCII case.
+function same_name(const string a, const string b) -> bool {
+    return len(a) == len(b) && to_lower(a) == to_lower(b);
+}
+
+// ---- a table's CREATE TABLE statement --------------------------------------------------------
+
+enum TokenKind : u8 { Word, Quoted, Text, Number, Blob, Mark };
+
+struct Token {
+    TokenKind kind;
+    string text;
+};
+
+function is_name_char(char c) -> bool {
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+        || c == '_' || c == '$' || u8(c) >= 0x80;
+}
+
+function is_number_start(const string s, size_t i) -> bool {
+    if (s[i] >= '0' && s[i] <= '9') { return true; }
+    return s[i] == '.' && i + 1 < len(s) && s[i + 1] >= '0' && s[i + 1] <= '9';
+}
+
+// The text in the quotes that open at `at`, a doubled closing quote being one of its characters.
+// `at` moves past the end.
+function quoted(const string s, size_t* at) -> string {
+    const char close = s[*at] == '[' ? ']' : s[*at];
+    string out;
+    size_t i = *at + 1;
+    while (i < len(s)) {
+        if (s[i] == close) {
+            if (close == ']' || i + 1 >= len(s) || s[i + 1] != close) { ++i; break; }
+            ++i;
+        }
+        out << s[i];
+        ++i;
+    }
+    *at = i;
+    return out;
+}
+
+function tokens_of(const string s) -> Token[] {
+    Token[] out;
+    size_t i = 0;
+    const size_t n = len(s);
+    while (i < n) {
+        const char c = s[i];
+        const char after = i + 1 < n ? s[i + 1] : ' ';
+        if (c == ' ' || (c >= '\t' && c <= '\r')) { ++i; continue; }
+        if (c == '-' && after == '-') {
+            while (i < n && s[i] != '\n') { ++i; }
+            continue;
+        }
+        if (c == '/' && after == '*') {
+            const size_t end = find(s, "*/", i + 2);
+            i = end == NPOS ? n : end + 2;
+            continue;
+        }
+        Token t;
+        if (c == '\'') { t.kind = TokenKind::Text; t.text = quoted(s, &i); }
+        else if (c == '"' || c == '`' || c == '[') { t.kind = TokenKind::Quoted; t.text = quoted(s, &i); }
+        else if ((c == 'x' || c == 'X') && after == '\'') {
+            ++i;
+            t.kind = TokenKind::Blob;
+            t.text = quoted(s, &i);
+        } else if (is_number_start(s, i)) {
+            t.kind = TokenKind::Number;
+            while (i < n && (is_name_char(s[i]) || s[i] == '.'
+                             || ((s[i] == '+' || s[i] == '-') && (s[i - 1] == 'e' || s[i - 1] == 'E')))) {
+                t.text << s[i];
+                ++i;
+            }
+        } else if (is_name_char(c)) {
+            t.kind = TokenKind::Word;
+            while (i < n && is_name_char(s[i])) { t.text << s[i]; ++i; }
+        } else {
+            t.kind = TokenKind::Mark;
+            t.text << c;
+            ++i;
+        }
+        push(out, move(t));
+    }
+    return out;
+}
+
+function is_mark(const Token[] ts, size_t i, char c) -> bool {
+    return i < len(ts) && ts[i].kind == TokenKind::Mark && ts[i].text[0] == c;
+}
+
+function is_word(const Token[] ts, size_t i, const char* upper) -> bool {
+    return i < len(ts) && ts[i].kind == TokenKind::Word && to_upper(ts[i].text) == upper;
+}
+
+function is_any_word(const Token[] ts, size_t i, const string[] upper) -> bool {
+    for upper : w { if (is_word(ts, i, data(*w))) { return true; } }
+    return false;
+}
+
+// The first token past the one at `i`, or past the brackets that open there.
+function past(const Token[] ts, size_t i) -> size_t {
+    size_t depth = 0;
+    while (i < len(ts)) {
+        if (is_mark(ts, i, '(')) { ++depth; } else if (is_mark(ts, i, ')')) { --depth; }
+        ++i;
+        if (depth == 0) { break; }
+    }
+    return i;
+}
+
+function affinity_of(const string declared, bool is_strict) -> SqliteAffinity {
+    const string t = to_upper(declared);
+    if (is_strict && t == "ANY") { return SqliteAffinity::Blob; }
+    if (contains(t, "INT")) { return SqliteAffinity::Integer; }
+    if (contains(t, "CHAR") || contains(t, "CLOB") || contains(t, "TEXT")) { return SqliteAffinity::Text; }
+    if (empty(t) || contains(t, "BLOB")) { return SqliteAffinity::Blob; }
+    if (contains(t, "REAL") || contains(t, "FLOA") || contains(t, "DOUB")) { return SqliteAffinity::Real; }
+    return SqliteAffinity::Numeric;
+}
+
+// An integer literal's value: false when it is not one, or passes 64 bits.
+function whole_number(const string s, bool is_negative, i64* out) -> bool {
+    const u64 most = is_negative ? 0x8000000000000000 : 0x7FFFFFFFFFFFFFFF;
+    u64 v = 0;
+    if (empty(s)) { return false; }
+    for 0..len(s) : i {
+        if (s[i] < '0' || s[i] > '9') { return false; }
+        const u64 digit = u64(s[i] - '0');
+        if (v > (most - digit) / 10) { return false; }
+        v = v * 10 + digit;
+    }
+    *out = is_negative ? i64(0 - v) : i64(v);
+    return true;
+}
+
+// A number as a column of this affinity keeps it. False for text that is no number.
+function number_cell(const string digits, bool is_negative, SqliteAffinity affinity, Cell* out) -> bool {
+    i64 whole = 0;
+    double real = 0.0;
+    if (whole_number(digits, is_negative, &whole)) {
+        if (affinity == SqliteAffinity::Real) { *out = Cell::Double(double(whole)); } else { *out = integer_cell(whole); }
+        return true;
+    }
+    if (!parse_double(digits, &real)) { return false; }
+    if (is_negative) { real = 0.0 - real; }
+    // A column of integers or numbers keeps 5.0 as 5.
+    const bool wants_whole = affinity == SqliteAffinity::Integer || affinity == SqliteAffinity::Numeric;
+    if (wants_whole && real > -9.0e18 && real < 9.0e18 && double(i64(real)) == real) {
+        *out = integer_cell(i64(real));
+    } else {
+        *out = Cell::Double(real);
+    }
+    return true;
+}
+
+function text_cell(const string text, SqliteAffinity affinity, Cell* out) -> void {
+    const bool wants_number = affinity != SqliteAffinity::Text && affinity != SqliteAffinity::Blob;
+    if (wants_number) {
+        const bool is_negative = !empty(text) && text[0] == '-';
+        if (number_cell(is_negative ? substr(text, 1, len(text) - 1) : text, is_negative, affinity, out)) { return; }
+    }
+    *out = Cell::Text(text);
+}
+
+// The value a DEFAULT gives, its first token at `i`. False for one that has to be worked out:
+// ALTER TABLE refuses those for a table with rows, so no row lacks such a column.
+function default_cell(const Token[] ts, size_t i, SqliteAffinity affinity, Cell* out) -> bool {
+    const bool is_bracketed = is_mark(ts, i, '(');
+    if (is_bracketed) { ++i; }
+    const bool is_negative = is_mark(ts, i, '-');
+    const bool is_signed = is_negative || is_mark(ts, i, '+');
+    if (is_signed) { ++i; }
+    if (i >= len(ts) || (is_bracketed && !is_mark(ts, i + 1, ')'))) { return false; }
+    const string text = ts[i].text;
+    if (is_signed && ts[i].kind != TokenKind::Number) { return false; }
+    switch (ts[i].kind) {
+        case TokenKind::Number:
+            if (affinity == SqliteAffinity::Text) {
+                i64 whole = 0;
+                if (is_signed && !whole_number(text, is_negative, &whole)) { return false; }
+                string shown = is_negative && whole != 0 ? "-" : "";
+                shown << text;
+                *out = Cell::Text(shown);
+                return true;
+            }
+            return number_cell(text, is_negative, affinity, out);
+        case TokenKind::Blob:
+            return false;
+        case TokenKind::Mark:
+            return false;
+        case TokenKind::Text:
+            text_cell(text, affinity, out);
+            return true;
+        case TokenKind::Quoted:
+            text_cell(text, affinity, out);
+            return true;
+        case TokenKind::Word:
+            if (is_word(ts, i, "NULL")) { *out = Cell::Null(); return true; }
+            if (is_word(ts, i, "TRUE")) { return number_cell("1", false, affinity, out); }
+            if (is_word(ts, i, "FALSE")) { return number_cell("0", false, affinity, out); }
+            if (starts_with(to_upper(text), "CURRENT_")) { return false; }
+            text_cell(text, affinity, out);
+            return true;
+    }
+}
+
+// What the statement says of a table besides its columns.
+struct Declaration {
+    string[] keys;            // the primary key's columns
+    bool is_key_descending;   // INTEGER PRIMARY KEY DESC, which is no rowid
+    bool is_strict;
+    bool has_rowid;
+};
+
+// A column's definition, tokens `at` up to `end`.
+function add_column(SqliteTable* table, Declaration* d, const Token[] ts, size_t at, size_t end) -> SqlResult<bool> {
+    const string[] rules = ["CONSTRAINT", "PRIMARY", "NOT", "NULL", "UNIQUE", "CHECK", "DEFAULT", "COLLATE",
+                            "REFERENCES", "GENERATED", "AS"];
+    SqliteColumn c;
+    c.name = ts[at].text;
+    c.absent_known = true;
+    size_t i = at + 1;
+    while (i < end && !is_any_word(ts, i, rules)) {
+        const size_t next = past(ts, i);
+        if (!empty(c.declared) && !is_mark(ts, i, '(')) { c.declared << ' '; }
+        while (i < next) { c.declared << ts[i].text; ++i; }
+    }
+    c.affinity = affinity_of(c.declared, d.is_strict);
+    while (i < end) {
+        if (is_word(ts, i, "PRIMARY")) {
+            push(d.keys, c.name);
+            d.is_key_descending = is_word(ts, i + 2, "DESC");
+        } else if (is_word(ts, i, "DEFAULT")) {
+            c.absent_known = default_cell(ts, i + 1, c.affinity, &c.absent);
+            ++i;              // the value may be a word that is also a rule
+        } else if (is_word(ts, i, "AS") && !is_word(ts, past(ts, i + 1), "STORED")) {
+            string e = "the table ";
+            e << table.name << " has a column whose values are not in the file: " << c.name << " is generated";
+            return SqlResult<bool>::error(e);
+        }
+        i = past(ts, i);
+    }
+    push(table.columns, move(c));
+    return SqlResult<bool>::ok(true);
+}
+
+// A rule for the whole table: the primary key's columns are what is wanted of it.
+function add_rule(Declaration* d, const Token[] ts, size_t at, size_t end) -> void {
+    size_t i = at;
+    while (i < end) {
+        if (is_word(ts, i, "PRIMARY") && is_mark(ts, i + 2, '(')) {
+            const size_t close = past(ts, i + 2) - 1;
+            bool is_first = true;
+            for (size_t k = i + 3; k < close; k = past(ts, k)) {
+                if (is_first) { push(d.keys, ts[k].text); }
+                is_first = is_mark(ts, k, ',');
+            }
+        }
+        i = past(ts, i);
+    }
+}
+
+// Where a stored row has each column: in order, but a WITHOUT ROWID table's key comes first.
+function place_columns(SqliteTable* table, const Declaration* d) -> SqlResult<bool> {
+    size_t place = 0;
+    bool[] is_placed;
+    resize(is_placed, len(table.columns));
+    if (!d.has_rowid) {
+        for d.keys : key {
+            bool is_found = false;
+            for table.columns : c, i {
+                if (is_placed[i] || !same_name(c.name, *key)) { continue; }
+                c.place = place;
+                ++place;
+                is_placed[i] = true;
+                is_found = true;
+                break;
+            }
+            if (!is_found) {
+                string e = "the primary key of ";
+                e << table.name << " names " << *key << " twice, or it is no column";
+                return SqlResult<bool>::error(e);
+            }
+        }
+    }
+    for table.columns : c, i {
+        if (is_placed[i]) { continue; }
+        c.place = place;
+        ++place;
+        c.is_rowid = d.has_rowid && len(d.keys) == 1 && !d.is_key_descending
+                  && same_name(c.name, d.keys[0]) && to_upper(c.declared) == "INTEGER";
+    }
+    return SqlResult<bool>::ok(true);
+}
+
+function table_of(const string name, u32 root, const string sql) -> SqlResult<SqliteTable> {
+    const string[] rules = ["CONSTRAINT", "PRIMARY", "UNIQUE", "CHECK", "FOREIGN"];
+    const Token[] ts = tokens_of(sql);
+    SqliteTable table;
+    table.name = name;
+    table.root = root;
+    table.has_rowid = true;
+    Declaration d;
+    d.has_rowid = true;
+    size_t open = 0;
+    while (open < len(ts) && !is_mark(ts, open, '(')) { ++open; }
+    const size_t close = past(ts, open);
+    if (open >= len(ts) || !is_mark(ts, close - 1, ')')) {
+        string e = "the columns of ";
+        e << name << " cannot be read from: " << sql;
+        return SqlResult<SqliteTable>::error(e);
+    }
+    for close..len(ts) : i {
+        if (is_word(ts, i, "STRICT")) { d.is_strict = true; }
+        if (is_word(ts, i, "WITHOUT")) { d.has_rowid = false; }
+    }
+    table.has_rowid = d.has_rowid;
+    size_t at = open + 1;
+    while (at < close) {
+        size_t end = at;
+        while (end < close - 1 && !is_mark(ts, end, ',')) { end = past(ts, end); }
+        if (at < end) {
+            if (is_any_word(ts, at, rules)) { add_rule(d, ts, at, end); } else { add_column(table, d, ts, at, end)!; }
+        }
+        at = end + 1;
+    }
+    place_columns(table, d)!;
+    return SqlResult<SqliteTable>::ok(move(table));
+}
+
+// ---- pages -----------------------------------------------------------------------------------
+
+// A page of a table's tree. A leaf has rows. The others have the pages below them, one more of
+// those than they have cells; in a WITHOUT ROWID table their cells are rows too, between the
+// pages.
+struct Page {
+    u32 number;
+    size_t base;              // where it starts in the file
+    size_t head;              // where its header does
+    size_t list;              // and the list of its cells
+    size_t cells;
+    bool is_leaf;
+};
+
+function page_of(const SqliteFile* f, u32 number, bool has_rowid) -> SqlResult<Page> {
+    if (number == 0 || number > f.pages) { return SqlResult<Page>::error(damaged("it names a page it does not have", number)); }
+    const u8* p = begin(f.bytes);
+    Page page;
+    page.number = number;
+    page.base = (size_t(number) - 1) * f.page_size;
+    page.head = page.base + (number == 1 ? HEADER_SIZE : 0);
+    const u8 kind = p[page.head];
+    page.is_leaf = kind == (has_rowid ? 13 : 10);
+    if (!page.is_leaf && kind != (has_rowid ? 5 : 2)) {
+        return SqlResult<Page>::error(damaged("a page is not of its table's kind", number));
+    }
+    page.list = page.head + (page.is_leaf ? 8 : 12);
+    page.cells = big_endian(p +@ (page.head + 3), 2);
+    if (page.list + 2 * page.cells > page.base + f.usable) {
+        return SqlResult<Page>::error(damaged("a page lists more than it can hold", number));
+    }
+    return SqlResult<Page>::ok(page);
+}
+
+// Where a cell starts, with at least the four bytes of a page's number there.
+function cell_at(const SqliteFile* f, const Page* page, size_t i) -> SqlResult<size_t> {
+    const size_t at = page.base + big_endian(begin(f.bytes) +@ (page.list + 2 * i), 2);
+    if (at < page.list + 2 * page.cells || at + 4 > page.base + f.usable) {
+        return SqlResult<size_t>::error(damaged("a cell is outside its page", page.number));
+    }
+    return SqlResult<size_t>::ok(at);
+}
+
+// The page before cell `i`, or the last one.
+function page_below(const SqliteFile* f, const Page* page, size_t i) -> SqlResult<u32> {
+    const size_t at = i == page.cells ? page.head + 8 : cell_at(f, page, i)!;
+    return SqlResult<u32>::ok(u32(big_endian(begin(f.bytes) +@ at, 4)));
+}
+
+// The rowid of a cell: after the page's number in an upper page, after the row's size in a leaf.
+function rowid_at(const SqliteFile* f, const Page* page, size_t i) -> SqlResult<i64> {
+    const u8* p = begin(f.bytes);
+    const size_t end = page.base + f.usable;
+    size_t at = cell_at(f, page, i)!;
+    if (page.is_leaf) { at += varint(p, at, end).size; } else { at += 4; }
+    const Varint id = varint(p, at, end);
+    if (id.size == 0) { return SqlResult<i64>::error(damaged("a cell runs past its page", page.number)); }
+    return SqlResult<i64>::ok(i64(id.value));
+}
+
+// How much of a row of `size` bytes its page has. The rest is in a chain of overflow pages.
+function size_in_page(const SqliteFile* f, u64 size, bool has_rowid) -> size_t {
+    const size_t most = has_rowid ? f.usable - 35 : (f.usable - 12) * 64 / 255 - 23;
+    if (size <= most) { return size; }
+    const size_t least = (f.usable - 12) * 32 / 255 - 23;
+    const size_t fitted = least + (size - least) % (f.usable - 4);
+    return fitted <= most ? fitted : least;
+}
+
+// ---- rows ------------------------------------------------------------------------------------
+
+export struct SqliteStep {
+    u32 page;
+    size_t next;              // what is next in it: a row, or a page below
+};
+
+// The rows of one table, one at a time. It reads from `file`, which has to outlive it.
+export struct SqliteScan {
+    const SqliteFile* file;
+    SqliteTable table;
+    i64 rowid;                // the row's id; 0 in a WITHOUT ROWID table
+    SqliteStep[] path;
+    size_t visited;
+    // The row: in the file, or in `gathered` when it is spread over several pages.
+    u8[] gathered;
+    bool is_gathered;
+    size_t start;
+    u64[] kinds;              // of each value it has, and where that is from the row's start
+    size_t[] places;
+};
+
+export function scan(const SqliteFile* f, const SqliteTable table) -> SqliteScan {
+    SqliteScan s;
+    s.file =@ f;
+    s.table = table;
+    push(s.path, SqliteStep{table.root, 0});
+    return s;
+}
+
+function row_bytes(const SqliteScan* s) -> const u8* {
+    return s.is_gathered ? begin(s.gathered) : begin(s.file.bytes) +@ s.start;
+}
+
+function gather(SqliteScan* s, size_t at, size_t here, size_t size) -> SqlResult<bool> {
+    const SqliteFile* f = s.file;
+    const u8* p = begin(f.bytes);
+    // Checked before anything is allocated: a damaged size can be any 64-bit number.
+    if (size > len(f.bytes)) { return SqlResult<bool>::error(damaged("a row is larger than the file", s.path[len(s.path) - 1].page)); }
+    clear(s.gathered);
+    resize(s.gathered, size);
+    memcpy(begin(s.gathered), p +@ at, here);
+    u64 page = big_endian(p +@ (at + here), 4);
+    size_t done = here;
+    while (done < size) {
+        if (page == 0 || page > f.pages) { return SqlResult<bool>::error(damaged("a row's end is missing", page)); }
+        const size_t from = (page - 1) * f.page_size;
+        const size_t n = min(size - done, f.usable - 4);
+        memcpy(begin(s.gathered) +@ done, p +@ (from + 4), n);
+        done += n;
+        page = big_endian(p +@ from, 4);
+    }
+    return SqlResult<bool>::ok(true);
+}
+
+// The bytes a value of this kind takes.
+function value_size(u64 kind) -> u64 {
+    if (kind >= 12) { return (kind - 12) / 2; }
+    if (kind <= 4) { return kind; }
+    if (kind == 5) { return 6; }
+    return kind <= 7 ? 8 : 0;
+}
+
+function load_row(SqliteScan* s, const Page* page, size_t i) -> SqlResult<bool> {
+    const SqliteFile* f = s.file;
+    const size_t page_end = page.base + f.usable;
+    size_t at = cell_at(f, page, i)!;
+    if (!page.is_leaf) { at += 4; }
+    const Varint total = varint(begin(f.bytes), at, page_end);
+    at += total.size;
+    Varint id;
+    if (s.table.has_rowid) {
+        id = varint(begin(f.bytes), at, page_end);
+        at += id.size;
+    }
+    s.rowid = i64(id.value);
+    const size_t size = total.value, here = size_in_page(f, size, s.table.has_rowid);
+    s.is_gathered = here < size;
+    if (total.size == 0 || (s.table.has_rowid && id.size == 0) || at + here + (s.is_gathered ? 4 : 0) > page_end) {
+        return SqlResult<bool>::error(damaged("a row runs past its page", page.number));
+    }
+    s.start = at;
+    if (s.is_gathered) { gather(s, at, here, size)!; }
+
+    clear(s.kinds);
+    clear(s.places);
+    const u8* p = row_bytes(s);
+    const Varint head = varint(p, 0, size);
+    if (head.size == 0 || head.value > size) { return SqlResult<bool>::error(damaged("a row's header is wrong", page.number)); }
+    size_t next = head.size, place = head.value;
+    while (next < head.value) {
+        const Varint kind = varint(p, next, head.value);
+        const u64 n = value_size(kind.value);
+        if (kind.size == 0 || kind.value == 10 || kind.value == 11 || n > size - place) {
+            return SqlResult<bool>::error(damaged("a row's header is wrong", page.number));
+        }
+        push(s.kinds, kind.value);
+        push(s.places, place);
+        next += kind.size;
+        place += n;
+    }
+    if (len(s.kinds) < len(s.table.columns)) {
+        for s.table.columns : const c {
+            if (c.place < len(s.kinds) || c.absent_known) { continue; }
+            string e = "a row of ";
+            e << s.table.name << " has no value for " << c.name << ", and its default has to be worked out";
+            return SqlResult<bool>::error(e);
+        }
+    }
+    return SqlResult<bool>::ok(true);
+}
+
+// Go down into a page.
+function enter(SqliteScan* s, u32 page) -> SqlResult<bool> {
+    ++s.visited;
+    if (s.visited > s.file.pages || len(s.path) >= MAX_DEPTH) {
+        return SqlResult<bool>::error(damaged("its pages lead back to each other", page));
+    }
+    push(s.path, SqliteStep{page, 0});
+    return SqlResult<bool>::ok(true);
+}
+
+// The next row: ok(true) when there is one, ok(false) at the end.
+export function next(SqliteScan* s) -> SqlResult<bool> {
+    while (!empty(s.path)) {
+        SqliteStep* top =&s.path[len(s.path) - 1];
+        const Page page = page_of(s.file, top.page, s.table.has_rowid)!;
+        size_t count = page.cells;
+        if (!page.is_leaf) { count = s.table.has_rowid ? page.cells + 1 : 2 * page.cells + 1; }
+        const size_t i = top.next;
+        if (i >= count) { pop(s.path); continue; }
+        ++top.next;
+        if (page.is_leaf) { return load_row(s, page, i); }
+        if (s.table.has_rowid) { enter(s, page_below(s.file, page, i)!)!; }
+        else if (i % 2 == 1) { return load_row(s, page, i / 2); }
+        else { enter(s, page_below(s.file, page, i / 2)!)!; }
+    }
+    return SqlResult<bool>::ok(false);
+}
+
+// Go to a rowid: `next` then gives that row, or the first after it. An error for a WITHOUT
+// ROWID table.
+export function seek(SqliteScan* s, i64 rowid) -> SqlResult<bool> {
+    if (!s.table.has_rowid) {
+        string e = s.table.name;
+        e << " is a WITHOUT ROWID table: it has no rowids to go to";
+        return SqlResult<bool>::error(e);
+    }
+    clear(s.path);
+    s.visited = 0;
+    u32 number = s.table.root;
+    while (true) {
+        enter(s, number)!;
+        const Page page = page_of(s.file, number, true)!;
+        size_t low = 0, high = page.cells;
+        while (low < high) {
+            const size_t middle = low + (high - low) / 2;
+            if (rowid_at(s.file, page, middle)! < rowid) { low = middle + 1; } else { high = middle; }
+        }
+        s.path[len(s.path) - 1].next = page.is_leaf ? low : low + 1;
+        if (page.is_leaf) { return SqlResult<bool>::ok(true); }
+        number = page_below(s.file, page, low)!;
+    }
+}
+
+export function find_col(const SqliteTable table, const string name) -> int {
+    for table.columns : const c, i { if (same_name(c.name, name)) { return int(i); } }
+    return -1;
+}
+
+// A value of the row `next` gave.
+export function get_cell(const SqliteScan* s, size_t col) -> Cell {
+    const SqliteColumn* c = &s.table.columns[col];
+    if (c.is_rowid) { return integer_cell(s.rowid); }
+    if (c.place >= len(s.kinds)) { return c.absent; }
+    const u64 kind = s.kinds[c.place];
+    const u8* p = row_bytes(s) +@ s.places[c.place];
+    const size_t n = value_size(kind);
+    if (kind == 0) { return Cell::Null(); }
+    if (kind == 7) { return Cell::Double(bit_cast<double>(big_endian(p, 8))); }
+    if (kind >= 12 && kind % 2 == 1) { return Cell::Text(text_of(s.file.encoding, p, n)); }
+    if (kind >= 12) {
+        u8[] bytes;
+        resize(bytes, n);
+        if (n > 0) { memcpy(begin(bytes), p, n); }
+        return Cell::Bytes(bytes);
+    }
+    const i64 whole = kind == 9 ? 1 : signed_big_endian(p, n);
+    // A REAL column's whole numbers are stored as integers, to save room.
+    if (c.affinity == SqliteAffinity::Real) { return Cell::Double(double(whole)); }
+    return integer_cell(whole);
+}
+
+// By name. A name the table does not have is a mistake in the program, as it is for sqlite's.
+export function get_cell(const SqliteScan* s, const string name) -> Cell {
+    const int i = find_col(s.table, name);
+    if (i < 0) {
+        string e = "sqlite_file: ";
+        e << s.table.name << " has no column " << name;
+        panic(e);
+    }
+    return get_cell(s, i);
+}
+
+// ---- the file --------------------------------------------------------------------------------
+
+function cell_text(const SqliteScan* s, size_t col) -> string {
+    const Cell c = get_cell(s, col);
+    return c.tag == Cell::Text ? c.Text : string();
+}
+
+function read_schema(const SqliteFile* f) -> SqlResult<SqliteEntry[]> {
+    const SqliteTable table = table_of("sqlite_schema", 1,
+        "CREATE TABLE sqlite_schema(type text, name text, tbl_name text, rootpage integer, sql text)")!;
+    SqliteEntry[] out;
+    SqliteScan s = scan(f, table);
+    while (next(s)!) {
+        SqliteEntry e;
+        e.kind = cell_text(s, 0);
+        e.name = cell_text(s, 1);
+        const Cell root = get_cell(s, 3);
+        if (root.tag == Cell::Int && root.Int > 0) { e.root = root.Int; }
+        e.sql = cell_text(s, 4);
+        push(out, move(e));
+    }
+    return SqlResult<SqliteEntry[]>::ok(move(out));
+}
+
+using Opened = SqlResult<SqliteFile>;
+
+// A database from its file's bytes, which it takes: sqlite_file(move(bytes)).
+export function sqlite_file(u8[]&& bytes) -> SqlResult<SqliteFile> {
+    SqliteFile f;
+    f.bytes = move(bytes);
+    const string magic = "SQLite format 3";
+    // The magic is sixteen bytes, its zero included.
+    if (len(f.bytes) < HEADER_SIZE || memcmp(begin(f.bytes), data(magic), len(magic) + 1) != 0) {
+        return Opened::error("this is not a SQLite database file");
+    }
+    const u8* p = begin(f.bytes);
+    const u64 size = big_endian(p +@ 16, 2);
+    f.page_size = size == 1 ? 65536 : size;
+    f.usable = f.page_size - p[20];
+    if (f.page_size < 512 || (f.page_size & (f.page_size - 1)) != 0 || f.usable < 480) {
+        return Opened::error(damaged("its page size is wrong", 1));
+    }
+    if (p[19] > 2) { return Opened::error("this SQLite database file is of a newer format"); }
+    // The header's count of pages holds only if the version that last changed the file kept it.
+    f.pages = len(f.bytes) / f.page_size;
+    const u64 counted = big_endian(p +@ 28, 4);
+    if (counted != 0 && big_endian(p +@ 24, 4) == big_endian(p +@ 92, 4)) {
+        if (counted > f.pages) { return Opened::error("the database file is cut short"); }
+        f.pages = counted;
+    }
+    if (f.pages == 0) { return Opened::error("the database file is cut short"); }
+    const u64 encoding = big_endian(p +@ 56, 4);
+    if (encoding > 3) { return Opened::error(damaged("its text encoding is wrong", 1)); }
+    if (encoding == 2) { f.encoding = SqliteEncoding::Utf16Le; }
+    if (encoding == 3) { f.encoding = SqliteEncoding::Utf16Be; }
+    f.schema = read_schema(f)!;
+    return Opened::ok(move(f));
+}
+
+// The names of its tables, without SQLite's own.
+export function table_names(const SqliteFile f) -> string[] {
+    string[] out;
+    for f.schema : const e {
+        if (e.kind == "table" && e.root != 0 && !starts_with(e.name, "sqlite_")) { push(out, e.name); }
+    }
+    return out;
+}
+
+export function open_table(const SqliteFile f, const string name) -> SqlResult<SqliteTable> {
+    for f.schema : const e {
+        if (!same_name(e.name, name) || (e.kind != "table" && e.kind != "view")) { continue; }
+        if (e.root != 0) { return table_of(e.name, e.root, e.sql); }
+        string why = e.name;
+        why << (e.kind == "view" ? " is a view" : " is a virtual table") << ": the file has no rows of it";
+        return SqlResult<SqliteTable>::error(why);
+    }
+    string none = "the database has no table ";
+    none << name;
+    return SqlResult<SqliteTable>::error(none);
+}
+
+function column_type(SqliteAffinity a) -> ColType {
+    switch (a) {
+        case SqliteAffinity::Integer: return ColType::Integer;
+        case SqliteAffinity::Text: return ColType::Text;
+        case SqliteAffinity::Blob: return ColType::Binary;
+        case SqliteAffinity::Real: return ColType::Float;
+        case SqliteAffinity::Numeric: return ColType::Unknown;
+    }
+}
+
+// Every row of a table.
+export function read_table(const SqliteFile* f, const string name) -> SqlResult<ResultSet> {
+    const SqliteTable table = open_table(*f, name)!;
+    ResultSet out;
+    for table.columns : const c, i {
+        Column column;
+        column.name = c.name;
+        column.col_type = column_type(c.affinity);
+        column.nullable = true;
+        push(out.columns, move(column));
+        set(out.col_index, c.name, int(i));
+    }
+    SqliteScan s = scan(f, table);
+    while (next(s)!) {
+        Row r;
+        for 0..len(table.columns) : i { push(r.cells, get_cell(s, i)); }
+        push(out.rows, move(r));
+    }
+    return SqlResult<ResultSet>::ok(move(out));
+}

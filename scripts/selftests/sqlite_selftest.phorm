@@ -264,6 +264,16 @@ function main() -> int {
                     fails += ok("null by name", is_null(&q, "n"));
                     Cell c = get_cell(&q, "v");
                     fails += ok("get_cell is sql_proto's Cell", c.tag == Cell::Double && c.Double == 2.5);
+                    Stmt wide = must(query(&db, "SELECT 5000000000, -2147483648, 2147483648, x'00ff'"));
+                    fails += ok("a row of wide values", row(&wide));
+                    c = get_cell(&wide, 0);
+                    fails += ok("an integer past 32 bits is whole", c.tag == Cell::I64 && c.I64 == 5000000000);
+                    c = get_cell(&wide, 1);
+                    fails += ok("the least 32-bit integer is an Int", c.tag == Cell::Int && c.Int == -2147483648);
+                    c = get_cell(&wide, 2);
+                    fails += ok("the first past the most is an I64", c.tag == Cell::I64 && c.I64 == 2147483648);
+                    c = get_cell(&wide, 3);
+                    fails += ok("a blob's cell has its bytes", c.tag == Cell::Bytes && len(c.Bytes) == 2 && c.Bytes[1] == 255);
                     fails += eq_i("find_col", find_col(&q, "flag"), 2);
                     fails += eq_i("find_col of no column", find_col(&q, "nope"), -1);
                 }

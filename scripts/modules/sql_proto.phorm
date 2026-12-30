@@ -79,6 +79,12 @@ export struct Params {
     Array<Cell> values;
 };
 
+// A database's integer as a cell: an Int where it fits one, else an I64.
+export function integer_cell(i64 value) -> Cell {
+    if (value < -2147483648 || value > 2147483647) { return Cell::I64(value); }
+    return Cell::Int(int(value));
+}
+
 // The first failure among several bind results, or "" when every one held.
 // A caller that must roll back keeps the string instead of returning with !.
 export function first_error(SqlResult<bool>[] results) -> string {
@@ -140,51 +146,51 @@ export function add(Params* p, Cell c) -> void {
     push(p.values, c);
 }
 
-export function param_count(Params p) -> int {
+export function param_count(const Params p) -> int {
     return int(len(p.values));
 }
 
-export function cell(Row row, int col) -> Cell {
+export function cell(const Row row, int col) -> Cell {
     return row.cells[col];
 }
 
-export function cell_count(Row row) -> int {
+export function cell_count(const Row row) -> int {
     return int(len(row.cells));
 }
 
-export function row_count(ResultSet rs) -> int {
+export function row_count(const ResultSet rs) -> int {
     return int(len(rs.rows));
 }
 
-export function col_count(ResultSet rs) -> int {
+export function col_count(const ResultSet rs) -> int {
     return int(len(rs.columns));
 }
 
-export function row(ResultSet rs, int index) -> Row {
+export function row(const ResultSet rs, int index) -> Row {
     return rs.rows[index];
 }
 
-export function cell(ResultSet rs, int row_idx, int col) -> Cell {
+export function cell(const ResultSet rs, int row_idx, int col) -> Cell {
     return rs.rows[row_idx].cells[col];
 }
 
-export function cell(ResultSet rs, int row_idx, char* name) -> Cell {
+export function cell(const ResultSet rs, int row_idx, const char* name) -> Cell {
     int idx = find_col(rs, name);
     if (idx < 0) { return Cell::Null(); }
     return rs.rows[row_idx].cells[idx];
 }
 
-export function columns(ResultSet rs) -> Array<Column> {
+export function columns(const ResultSet rs) -> Array<Column> {
     return rs.columns;
 }
 
-export function find_col(ResultSet rs, char* name) -> int {
+export function find_col(const ResultSet rs, const char* name) -> int {
     int idx = -1;
     try_get(rs.col_index, string(name), &idx);
     return idx;
 }
 
-export function find_col(ResultSet rs, string name) -> int {
+export function find_col(const ResultSet rs, const string name) -> int {
     int idx = -1;
     try_get(rs.col_index, name, &idx);
     return idx;
