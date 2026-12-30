@@ -61,10 +61,12 @@ export function gpu_facts(const CudaDevice* d) -> CudaResult<GpuFacts> {
     return CudaResult<GpuFacts>::ok(f);
 }
 
-// The card's id: a hash of its name, compute capability, SMs and memory.
+// The card's id: a hash of its name, compute capability, SMs and memory. The memory is in whole GiB,
+// rounded up: a driver keeps some of it back, and how much changes from one driver to the next.
 export function gpu_id(const GpuFacts* f) -> string {
+    const i64 GIB = 1073741824;
     string s;
-    s << f.name << "|" << f.cc_major << "." << f.cc_minor << "|" << f.sms << "|" << f.total_bytes;
+    s << f.name << "|" << f.cc_major << "." << f.cc_minor << "|" << f.sms << "|" << (f.total_bytes + GIB - 1) / GIB;
     return to_string(hash(s));
 }
 

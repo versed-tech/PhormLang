@@ -39,6 +39,11 @@ function main() -> int {
     GpuFacts g = a_card();
     g.driver = 12050;
     fails += eq_s("another driver: the same card", gpu_id(&g), gpu_id(&f));
+    // An RTX 5080's memory as drivers 13040 and 13050 report it.
+    GpuFacts before = a_card(), after = a_card();
+    before.total_bytes = 16707092480;
+    after.total_bytes = 16674324480;
+    fails += eq_s("a driver that keeps more memory back: the same card", gpu_id(&after), gpu_id(&before));
     g.total_bytes = 8589934592;
     fails += ok("twice the memory: another card", gpu_id(&g) != gpu_id(&f));
 
