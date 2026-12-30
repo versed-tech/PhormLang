@@ -43,6 +43,23 @@ TEST_CASE("NONCOPYABLE - copy-assign is rejected", "[noncopyable][typecheck]") {
     REQUIRE(rt.diag.hasError("its copy constructor is deleted"));
 }
 
+TEST_CASE("NONCOPYABLE - copy-assign through a pointer is rejected, a move is not", "[noncopyable][typecheck]") {
+    for (const char* stmt : {"p = *q;", "p = q;", "*p = *q;"}) {
+        INFO(stmt);
+        Runtime rt;
+        typeCheckProgram(rt, Strng(kHandleDecls) + "function f(Handle* p, Handle* q) -> void { " + stmt + " }\n"
+                                 "function main() -> int { return 0; }");
+        REQUIRE(rt.diag.hasError("Cannot copy-assign type 'Handle'"));
+    }
+    for (const char* stmt : {"p = Handle(3);", "p = move(*q);", "p =@ q;"}) {
+        INFO(stmt);
+        Runtime rt;
+        typeCheckProgram(rt, Strng(kHandleDecls) + "function f(Handle* p, Handle* q) -> void { " + stmt + " }\n"
+                                 "function main() -> int { return 0; }");
+        REQUIRE_FALSE(rt.diag.hasErrors());
+    }
+}
+
 // The copy is inside array's copy ctor, specialized in this program from the
 // module's .pmod. Its location must name array.phorm: decoded nodes carrying
 // sourceId 0, the importer's own buffer, would have the printer drop a line past that

@@ -10838,6 +10838,13 @@ TypeInfo::ConstPointer TypeChecker::checkAssignBetweenPointers(Node& expr, TypeI
                    "'. Use '=@' to rebind the pointer.", expr.getLocation(), "");
         return nullptr;
     }
+    // What a pointer points to stays where it is, so this is always a copy. A handle's is only
+    // warned about, below.
+    if (!types.isCopyable(target) && !types.isHandle(target)) {
+        diag.error(nonCopyableMessage(types, target, "copy-assign", " Use '=@' to rebind the pointer."),
+                   expr.getLocation(), "");
+        return nullptr;
+    }
     warn(Strng("Likely typo: '=' against pointer lvalue auto-derefs and copy-assigns the "
                "pointee. Use '=@' if you meant pointer rebind."), expr.getLocation(), "");
     setInferredType(expr, l->base);
@@ -10953,6 +10960,10 @@ TypeInfo::ConstPointer TypeChecker::checkBinaryAssignment(Node& expr, TypeInfo::
 
     // Case 2: T* = T -> auto-deref LHS, assign value (*lhs = rhs)
     if (l->isPointer() && l->base == r) {
+        if (expr.binary.lexeme == sym::OP_ASSIGN &&
+            rejectNonCopyableCopy(r, expr.binary.right.get(), "copy-assign", expr.getLocation())) {
+            return nullptr;
+        }
         setInferredType(expr, l->base);
         return l->base;
     }

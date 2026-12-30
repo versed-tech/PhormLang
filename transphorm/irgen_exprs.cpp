@@ -4621,6 +4621,15 @@ bool IRGen::genAssignAutoDeref(const Node& expr, bool isBuiltinCompound) {
     // Auto-deref assignment: write the rvalue into *lhs.
     TypeInfo::ConstPointer valueType = binary.inferredType;
 
+    // A value something owns is moved in, constructed in place or copied by the rule every
+    // other target follows (storeToLValue). Below, a value is only ever copied: so is what a
+    // pointer to a handle points to, which has no copy of its own and which the checker warns of
+    // (checkAssignBetweenPointers).
+    TypeInfo::ConstPointer rhsExprType = getExprType(*binary.right);
+    const bool handleThroughPointer = rhsExprType && rhsExprType->isPointer() &&
+                                      types_.isHandle(valueType) && !types_.isCopyable(valueType);
+    if (!isBuiltinCompound && !types_.movesByCopy(valueType) && !handleThroughPointer) return false;
+
     VReg ptrReg = emitAutoDerefTargetPtr(*binary.left);
 
     // Compound assignment through the auto-deref pointer: *ptr =
@@ -4639,11 +4648,6 @@ bool IRGen::genAssignAutoDeref(const Node& expr, bool isBuiltinCompound) {
 
     // Generate RHS with expected base type
     VReg rhs = genExpr(*binary.right, valueType, NO_REG);
-
-    // Save old *ptr before overwriting so we can destroy its owned
-    // resources after the copy. Without this, `*ptr = func(*ptr)`
-    // (auto-deref form) leaks the old value's heap (e.g. string buf).
-    int32_t oldSlot = emitSaveOldValue(ptrReg, valueType);
 
     // Store through pointer, then deep-copy fields that need it
     bool rhsIsFp = false;
@@ -4670,8 +4674,6 @@ bool IRGen::genAssignAutoDeref(const Node& expr, bool isBuiltinCompound) {
         tagLastAccess(valueType);
     }
 
-    emitDestroySavedValue(oldSlot, valueType);
-
     // Free in the value's OWN class: freeing an XMM vreg through
     // freeGpr corrupts the other file's free list.
     if (rhsIsFp) { freeXmm(rhs); } else { freeGpr(rhs); }
@@ -4688,9 +4690,13 @@ bool IRGen::genAssignConvertingCtor(const Node& expr, TypeInfo::ConstPointer tar
     // Check if RHS needs a converting constructor (e.g., char* literal assigned to string variable).
     // If so, destroy the old value and construct directly in-place -- no temp allocation needed.
     auto rhsExprType = getExprType(*binary.right);
+    // `p = v` through a pointer lvalue: the target is what `p` points to.
+    TypeInfo::ConstPointer lhsExprType = getExprType(*binary.left);
+    const bool throughPointer = lhsExprType && lhsExprType->pointsTo(targetType);
     if (lexeme == sym::OP_ASSIGN && !isPointerAssign && targetType && rhsExprType &&
         rhsExprType != targetType && types_.hasConstructor(targetType) &&
-        (binary.left->kind == NodeKind::IDENTIFIER ||
+        (throughPointer ||
+         binary.left->kind == NodeKind::IDENTIFIER ||
          binary.left->kind == NodeKind::INDEX ||
          binary.left->kind == NodeKind::UNARY ||
          binary.left->kind == NodeKind::MEMBER_ACCESS)) {
@@ -4698,7 +4704,9 @@ bool IRGen::genAssignConvertingCtor(const Node& expr, TypeInfo::ConstPointer tar
         if (ctor) {
             // Get address of the target lvalue
             VReg destReg = NO_REG;
-            if (binary.left->kind == NodeKind::IDENTIFIER) {
+            if (throughPointer) {
+                destReg = emitAutoDerefTargetPtr(*binary.left);
+            } else if (binary.left->kind == NodeKind::IDENTIFIER) {
                 ISymbol name = binary.left->identifier.name;
                 auto lookup = lookupVarOrGlobal(name);
                 // Storage holding the value itself (a slot or a global), or the address of
@@ -4859,6 +4867,9 @@ VReg IRGen::genAssignmentOp(const Node& expr) {
     if (lexeme == sym::OP_ASSIGN || isBuiltinCompound) {
         if (genAssignAutoDeref(expr, isBuiltinCompound)) return targetValue();
     }
+    // Not emitted there, a store through a pointer lvalue is still one into what it points to.
+    if (lexeme == sym::OP_ASSIGN && targetType->pointsTo(binary.inferredType))
+        targetType = binary.inferredType;
 
     // Generate right side value
     // For =@ (pointer assign), don't pass expected type to avoid auto-deref
@@ -6928,6 +6939,14 @@ void IRGen::storeToLValue(const Node& lvalue, VReg valueReg, TypeInfo::ConstPoin
         }
         freeGpr(addrReg);
     };
+
+    // `p = v` through a pointer lvalue of any shape: what it points to is a live value, and the
+    // RHS may be that same value.
+    TypeInfo::ConstPointer lvalueType = getExprType(lvalue);
+    if (lvalueType && lvalueType->pointsTo(type)) {
+        storeThroughAddress(emitAutoDerefTargetPtr(lvalue), "AUTODEREF", OldValuePolicy::SaveAndDestroy);
+        return;
+    }
 
     switch (lvalue.kind) {
         case NodeKind::IDENTIFIER: {
