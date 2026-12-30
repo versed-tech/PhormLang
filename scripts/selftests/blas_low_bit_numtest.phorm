@@ -95,6 +95,42 @@ function format_length_checks() -> int {
     return fails;
 }
 
+// A Q5_K block written from its codes, scales and minimums, each bit where the format puts it, decodes to
+// (d * sc) * code - (dmin * mn): every code in every place of a block, with the fifth bit and without.
+function five_bit_checks() -> int {
+    i64 wrong = 0;
+    for 0..i64(32) : shift {
+        u8[] block;
+        resize(block, 176);
+        low_bit_store_half(&block[0], 0.5f);
+        low_bit_store_half(&block[2], 0.25f);
+        float<256> want;
+        for 0..i64(8) : j {
+            const u32 sc = u32(63 - 5 * j - shift % 4), mn = u32(7 * j + shift % 8);
+            const i64 low = j % 4;
+            if (j < 4) {
+                block[4 + low] |= u8(sc);
+                block[8 + low] |= u8(mn);
+            } else {
+                block[12 + low] |= u8((sc & 15) | ((mn & 15) << 4));
+                block[4 + low] |= u8((sc >> 4) << 6);
+                block[8 + low] |= u8((mn >> 4) << 6);
+            }
+            for 0..i64(32) : e {
+                const u32 code = u32((e + 3 * j + shift) % 32);
+                block[16 + e] |= u8((code >> 4) << u32(j));
+                block[48 + j / 2 * 32 + e] |= u8((code & 15) << (j % 2 == 0 ? 0 : 4));
+                want[j * 32 + e] = 0.5f * float(sc) * float(code) - 0.25f * float(mn);
+            }
+        }
+        float<256> got = noinit;
+        const i64 bytes = must(low_bit_decode(LowBit::q5_k, &block[0], 256, &got[0]));
+        if (bytes != 176) { ++wrong; }
+        for 0..256 : i { if (f32_bits(got[i]) != f32_bits(want[i])) { ++wrong; } }
+    }
+    return eq_i64("q5_k: every code in every place", wrong, 0);
+}
+
 // ---- the products -------------------------------------------------------------------------------
 
 // x's m rows of k, compressed for kind.
@@ -403,7 +439,7 @@ function extreme_checks(LowBit kind, u8 weight_byte, const string label) -> int 
     }
     fails += eq_i64(label + ": every input 127 or -127", other, 0);
 
-    // Row 0's x are all 1, so a block's sums are known whole numbers. Q4_K and Q6_K: f = -127, every q is
+    // Row 0's x are all 1, so a block's sums are known whole numbers. But for Q8_0: f = -127, every q is
     // -127 and d = 1 / f. Q8_0: every q is 127 and d is 1 / 127 as a half.
     float want = 0.0f;
     const float dx = kind == LowBit::q8_0 ? low_bit_half_to_float(low_bit_float_to_half(1.0f / 127.0f)) : 1.0f / -127.0f;
@@ -414,6 +450,10 @@ function extreme_checks(LowBit kind, u8 weight_byte, const string label) -> int 
                 want = fma(isum, 0.5f * dx, want);
             case LowBit::q4_k:
                 const i32 isum = 256 * 63 * 15 * -127, msum = 256 * 63 * -127;
+                want = fma(0.5f * dx, isum, want);
+                want = fma(-(0.25f * dx), msum, want);
+            case LowBit::q5_k:
+                const i32 isum = 256 * 63 * 31 * -127, msum = 256 * 63 * -127;
                 want = fma(0.5f * dx, isum, want);
                 want = fma(-(0.25f * dx), msum, want);
             case LowBit::q6_k:
@@ -552,12 +592,14 @@ function weight16_checks(Weight16 kind) -> int {
 function main() -> int {
     int fails = half_checks() + format_length_checks() + product_length_checks() + input_checks() + q8_input_checks();
     fails += weight16_checks(Weight16::fp16) + weight16_checks(Weight16::bf16);
-    for [LowBit::q8_0, LowBit::q4_k, LowBit::q6_k] : kind {
+    fails += five_bit_checks();
+    for [LowBit::q8_0, LowBit::q4_k, LowBit::q6_k, LowBit::q5_k] : kind {
         fails += shape_checks(*kind);
         fails += pitch_checks(*kind);
         fails += pack_checks(*kind);
     }
     fails += extreme_checks(LowBit::q4_k, 0xFF, "q4_k extremes");
+    fails += extreme_checks(LowBit::q5_k, 0xFF, "q5_k extremes");
     fails += extreme_checks(LowBit::q8_0, 0x7F, "q8_0 extremes, 127");
     fails += extreme_checks(LowBit::q8_0, 0x80, "q8_0 extremes, -128");
     fails += extreme_checks(LowBit::q6_k, 0x00, "q6_k extremes, -32");

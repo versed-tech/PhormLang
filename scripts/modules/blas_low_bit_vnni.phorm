@@ -5,7 +5,7 @@
 // whole row of blocks. Those for packed weights (blas_low_bit_vnni_gen) take one block of 8 rows. What the
 // weights' scales become is worked out once for all the inputs, by the caller.
 //
-// VPDPBUSD multiplies unsigned bytes by signed ones. Q4_K's codes are unsigned already. A Q8_0 weight
+// VPDPBUSD multiplies unsigned bytes by signed ones. Q4_K's and Q5_K's codes are unsigned already. A Q8_0 weight
 // has its top bit flipped, which adds 128, and 128 * sum(q), which an input block holds, comes off again.
 #if (#defined(X86_HAS_AVXVNNI))
 import blas_low_bit_vnni_gen;
@@ -187,12 +187,13 @@ export function vnni_q4_k(const u8* w, i64 stride, const u8* x, i64 blocks, cons
 
 // ---- packed weights: 8 rows side by side --------------------------------------------------------
 
-// A packed Q4_K block's scales, unpacked for its 8 rows. The kernels know the layout.
+// A packed Q4_K or Q5_K block's scales, unpacked for its 8 rows. The kernels know the layout.
 export struct VnniQ4Packed {
     float<8> d;
     float<8> minus_dmin;
     i32<64> scales;                         // group j's eight, a row each, from 8 j
     u8<64> minimums;                        // four groups a row, 8 rows; then the other four groups
+    u8<32> fifth;                           // 0x10: where a Q5_K code's fifth bit goes
 }
 
 // An input block's sums over a group: 64 * high + low.
@@ -220,6 +221,10 @@ export function vnni_q4_packed_scales(const u8* w, VnniQ4Packed* s) -> void {
         VCVTPH2PS ymm1, [rcx + 16];
         VPXOR ymm1, ymm1, ymm7;             // -dmin
         VMOVUPS [rdx + 32], ymm1;
+        MOV  eax, 0x10101010;
+        VMOVD xmm7, eax;
+        VPBROADCASTD ymm7, xmm7;
+        VMOVDQU [rdx + 384], ymm7;
         MOV  eax, 0x3F3F3F3F;
         VMOVD xmm7, eax;
         VPBROADCASTD ymm7, xmm7;
