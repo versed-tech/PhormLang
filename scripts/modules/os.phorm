@@ -13,8 +13,13 @@ import bits;   // popcount
     extern function strtof(const char* str, const char** endptr) -> float as _c_strtof;
 }
 
+// Null when the variable is unset. A WebAssembly module has no environment: every one is.
 export function getenv(const char* name) -> char* {
+    #if (PLATFORM == "Wasm")
+    return null;
+    #else
     return _c_getenv(name);
+    #endif
 }
 
 #if (PLATFORM == "Windows")
@@ -45,7 +50,7 @@ export function setenv(const char* name, const char* value) -> bool {
 // missing one to every caller that wants a path out of it, and the alternative is
 // each caller testing the length afterwards and one of them forgetting.
 export function getenv_or(const char* name, const char* fallback) -> string {
-    char* v = _c_getenv(name);
+    char* v = getenv(name);
     if (v ==@ null) { return fallback; }
     string s = v;
     if (len(s) == 0) { return fallback; }
