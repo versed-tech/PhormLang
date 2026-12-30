@@ -34,4 +34,7 @@ for (let at = 0; at < 3; ++at) {
     v[(at + 1) % 3] += 7n;
     assert.equal(w.chosen(11n, 22n, 33n, at), v[at] * 100n + v[(at + 1) % 3], `chosen ${at}`);
 }
+for (let n = 0; n < 12; ++n) {
+    assert.equal(w.optional_values(n), (n % 3 && n % 2 === 0 ? 100 : 0) + (n > 4 ? n : -1), `optional ${n}`);
+}
 console.log(level, 'structs in registers and in memory passed');

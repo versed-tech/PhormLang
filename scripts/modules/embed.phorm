@@ -1,0 +1,24 @@
+// embed.phorm -- a file's bytes built into a program.
+//
+//     #graft embed_file("LOGO", "assets/logo.png");
+//     ... LOGO, LOGO_SIZE
+//
+// The path is from the directory the compiler runs in. The file is read as the unit that has
+// the line is compiled: a root file always is, a module only when its source has changed.
+import array;
+import fs;
+import macro;
+import result;
+import string;
+
+// `const char* NAME` with the file's bytes, zeros among them, and `const size_t NAME_SIZE`.
+export function embed_file(const char* name, const char* path) -> Syntax {
+    FsResult<string> read = read_text(path);
+    if (read.tag == FsResult<string>::error) { return compile_error(data(&read.error)); }
+    string bytes = "const char* ", size = "const size_t ";
+    bytes << name << " = " << text_literal(read.ok) << ";";
+    size << name << "_SIZE = " << len(read.ok) << ";";
+    string[] decls = [bytes, size];
+    char*[] texts = decl_texts(decls);
+    return quote { #@texts; };
+}

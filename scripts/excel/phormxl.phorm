@@ -11,6 +11,7 @@
 // itself on Excel's first call, xlAutoOpen.
 
 import std;
+import sheet;
 import xlcall;
 
 // Excel opens the add-in: this runs first, then every @xl_func below is registered.
@@ -151,10 +152,10 @@ function greet(string who, Optional<string> greeting) -> string {
 
 // Ranges of numbers as Excel's FP12, in, and blocks of numbers, out.
 @xl_func(.{ help: "A range's rows times 1000 plus its columns, as Excel passed its numbers.", name: "PHORM.NUMSHAPE" })
-function number_shape(XlNumbers m) -> double { return double(m.rows * 1000 + m.columns); }
+function number_shape(SheetNumbers m) -> double { return double(m.rows * 1000 + m.columns); }
 
 @xl_func(.{ help: "Each value of a range times its position, 1, 2, ..., row by row, summed.", name: "PHORM.NUMWEIGHTED" })
-function number_weighted(XlNumbers m) -> double {
+function number_weighted(SheetNumbers m) -> double {
     double sum = 0.0;
     for 0..m.rows * m.columns : k { sum += m.values[k] * double(k + 1); }
     return sum;
@@ -162,29 +163,28 @@ function number_weighted(XlNumbers m) -> double {
 
 @xl_func(.{ help: "A range of numbers scaled, in its shape, under a header row C1, C2, ... when asked.",
             args: ["the numbers", "the factor", "a header row"], name: "PHORM.SCALED" })
-function scaled(XlNumbers m, double factor, bool header) -> XlMatrix {
-    XlMatrix out = XlMatrix(m.rows, m.columns);
+function scaled(SheetNumbers m, double factor, bool header) -> SheetMatrix {
+    SheetMatrix out = SheetMatrix(m.rows, m.columns);
     for 0..m.rows * m.columns : k { out.values[k] = m.values[k] * factor; }
-    if (header) {
-        for 0..m.columns : j { push(out.header, `C{j + 1}`); }
-    }
+    for 0..m.columns : j { push(out.names, `C{j + 1}`); }
+    out.headed = header;
     return out;
 }
 
 @xl_func(.{ help: "A range of numbers' square roots in its shape, or #VALUE! for a negative one.", name: "PHORM.ROOTS" })
-function roots(XlNumbers m) -> Result<string, XlMatrix> {
-    XlMatrix out = XlMatrix(m.rows, m.columns);
+function roots(SheetNumbers m) -> Result<string, SheetMatrix> {
+    SheetMatrix out = SheetMatrix(m.rows, m.columns);
     for 0..m.rows * m.columns : k {
-        if (m.values[k] < 0.0) { return Result<string, XlMatrix>::error("negative"); }
+        if (m.values[k] < 0.0) { return Result<string, SheetMatrix>::error("negative"); }
         out.values[k] = sqrt(m.values[k]);
     }
-    return Result<string, XlMatrix>::ok(out);
+    return Result<string, SheetMatrix>::ok(out);
 }
 
 // A range of any values, in and out.
 @xl_func(.{ help: "A range turned on its side, every kind of value kept.", name: "PHORM.TRANSPOSE" })
-function transpose_range(XlRange r) -> XlRange {
-    XlRange out = XlRange(r.columns, r.rows);
+function transpose_range(SheetRange r) -> SheetRange {
+    SheetRange out = SheetRange(r.columns, r.rows);
     for 0..r.rows : i {
         for 0..r.columns : j { set(out, j, i, *at(r, i, j)); }
     }

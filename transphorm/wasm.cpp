@@ -142,8 +142,8 @@ uint8_t parameter(const TypeRegistry& types, const TypeInfo* t) {
     if (t->unwrap()->isPointer() || t->isCallable() || types.passByPointer(t)) return I64;
     // Empty dispatch tags still occupy an argument slot before inlining.
     // Preserve the raw register bits of small aggregates internally.
-    if (t->isStruct()) return I64;
-    if (t->isEnum() && !t->hasPayload()) return t->size > 4 ? I64 : I32;
+    if (t->isStruct() || (t->isEnum() && t->hasPayload())) return I64;
+    if (t->isEnum()) return t->size > 4 ? I64 : I32;
     return scalar(types, t);
 }
 
@@ -158,7 +158,7 @@ uint8_t callResultType(const TypeRegistry& types, const TypeInfo* t, bool hidden
     if (t->isEnum() && !t->hasPayload()) return t->size > 4 ? I64 : I32;
     // Small internal aggregates return their raw register contents even
     // when the value owns resources or contains pointers.
-    if (t->isStruct() && !t->returnByAddress()) return I64;
+    if ((t->isStruct() || t->isEnum()) && !t->returnByAddress()) return I64;
     if (t == types.builtins().t_void) return Void;
     return scalar(types, t);
 }

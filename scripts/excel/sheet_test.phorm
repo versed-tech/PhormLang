@@ -1,0 +1,47 @@
+// Self-test: sheet -- a worksheet's dates and cells. testkit is in scripts/selftests, which goes on
+// PHORM_MODULES_PATH after scripts/modules:
+//
+//     phorm -O2 scripts/excel/sheet_test.phorm
+import array;
+import datetime;
+import result;
+import sheet;
+import string;
+import testkit;
+
+function refused(double serial) -> bool { return sheet_date(serial).tag == Result<string, Date>::error; }
+
+// Excel shows 45379 as 2024-03-28. Its calendar has a 1900-02-29, serial 60, so no serial before
+// 61 is taken.
+function serials() -> int {
+    const Date day = date(2024, 3, 28);
+    int fails = 0;
+    fails += eq_f("1970-01-01", sheet_serial(date(1970, 1, 1)), 25569.0, 0.0);
+    fails += eq_f("2024-03-28", sheet_serial(day), 45379.0, 0.0);
+    fails += ok("back", must(sheet_date(45379.0)) == day);
+    fails += ok("a time of day is dropped", must(sheet_date(45379.75)) == day);
+    fails += ok("the first", must(sheet_date(61.0)) == date(1900, 3, 1));
+    fails += ok("the last", must(sheet_date(2958465.0)) == date(9999, 12, 31));
+    fails += ok("outside is refused", refused(60.0) && refused(0.0) && refused(-1.0) && refused(2958466.0) && refused(0.0 / 0.0));
+    return fails;
+}
+
+function cells() -> int {
+    int fails = 0;
+    SheetRange r = SheetRange(2, 3);
+    set(&r, 0, 1, 4.5);
+    set(&r, 1, 0, "2024-03-28");
+    set(&r, 1, 2, date(2024, 3, 28));
+    double x = 0.0;
+    fails += ok("a new cell is blank", is_blank(at(&r, 0, 0)));
+    fails += ok("a number", number_of(at(&r, 0, 1), &x) && x == 4.5);
+    fails += ok("no number", !number_of(at(&r, 1, 0), &x) && !number_of(at(&r, 0, 0), &x));
+    fails += eq_s("a text", text_of(at(&r, 1, 0)), "2024-03-28");
+    fails += eq_s("no text", text_of(at(&r, 0, 1)), "");
+    fails += ok("a date as one and as text", must(date_of(at(&r, 1, 0))) == must(date_of(at(&r, 1, 2))));
+    fails += ok("no date", date_of(at(&r, 0, 0)).tag == Result<string, Date>::error);
+    fails += eq_z("a matrix", len(SheetMatrix(3, 4).values), 12);
+    return fails;
+}
+
+function main() -> int { return serials() + cells(); }

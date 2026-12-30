@@ -1,4 +1,5 @@
 // Structs whose fields can live in registers, and structs that have to stay in memory.
+import optional;
 
 struct Pair { i64 a; i64 b; };
 struct Mixed { double x; float y; u8 tag; i32 n; };
@@ -80,4 +81,14 @@ export function chosen(i64 a, i64 b, i64 c, int at) -> i64 {
     i64<3> v = [a, b, c];
     v[(at + 1) % 3] += 7;
     return v[at] * 100 + v[(at + 1) % 3];
+}
+
+// An enum with a small payload, handed over and given back as one 8-byte value.
+#noinline function even_unless_third(int n) -> Optional<bool> {
+    return n % 3 == 0 ? Optional<bool>::none() : Optional<bool>::value(n % 2 == 0);
+}
+#noinline function told(Optional<bool> even, Optional<int> n) -> int { return ((even ?? false) ? 100 : 0) + (n ?? -1); }
+
+export function optional_values(int n) -> int {
+    return told(even_unless_third(n), n > 4 ? Optional<int>::value(n) : Optional<int>::none());
 }

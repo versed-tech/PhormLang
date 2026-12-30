@@ -290,3 +290,21 @@ export function is_type(Syntax s)     -> bool { return _decl_kind(s) == DECL_TYP
 export function is_type_param(Syntax s) -> bool {
     return _decl_kind(s) == DECL_TYPE_REF && _type_kind(s) == TYPE_TYPE_PARAM;
 }
+
+// =============================================================================
+// Text that becomes code.
+// =============================================================================
+
+// `s` as a Phorm string literal, its quotes included.
+export function text_literal(const string s) -> string {
+    string out = "\"";
+    out << escape_cstr(s) << '"';
+    return out;
+}
+
+// What a `#@` splice takes: each declaration's text, viewing `decls`, which must outlive it.
+export function decl_texts(string[] decls) -> char*[] {
+    char*[] texts;
+    for decls : d { push(texts, data(d)); }
+    return texts;
+}
