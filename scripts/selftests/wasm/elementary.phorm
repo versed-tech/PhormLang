@@ -32,6 +32,7 @@ export function root(double x) -> double { return sqrt(x); }
 export function root32(float x) -> float { return sqrt(x); }
 export function expo(double x) -> double { return exp(x); }
 export function ln(double x) -> double { return log(x); }
+export function power(double x, double y) -> double { return pow(x, y); }
 export function expo32(float x) -> float { return exp(x); }
 export function ln32(float x) -> float { return log(x); }
 export function rem(double x, double y) -> double { return fmod(x, y); }

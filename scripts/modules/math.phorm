@@ -24,6 +24,15 @@ export #inline function sqrt(float x) -> float { return __sqrt(x); }
 // a * b + c with one rounding.
 export #inline function fma(double a, double b, double c) -> double { return __fma(a, b, c); }
 export #inline function fma(float a, float b, float c) -> float { return __fma(a, b, c); }
+// a * b + c where a second rounding does no harm: a polynomial's step, a product that is exact.
+// Fused where the machine has the instruction. Wasm has none, and calls a function for its fma.
+#inline function mul_add(double a, double b, double c) -> double {
+    #if (PLATFORM == "Wasm")
+        return a * b + c;
+    #else
+        return __fma(a, b, c);
+    #endif
+}
 export #inline function floor(double x) -> double { return __floor(x); }
 export #inline function floor(float x) -> float { return __floor(x); }
 export #inline function ceil(double x) -> double { return __ceil(x); }
@@ -111,10 +120,10 @@ const double SHIFTER = 6755399441055744.0;   // 1.5 * 2^52: x + it rounds x to a
 const u64 EXP_KBIAS = 0x4337FFFFFFF00000;   // SHIFTER's bits less 2^20
 struct ExpParts { double r; u64 zb; u64 j; }
 #inline function exp_parts(double x) -> ExpParts {
-    const double z = fma(x, EXP_N_INV_LN2, SHIFTER);
+    const double z = mul_add(x, EXP_N_INV_LN2, SHIFTER);
     const double k = z - SHIFTER;
     ExpParts v;
-    v.r = fma(k, -EXP_LN2_N_LO, fma(k, -EXP_LN2_N_HI, x));
+    v.r = mul_add(k, -EXP_LN2_N_LO, mul_add(k, -EXP_LN2_N_HI, x));
     v.zb = bit_cast<u64>(z);
     v.j = v.zb & 127;
     return v;
@@ -126,10 +135,10 @@ struct ExpParts { double r; u64 zb; u64 j; }
 // e^r - 1 = r + r^2 Q(r).
 #inline function exp_poly(double r) -> double {
     double q = EXP_Q[3];
-    q = fma(q, r, EXP_Q[2]);
-    q = fma(q, r, EXP_Q[1]);
-    q = fma(q, r, EXP_Q[0]);
-    return fma(r * r, q, r);
+    q = mul_add(q, r, EXP_Q[2]);
+    q = mul_add(q, r, EXP_Q[1]);
+    q = mul_add(q, r, EXP_Q[0]);
+    return mul_add(r * r, q, r);
 }
 
 // 2^(j/128) e^r - HI[j] over HI[j]: TAIL[j] (HI[j] (1 + TAIL[j]) is 2^(j/128) past double
@@ -151,7 +160,7 @@ struct ExpParts { double r; u64 zb; u64 j; }
     v.r += c == x ? xt : 0.0;
     const u64 b = v.zb - EXP_KBIAS;
     const double s = bit_cast<double>(exp_scale(v) - ((b >> 8) << 52));
-    return fma(s, exp_tail(v), s) * bit_cast<double>(((b >> 8) + bias) << 52);
+    return mul_add(s, exp_tail(v), s) * bit_cast<double>(((b >> 8) + bias) << 52);
 }
 
 // The fast window: e in [-512, 511], k in [-65536, 65535], so b - 983040 below 2^17 -- a
@@ -164,7 +173,7 @@ export #inline function exp(double x) -> double {
     const ExpParts v = exp_parts(x);
     if (exp_fast(v)) {
         const double s = bit_cast<double>(exp_scale(v));
-        return fma(s, exp_tail(v), s);
+        return mul_add(s, exp_tail(v), s);
     }
     return exp_edge(x, 0.0, 1023);
 }
@@ -312,9 +321,9 @@ export #inline function tanh(double x) -> double {
     const double kd = bit_cast<double>(((tmp >> 52) ^ u64(0x800)) + (bit_cast<u64>(SHIFTER) - u64(0x800))) - SHIFTER;
     const double z = bit_cast<double>(ix - (tmp & (u64(0xFFF) << 52)));
     const double r = fma(z, POW_INVC[i], -1.0);
-    const double t1 = fma(kd, LOG_LN2_HI, POW_LOGC[i]);
+    const double t1 = mul_add(kd, LOG_LN2_HI, POW_LOGC[i]);
     const double t2 = t1 + r;
-    const double lo1 = fma(kd, LOG_LN2_LO, POW_LOGCTAIL[i]);
+    const double lo1 = mul_add(kd, LOG_LN2_LO, POW_LOGCTAIL[i]);
     const double lo2 = (t1 - t2) + r;
     const double ar = -0.5 * r;
     const double ar2 = r * ar;
@@ -322,12 +331,12 @@ export #inline function tanh(double x) -> double {
     const double lo3 = fma(ar, r, -ar2);
     const double lo4 = (t2 - hi) + ar2;
     double p = POW_LOG_P[5];
-    p = fma(p, r, POW_LOG_P[4]);
-    p = fma(p, r, POW_LOG_P[3]);
-    p = fma(p, r, POW_LOG_P[2]);
-    p = fma(p, r, POW_LOG_P[1]);
-    p = fma(p, r, POW_LOG_P[0]);
-    const double lo = fma(r * r * r, p, lo1 + lo2 + lo3 + lo4);
+    p = mul_add(p, r, POW_LOG_P[4]);
+    p = mul_add(p, r, POW_LOG_P[3]);
+    p = mul_add(p, r, POW_LOG_P[2]);
+    p = mul_add(p, r, POW_LOG_P[1]);
+    p = mul_add(p, r, POW_LOG_P[0]);
+    const double lo = mul_add(r * r * r, p, lo1 + lo2 + lo3 + lo4);
     LogParts out;
     out.hi = hi + lo;
     out.lo = (hi - out.hi) + lo;
@@ -343,7 +352,7 @@ export #inline function tanh(double x) -> double {
     if (exp_fast(v)) {
         v.r += elo;
         const double s = bit_cast<double>(exp_scale(v));
-        y = fma(s, EXP_TAIL[v.j] + exp_poly(v.r), s);
+        y = mul_add(s, EXP_TAIL[v.j] + exp_poly(v.r), s);
     } else {
         y = exp_edge(ehi, elo, 1023);
     }
@@ -353,7 +362,7 @@ export #inline function tanh(double x) -> double {
 #inline function pow_core(u64 ix, double y, u64 sign) -> double {
     const LogParts l = pow_log(ix);
     const double ehi = y * l.hi;
-    const double elo = fma(y, l.lo, fma(y, l.hi, -ehi));
+    const double elo = mul_add(y, l.lo, fma(y, l.hi, -ehi));
     return pow_exp(ehi, elo, sign);
 }
 
@@ -536,13 +545,13 @@ struct LogReduced { double z; double k; u64 i; u64 t; }
     const double hi = w + r;                            // |w| >= |r| unless w == 0
     const double e2 = (w - hi) + r;
     double p = LOG_P[4];
-    p = fma(p, r, LOG_P[3]);
-    p = fma(p, r, LOG_P[2]);
-    p = fma(p, r, LOG_P[1]);
-    p = fma(p, r, LOG_P[0]);
+    p = mul_add(p, r, LOG_P[3]);
+    p = mul_add(p, r, LOG_P[2]);
+    p = mul_add(p, r, LOG_P[1]);
+    p = mul_add(p, r, LOG_P[0]);
     LogParts out;
     out.hi = hi;
-    out.lo = fma(kd, LOG_LN2_LO, e1 + e2) + r * r * fma(r, p, -0.5);
+    out.lo = mul_add(kd, LOG_LN2_LO, e1 + e2) + r * r * mul_add(r, p, -0.5);
     return out;
 }
 

@@ -78,6 +78,69 @@ for (const [a,b,c,expected] of [
     [1, Infinity, -Infinity, NaN], [1, NaN, 2, NaN]
 ]) assert.equal(w.fused(a,b,c), expected, [a,b,c].join(','));
 
+// a * b + c worked out in integers and rounded once to the nearest, a tie to the even one.
+const scratch = new DataView(new ArrayBuffer(8));
+const fromBits = u => { scratch.setBigUint64(0, u); return scratch.getFloat64(0); };
+const toBits = x => { scratch.setFloat64(0, x); return scratch.getBigUint64(0); };
+const hidden = 1n << 52n;
+function integerAndExponent(x) {
+    const u = toBits(x), field = Number((u >> 52n) & 2047n);
+    const m = (u & (hidden - 1n)) | (field ? hidden : 0n);
+    return [u >> 63n ? -m : m, (field || 1) - 1075];
+}
+function exactFused(a, b, c) {
+    const [x, ex] = integerAndExponent(a), [y, ey] = integerAndExponent(b), [z, ez] = integerAndExponent(c);
+    let e = Math.min(ex + ey, ez);
+    const sum = (x * y << BigInt(ex + ey - e)) + (z << BigInt(ez - e));
+    let m = sum < 0n ? -sum : sum;
+    if (m === 0n) return 0;
+    const drop = Math.max(m.toString(2).length - 53, -1074 - e);
+    if (drop > 0) {
+        const half = 1n << BigInt(drop - 1), rest = m & (2n * half - 1n);
+        m >>= BigInt(drop);
+        e += drop;
+        if (rest > half || (rest === half && (m & 1n))) ++m;
+    }
+    // The hidden bit carries into the exponent field, also from a mantissa that rounded up to 2^53.
+    const length = m.toString(2).length;
+    if (length + e > 1024) return sum < 0n ? -Infinity : Infinity;
+    const shift = Math.min(53 - length, e + 1074);
+    const u = (BigInt(e - shift + 1074) << 52n) + (shift < 0 ? m >> BigInt(-shift) : m << BigInt(shift));
+    return sum < 0n ? -fromBits(u) : fromBits(u);
+}
+// An addend below the product's last bit, where the product is all but halfway.
+const nearHalfway = [-9.64162826555394e+60, -3.5725576976577665e+139, -4.3494346480343866e+167];
+assert.equal(w.fused(...nearHalfway), 3.444527327805943e+200);   // what x64's instruction gives
+let state = 99;
+function random(n) {
+    state = (Math.imul(state, 1103515245) + 12345) >>> 0;
+    return ((state ^ (state >>> 15)) >>> 0) % n;
+}
+// Long runs of ones or zeros at the end make ties and near ties common.
+function randomDouble(exponent) {
+    let m = (BigInt(random(2 ** 32)) << 20n) | BigInt(random(2 ** 20));
+    const run = (1n << BigInt(random(52))) - 1n, kind = random(4);
+    if (kind === 0) m &= ~run;
+    if (kind === 1) m |= run;
+    const field = BigInt(Math.max(1, Math.min(2046, exponent + 1023)));
+    return fromBits((BigInt(random(2)) << 63n) | (field << 52n) | (m & (hidden - 1n)));
+}
+for (let i = 0; i < 40000; ++i) {
+    // Exponents around the edges of fused64's fast path, in the middle of it, and anywhere.
+    const range = [20, 460, 1022][i % 3];
+    const ea = random(2 * range) - range, eb = random(2 * range) - range;
+    const a = randomDouble(ea), b = randomDouble(eb), product = a * b;
+    let c;
+    switch (random(4)) {
+        case 0: c = -product; break;
+        case 1: c = fromBits(toBits(-product) ^ BigInt(random(8))); break;
+        case 2: c = randomDouble(ea + eb + random(240) - 120); break;
+        default: c = randomDouble(ea + eb + random(6) - 3);
+    }
+    if (!Number.isFinite(c)) c = randomDouble(random(2000) - 1000);
+    assert.ok(w.fused(a, b, c) === exactFused(a, b, c), [a, b, c].join(','));
+}
+
 // Compare exact integer products after subtracting the rounded product.
 // These inputs have 52 fractional bits and the residual fits in a double.
 const one = 1n << 52n;
@@ -104,6 +167,7 @@ assert.equal(data.toString('ascii', 0, 8), 'PHREF001');
 const tables = new Map([
     ['EXP_REF_F', [4, w.expo32]], ['LOG_REF_F', [4, w.ln32]],
     ['EXP_REF_D', [8, w.expo]], ['LOG_REF_D', [8, w.ln]],
+    ['POW_REF_D', [8, w.power, 3]],
     ['FMOD_REF_F', [4, w.rem32, 3]], ['FMOD_REF_D', [8, w.rem, 3]]
 ]);
 const word = at => Number(data.readBigUInt64LE(at));
@@ -125,13 +189,10 @@ for (let i = 0; i < word(8) && tables.size; ++i) {
     const read = at => width === 4 ? data.readFloatLE(at) : data.readDoubleLE(at);
     for (let j = 0; j < count; j += columns) {
         const at = start + j * width;
-        if (columns === 3) {
-            const x = read(at), y = read(at + width);
-            assert.equal(fn(x, y), read(at + 2 * width), name + ' at ' + x + ', ' + y);
-            continue;
-        }
-        const x = read(at), expected = read(at + width), actual = fn(x);
+        const x = Array.from({length: columns - 1}, (_, k) => read(at + k * width));
+        const expected = read(at + (columns - 1) * width), actual = fn(...x);
         if (Object.is(actual, expected)) continue;
+        assert.ok(!name.startsWith('FMOD'), name + ' at ' + x);   // exact by definition
         assert.ok(Number.isFinite(actual) && Number.isFinite(expected));
         assert.equal(Math.sign(actual), Math.sign(expected));
         values[0] = actual;

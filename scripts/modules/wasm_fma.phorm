@@ -64,10 +64,50 @@ function align_right(Wide v, int n) -> Wide {
     return Wide{v.hi >> n, lo | (lost != 0 ? u64(1) : u64(0))};
 }
 
+// x + y less its rounded sum, exactly.
+#inline function sum_error(double x, double y, double sum) -> double {
+    const double part = sum - x;
+    return (x - (sum - part)) + (y - part);
+}
+
+// a's upper 26 bits. The rest fits in 26 bits too, so products of the halves are exact (Veltkamp).
+#inline function upper_half(double a) -> double {
+    const double t = a * 134217729.0;   // 2^27 + 1
+    return t - (t - a);
+}
+
+// a*b + c rounded once, from operations that round to nearest (Boldo and Melquiond, "Emulation of
+// a FMA and correctly rounded sums", 2008): the product as p + pe (Dekker), the three terms as
+// v + ve + te, and the two small ones added with rounding to odd, which leaves the last
+// addition to round as if from the exact value. Every step has to be exact, so no term may
+// overflow or lose bits below the smallest double: see fused64's test.
+#inline function fused_in_range(double a, double b, double c) -> double {
+    const double p = a * b;
+    const double ah = upper_half(a), bh = upper_half(b);
+    const double al = a - ah, bl = b - bh;
+    const double pe = ((ah * bh - p) + ah * bl + al * bh) + al * bl;
+    const double t = c + pe;
+    const double te = sum_error(c, pe, t);
+    const double v = p + t;
+    const double ve = sum_error(p, t, v);
+    const double z = te + ve;
+    const double ze = sum_error(te, ve, z);
+    if (ze == 0.0) { return v + z; }
+    u64 bits = bit_cast<u64>(z);
+    if ((bits & 1) == 0) {
+        if ((ze < 0.0) == (z < 0.0)) { ++bits; }
+        else { --bits; }
+    }
+    return v + bit_cast<double>(bits);
+}
+
 export #noinline function fused64(double a, double b, double c) -> double {
     u64 ax = bit_cast<u64>(a);
     u64 bx = bit_cast<u64>(b);
     u64 cx = bit_cast<u64>(c);
+    // a and b from 2^-450 to 2^450, and c from 2^-900 to 2^900 or zero.
+    if (((ax >> 52) & 0x7ff) - 573 < 900 && ((bx >> 52) & 0x7ff) - 573 < 900 &&
+        (((cx >> 52) & 0x7ff) - 123 < 1800 || c == 0.0)) { return fused_in_range(a, b, c); }
     u64 sign = (ax ^ bx) & SIGN_BIT;
     u64 cs = cx & SIGN_BIT;
     ax &= SIGN_BIT - 1;
@@ -81,16 +121,16 @@ export #noinline function fused64(double a, double b, double c) -> double {
     u64 x = significand(ax, &ea);
     u64 y = significand(bx, &eb);
     u64 z = significand(cx, &ec);
-    // Bit 104 of each significand has value 2^e after alignment.
+    // Bit 112 of each significand has value 2^e after alignment. The product's last bit is
+    // bit 8. The guard bits below it keep an addend smaller than that bit apart from it,
+    // and keep a product shifted by up to 8 exact, which is when a subtraction can expose
+    // its last bit.
     Wide p = multiply53(x, y);
-    Wide q = Wide{z >> 12, z << 52};
+    p.hi = (p.hi << 8) | (p.lo >> 56);
+    p.lo = p.lo << 8;
+    Wide q = Wide{z >> 4, z << 60};
     int e = ea + eb;
-    // A product can reach almost four times 2^e. At either adjacent
-    // exponent a subtraction may expose even its very last bit. Shift
-    // the addend left in those cases so alignment retains that bit.
-    if (ec > e && ec - e <= 2) {
-        q = Wide{z >> (12 - (ec - e)), z << (52 + (ec - e))};
-    } else if (e < ec) {
+    if (e < ec) {
         p = align_right(p, ec - e);
         e = ec;
     } else {
@@ -111,11 +151,11 @@ export #noinline function fused64(double a, double b, double c) -> double {
         p.lo -= q.lo;
         if ((p.hi | p.lo) == 0) { return 0.0; }
     }
-    while (p.hi >= (u64(1) << 41)) {
+    while (p.hi >= (u64(1) << 49)) {
         p = align_right(p, 1);
         ++e;
     }
-    while (p.hi < (u64(1) << 40) && e > -1022) {
+    while (p.hi < (u64(1) << 48) && e > -1022) {
         p.hi = (p.hi << 1) | (p.lo >> 63);
         p.lo = p.lo << 1;
         --e;
@@ -127,8 +167,9 @@ export #noinline function fused64(double a, double b, double c) -> double {
     }
     // Round to nearest even. Adding the hidden bit to the exponent
     // handles subnormals and carries into the next binade uniformly.
-    u64 m = (p.hi << 12) | (p.lo >> 52);
-    u64 rem = p.lo & (HIDDEN - 1);
-    if (rem > (HIDDEN >> 1) || (rem == (HIDDEN >> 1) && (m & 1) != 0)) { ++m; }
+    const u64 half = u64(1) << 59;
+    u64 m = (p.hi << 4) | (p.lo >> 60);
+    u64 rem = p.lo & (half * 2 - 1);
+    if (rem > half || (rem == half && (m & 1) != 0)) { ++m; }
     return bit_cast<double>(sign | ((u64(e + 1022) << 52) + m));
 }
