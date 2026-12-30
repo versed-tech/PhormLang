@@ -1,5 +1,7 @@
-// The sign of `a >> n` is a's, whatever integer the count is: with a `size_t` count the shift was
-// done at the count's type, and a negative i64 shifted in zeros.
+// A shift is done at the type of the value shifted, whatever integer the count is: with a `size_t`
+// count it was done at the count's type, so a negative i64 shifted in zeros and an int's shift was
+// 64 bits wide.
+import array;
 import testkit;
 
 #noinline function by_size(i64 v, size_t n) -> i64 { return v >> n; }
@@ -12,6 +14,23 @@ import testkit;
 #noinline function unsigned_by_int(u64 v, int n) -> u64 { return v >> n; }
 #noinline function unsigned_by_i64(u32 v, i64 n) -> u64 { return v >> n; }
 
+// The width: an int's or a u32's shift is 32 bits, a runtime count taken modulo 32.
+#noinline function left_by_i64(int v, i64 n) -> int { return v << n; }
+#noinline function left_by_size(u32 v, size_t n) -> u32 { return v << n; }
+#noinline function left_by_u8(int v, u8 n) -> int { return v << n; }
+#noinline function wide_by_i64(i64 v, i64 n) -> i64 { return v << n; }
+#noinline function literal_by_i64(i64 n) -> i64 { return 0 + (1 << n); }
+#noinline function literal_beside(i64 mask, i64 n) -> i64 { return mask & (1 << n); }
+#noinline function literal_by_int(i64 mask, int n) -> i64 { return mask & (1 << n); }
+#noinline function literal_to_i64(i64 n) -> i64 { i64 v = 1 << n; return v; }
+#noinline function literal_to_double(i64 n) -> double { double v = 1 << n; return v; }
+#noinline function wide_literal(i64 mask, i64 n) -> i64 { return mask & (i64(1) << n); }
+#noinline function each(const i64[] counts) -> i64 {
+    i64 sum = 0;
+    for counts : const n { sum += int(3) << *n; }
+    return sum;
+}
+
 function main() -> int {
     int fails = ok("i64 >> size_t", by_size(-256, 4) == -16);
     fails += ok("i64 >> u64", by_u64(-256, 4) == -16);
@@ -23,5 +42,19 @@ function main() -> int {
     fails += ok("a positive value", by_size(256, 4) == 16);
     fails += ok("u64 >> int shifts in zeros", unsigned_by_int(0xFFFFFFFFFFFFFF00, 4) == 0x0FFFFFFFFFFFFFF0);
     fails += ok("u32 >> i64 shifts in zeros", unsigned_by_i64(0xFFFFFF00, 4) == 0x0FFFFFF0);
+
+    fails += ok("int << i64 wraps at 32 bits", left_by_i64(3, 31) == -2147483648);
+    fails += ok("int << i64 takes the count modulo 32", left_by_i64(3, 33) == 6);
+    fails += ok("u32 << size_t", left_by_size(0xF0000001, 4) == 16);
+    fails += ok("int << u8", left_by_u8(5, 3) == 40);
+    fails += ok("i64 << i64 is 64 bits", wide_by_i64(3, 33) == 25769803776);
+    fails += ok("a literal's shift is an int's, by an i64", literal_by_i64(31) == -2147483648);
+    fails += ok("a literal shifted beside an i64", literal_beside(-1, 33) == 2);
+    fails += ok("the same by an int", literal_by_int(-1, 33) == 2);
+    fails += ok("a literal takes an i64 destination's type", literal_to_i64(33) == 8589934592);
+    fails += ok("a double destination leaves it an int", literal_to_double(5) == 32.0);
+    fails += ok("an i64 base is 64 bits", wide_literal(-1, 33) == 8589934592);
+    const i64[] counts = [0, 1, 2, 3, 4, 5, 6, 7, 30, 31, 32, 33];
+    fails += ok("a loop of counts", each(counts) == 765 - 1073741824 - 2147483648 + 3 + 6);
     return fails;
 }

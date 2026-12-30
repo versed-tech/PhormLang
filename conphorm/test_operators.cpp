@@ -356,6 +356,24 @@ function main() -> int {
     REQUIRE(*result == 42);
 }
 
+TEST_CASE("Shift - the count's type does not widen the shift", "[operators][shift][error]") {
+    // Were any of the three an i64, its int would be refused as a narrowing.
+    Runtime rt;
+    auto result = rt.run(R"(
+function main() -> int {
+    int v = 3;
+    i64 n = 4;
+    size_t m = 1;
+    int a = v << n;
+    int b = 1 << n;
+    int c = a >> m;
+    return a + b + c;
+}
+)", g_testOptLevel);
+    REQUIRE(result.has_value());
+    REQUIRE(*result == 48 + 16 + 24);
+}
+
 TEST_CASE("Literal - magnitude typing keeps >32-bit literals exact",
           "[operators][literal]") {
     // C's rule: a literal gets the first of {int, i64, u64} that fits it.

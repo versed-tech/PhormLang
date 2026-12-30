@@ -222,6 +222,8 @@ static bool builtFromLiterals(const Node* n) {
            builtFromLiterals(n->binary.right.get()) && builtFromLiterals(n->binary.left.get());
 }
 
+static bool isShift(ISymbol op) { return op == sym::OP_LSHIFT || op == sym::OP_RSHIFT; }
+
 // Is a node built from literals (builtFromLiterals) all INTEGER literals (both arms, for a
 // choice between two; both operands, for arithmetic over literals)?
 static bool isIntegerLiteralish(TypeRegistry& types, const Node& n) {
@@ -10660,7 +10662,13 @@ void TypeChecker::checkBinaryOperands(Node& expr, TypeInfo::ConstPointer expecte
             return literalContext;
         };
 
-        if (!hasPreLeft && leftLit && !rightLit) {
+        if (!hasPreLeft && leftLit && !rightLit && isShift(expr.binary.lexeme)) {
+            // The count does not type the literal it shifts: `1 << n` is an int whatever
+            // integer n is (checkBinaryWidthRules). An integer destination still does.
+            const bool intContext = literalContext && types.isIntegral(literalContext);
+            l = checkExpr(*expr.binary.left, intContext ? literalContext : nullptr);
+            r = checkExpr(*expr.binary.right, nullptr);
+        } else if (!hasPreLeft && leftLit && !rightLit) {
             r = checkExpr(*expr.binary.right, nullptr);
             l = checkExpr(*expr.binary.left, beside(*expr.binary.left, r));
         } else {
@@ -10699,8 +10707,7 @@ bool TypeChecker::checkBinaryWidthRules(Node& expr, TypeInfo::ConstPointer l,
     // size-polymorphic literal to size_t BEFORE this check, making it a
     // 64-bit shift.
     if (types.isIntegral(l) &&
-        (expr.binary.lexeme == sym::OP_LSHIFT ||
-         expr.binary.lexeme == sym::OP_RSHIFT ||
+        (isShift(expr.binary.lexeme) ||
          expr.binary.lexeme == sym::OP_LSHIFT_ASSIGN ||
          expr.binary.lexeme == sym::OP_RSHIFT_ASSIGN)) {
         if (auto cnt = foldConstInt(*expr.binary.right, types, ConstLeafFn())) {
@@ -11494,11 +11501,11 @@ TypeInfo::ConstPointer TypeChecker::checkBinaryValueOp(Node& expr, TypeInfo::Con
     static std::vector<ISymbol> integral_ops = { ISYM("%"), ISYM("&"), ISYM("|"), ISYM("^"), ISYM("<<"), ISYM(">>") };
     if (std::find(integral_ops.begin(), integral_ops.end(), expr.binary.lexeme) != integral_ops.end()
         && types.isIntegral(l) && types.isIntegral(r)) {
-        auto resultType = types.promoteArithmetic(l, r);   // both integral: FP never decides
-        // The value shifted right says whether its sign is kept, never the count: at the
-        // common type `i64 >> size_t` would shift in zeros.
-        if (expr.binary.lexeme == sym::OP_RSHIFT && types.isSigned(l) && !types.isSigned(resultType))
-            resultType = resultType->size == l->size ? l : callables.types().builtins().t_i64;
+        // A shift has the type of the value shifted, never the count's: at their common type
+        // `i64 >> size_t` would shift in zeros, and `int << i64` would be 64 bits wide.
+        // The others have both operands' (both integral: FP never decides).
+        auto resultType = isShift(expr.binary.lexeme) ? types.integerPromote(l)
+                                                      : types.promoteArithmetic(l, r);
         setInferredType(expr, resultType);
         return resultType;
     }

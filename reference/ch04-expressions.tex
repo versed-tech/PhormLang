@@ -459,10 +459,15 @@ a << b          // Left shift
 a >> b          // Right shift
 \end{lstlisting}
 
-Type: Integral type compatible with both operands.
+Type of \texttt{\&}, \texttt{|} and \texttt{\^{}}: integral type compatible with both operands.
 
-\texttt{a >> b} keeps the sign of a signed \texttt{a} and shifts zeros into an unsigned one. The
-type of \texttt{b} makes no difference to that.
+A shift has the type of \texttt{a}, promoted to \texttt{int} when narrower. The type of
+\texttt{b} makes no difference: \texttt{1 << n} is an \texttt{int} and 32 bits wide even when
+\texttt{n} is an \texttt{i64}, and a 64-bit mask is \texttt{i64(1) << n}. A literal \texttt{a}
+takes the type of an integer it is assigned to, so \texttt{i64 m = 1 << n;} is 64 bits wide too.
+\texttt{a >> b} keeps the sign of a signed \texttt{a} and shifts zeros into an unsigned one. A
+constant count outside the width of \texttt{a} is an error, and a count known only at run time is
+taken modulo that width.
 
 \subsection{Pointer Arithmetic}
 \label{sec:pointer-arithmetic}
