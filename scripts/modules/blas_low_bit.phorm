@@ -1,7 +1,7 @@
 // blas_low_bit.phorm -- serial inference products with compressed, row-major weights.
 // For X[m,k] and W[n,k], add X W^T to Y[m,n]. Use m = 1 for a single token.
 // For FP16 and BF16 use weight16_mm with float inputs and raw u16 weights.
-// For Q4_K, Q5_K, Q6_K and Q8_0 quantize X once with low_bit_inputs and reuse it
+// For Q4_K, Q5_K, Q6_K, Q8_0 and NVFP4 quantize X once with low_bit_inputs and reuse it
 // across products of the same format.
 // low_bit_mm takes weights in file order. low_bit_mm_packed takes low_bit_pack's
 // output (same byte count), reusable across calls. Buffers must not overlap. ldy is the distance
@@ -21,6 +21,12 @@
 //          acc = acc - (dmin * dx) * float(msum), msum = sum over groups of mn * sum(q)
 //   Q5_K   as Q4_K
 //   Q6_K   acc = acc + (dw * dx) * float(isum),   isum = sum over groups of sc * sum((code - 32) * q)
+//   NVFP4  acc = acc + ((sw * sx) * d) * sum(code * q), a step for each 16 numbers
+//
+// An input for NVFP4 weights is rounded to 4-bit floats as they are: a block is d (float), the same in all of a
+// row's blocks, and an NVFP4 block of the row's numbers over d. d is the row's largest magnitude over 2688
+// (low_bit_inputs) or a given number (low_bit_inputs_fp4). These products have no fast form here: they are what a
+// graphics card's are checked against.
 import array;
 import math;            // fabs, fma, round, roundeven
 import memory;          // bit_cast
@@ -45,13 +51,24 @@ import blas_low_bit_vnni;
 //         signed bytes sc, d (half). Each half of a block is four runs of 32 numbers, two in the low bytes'
 //         low bits and two in their high. A number is (d * sc) * (code - 32), an sc for each 16.
 //
+//   NVFP4 64 numbers in 36 bytes: four scales s (8-bit floats without a sign), one for each 16 numbers, then 32
+//         bytes n: byte 8 g + j has number j of group g in its low four bits and number j + 8 in its high. A
+//         number is s * code, the code a 4-bit float: a sign bit over 0, 0.5, 1, 1.5, 2, 3, 4 or 6. A file
+//         keeps one more scale for the whole table beside it, which is the caller's to multiply by.
+//
 // 4-bit files keep some of their tables in Q5_K and Q6_K. All multi-byte values are little-endian.
-export enum LowBit : u8 { q8_0, q4_k, q6_k, q5_k }
+export enum LowBit : u8 { q8_0, q4_k, q6_k, q5_k, nvfp4 }
 
 export const i64 LOW_BIT_Q4_GROUPS = 8;
 export const i64 LOW_BIT_Q4_GROUP_LEN = 32;
 export const i64 LOW_BIT_Q6_GROUPS = 16;
 export const i64 LOW_BIT_Q6_GROUP_LEN = 16;
+export const i64 LOW_BIT_FP4_GROUPS = 4;
+export const i64 LOW_BIT_FP4_GROUP_LEN = 16;
+
+const i64 FP4_LEN = 64;
+const i64 FP4_BYTES = 36;
+const i64 FP4_INPUT_BYTES = 40;     // a float, then the block
 
 export function low_bit_name(LowBit kind) -> const char* {
     switch (kind) {
@@ -59,6 +76,7 @@ export function low_bit_name(LowBit kind) -> const char* {
         case LowBit::q4_k: return "q4_k";
         case LowBit::q6_k: return "q6_k";
         case LowBit::q5_k: return "q5_k";
+        case LowBit::nvfp4: return "nvfp4";
     }
 }
 
@@ -69,6 +87,7 @@ export function low_bit_block_len(LowBit kind) -> i64 {
         case LowBit::q4_k: return 256;
         case LowBit::q6_k: return 256;
         case LowBit::q5_k: return 256;
+        case LowBit::nvfp4: return FP4_LEN;
     }
 }
 
@@ -78,6 +97,7 @@ export function low_bit_block_bytes(LowBit kind) -> i64 {
         case LowBit::q4_k: return 144;
         case LowBit::q6_k: return 210;
         case LowBit::q5_k: return 176;
+        case LowBit::nvfp4: return FP4_BYTES;
     }
 }
 
@@ -88,6 +108,7 @@ export function low_bit_halves(LowBit kind) -> i64 {
         case LowBit::q4_k: return 2;
         case LowBit::q6_k: return 1;
         case LowBit::q5_k: return 2;
+        case LowBit::nvfp4: return 0;
     }
 }
 
@@ -97,6 +118,7 @@ export function low_bit_halves_at(LowBit kind) -> i64 {
         case LowBit::q4_k: return 0;
         case LowBit::q6_k: return 208;
         case LowBit::q5_k: return 0;
+        case LowBit::nvfp4: return 0;
     }
 }
 
@@ -197,6 +219,40 @@ export #inline function low_bit_q6_value(const u8* block, i64 j, i64 e) -> i32 {
     return i32((run < 2 ? low & 15 : low >> 4) | (((high >> u32(2 * run)) & 3) << 4)) - 32;
 }
 
+// An NVFP4 block's scale byte as a number: 4 bits of exponent and 3 of fraction. As llama.cpp reads it, the top bit
+// does not count and the one pattern that is no number is 0.
+export #inline function low_bit_fp4_scale(u8 s) -> float {
+    const u32 bits = s & 127;
+    if (bits == 127) { return 0.0f; }
+    if (bits < 8) { return float(bits) * 0.001953125f; }            // 2^-9
+    return bit_cast<float>((bits << 20) + (u32(120) << 23));
+}
+
+// The nearest such byte to v, a tie to the even one; 448 for anything larger, 0 for nothing above 0.
+export function low_bit_fp4_scale_of(float v) -> u8 {
+    if (!(v > 0.0f)) { return 0; }
+    if (v >= 448.0f) { return 126; }
+    if (v < 0.015625f) { return u8(i32(roundeven(v * 512.0f))); }   // a carry to 8 is the first with an exponent
+    const u32 b = bit_cast<u32>(v) - (u32(120) << 23);
+    return u8((b + 0x7FFFF + ((b >> 20) & 1)) >> 20);
+}
+
+// Number e of an NVFP4 block as a multiple of a half, without its scale.
+export #inline function low_bit_fp4_halves(const u8* block, i64 e) -> i32 {
+    const u8 b = block[4 + e / 16 * 8 + e % 8];
+    const u32 code = e % 16 < 8 ? b & 15 : b >> 4;
+    const i32 size = i32((u32(0xC8643210) >> (4 * (code & 7))) & 15);
+    return code > 7 ? -size : size;
+}
+
+// The nearest 4-bit float to v, a tie to the even code, 6 for anything larger.
+export function low_bit_fp4_code_of(float v) -> u32 {
+    const float a = fabs(v);
+    const u32 size = a > 2.5f ? (a > 5.0f ? 7 : a >= 3.5f ? 6 : 5) :
+                     a > 1.25f ? (a >= 1.75f ? 4 : 3) : a >= 0.75f ? 2 : a > 0.25f ? 1 : 0;
+    return size | (v < 0.0f ? 8 : 0);
+}
+
 // `count` blocks with minimums, Q5_K's or else Q4_K's, to floats.
 function decode_with_minimums(bool five, const u8* blocks, i64 count, float* out) -> void {
     const i64 size = low_bit_block_bytes(five ? LowBit::q5_k : LowBit::q4_k);
@@ -240,6 +296,13 @@ export function low_bit_decode(LowBit kind, const u8* blocks, i64 n, float* out)
                     for 0..LOW_BIT_Q6_GROUP_LEN : e { o[e] = scale * float(low_bit_q6_value(p, j, e)); }
                 }
             }
+        case LowBit::nvfp4:
+            for 0..count : b {
+                const u8* p = blocks +@ b * FP4_BYTES;
+                for 0..FP4_LEN : e {
+                    out[b * FP4_LEN + e] = low_bit_fp4_scale(p[e / LOW_BIT_FP4_GROUP_LEN]) * 0.5f * float(low_bit_fp4_halves(p, e));
+                }
+            }
     }
     return Result<string, i64>::ok(count * low_bit_block_bytes(kind));
 }
@@ -264,6 +327,39 @@ export function low_bit_encode_q8_0(const float* x, i64 n, u8* out) -> i64! {
     return Result<string, i64>::ok(count * 34);
 }
 
+// The scale that a row's NVFP4 blocks are given in: its largest number is then the largest there is, 6 * 448.
+function fp4_row_scale(const float* x, i64 n) -> float {
+    float top = 0.0f;
+    for 0..n : i { top = fmax(top, fabs(x[i])); }
+    return top * (1.0f / 2688.0f);
+}
+
+// One NVFP4 block of x / `scale`: each 16 numbers' largest goes to the code 6 or near it.
+function encode_fp4_block(const float* x, float scale, u8* out) -> void {
+    const float inverse = scale > 0.0f ? 1.0f / scale : 0.0f;
+    for 0..LOW_BIT_FP4_GROUPS : g {
+        const float* v = x +@ g * LOW_BIT_FP4_GROUP_LEN;
+        float top = 0.0f;
+        for 0..LOW_BIT_FP4_GROUP_LEN : e { top = fmax(top, fabs(v[e])); }
+        const u8 s = low_bit_fp4_scale_of(top * inverse * (1.0f / 6.0f));
+        const float step = low_bit_fp4_scale(s) * scale;
+        const float times = step > 0.0f ? 1.0f / step : 0.0f;
+        out[g] = s;
+        for 0..i64(8) : j {
+            out[4 + g * 8 + j] = u8(low_bit_fp4_code_of(v[j] * times) | (low_bit_fp4_code_of(v[j + 8] * times) << 4));
+        }
+    }
+}
+
+// n floats to NVFP4 blocks; returns the scale of the whole row or table, which the blocks' numbers are to be
+// multiplied by.
+export function low_bit_encode_fp4(const float* x, i64 n, u8* out) -> float! {
+    const i64 count = low_bit_blocks(LowBit::nvfp4, n)!;
+    const float scale = fp4_row_scale(x, n);
+    for 0..count : b { encode_fp4_block(x +@ b * FP4_LEN, scale, out +@ b * FP4_BYTES); }
+    return Result<string, float>::ok(scale);
+}
+
 const i64 K_LEN = 256;              // Q4_K's, Q5_K's and Q6_K's
 const i64 K_INPUT_BYTES = 292;
 const i64 K_INPUT_SUMS = 260;       // where the sums of 16 start
@@ -281,6 +377,7 @@ export function low_bit_input_block_bytes(LowBit kind) -> i64 {
         case LowBit::q4_k: return K_INPUT_BYTES;
         case LowBit::q6_k: return K_INPUT_BYTES;
         case LowBit::q5_k: return K_INPUT_BYTES;
+        case LowBit::nvfp4: return FP4_INPUT_BYTES;
     }
 }
 
@@ -558,6 +655,14 @@ function encode_k_row(const float* x, i64 k, u8* out) -> void {
     for 0..k / K_LEN : b { encode_k_input(x +@ b * K_LEN, out +@ b * K_INPUT_BYTES); }
 }
 
+function encode_fp4_row(const float* x, i64 k, float scale, u8* out) -> void {
+    for 0..k / FP4_LEN : b {
+        u8* p = out +@ b * FP4_INPUT_BYTES;
+        store_u32(p, bit_cast<u32>(scale));
+        encode_fp4_block(x +@ b * FP4_LEN, scale, p +@ 4);
+    }
+}
+
 // x's m rows of k numbers, compressed for weights of `kind`, into out (m rows of
 // low_bit_input_row_bytes); returns the bytes written.
 export function low_bit_inputs(LowBit kind, const float* x, i64 m, i64 k, u8* out) -> i64! {
@@ -573,8 +678,22 @@ export function low_bit_inputs(LowBit kind, const float* x, i64 m, i64 k, u8* ou
             case LowBit::q4_k: encode_k_row(x +@ i * k, k, out +@ i * row);
             case LowBit::q6_k: encode_k_row(x +@ i * k, k, out +@ i * row);
             case LowBit::q5_k: encode_k_row(x +@ i * k, k, out +@ i * row);
+            case LowBit::nvfp4: encode_fp4_row(x +@ i * k, k, fp4_row_scale(x +@ i * k, k), out +@ i * row);
         }
     }
+    return Result<string, i64>::ok(m * row);
+}
+
+// low_bit_inputs for NVFP4 weights with one scale for every row in place of each row's own, as published models
+// bring it along (their input_scale). A number past 2688 of it is cut off there.
+export function low_bit_inputs_fp4(const float* x, i64 m, i64 k, float scale, u8* out) -> i64! {
+    const i64 row = low_bit_input_row_bytes(LowBit::nvfp4, k)!;
+    if (m < 0 || !(scale > 0.0f)) {
+        string e = "low_bit_inputs_fp4: ";
+        e << m << " rows with the scale " << scale;
+        return Result<string, i64>::error(e);
+    }
+    for 0..m : i { encode_fp4_row(x +@ i * k, k, scale, out +@ i * row); }
     return Result<string, i64>::ok(m * row);
 }
 
@@ -644,6 +763,25 @@ function ref_dot_q6_k(const u8* x, const u8* w, i64 blocks) -> float {
     return acc;
 }
 
+// The products of 16 codes add up to a whole number of quarters, and a product of two scales fits a float.
+function ref_dot_fp4(const u8* x, const u8* w, i64 blocks) -> float {
+    float acc = 0.0f;
+    for 0..blocks : b {
+        const u8* xb = x +@ (b * FP4_INPUT_BYTES + 4);
+        const u8* wb = w +@ b * FP4_BYTES;
+        const float dx = load_f32(xb -@ 4);
+        for 0..LOW_BIT_FP4_GROUPS : g {
+            i32 isum = 0;
+            for 0..LOW_BIT_FP4_GROUP_LEN : e {
+                const i64 at = g * LOW_BIT_FP4_GROUP_LEN + e;
+                isum += low_bit_fp4_halves(wb, at) * low_bit_fp4_halves(xb, at);
+            }
+            acc = fma(float(isum) * 0.25f, low_bit_fp4_scale(wb[g]) * low_bit_fp4_scale(xb[g]) * dx, acc);
+        }
+    }
+    return acc;
+}
+
 // What the products check of their sizes; returns the blocks of a row.
 function checked_blocks(LowBit kind, i64 m, i64 n, i64 k, i64 ldy) -> i64! {
     const i64 blocks = low_bit_blocks(kind, k)!;
@@ -669,6 +807,7 @@ export function low_bit_mm_ref(LowBit kind, const u8* xq, i64 m, const u8* w, i6
                 case LowBit::q4_k: sum = ref_dot_with_minimums(false, xq +@ i * xrow, w +@ r * wrow, blocks);
                 case LowBit::q5_k: sum = ref_dot_with_minimums(true, xq +@ i * xrow, w +@ r * wrow, blocks);
                 case LowBit::q6_k: sum = ref_dot_q6_k(xq +@ i * xrow, w +@ r * wrow, blocks);
+                case LowBit::nvfp4: sum = ref_dot_fp4(xq +@ i * xrow, w +@ r * wrow, blocks);
             }
             y[i * n + r] += sum;
         }
@@ -858,6 +997,10 @@ function plain_rows(LowBit kind, const u8* xq, i64 m, const u8* w, i64 blocks, f
             case LowBit::q4_k: group_k(kind, xq, m, w, blocks, y, ldy, r, rows, &acc[0], &scaled[0]);
             case LowBit::q5_k: group_k(kind, xq, m, w, blocks, y, ldy, r, rows, &acc[0], &scaled[0]);
             case LowBit::q6_k: group_k(kind, xq, m, w, blocks, y, ldy, r, rows, &acc[0], &scaled[0]);
+            case LowBit::nvfp4:
+                for r..r + rows : j {
+                    for 0..m : i { y[i * ldy + j] += ref_dot_fp4(xq +@ i * blocks * FP4_INPUT_BYTES, w +@ j * blocks * FP4_BYTES, blocks); }
+                }
         }
     }
 }
@@ -883,6 +1026,7 @@ function rows_product(LowBit kind, const u8* xq, i64 m, const u8* w, i64 blocks,
             case LowBit::q6_k:
                 start = to - count % PACKED_ROWS;
                 packing_rows(kind, xq, m, w, blocks, y, ldy, from, start);
+            case LowBit::nvfp4: {}          // the loops, for all of it
         }
     }
     #endif
@@ -910,6 +1054,7 @@ function packed_flip(LowBit kind) -> u32 {
         case LowBit::q4_k: return 0;
         case LowBit::q6_k: return 0;
         case LowBit::q5_k: return 0;
+        case LowBit::nvfp4: return 0;
     }
 }
 
@@ -954,6 +1099,18 @@ export function low_bit_pack(LowBit kind, const u8* w, i64 n, i64 k, u8* out) ->
     for (i64 r = 0; r < whole; r += PACKED_ROWS) { pack_rows(kind, w +@ r * row, blocks, out +@ r * row, false); }
     for whole * row..n * row : e { out[e] = w[e]; }
     return Result<string, i64>::ok(n * row);
+}
+
+// Packed rows from .. to by the loops above, on rows put back as they were.
+function unpacking_rows(LowBit kind, const u8* xq, i64 m, const u8* w, i64 blocks, float* y, i64 ldy, i64 from,
+                        i64 to) -> void {
+    const i64 row = blocks * low_bit_block_bytes(kind);
+    u8[] rows;
+    resize(rows, size_t(PACKED_ROWS * row));
+    for (i64 r = from; r < to; r += PACKED_ROWS) {
+        pack_rows(kind, w +@ r * row, blocks, &rows[0], true);
+        plain_rows(kind, xq, m, &rows[0], blocks, y +@ r, ldy, 0, PACKED_ROWS);
+    }
 }
 
 // Packed rows from .. to, both multiples of PACKED_ROWS.
@@ -1087,18 +1244,13 @@ function packed_rows(LowBit kind, const u8* xq, i64 m, const u8* w, i64 blocks, 
         case LowBit::q4_k: packed_minimum_rows(false, xq, m, w, blocks, y, ldy, from, to);
         case LowBit::q5_k: packed_minimum_rows(true, xq, m, w, blocks, y, ldy, from, to);
         case LowBit::q6_k: packed_q6_rows(xq, m, w, blocks, y, ldy, from, to);
+        case LowBit::nvfp4: unpacking_rows(kind, xq, m, w, blocks, y, ldy, from, to);
     }
 }
 #else
 function packed_rows(LowBit kind, const u8* xq, i64 m, const u8* w, i64 blocks, float* y, i64 ldy, i64 from,
                      i64 to) -> void {
-    const i64 row = blocks * low_bit_block_bytes(kind);
-    u8[] rows;                              // PACKED_ROWS rows as they were
-    resize(rows, size_t(PACKED_ROWS * row));
-    for (i64 r = from; r < to; r += PACKED_ROWS) {
-        pack_rows(kind, w +@ r * row, blocks, &rows[0], true);
-        plain_rows(kind, xq, m, &rows[0], blocks, y +@ r, ldy, 0, PACKED_ROWS);
-    }
+    unpacking_rows(kind, xq, m, w, blocks, y, ldy, from, to);
 }
 #endif
 

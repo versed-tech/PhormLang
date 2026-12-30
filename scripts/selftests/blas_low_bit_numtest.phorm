@@ -131,6 +131,168 @@ function five_bit_checks() -> int {
     return eq_i64("q5_k: every code in every place", wrong, 0);
 }
 
+// ---- 4-bit floats -------------------------------------------------------------------------------
+
+const float<8> FP4_SIZES = [0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f];
+
+function fp4_value(u32 code) -> float { return code > 7 ? -FP4_SIZES[code - 8] : FP4_SIZES[code]; }
+
+// A scale byte's number, from the format's definition.
+function fp4_scale_by_rule(i64 s) -> float {
+    const i64 e = s / 8 % 16, m = s % 8;
+    if (e == 15 && m == 7) { return 0.0f; }
+    return float(e == 0 ? double(m) * pow(2.0, -9.0) : (1.0 + double(m) / 8.0) * pow(2.0, double(e) - 7.0));
+}
+
+function float_beside(float v, i32 steps) -> float { return bit_cast<float>(u32(i32(bit_cast<u32>(v)) + steps)); }
+
+// Both roundings at every number that has a pattern, at every tie, and at the floats next to a tie on both sides.
+function fp4_rounding_checks() -> int {
+    i64 wrong = 0;
+    for 0..i64(256) : s { if (low_bit_fp4_scale(u8(s)) != fp4_scale_by_rule(s)) { ++wrong; } }
+    int fails = eq_i64("nvfp4: every scale byte", wrong, 0);
+    wrong = 0;
+    for 0..i64(127) : s {
+        const float here = fp4_scale_by_rule(s);
+        if (low_bit_fp4_scale_of(here) != u8(s)) { ++wrong; }
+        if (s == 126) { continue; }
+        const float tie = (here + fp4_scale_by_rule(s + 1)) * 0.5f;
+        if (low_bit_fp4_scale_of(tie) != u8(s + s % 2)) { ++wrong; }
+        if (low_bit_fp4_scale_of(float_beside(tie, -1)) != u8(s)) { ++wrong; }
+        if (low_bit_fp4_scale_of(float_beside(tie, 1)) != u8(s + 1)) { ++wrong; }
+    }
+    fails += eq_i64("nvfp4: numbers to scale bytes", wrong, 0);
+    fails += ok("nvfp4: a scale too large, negative or not a number",
+                low_bit_fp4_scale_of(1.0e30f) == 126 && low_bit_fp4_scale_of(-1.0f) == 0 &&
+                low_bit_fp4_scale_of(bit_cast<float>(u32(0x7FC00000))) == 0);
+    wrong = 0;
+    for 0..i64(7) : c {
+        const float tie = (FP4_SIZES[c] + FP4_SIZES[c + 1]) * 0.5f;
+        for [1.0f, -1.0f] : sign {
+            const u32 top = *sign < 0.0f ? 8 : 0;
+            if (c > 0 && low_bit_fp4_code_of(*sign * FP4_SIZES[c]) != (top | u32(c))) { ++wrong; }
+            if (low_bit_fp4_code_of(*sign * tie) != (top | u32(c + c % 2))) { ++wrong; }
+            if (low_bit_fp4_code_of(*sign * float_beside(tie, -1)) != (top | u32(c))) { ++wrong; }
+            if (low_bit_fp4_code_of(*sign * float_beside(tie, 1)) != (top | u32(c + 1))) { ++wrong; }
+            if (low_bit_fp4_code_of(*sign * 1.0e9f) != (top | 7)) { ++wrong; }
+        }
+    }
+    return fails + eq_i64("nvfp4: numbers to codes", wrong, 0);
+}
+
+// Blocks written from their codes and scales, each where the format puts it: every code in every place.
+function fp4_block_checks() -> int {
+    i64 wrong = 0;
+    for 0..i64(16) : shift {
+        u8<36> block;
+        float<64> want = noinit, got = noinit;
+        for 0..i64(4) : g { block[g] = u8(30 + 21 * g + shift); }
+        for 0..i64(64) : e {
+            const u32 code = u32((e + e / 16 + shift) % 16);
+            const i64 in_group = e % 16;
+            block[4 + e / 16 * 8 + in_group % 8] |= u8(code << (in_group < 8 ? 0 : 4));
+            want[e] = fp4_scale_by_rule(30 + 21 * (e / 16) + shift) * fp4_value(code);
+        }
+        if (must(low_bit_decode(LowBit::nvfp4, &block[0], 64, &got[0])) != 36) { ++wrong; }
+        for want : v, e { if (*v != got[e]) { ++wrong; } }
+    }
+    return eq_i64("nvfp4: every code in every place", wrong, 0);
+}
+
+// Numbers rounded to the format: none has a nearer code under its group's scale, and the scale is the nearest to a
+// sixth of the group's largest. The inputs of a product are the same blocks behind their row's scale.
+function fp4_encode_checks() -> int {
+    Rng g;
+    seed(&g, 20261230);
+    i64 far = 0, unlike = 0, scales = 0;
+    for 0..200 : round_ {
+        float[] x = random_floats(&g, 128);
+        const float size = float(pow(10.0, double(round_ % 9) - 4.0));
+        for x : v { *v *= size; }
+        for 0..16 : e { x[e] *= 0.01f; }
+        u8<72> blocks = noinit;
+        float<128> back = noinit;
+        const float scale = must(low_bit_encode_fp4(&x[0], 128, &blocks[0]));
+        must(low_bit_decode(LowBit::nvfp4, &blocks[0], 128, &back[0]));
+        for 0..i64(8) : group {
+            const u8 s = blocks[group / 4 * 36 + group % 4];
+            const float step = fp4_scale_by_rule(s) * scale;
+            double top = 0.0;
+            for 0..i64(16) : e {
+                const double v = x[group * 16 + e];
+                top = fmax(top, fabs(v));
+                double least = 1.0e300;
+                for 0..u32(16) : c { least = fmin(least, fabs(v - double(step) * double(fp4_value(c)))); }
+                if (fabs(v - double(back[group * 16 + e]) * double(scale)) > least + 1.0e-6 * fabs(v)) { ++far; }
+            }
+            if (low_bit_fp4_scale_of(float(top / (6.0 * double(scale)))) != s) { ++scales; }
+        }
+        const u8[] inputs = inputs_of(LowBit::nvfp4, &x[0], 1, 128);
+        u8[] given;
+        resize(given, len(inputs));
+        must(low_bit_inputs_fp4(&x[0], 1, 128, scale, &given[0]));
+        unlike += byte_diffs(inputs, given);
+        for 0..i64(2) : b {
+            const float* d = &inputs[b * 40];
+            if (*d != scale) { ++unlike; }
+            for 0..i64(36) : i { if (inputs[b * 40 + 4 + i] != blocks[b * 36 + i]) { ++unlike; } }
+        }
+    }
+    int fails = eq_i64("nvfp4: numbers with a nearer code", far, 0);
+    fails += eq_i64("nvfp4: groups with a nearer scale", scales, 0);
+    fails += eq_i64("nvfp4: inputs unlike the blocks", unlike, 0);
+
+    float[] x;
+    resize(x, 64);
+    u8<40> cut = noinit;
+    float<64> back = noinit;
+    fails += ok("nvfp4: zeros have the scale 0", must(low_bit_encode_fp4(&x[0], 64, &cut[0])) == 0.0f);
+    x[0] = 1.0e6f;
+    x[63] = -5.0f;
+    must(low_bit_inputs_fp4(&x[0], 1, 64, 1.0f, &cut[0]));
+    must(low_bit_decode(LowBit::nvfp4, &cut[4], 64, &back[0]));
+    fails += ok("nvfp4: a number past the given scale's reach is cut off", back[0] == 2688.0f && fabs(back[63] + 5.0f) < 0.4f);
+    fails += refused("nvfp4 inputs with the scale 0", low_bit_inputs_fp4(&x[0], 1, 64, 0.0f, &cut[0]), "scale 0");
+    return fails;
+}
+
+// The product against the sum of the decoded numbers' products.
+function fp4_product_checks() -> int {
+    Rng g;
+    seed(&g, 20261231);
+    const i64 m = 5, n = 7, k = 640;
+    const float[] x = random_floats(&g, m * k), w = random_floats(&g, n * k);
+    const u8[] xq = inputs_of(LowBit::nvfp4, &x[0], m, k);
+    u8[] blocks;
+    resize(blocks, size_t(n * k / 64 * 36));
+    must(low_bit_encode_fp4(&w[0], n * k, &blocks[0]));
+    float[] weights, zero;
+    resize(weights, size_t(n * k));
+    resize(zero, size_t(m * n));
+    must(low_bit_decode(LowBit::nvfp4, &blocks[0], n * k, &weights[0]));
+    const float[] y = ref_of(LowBit::nvfp4, xq, m, &blocks[0], n, k, zero);
+    double worst = 0.0;
+    for 0..m : i {
+        float[] input;
+        for 0..k / 64 : b {
+            float<64> one = noinit;
+            const float* d = &xq[(i * k / 64 + b) * 40];
+            must(low_bit_decode(LowBit::nvfp4, &xq[(i * k / 64 + b) * 40 + 4], 64, &one[0]));
+            for one : v { push(input, *v * *d); }
+        }
+        for 0..n : r {
+            double sum = 0.0, size = 0.0;
+            for 0..k : p {
+                const double part = double(input[p]) * double(weights[r * k + p]);
+                sum += part;
+                size += fabs(part);
+            }
+            worst = fmax(worst, fabs(sum - double(y[i * n + r])) / size);
+        }
+    }
+    return ok(`nvfp4: the product of the decoded numbers, off by {worst} of the parts' size`, worst < 1.0e-6);
+}
+
 // ---- the products -------------------------------------------------------------------------------
 
 // x's m rows of k, compressed for kind.
@@ -459,6 +621,7 @@ function extreme_checks(LowBit kind, u8 weight_byte, const string label) -> int 
             case LowBit::q6_k:
                 const i32 isum = 256 * -128 * (weight_byte == 0 ? -32 : 31) * -127;
                 want = fma(0.5f * dx, isum, want);
+            case LowBit::nvfp4: panic("its inputs are no whole numbers: fp4_checks");
         }
     }
     fails += eq_i64(label + ": the sum of the largest numbers", f32_bits(ref[0]), f32_bits(want));
@@ -593,10 +756,11 @@ function main() -> int {
     int fails = half_checks() + format_length_checks() + product_length_checks() + input_checks() + q8_input_checks();
     fails += weight16_checks(Weight16::fp16) + weight16_checks(Weight16::bf16);
     fails += five_bit_checks();
-    for [LowBit::q8_0, LowBit::q4_k, LowBit::q6_k, LowBit::q5_k] : kind {
+    fails += fp4_rounding_checks() + fp4_block_checks() + fp4_encode_checks() + fp4_product_checks();
+    for [LowBit::q8_0, LowBit::q4_k, LowBit::q6_k, LowBit::q5_k, LowBit::nvfp4] : kind {
         fails += shape_checks(*kind);
         fails += pitch_checks(*kind);
-        fails += pack_checks(*kind);
+        if (low_bit_halves(*kind) > 0) { fails += pack_checks(*kind); }
     }
     fails += extreme_checks(LowBit::q4_k, 0xFF, "q4_k extremes");
     fails += extreme_checks(LowBit::q5_k, 0xFF, "q5_k extremes");
