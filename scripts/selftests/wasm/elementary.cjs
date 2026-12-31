@@ -37,6 +37,16 @@ for (const x of [-1, -0, 0, 2, 4, Infinity, NaN]) {
     assert.equal(w.root32(x), Math.fround(Math.sqrt(x)));
 }
 assert.equal(w.fixed32(-257), -3);
+for (const x of [-1, 0x123480f0, 0x8000, 0x7fff, 0]) {
+    assert.equal(w.high_nibble(x), (x & 255) >>> 4);
+    assert.equal(w.signed_half(x), (x << 16) >> 21);
+    for (const n of [0, 1, 7, 8, 15, 16, 31, 32, 33]) {
+        assert.equal(w.promoted_shift(x, n), (x & 255) << n);
+        assert.equal(w.byte_shift(x, n), (x << n) & 255);
+        assert.equal(w.half_shift(x, n), (x & 65535) >>> n);
+        assert.equal(w.signed_byte(x, n), ((x << 24) >> 24) >> n);
+    }
+}
 assert.equal(w.fixed64(-(1n << 40n) - 1n), -3n);
 for (const suffix of ['', '32']) {
     const belowHalf = 0.5 - 2 ** (suffix ? -25 : -54);
