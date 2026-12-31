@@ -156,7 +156,7 @@ function _FindFirstFile(const char* pattern, void* findData) -> i64 {
 function _fs_fill_find(void* findData, char* name, int attributes) -> void {
     memset(findData, 0, WIN32_FIND_DATA_SIZE);
     u32* attrp = findData;
-    *attrp = u32(attributes);
+    *attrp = attributes;
     char* dst = char*(u8*(findData) +@ WIN32_FIND_FILENAME_OFFSET);
     size_t n = _c_fs_strlen(name);
     memcpy(dst, name, n + 1);
