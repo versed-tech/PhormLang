@@ -401,29 +401,10 @@ export function<T> pop(Array<T> arr) -> T {
     #if (#defined(ARRAY_CHECKED))
         _bounds_check(arr, size_t(0), "pop");
     #endif
-    T val = *(arr.ptr +@ (sz - 1));
-    // DESTROY the popped slot, then zero it.
-    //
-    // `T val = *(ptr)` is a COPY, so the slot still owns the original: without
-    // the destroy, the memset drops the only handle to it. Destroying cannot
-    // disturb `val`, because it is a copy.
-    //
-    // The zeroing is for push: `*slot = val` codegens to save-old-to-scratch +
-    // copy-ctor(slot, val) + __dtor(scratch), so the old slot contents must be
-    // either valid or zero-init, and stale bits make that scratch destructor
-    // free a pointer twice.
-    //
-    // The `needs_cleanup<T>()` guard skips both for element types where nothing
-    // would recursively destruct (POD, buffers of POD, unions of POD, etc.).
-    // `needs_cleanup` is the recursive check (T's own dtor OR any
-    // field/element/payload that needs cleanup), which is what matters here:
-    // push's implicit __dtor_T on the saved-old scratch fires whenever ANY level
-    // needs cleaning up. `has_destructor<T>` is one flag bit and a BUFFER of
-    // managed elements never gets it -- see `clear`.
-    #if (needs_cleanup<T>())
-    destroy(arr.ptr +@ (sz - 1));
-    memset(arr.ptr +@ (sz - 1), 0, sizeof<T>());
-    #endif
+    // Moved, not copied: a string or a struct of arrays leaves without an
+    // allocation. A move zeroes the slot of a type that needs cleanup, and push
+    // relies on that: its `*slot = val` destructs what the slot held.
+    T val = move(*(arr.ptr +@ (sz - 1)));
     _set_size(arr, sz - 1);
     return val;
 }
@@ -479,29 +460,21 @@ export function<T> erase(Array<T> arr, size_t index) -> T {
         _bounds_check(arr, index, "erase");
     #endif
     size_t elem_size = sizeof<T>();
-    T val = *(arr.ptr +@ index);
-    // Destroy the erased element BEFORE the memmove buries it. `val` is a COPY
-    // of it, not a move, so the slot still owns the original -- and the memmove
-    // overwrites those bytes with the next element's, dropping the only handle
-    // to the buffer. Ordering matters: after the memmove there is nothing left
-    // here to destroy.
-    #if (needs_cleanup<T>())
-    destroy(arr.ptr +@ index);
-    #endif
+    T val = move(*(arr.ptr +@ index));       // as in `pop`
     if (index < sz - 1) {
         memmove(arr.ptr +@ index,
                 arr.ptr +@ (index + 1),
                 (sz - index - 1) * elem_size);
     }
-    // Same rationale as pop : zero the now-past-the-end slot so a
+    // Zero the now-past-the-end slot so a
     // future push into it doesn't hit push's destroy-old codegen on
     // a stale pointer that `val`'s destructor will free. `memmove`
     // above left the last-element bits duplicated at both `sz-2` and
     // `sz-1` positions ; the memmove-source position is what's now
     // past-the-end after `_set_size` and needs the wipe.
-    // `needs_cleanup`, as in `pop`: a BUFFER of managed elements never gets the
-    // destructor bit (see `clear`), so the narrower guard would skip this wipe
-    // for `Array<string<4>>`.
+    // `needs_cleanup`, not `has_destructor`: a BUFFER of managed elements never
+    // gets the destructor bit (see `clear`), so the narrower guard would skip
+    // this wipe for `Array<string<4>>`.
     #if (needs_cleanup<T>())
     memset(arr.ptr +@ (sz - 1), 0, elem_size);
     #endif

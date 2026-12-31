@@ -50,6 +50,7 @@ import thread;
     extern function GetConsoleMode(i64 h, u32* mode) -> int as _win_console_mode;
     extern function SetConsoleMode(i64 h, u32 mode) -> int as _win_set_console_mode;
     extern function GetLastError() -> u32 as _win_error;
+    extern function ExitProcess(u32 status) -> void as _win_exit;
 }
 
 const i32 STD_IN = -10;
@@ -82,6 +83,8 @@ function handle_read_at(i64 h, u8* buf, size_t n, i64 at) -> i64 {
     return got;
 }
 function handle_close(i64 h) -> void { _win_close(h); }
+// Ends the program from any thread, the others as they are.
+function end_program(int status) -> void { _win_exit(status); }
 
 function map_file(i64 h, size_t n) -> u8* {
     const i64 m = _win_mapping(h, null, 2, 0, 0, null);   // PAGE_READONLY
@@ -130,6 +133,7 @@ function enable_colour() -> void {
     extern function mmap(void* at, size_t n, int prot, int flags, int fd, i64 off) -> u8* as _c_mmap;
     extern function munmap(void* p, size_t n) -> int as _c_munmap;
     extern function isatty(int fd) -> int as _c_isatty;
+    extern function _exit(int status) -> void as _c_exit;
 }
 
 // A file opened for reading, or -1. O_NONBLOCK: opening a FIFO must not wait for its writer.
@@ -145,6 +149,8 @@ function handle_size(i64 h) -> i64 {
 function handle_read(i64 h, u8* buf, size_t n) -> i64 { return _c_read(int(h), buf, n); }
 function handle_read_at(i64 h, u8* buf, size_t n, i64 at) -> i64 { return _c_pread(int(h), buf, n, at); }
 function handle_close(i64 h) -> void { _c_close(int(h)); }
+// Ends the program from any thread, the others as they are.
+function end_program(int status) -> void { _c_exit(status); }
 
 function map_file(i64 h, size_t n) -> u8* {
     u8* p = _c_mmap(null, n, 1, 2, int(h), 0);   // PROT_READ, MAP_PRIVATE
@@ -395,6 +401,7 @@ struct Searcher {
     regex.ReCache cache;
     u8* buf;           // the file being read, reused
     size_t cap;
+    size_t held;       // of `file`'s first bytes, those `buf` starts with
     i64 file;          // a large file open for this thread, 0 for none
     size_t sampled;    // of SAMPLE_BYTES
     size_t holding;    // places in the sample where the required text stands
@@ -646,8 +653,9 @@ function find_lines(const Options* o, Searcher* s, char* d, bool numbers, Part* 
     for p.lines : l {
         if (numbers) {
             p.newlines += count_byte(at +@ counted, l.start - counted, '\n');
-            counted = l.start;
             l.number = p.newlines;
+            counted = l.stop;
+            if (counted < n && at[counted] == '\n') { ++counted; ++p.newlines; }
         }
         l.start += p.from;
         l.stop += p.from;
@@ -793,6 +801,19 @@ function shows_numbers(const Options* o) -> bool {
 // The lines to print of a buffer. A binary one the walk found holds none.
 function search_buffer(const Options* o, Searcher* s, char* d, size_t n, bool walked, int threads) -> Found {
     const bool numbers = shows_numbers(o);
+    if (n <= PART_BYTES) {             // most files
+        Part p;
+        p.to = n;
+        p.last = true;
+        search_part(o, s, d, numbers, walked, true, &p);
+        Found found;
+        found.binary = p.binary;
+        if (p.binary && walked) { return found; }
+        found.count = p.count < o.max_count ? p.count : o.max_count;
+        if (len(p.lines) > found.count) { resize(p.lines, found.count); }
+        found.lines = move(p.lines);
+        return found;
+    }
     Part[] parts;
     size_t from = 0;
     while (from < n) {
@@ -832,7 +853,8 @@ function stream_part(const Options* o, Searcher* s, i64 h, size_t size, bool wal
     const size_t SLACK = 4096;            // room for the last line's end
     const size_t base = p.from > 0 ? p.from - 1 : 0;   // the byte before says whether a line starts
     size_t to = p.to + SLACK < size ? p.to + SLACK : size;
-    size_t n = read_range(s, h, base, to, 0);
+    size_t n = read_range(s, h, base, to, s.held);
+    s.held = 0;
     char* d = s.buf;
     size_t first = 0;
     if (p.from > 0) { first = line_end(d, 0, n) + 1; }
@@ -878,10 +900,13 @@ function keep_lines(Searcher* s, Part* p) -> void {
 // each other. `searched` is given each part, in the order they are done, as each_part's `work`.
 function stream_parts(const Options* o, Searcher* s, const Target* t, size_t size, int threads, Part[]* parts,
                       Printer* to, closure(Searcher*, Part*) -> bool searched) -> void {
-    for (size_t from = 0; from < size; from += PART_BYTES) {
+    size_t from = 0;
+    while (from < size) {
+        const size_t bytes = from == 0 && s.held > 0 ? s.held : PART_BYTES;   // this thread takes the first
         Part p;
         p.from = from;
-        p.to = from + PART_BYTES < size ? from + PART_BYTES : size;
+        p.to = from + bytes < size ? from + bytes : size;
+        from = p.to;
         push(parts, move(p));
     }
     each_part(s, parts, threads, to, closure(Searcher* mine, Part* p) -> bool {
@@ -927,7 +952,8 @@ function put_prefix(const Options* o, const string path, size_t number, char sep
         *out << sep;
     }
     if (o.line_numbers) {
-        put_coloured(o, NUMBER_COLOUR, to_string(number + 1), out);
+        if (o.colour) { put_coloured(o, NUMBER_COLOUR, to_string(number + 1), out); }
+        else { *out << number + 1; }
         *out << sep;
     }
 }
@@ -1079,7 +1105,10 @@ struct Dir {
 // A directory to list, or a few files to search.
 struct Job {
     Dir dir;
-    Target[] files;        // empty: the job is `dir`
+    int files;             // 0: the job is `dir`
+    string names;          // the files' paths, each with a NUL after it, without the `below` they share
+    string below;
+    bool walked;
     string listed;         // the names of files only to be listed: nothing is left to do
     size_t slot;           // where its output goes
 }
@@ -1097,7 +1126,8 @@ struct Crew {
     const regex.Re* re;
     Mutex lock;            // the jobs, the threads and the rule sets
     CondVar changed;
-    Job[] jobs;            // the last is taken first
+    Job[] jobs;            // files to search; the last is taken first
+    Job[] dirs;            // directories to list, taken before those while there are few of them
     i64 open;              // jobs waiting or being done
     int idle;
     int started;           // threads, this one included
@@ -1188,42 +1218,116 @@ function add_jobs(Crew* c, Job[]&& jobs, size_t slot) -> void {
         if (more < 0 || c.stop) { more = 0; }
         c.started += more;
         size_t i = len(todo);
-        while (i > 0) { --i; push(c.jobs, move(todo[i])); }     // the first is taken first
+        while (i > 0) {                                         // the first is taken first
+            --i;
+            if (todo[i].files == 0) { push(c.dirs, move(todo[i])); }
+            else { push(c.jobs, move(todo[i])); }
+        }
         notify_all(&c.changed);
     }
-    for 0..more : k {
-        Thread t = spawn_thread(closure() -> void { work(c); });
+    start_threads(c, more);
+}
+
+// Starts `n` threads, which `started` counts already: one that starts half of the others itself, then
+// one with half of those left, so that the last does not wait for all before it.
+function start_threads(Crew* c, int n) -> void {
+    while (n > 0) {
+        const int below = (n - 1) / 2;
+        Thread t = spawn_thread(closure() -> void { start_threads(c, below); work(c); });
         LockGuard g = &c.lock;
-        if (t.tag == Thread::ok) { push(c.threads, t.ok); } else { --c.started; }
-        notify_all(&c.changed);
+        if (t.tag == Thread::ok) { push(c.threads, t.ok); } else { c.started -= below + 1; }
+        if (c.open == 0 || c.stop) { notify_all(&c.changed); }     // `run` may be waiting for it
+        n -= below + 1;
     }
 }
+
+// The next job; false when there is none. Directories first while few files wait: a thread without
+// work sleeps, and waking it takes as long as searching several files.
+function take_job(Crew* c, Job* job) -> bool {
+    const size_t FILE_JOBS_PER_THREAD = 4;
+    const bool list = len(c.dirs) > 0 && len(c.jobs) < c.o.threads * FILE_JOBS_PER_THREAD;
+    if (list) { *job = pop(c.dirs); return true; }
+    if (len(c.jobs) == 0) { return false; }
+    *job = pop(c.jobs);
+    return true;
+}
+
+#if (#defined(GREPH_TIMELINE))
+// What each thread did and when, for a build with --define=GREPH_TIMELINE: a line for each job and each
+// wait for one, on standard error at the end: thread, kind, from and to in us since main, files, directory.
+u64 timeline_began;
+Mutex timeline_lock;
+string timeline_text;
+atomic<i64> timeline_threads;
+
+struct Timeline { string text; i64 thread; }
+function Timeline() -> Timeline {
+    Timeline t;
+    t.thread = fetch_add(&timeline_threads, 1);
+    return t;
+}
+destructor Timeline {
+    LockGuard g = &timeline_lock;
+    append(&timeline_text, this.text);
+}
+function note(Timeline* t, const char* kind, double from, size_t files, const string what) -> void {
+    t.text << t.thread << '\t' << kind << '\t' << to_fixed(from, 1) << '\t'
+           << to_fixed(timer_elapsed_us(timeline_began), 1) << '\t' << files << '\t' << what << '\n';
+}
+#endif
 
 // Does jobs until none is left and none being done can add one.
 function work(Crew* c) -> void {
     Searcher s;
     bool compiled = false;
+#if (#defined(GREPH_TIMELINE))
+    Timeline seen = Timeline();
+    double since = timer_elapsed_us(timeline_began);
+#endif
     while (true) {
         Job job;
         {
             LockGuard g = &c.lock;
-            while (len(c.jobs) == 0 && c.open > 0 && !c.stop) {
+            while (len(c.jobs) == 0 && len(c.dirs) == 0 && c.open > 0 && !c.stop) {
                 ++c.idle;
                 wait(&c.changed, &c.lock);
                 --c.idle;
             }
-            if (c.stop || len(c.jobs) == 0) { return; }
-            job = pop(c.jobs);
+#if (#defined(GREPH_TIMELINE))
+            note(&seen, "wait", since, 0, "");
+            since = timer_elapsed_us(timeline_began);
+#endif
+            if (c.stop || !take_job(c, &job)) { return; }
         }
-        if (len(job.files) == 0) { walk_dir(c, &job); }
+        if (job.files == 0) { walk_dir(c, &job); }
         else {
             if (!compiled && !c.o.list_only) { take_pattern(&s, c.re); compiled = true; }
             search_files(c, &s, &job);
         }
-        LockGuard g = &c.lock;
-        --c.open;
-        if (c.open == 0) { notify_all(&c.changed); }
+#if (#defined(GREPH_TIMELINE))
+        const bool walked = job.files == 0;
+        note(&seen, walked ? "walk" : "search", since, job.files, walked ? job.dir.path : job.below);
+        since = timer_elapsed_us(timeline_began);
+#endif
+        {
+            LockGuard g = &c.lock;
+            --c.open;
+            if (c.open > 0) { continue; }
+#if (#defined(GREPH_TIMELINE))
+            notify_all(&c.changed);
+            return;
+#endif
+        }
+        // All is done: waking the others, for each to end, takes as long as listing many directories.
+        flush(c);
+        end_program(status(c));
     }
+}
+
+function status(Crew* c) -> int {
+    if (c.o.show == Show::Quiet && load(&c.hits) > 0) { return 0; }
+    if (load(&c.errors) > 0) { return 2; }
+    return load(&c.hits) > 0 ? 0 : 1;
 }
 
 // The threads a large file may use: its share of them all, with the other jobs waiting or being done.
@@ -1236,7 +1340,15 @@ function helpers(Crew* c) -> int {
 function search_files(Crew* c, Searcher* s, Job* job) -> void {
     const Options* o = c.o;
     string all;
-    for job.files : const t {
+    Target t;
+    t.walked = job.walked;
+    t.path = job.below;
+    size_t at = 0;
+    while (at < len(job.names)) {
+        const size_t length = memchr(data(job.names) +@ at, len(job.names) - at, 0);
+        resize(&t.path, len(job.below), ' ');
+        t.path << subview(job.names, at, length);
+        at += length + 1;
         if (o.list_only) {
             all << t.path << '\n';
             fetch_add(&c.hits, 1);
@@ -1273,7 +1385,8 @@ function read_whole(Searcher* s, i64 h, size_t expect, size_t most) -> i64 {
             s.cap = 2 * (n > expect ? n : expect) + 65536;
             s.buf =@ realloc(s.buf, s.cap);
         }
-        const i64 got = handle_read(h, s.buf +@ n, (s.cap < most ? s.cap : most) - n);
+        const size_t room = (s.cap < most ? s.cap : most) - n;
+        const i64 got = handle_read(h, s.buf +@ n, room);
         if (got < 0) { return -1; }
         if (got == 0) { return i64(n); }
         n += size_t(got);
@@ -1408,20 +1521,25 @@ function search_file(Crew* c, Searcher* s, const Target* t, size_t slot, string*
     const Options* o = c.o;
     i64 h = open_read(t.path, t.walked);
     if (h == -1) { return is_unfollowed(t); }
+    const bool context = o.before > 0 || o.after > 0;
     if (t.walked) {        // most are small: read without asking how large
-        const i64 n = read_whole(s, h, BIG_BYTES, BIG_BYTES);
-        handle_close(h);
-        if (n < 0) { return false; }
-        if (n < i64(BIG_BYTES)) {
+        const size_t most = context ? BIG_BYTES : PART_BYTES;
+        const i64 n = read_whole(s, h, most, most);
+        if (n < i64(most)) {
+            handle_close(h);
+            if (n < 0) { return false; }
             *hit = report(o, s, t.path, s.buf, n, true, 1, out);
             return true;
         }
-        h = open_read(t.path, true);
-        if (h == -1) { return false; }
+        if (context) {                 // to be mapped, or read whole
+            handle_close(h);
+            h = open_read(t.path, true);
+            if (h == -1) { return false; }
+        } else { s.held = most; }      // search_stream reads on from there
     }
-    const i64 size = handle_size(h);
-    const bool context = o.before > 0 || o.after > 0;
-    if (size >= i64(BIG_BYTES) && !context) {
+    const i64 now = handle_size(h);
+    const i64 size = now > i64(s.held) ? now : i64(s.held);     // it may have shrunk since
+    if ((size >= i64(BIG_BYTES) || s.held > 0) && !context) {
         s.file = h;                    // stream_parts closes it
         // A file the walk found prints nothing if a NUL turns up: it is searched whole first.
         if (prints_lines(o) && !t.walked && is_next(c, slot)) {
@@ -1575,7 +1693,7 @@ function rules_above(Crew* c, Dir* d) -> void {
 
 // Lists a directory: a job for each directory in it, and for every few of its files.
 function walk_dir(Crew* c, Job* job) -> void {
-    const size_t FILES_PER_JOB = 8;
+    const int FILES_PER_JOB = 8;
     Dir* d = &job.dir;
     Names names;
     if (!read_names(d.path, &names)) {
@@ -1623,14 +1741,16 @@ function walk_dir(Crew* c, Job* job) -> void {
             continue;
         }
         // Not to a full job, nor to the directory before it, which has no files.
-        if (len(jobs) == 0 || len(jobs[len(jobs) - 1].files) % FILES_PER_JOB == 0) {
+        if (len(jobs) == 0 || jobs[len(jobs) - 1].files % FILES_PER_JOB == 0) {
             Job j;
+            j.below = below;
+            j.walked = true;
+            reserve(&j.names, FILES_PER_JOB * 32);
             push(jobs, move(j));
         }
-        Target t;
-        t.path = join(d.path, name_of(&names, e));
-        t.walked = true;
-        push(jobs[len(jobs) - 1].files, move(t));
+        Job* last = &jobs[len(jobs) - 1];
+        last.names << name_of(&names, e) << '\0';
+        ++last.files;
     }
     if (listed > 0) { fetch_add(&c.hits, listed); }
     add_jobs(c, move(jobs), job.slot);
@@ -1652,9 +1772,9 @@ function run(const Options* o, const regex.Re* re, const string[] paths, bool de
             j.dir.abs = absolute_dir(*p);
             if (!o.no_ignore) { rules_above(c, &j.dir); }
         } else if (exists(*p)) {
-            Target t;
-            t.path = *p;
-            push(j.files, move(t));
+            j.names = *p;
+            push_back(&j.names, '\0');
+            j.files = 1;
         } else {
             eprint(`greph: {*p}: no such file or directory`);
             fetch_add(&c.errors, 1);
@@ -1672,9 +1792,11 @@ function run(const Options* o, const regex.Re* re, const string[] paths, bool de
     unlock(&c.lock);
     for c.threads : t { join(*t); }
     flush(c);
-    if (o.show == Show::Quiet && load(&c.hits) > 0) { return 0; }
-    if (load(&c.errors) > 0) { return 2; }
-    return load(&c.hits) > 0 ? 0 : 1;
+#if (#defined(GREPH_TIMELINE))
+    timeline_text << "-1\tended\t0\t" << to_fixed(timer_elapsed_us(timeline_began), 1) << "\t0\t\n";
+    eprint(timeline_text);
+#endif
+    return status(c);
 }
 
 function search_stdin(const Options* o, const regex.Re* re) -> int {
@@ -1798,6 +1920,9 @@ function choose_show(const ArgResult* a) -> Show {
 }
 
 function main(int argc, char** argv) -> int {
+#if (#defined(GREPH_TIMELINE))
+    timeline_began = timer_start();
+#endif
     const ArgSpec[] specs = option_specs();
     ArgsResult<ArgResult> parsed = parse_args_strict_with_positional(args_view(argc, argv), specs);
     if (parsed.tag != ArgsResult<ArgResult>::ok) { return usage_error(parsed.error); }

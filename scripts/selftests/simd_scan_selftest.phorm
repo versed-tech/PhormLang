@@ -299,6 +299,11 @@ function main() -> int {
             fails += eq_z(`count_byte n={*sz} d={density}`, count_byte(bytes_of(s), *sz, 'z'), want);
         }
     }
+    // Every length across three chunks: the last one covers bytes the one before it counted.
+    for 0..=100 : n {
+        const string s = repeat("z", n + 2);
+        fails += eq_z(`count_byte of all, n={n}`, count_byte(bytes_of(s), n, 'z'), n);
+    }
 
     // --- classify / classify_until / compress_bitmap: two table pairs, every byte value ---
     {

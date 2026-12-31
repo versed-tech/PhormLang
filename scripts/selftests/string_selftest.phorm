@@ -432,6 +432,26 @@ function main() -> int {
     fails += eq_s("to_string of a u32 past 2^31", to_string(top32), "4000000000");
     fails += eq_s("a u32 past 2^31 in an interpolation", `{top32}`, "4000000000");
 
+    // An integer appended has the digits to_string gives, at every length, from an inline string into
+    // a heap one, and for the narrow types that have no append of their own.
+    {
+        string all, want;
+        u64 v = 1;
+        for 0..20 : k {
+            all << v << ' ' << (v - 1) << ' ' << (i64(0) - i64(v)) << ' ';
+            want += to_string(v) + " " + to_string(v - 1) + " " + to_string(i64(0) - i64(v)) + " ";
+            v *= 10;
+        }
+        fails += eq_s("appended u64 and i64", all, want);
+        string few;
+        few << top64 << ',' << top32 << ',' << (i64(1) << 63) << ',' << 0;
+        fails += eq_s("appended extremes", few, "18446744073709551615,4000000000,-9223372036854775808,0");
+        string narrow;
+        narrow << i8(-5) << ',' << u8(200) << ',' << i16(-300) << ',' << u16(65535) << ',' << -7 << ',' << true
+               << ',' << size_t(12);
+        fails += eq_s("appended narrow", narrow, "-5,200,-300,65535,-7,true,12");
+    }
+
     // A backtick literal builds a string, which holds a NUL like any other byte: `\0` is one
     // byte of the text, not its end. Each text run was appended as a char*, which ends there.
     const string mid = `a\0b`;

@@ -524,7 +524,22 @@ function _append_slow(string* s, const char* src, size_t n) -> string* {
     return s;
 }
 
+// The common case first, as in append.
 export function push_back(string* s, char c) -> void {
+    if ((s.info & STRING_IS_SSO) == 0 && s.data.heap.ptr !=@ null) {
+        const size_t slen = len(s.data.heap);
+        if (slen + 2 <= capacity(s.data.heap)) {
+            char* end = s.data.heap.ptr +@ slen;
+            *end = c;
+            *(end +@ 1) = 0;
+            _set_size(s.data.heap, slen + 1);
+            return;
+        }
+    }
+    _push_back_slow(s, c);
+}
+
+#noinline function _push_back_slow(string* s, char c) -> void {
     size_t n = len(*s);
     ensure_capacity(s, n + 1);
     *(data(*s) +@ n) = c;
@@ -1706,12 +1721,31 @@ export function hash(string_view sv) -> size_t {
 // string every time: an HTTP response's Content-Length made it a per-request cost.
 function _decimal_into(char* buf, size_t end, u64 val) -> size_t {
     size_t at = end;
-    while (true) {
-        --at;
-        buf[at] = char('0' + val % 10);
-        val /= 10;
+    // Two digits a step: each waits for the division before it, a pair's own does not hold up the next.
+    while (val >= 10) {
+        const u64 rest = val / 100;
+        const u64 two = val - rest * 100;
+        const u64 tens = two / 10;
+        at -= 2;
+        buf[at] = char('0' + tens);
+        buf[at + 1] = char('0' + (two - tens * 10));
+        val = rest;
         if (val == 0) { return at; }
     }
+    --at;
+    buf[at] = char('0' + val);
+    return at;
+}
+
+function _decimal_digits(u64 val) -> size_t {
+    size_t digits = 1;
+    while (val >= 10000) {
+        digits += 4;
+        val /= 10000;
+    }
+    if (val >= 1000) { return digits + 3; }
+    if (val >= 100) { return digits + 2; }
+    return val >= 10 ? digits + 1 : digits;
 }
 
 // PRINTABLE: a value of the type has a text of its own. `print`, `<<` and interpolation take
@@ -2043,6 +2077,25 @@ export function to_string(const string s) -> string {
 // Specific fast paths -- a direct byte copy, no to_string temporary:
 export function append(string* s, const char* src) -> string* { return append_cstr(s, src); }
 export function append(string* s, char x)    -> string* { push_back(s, x); return s; }
+
+// An integer's digits, written where they stay: a copy of them right after they are written, a byte
+// at a time, has to wait for those bytes to leave the store buffer (about 60 cycles, Zen 5).
+function _append_decimal(string* s, u64 val, bool negative) -> string* {
+    const size_t slen = len(*s);
+    const size_t end = slen + _decimal_digits(val) + (negative ? 1 : 0);
+    ensure_capacity(s, end);
+    _decimal_into(data(*s), end, val);
+    if (negative) { *(data(*s) +@ slen) = '-'; }
+    set_len(s, end);
+    return s;
+}
+export function append(string* s, u64 x)     -> string* { return _append_decimal(s, x, false); }
+export function append(string* s, size_t x)  -> string* { return _append_decimal(s, x, false); }
+export function append(string* s, u32 x)     -> string* { return _append_decimal(s, x, false); }
+export function append(string* s, i64 x)     -> string* {
+    return _append_decimal(s, x < 0 ? u64(0) - u64(x) : u64(x), x < 0);
+}
+export function append(string* s, int x)     -> string* { return append(s, i64(x)); }
 
 // Generic append: ANY to_string-able T -- built-in numerics/bool AND user types
 // that define a `to_string(T)` overload. The specific `append(string*, string)`

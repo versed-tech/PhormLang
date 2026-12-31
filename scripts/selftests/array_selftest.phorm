@@ -153,6 +153,33 @@ function main() -> int {
     fails += eq_i("erase shifted", er[0] * 10 + er[1], 130);   // [10,30]
     fails += eq_z("erase decreased len", len(er), 2);
 
+    // --- pop and erase hand over the element itself, not a copy of it ---
+    {
+        const char* LONG = "longer than the text a string holds in place";
+        string[] words;
+        for 0..3 : i { string w = LONG; w << i; push(words, move(w)); }
+        const char* last = data(words[2]);
+        const char* first = data(words[0]);
+        const string popped = pop(words);
+        fails += ok("pop moves the text", data(popped) ==@ last);
+        const string erased = erase(words, 0);
+        fails += ok("erase moves the text", data(erased) ==@ first);
+        fails += eq_z("one left", len(words), 1);
+        fails += eq_s("the one between them", words[0], string(LONG) + "1");
+        push(words, "again");                  // into the slots they left
+        push(words, "and again");
+        fails += eq_s("push after pop and erase", words[1] + words[2], "againand again");
+        fails += eq_s("popped is whole", popped, string(LONG) + "2");
+
+        string<2>[] pairs;                     // a buffer that owns
+        for 0..2 : i { string<2> two; two[0] = LONG; two[1] << i; push(pairs, two); }
+        string<2> pair = pop(pairs);
+        fails += eq_s("popped buffer", pair[0] + pair[1], string(LONG) + "1");
+        push(pairs, pair);
+        pair = erase(pairs, 0);
+        fails += eq_s("erased buffer", pair[1] + pairs[0][1], "01");
+    }
+
     // --- resize (grow zero-fills, shrink, returns old size) ---
     int[] rz = [10, 20, 30];
     fails += eq_z("resize returns old size", resize(rz, 6), 3);

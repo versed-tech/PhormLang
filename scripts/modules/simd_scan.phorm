@@ -96,10 +96,7 @@ export function memrchr(const u8* src, size_t n, u8 target) -> size_t {
     size_t i = n;
     while (i >= 32) {
         const size_t at = i - 32;
-        size_t mask = 0;
-        for 0..32 : k {
-            if (src[at + k] == target) { mask |= size_t(1) << k; }
-        }
+        const size_t mask = _byte_mask32(src +@ at, target);
         if (mask != 0) { return at + 63 - clz(mask); }
         // The first bytes, under 32 left, with some already seen, which held none.
         i = at == 0 || at >= 32 ? at : 32;
@@ -130,18 +127,18 @@ export function ascii_prefix(const u8* p, size_t n) -> size_t {
 }
 
 // How many bytes of src[0..n) are `target`: a 32-byte match mask per chunk (the vectorizer's
-// mask build), counted by POPCNT, then a scalar tail. Pre-sizing: rows of a CSV ('\n'), a
-// JSON document's structurals.
+// mask build), counted by POPCNT. Pre-sizing: rows of a CSV ('\n'), a JSON document's
+// structurals; line numbers, where most calls are for a line or two.
 export function count_byte(const u8* src, size_t n, u8 target) -> size_t {
     size_t count = 0;
     size_t i = 0;
     while (i + 32 <= n) {
-        size_t mask = 0;
-        for 0..32 : k {
-            if (src[i + k] == target) { mask |= size_t(1) << k; }
-        }
-        count += popcount(mask);
+        count += popcount(_byte_mask32(src +@ i, target));
         i += 32;
+    }
+    if (i < n && n >= 32) {
+        // The rest: the last 32 bytes, without those of them counted already.
+        return count + popcount(_byte_mask32(src +@ (n - 32), target) >> (i + 32 - n));
     }
     while (i < n) {
         if (src[i] == target) { ++count; }
@@ -362,12 +359,30 @@ export function MemmemFinder(const u8* needle, size_t m) -> MemmemFinder {
     return f;
 }
 
+// How many positions memmem_find looks at itself: a kernel's start costs more than they do, which a
+// needle standing in every second line would pay each time.
+const size_t FIND_NEAR = 256;
+
 // First position of the finder's needle in src[0..n), or n: memmem without choosing a pair.
 export function memmem_find(const MemmemFinder* f, const u8* src, size_t n) -> size_t {
-    if (f.m == 0) { return 0; }
-    if (f.m > n) { return n; }
-    if (f.m == 1) { return memchr(src, n, f.needle[0]); }
-    return memmem_pair(src, n, 0, f.needle, f.m, f.o1, f.o2);
+    const size_t m = f.m;
+    if (m == 0) { return 0; }
+    if (m > n) { return n; }
+    if (m == 1) { return memchr(src, n, f.needle[0]); }
+    if (n < m + FIND_NEAR) { return memmem_pair(src, n, 0, f.needle, m, f.o1, f.o2); }
+    const u8* pairs = src +@ f.o1;
+    const size_t span = f.o2 - f.o1 + 1;
+    const u8 first = f.needle[f.o1];
+    const u8 last = f.needle[f.o2];
+    for (size_t i = 0; i < FIND_NEAR; i += 32) {
+        size_t mask = pair_mask(pairs, i, span, first, last);
+        while (mask != 0) {
+            const size_t at = i + ctz(mask);
+            if (m == 2 || memmem_whole_at(src +@ at, f.needle, m, 0, 0)) { return at; }
+            mask &= mask - 1;
+        }
+    }
+    return memmem_pair(src, n, FIND_NEAR, f.needle, m, f.o1, f.o2);
 }
 
 // SSE-only tiny-buffer variant : the needle's first and last bytes broadcast,

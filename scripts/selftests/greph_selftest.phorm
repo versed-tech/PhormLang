@@ -369,8 +369,33 @@ function count_of(const string s, char c) -> size_t {
     return n;
 }
 
+// A reader that goes away before the output comes, as `head` does: greph ends all the same.
+function t_reader_gone(const Tool* t) -> int {
+    string[] argv = [t.exe, "fish", "."];
+    RunOpts o = RunOpts();
+    o.cwd = t.dir;
+    o.stdin_mode = Stdio::Null;
+    o.stdout_mode = Stdio::Pipe;
+    o.stderr_mode = Stdio::Null;
+    ProcResult<Process> started = start(&argv, o);
+    if (started.tag != ProcResult<Process>::ok) { return ok("greph starts", false); }
+    Process* p = &started.ok;
+    p.stdin_handle = p.stdout_handle;      // for close_stdin to close
+    p.stdout_handle = 0;                   // none
+    close_stdin(p);
+    const u64 began = timer_start();
+    bool ended = false;
+    while (!ended && timer_elapsed_us(began) < 20000000.0) {
+        const int? code = try_wait(p);
+        ended = code.tag != Optional<int>::none;
+        if (!ended) { sleep_ms(2); }
+    }
+    if (!ended) { must(kill(p)); }
+    return ok("a reader that goes away does not hold greph up", ended);
+}
+
 function main() -> int {
-    expect_checks(76);
+    expect_checks(77);
     Tool t;
     t.dir = scratch_dir("greph");
 #if (PLATFORM == "Windows")
@@ -391,6 +416,7 @@ function main() -> int {
     fails += t_printed(&t);
     fails += t_unicode(&t);
     fails += t_order(&t);
+    fails += t_reader_gone(&t);
     must(remove_all(t.dir));
     return fails;
 }
