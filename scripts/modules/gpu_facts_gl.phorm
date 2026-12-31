@@ -1,0 +1,41 @@
+import result;
+import string;
+
+// Identity of the renderer bound to the current OpenGL context. This
+// works independently of CUDA device enumeration on hybrid machines.
+// Unlike GpuFacts it makes no claims about SMs, clocks or available VRAM.
+export struct GlGpuFacts {
+    string vendor;
+    string renderer;
+    string version;
+}
+
+// Accept the application's loaded glGetString so compute clients do not
+// need a graphics loader. Copy each result before querying the next one.
+export using GlStringQuery = function_ptr(u32) -> u8*;
+
+function gl_fact(GlStringQuery query, u32 name) -> string {
+    u8* text = query(name);
+    if (text ==@ null) { return ""; }
+    return char*(text);
+}
+
+export function gl_gpu_facts(GlStringQuery query) -> Result<string, GlGpuFacts> {
+    if (query == null) { return Result<string, GlGpuFacts>::error("glGetString is not loaded"); }
+    GlGpuFacts f;
+    f.vendor = gl_fact(query, 0x1F00);    // GL_VENDOR
+    f.renderer = gl_fact(query, 0x1F01);  // GL_RENDERER
+    f.version = gl_fact(query, 0x1F02);   // GL_VERSION, including any driver suffix
+    if (len(f.vendor) == 0 || len(f.renderer) == 0 || len(f.version) == 0) {
+        return Result<string, GlGpuFacts>::error("missing current OpenGL renderer information");
+    }
+    return Result<string, GlGpuFacts>::ok(f);
+}
+
+// A model-level key. Identical renderer strings share an ID. Include
+// version separately in any cache that depends on driver behavior.
+export function gl_gpu_id(const GlGpuFacts* f) -> string {
+    string key;
+    key << "gl|" << len(f.vendor) << "|" << f.vendor << "|" << f.renderer;
+    return to_string(hash(key));
+}

@@ -3,6 +3,7 @@
 // occupancy, and the text. cuda_gpu_selftest reads them from a driver.
 import cuda;        // CudaDevice, which gpu_facts' functions name
 import gpu_facts;
+import result;
 import string;
 import testkit;
 
@@ -34,6 +35,19 @@ function a_card() -> GpuFacts {
 function main() -> int {
     int fails = 0;
     const GpuFacts f = a_card();
+    GraphicsGpuFacts gl;
+    gl.vendor = "Intel";
+    gl.renderer = "Intel Arc";
+    gl.version = "4.6 build A";
+    const string id = gpu_id(&gl);
+    gl.version = "4.6 build B";
+    fails += eq_s("GL driver separate from model", gpu_id(&gl), id);
+    gl.renderer = "Intel UHD";
+    fails += ok("different GL renderer", gpu_id(&gl) != id);
+    gl.renderer = "Intel Arc";
+    gl.vendor = "different vendor";
+    fails += ok("different GL vendor", gpu_id(&gl) != id);
+    fails += ok("unloaded GL query", gpu_gl_facts(null).tag == Result<string, GraphicsGpuFacts>::error);
 
     // The id is the hardware's: another driver keeps it, another amount of memory does not.
     GpuFacts g = a_card();
