@@ -4030,8 +4030,8 @@ extern "C" void phorm_actor_preempt_slow(int64_t cost) {
     }
     actorEntryCheck(state, "preemption");
 
-    // Proactive stack-depth guard. Read the current SP via a local-variable
-    // address; if it's within DANGER_BYTES of the guard page, the actor is
+    // Proactive stack-depth guard. Read the current SP (this frame's address);
+    // if it's within DANGER_BYTES of the guard page, the actor is
     // about to walk off the bottom of its fiber stack on the next deep call.
     // The SEH fallback (above, in actorCrashHandler) is unreliable when the
     // overflow is large enough that the handler itself has no stack to run
@@ -4046,8 +4046,14 @@ extern "C" void phorm_actor_preempt_slow(int64_t cost) {
     // which inserts only the actor body's own checks; there the SEH path is
     // the only signal, best-effort given the stack-space-for-handler problem.
     if (state->stackBase && state->stackSize > 0) {
+#ifdef _MSC_VER
         volatile char dummy;
         uintptr_t rsp = reinterpret_cast<uintptr_t>(&dummy);
+#else
+        // Not a local's address: ASan keeps such a local off the stack (its fake stack, on by
+        // default on Linux), so the test below never matched there.
+        uintptr_t rsp = reinterpret_cast<uintptr_t>(__builtin_frame_address(0));
+#endif
         uintptr_t base = reinterpret_cast<uintptr_t>(state->stackBase);
         // The limit the inline check compared against: the slot's, so a coroutine's while the actor
         // runs inside one (its stack is not the actor's), and that stack's guard page below it.

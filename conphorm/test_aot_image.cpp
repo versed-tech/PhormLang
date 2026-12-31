@@ -1230,6 +1230,10 @@ int buildAndRunC(const std::filesystem::path& dir, const char* module, const std
     cc.insert(cc.end(), {"-x", "none", (dir / (std::string(module) + ".dll.a")).string(), "-static"});
 #else
     cc.insert(cc.end(), {"-L" + dir.string(), std::string("-l") + module, "-Wl,-rpath," + dir.string()});
+#ifdef PHORM_ASAN_BUILD
+    // The library needs ASan's runtime, which must be loaded before it: the program links it.
+    cc.push_back("-fsanitize=address");
+#endif
 #endif
     const int built = runProcess(cc, &report, true);
     INFO("cc: " << report);

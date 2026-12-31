@@ -7763,11 +7763,6 @@ void IRGen::ensureFunctionEpilogue(EpiloguePolicy policy) {
     }
 
     switch (policy) {
-        case EpiloguePolicy::VoidIfNeeded:
-            if (currentFunc_->returnType == types_.builtins().t_void) {
-                genFrameExit(NO_REG, false);
-            }
-            break;
         case EpiloguePolicy::VoidIfNeededScoped:
             if (currentFunc_->returnType == types_.builtins().t_void) {
                 popScope();
@@ -7778,6 +7773,11 @@ void IRGen::ensureFunctionEpilogue(EpiloguePolicy policy) {
             popScope();
             genFrameExit(NO_REG, false);
             break;
+        case EpiloguePolicy::VoidIfNeeded:
+            if (currentFunc_->returnType != types_.builtins().t_void) break;
+            // As for an actor: an owned (`T&&`) parameter is dropped at each SCOPE_END of the
+            // body scope, so with an early `return;` this end needs one of its own.
+            [[fallthrough]];
         case EpiloguePolicy::ActorScopeEnd:
             // Explicit SCOPE_END BEFORE genFrameExit so drop-elab sees
             // the terminator for owned params (registered as

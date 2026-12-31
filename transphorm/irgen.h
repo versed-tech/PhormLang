@@ -2025,7 +2025,7 @@ public:
     // through genReturn -- while lambdas/closures pop-then-exit;
     // folding them would move SCOPE_END emission).
     enum class EpiloguePolicy {
-        VoidIfNeeded,        // genFunction: void + unterminated (X86_RET/RETURN) -> frame exit; caller pops after
+        VoidIfNeeded,        // genFunction: void + unterminated (X86_RET/RETURN) -> as ActorScopeEnd
         VoidIfNeededScoped,  // lambda/closure: void + unterminated (X86_RET) -> pop body scope, frame exit
         Suspendable,         // coro/gen bodies: CORO_YIELD terminates; unterminated -> pop + frame exit (marks dead)
         ActorScopeEnd,       // actors: unterminated -> explicit SCOPE_END (drop-elab anchor) + frame exit; caller pops after

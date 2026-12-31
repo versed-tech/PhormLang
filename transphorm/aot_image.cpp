@@ -2773,6 +2773,11 @@ bool driverFinds(const Linker& linker, const char* file) {
 // compiler's -- and the C++ runtime they need.
 void linkLinuxRuntime(const Linker& linker, const std::vector<std::string>& archives,
                       const std::vector<std::string>& libPaths, std::vector<std::string>& argv) {
+#ifdef PHORM_ASAN_BUILD
+    // An ASan compiler's libraries are ASan-instrumented, so an image linking them needs ASan's
+    // runtime, which the driver puts first in the link, as it must be.
+    argv.push_back("-fsanitize=address");
+#endif
     // Every C++ throw runs the fiber frame cleanup first (cxa_throw_wrap.cpp): wrapped rather than
     // interposed, since a static libstdc++ brings its own __cxa_throw into the link. The archives
     // are mutually dependent, hence the group.

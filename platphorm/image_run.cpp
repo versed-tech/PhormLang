@@ -1,7 +1,7 @@
 #include <platphorm/image_run.h>
 
 #include <platphorm/flag_registry.h>     // kRunPhases
-#include <platphorm/jit_unwind.h>        // registerImageEhFrames
+#include <platphorm/jit_unwind.h>        // registerImageEhFrames, deregisterImageEhFrames
 #include <platphorm/runtime_flags.h>     // kFatalStopMs
 #include <platphorm/runtime_helpers.h>   // phorm_set_fatal_shutdown_hook
 #include <platphorm/stack_danger.h>      // phormRaiseStackDangerLevel: the image's level
@@ -252,6 +252,20 @@ int64_t phorm_run_image(const PhormImageEntries& e, int argc, const char* const*
     phorm_run_phase("image starting (compile done)");
     phorm_image_start(e);
     phorm_run_phase("image init run, main starting");
+
+#ifndef _WIN32
+    // Undoes publishImageDispatch's registration, after the stop on either path: an exception
+    // escaping main has left the image's frames by the time this frame's destructors run. Not
+    // while something still runs (the fini was skipped).
+    struct EhFrameRelease {
+        const ImageRun& run;
+        ~EhFrameRelease() {
+            const PhormImageEntries& e = *run.entries;
+            if (!e.dispatch || !run.finiRan) return;
+            for (uint64_t i = 0; i < e.ehFrameCount; ++i) deregisterImageEhFrames(e.ehFrames[i]);
+        }
+    } ehFrameRelease{run};
+#endif
 
     // A panic runs the shutdown at its throw site through this hook: an exception thrown from
     // native frames carries no unwind path out to the guard below.

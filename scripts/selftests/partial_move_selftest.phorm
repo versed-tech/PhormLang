@@ -82,8 +82,24 @@ function drops_of(bool first) -> int {
     return g_drops;
 }
 
+// Two ways out: the `return;`, and running off the end, which leaked `h` when the function also
+// had the first.
+#noinline function drops_either_way(Handle&& h, bool early) -> void {
+    if (early) { return; }
+    ++g_ran_off;
+}
+int g_ran_off;
+
+function drops_leaving(bool early) -> int {
+    g_drops = 0;
+    Handle h;
+    h.p =@ alloc(8);
+    drops_either_way(move(h), early);
+    return g_drops;
+}
+
 function main() -> int {
-    expect_checks(7);
+    expect_checks(10);
     int fails = 0;
     fails += eq_i("the first field moved out", first_field(3)[0], 3);
     fails += eq_i("moved on one path: taken", first_field_or_early(4)[0], 4);
@@ -92,5 +108,8 @@ function main() -> int {
     fails += eq_i("the first field into a callee that drops it", first_to_callee(3), 7);
     fails += eq_i("each handle dropped once, the first moved", drops_of(true), 2);
     fails += eq_i("each handle dropped once, the second moved", drops_of(false), 2);
+    fails += eq_i("a callee's early return drops its argument", drops_leaving(true), 1);
+    fails += eq_i("so does running off its end", drops_leaving(false), 1);
+    fails += eq_i("which it did once", g_ran_off, 1);
     return fails;
 }

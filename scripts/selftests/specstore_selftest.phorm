@@ -101,13 +101,16 @@ function compile_fixture(string dir, string traceName, string threads, string[] 
 
 // Is there one trace line containing both `a` and `b`?
 function has_line(string trace, string a, string b) -> bool {
-    size_t start = 0;
-    while (start < len(trace)) {
-        size_t end = find(trace, string("\n"), start);
+    const string newline = "\n";
+    size_t at = find(trace, a, 0);
+    while (at != NPOS) {
+        // Only a line with `a` in it is looked at: a trace is megabytes of others.
+        size_t start = at;
+        while (start > 0 && trace[start - 1] != '\n') { --start; }
+        size_t end = find(trace, newline, at);
         if (end == NPOS) { end = len(trace); }
-        string line = substr(trace, start, end - start);
-        if (contains(line, a) && contains(line, b)) { return true; }
-        start = end + 1;
+        if (contains(substr(trace, start, end - start), b)) { return true; }
+        at = find(trace, a, end);
     }
     return false;
 }

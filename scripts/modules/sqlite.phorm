@@ -260,8 +260,7 @@ function _err(void* db, string ctx) -> string {
 // The result is ignored on purpose: a SQLite built without foreign-key support
 // should still connect, not fail to open.
 function _enable_foreign_keys(void* handle) -> void {
-    char* errmsg = null;
-    _sqlite3_exec(handle, "PRAGMA foreign_keys = ON", null, null, &errmsg);
+    _sqlite3_exec(handle, "PRAGMA foreign_keys = ON", null, null, null);
 }
 
 export function open(const char* path) -> SqliteResult<Db> {
@@ -294,12 +293,11 @@ export function close(Db* db) -> void {
 // Run one or more SQL statements with no result rows. Returns the number of
 // rows changed by the last statement.
 export function exec(Db* db, const char* sql) -> SqliteResult<int> {
-    char* errmsg = null;
-    int rc = _sqlite3_exec(db.handle, sql, null, null, &errmsg);
+    // No errmsg out-parameter: SQLite allocates that text and the caller must sqlite3_free it.
+    // sqlite3_errmsg, which _err reads, gives the same text, owned by the connection.
+    int rc = _sqlite3_exec(db.handle, sql, null, null, null);
     if (rc != SQLITE_OK) {
-        string e = (errmsg !=@ null) ? `exec failed: {string(errmsg)}`
-                                     : _err(db.handle, "exec failed");
-        return SqliteResult<int>::error(e);
+        return SqliteResult<int>::error(_err(db.handle, "exec failed"));
     }
     return SqliteResult<int>::ok(_sqlite3_changes(db.handle));
 }

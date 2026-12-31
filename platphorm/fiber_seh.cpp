@@ -11,6 +11,7 @@
 #include <platphorm/fault_guard.h>       // unwindFrameCatchingFault
 #include <platphorm/fiber_lock_audit.h>
 #include <platphorm/image_run.h>         // phorm_register_throw_cleanup
+#include <platphorm/phorm_asan.h>        // PHORM_ASAN_UNPOISON
 #include <platphorm/runtime_flags.h>     // kAvTrace
 
 #include <cstdio>
@@ -643,10 +644,14 @@ static bool isFiberStackOverflowPosix(int sig, void* faultAddr, void* stackBase)
 // the trampoline re-faults immediately), then 16-byte align with a fake return
 // slot (SysV entry expects RSP % 16 == 8 after the implied call) and set RIP.
 // Mirrors the Windows parkFiberRip.
-static void parkFiberRipPosix(ucontext_t* uc, void* stackTop, void* returnFn,
+// The re-parked trampoline runs over the frames it abandons, whose ASan redzones are still
+// marked, so those marks go first (as when the pool takes a stack back, context_switch.cpp).
+static void parkFiberRipPosix(ucontext_t* uc, uint8_t* stackBase, uint8_t* stackTop, void* returnFn,
                               bool overflow) {
     greg_t* g = uc->uc_mcontext.gregs;
     if (overflow && stackTop) {
+        PHORM_ASAN_UNPOISON(stackBase + getPageSizePosix(),
+                            static_cast<size_t>(stackTop - stackBase) - getPageSizePosix());
         uintptr_t sp = reinterpret_cast<uintptr_t>(stackTop);
         sp &= ~static_cast<uintptr_t>(15);
         sp -= 128;
@@ -674,7 +679,7 @@ static void redirectActorFaultPosix(ucontext_t* uc, int sig, void* faultAddr,
         state->runtimeActor->status.store(ActorStatus::Dead);
     }
     t_faultFromCtx = fromCtx;
-    parkFiberRipPosix(uc, state->stackTop, reinterpret_cast<void*>(&fiber_fault_return),
+    parkFiberRipPosix(uc, state->stackBase, state->stackTop, reinterpret_cast<void*>(&fiber_fault_return),
                       state->exitReason == ExitReason::StackOverflow);
 }
 
@@ -683,7 +688,7 @@ static void redirectCoroFaultPosix(ucontext_t* uc, int sig, void* faultAddr,
                                    CoroutineContext* ctx) {
     ctx->status = ExecutableStatus::Dead;
     t_faultFromCtx = &ctx->coroCtx;
-    parkFiberRipPosix(uc, ctx->stackTop, reinterpret_cast<void*>(&coro_fault_return),
+    parkFiberRipPosix(uc, ctx->stackBase, ctx->stackTop, reinterpret_cast<void*>(&coro_fault_return),
                       isFiberStackOverflowPosix(sig, faultAddr, ctx->stackBase));
 }
 

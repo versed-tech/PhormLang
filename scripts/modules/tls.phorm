@@ -374,6 +374,7 @@ export using HSsl = ForeignHandle<SslKind>;
     extern function BIO_new(void* method) -> void* as _BIO_new;
     extern function BIO_get_new_index() -> int as _BIO_get_new_index;
     extern function BIO_meth_new(int type, const char* name) -> void* as _BIO_meth_new;
+    extern function BIO_meth_free(void* method) -> void as _BIO_meth_free;
     extern function BIO_meth_set_write(void* method, u8* fn) -> int as _BIO_meth_set_write;
     extern function BIO_meth_set_read(void* method, u8* fn) -> int as _BIO_meth_set_read;
     extern function BIO_meth_set_ctrl(void* method, u8* fn) -> int as _BIO_meth_set_ctrl;
@@ -1208,8 +1209,21 @@ function _tls_discard(TlsConnection* conn) -> void {
 // shares a configured SSL_CTX between threads. A trusted file is therefore read once per process.
 struct _TlsClientCtx {
     string trust;   // "" for the system's certificates alone
-    void* ctx;
+    void* ctx;      // one reference of the entry's own: a copy takes another
 };
+
+function _TlsClientCtx(const _TlsClientCtx* src) -> _TlsClientCtx {
+    _TlsClientCtx result;
+    result.trust = src.trust;
+    result.ctx =@ src.ctx;
+    if (result.ctx !=@ null) { _SSL_CTX_up_ref(result.ctx); }
+    return result;
+}
+
+destructor _TlsClientCtx {
+    if (this.ctx !=@ null) { _SSL_CTX_free(this.ctx); this.ctx =@ null; }
+}
+
 _TlsClientCtx[] _client_ctxs;
 SpinLock _client_ctxs_lock;
 
@@ -1236,7 +1250,7 @@ function _tls_client_ctx(string_view trust_pem) -> TlsResult<void*> {
     entry.trust = trust_pem;
     entry.ctx =@ ctx;
     push(_client_ctxs, entry);   // the table's own reference, kept for the process
-    _SSL_CTX_up_ref(ctx);
+    _SSL_CTX_up_ref(ctx);        // the caller's
     return TlsResult<void*>::ok(ctx);
 }
 
@@ -1320,12 +1334,16 @@ function _tls_accept_on(TlsServer* server, Socket sock) -> TlsResult<TlsConnecti
 // OpenSSL reading the socket itself needed a wait around it, and a poll held an actor's worker
 // (an actor server reached 920k req/s at 32 connections, as at 8, where plain HTTP did 1.85M);
 // memory BIOs the runtime filled and drained fixed that but copied every record twice more.
-void* _bio_method;
+struct _TlsBioMethod { void* method; };
+destructor _TlsBioMethod {
+    if (this.method !=@ null) { _BIO_meth_free(this.method); this.method =@ null; }
+}
+_TlsBioMethod _bio_method;   // made on first use, kept for the process
 SpinLock _bio_method_lock;
 
 function _tls_bio_method() -> void* {
     SpinGuard g = &_bio_method_lock;
-    if (_bio_method ==@ null) {
+    if (_bio_method.method ==@ null) {
         function_ptr(void*, u8*, int) -> int rd = _tls_bio_read;
         function_ptr(void*, const u8*, int) -> int wr = _tls_bio_write;
         function_ptr(void*, int, i64, void*) -> i64 ct = _tls_bio_ctrl;
@@ -1333,9 +1351,9 @@ function _tls_bio_method() -> void* {
         _BIO_meth_set_read(m, c_callback(rd));
         _BIO_meth_set_write(m, c_callback(wr));
         _BIO_meth_set_ctrl(m, c_callback(ct));
-        _bio_method =@ m;
+        _bio_method.method =@ m;
     }
-    return _bio_method;
+    return _bio_method.method;
 }
 
 function _tls_io(TlsConnection* conn) -> _TlsBio* { return conn.ctx.io; }

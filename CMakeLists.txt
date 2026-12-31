@@ -143,6 +143,12 @@ if(PHORM_ASAN)
   endif()
   add_compile_options(-fsanitize=address -fno-omit-frame-pointer)
   add_link_options(-fsanitize=address)
+  # gcc's -Wmaybe-uninitialized is unreliable under a sanitizer (its manual says not to combine
+  # the two with -Werror): gcc 16 reports libstdc++'s own <regex>. Still an error in every
+  # other build, and still printed in this one.
+  if(CMAKE_CXX_COMPILER_ID MATCHES "GNU")
+    add_compile_options(-Wno-error=maybe-uninitialized)
+  endif()
   message(STATUS "AddressSanitizer ENABLED")
 endif()
 

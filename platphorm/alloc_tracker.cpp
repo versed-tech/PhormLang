@@ -751,9 +751,11 @@ struct FreedQuarantine {
     }
 };
 
+// Never destroyed: a free can still come while the process exits, after the statics' destructors,
+// and LeakSanitizer finds the held blocks only through the ring.
 FreedQuarantine& freedQuarantine() {
-    static FreedQuarantine q;
-    return q;
+    static FreedQuarantine* const q = new FreedQuarantine;
+    return *q;
 }
 
 // fill-freed's release of an already-untracked block of `bytes`.
