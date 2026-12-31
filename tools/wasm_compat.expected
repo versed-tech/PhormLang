@@ -87,7 +87,7 @@ activations_numtest 88
 banded_numtest 851
 bidiag_numtest 1761
 blas_gemm_numtest 41
-blas_low_bit_numtest 136
+blas_low_bit_numtest 159
 blas_numtest 1830
 colour_numtest 60
 downhill_simplex_numtest 9
