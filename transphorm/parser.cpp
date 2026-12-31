@@ -3040,7 +3040,8 @@ bool Parser::parseMarkedDecl(const char* prefix, std::unique_ptr<Node>& decl) {
         reportError(std::string(prefix) + "#" + last.c_str() + ": expected 'function' or 'operator'");
         return false;
     }
-    if (decl) {
+    // A declaration that did not parse is an ERROR_NODE, already reported: nothing to mark.
+    if (decl && decl->kind == NodeKind::FUNCTION_DECL) {
         decl->functionDecl->isInline = isInline;
         decl->functionDecl->noInline = noInline;
         decl->functionDecl->noDiscard = noDiscard;
@@ -8839,7 +8840,8 @@ std::unique_ptr<Node> Parser::parseHookDecl() {
     }
     advance();  // consume "function"
     auto decl = parseFunctionDecl();
-    if (!decl) return nullptr;
+    // A declaration that did not parse is an ERROR_NODE, already reported.
+    if (decl->kind != NodeKind::FUNCTION_DECL) return decl;
     if (!decl->functionDecl->typeParams.empty() || !decl->functionDecl->valueParams.empty()) {
         reportError(std::string(directive) + ": cannot annotate a generic function");
         return nullptr;

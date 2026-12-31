@@ -1,0 +1,165 @@
+// Self-test: `p = v` through a pointer stores as `*p = v` does. A moved value and a fresh one are
+// moved in, never copied, whatever the pointer is read from (a parameter, a field, an element, a
+// computed address); a named value is copied and keeps its own; what was there is destroyed once;
+// a type with no copy constructor can be stored; and a value may be made from the one it replaces.
+import array;
+import string;
+import testkit;
+
+i64 g_copies = 0, g_live = 0;
+
+struct Counted {
+    string text;
+    i64 id;
+};
+
+function Counted() -> Counted { Counted r; return r; }
+
+function Counted(i64 id) -> Counted {
+    Counted r;
+    r.id = id;
+    r.text = "value ";
+    r.text << id;
+    ++g_live;
+    return r;
+}
+
+function Counted(const Counted* src) -> Counted {
+    Counted r;
+    r.id = src.id;
+    r.text = src.text;
+    if (r.id != 0) { ++g_live; }
+    ++g_copies;
+    return r;
+}
+
+function Counted(Counted&& src) -> Counted {
+    Counted r;
+    r.id = src.id;
+    r.text = move(src.text);
+    src.id = 0;
+    return r;
+}
+
+destructor Counted { if (this.id != 0) { --g_live; } }
+
+struct Only { i64 id; };
+function Only(Only* src) -> Only = delete;
+destructor Only { if (this.id != 0) { --g_live; } }
+#noinline function only(i64 id) -> Only {
+    Only o;
+    o.id = id;
+    ++g_live;
+    return o;
+}
+
+struct Holder { Counted* at; };
+
+#noinline function make(i64 id) -> Counted { return id; }
+#noinline function next_of(const Counted* c) -> Counted { return c.id + 1; }
+
+#noinline function store_moved(Counted* p, i64 id) -> void {
+    Counted v = make(id);
+    p = move(v);
+}
+#noinline function store_fresh(Counted* p, i64 id) -> void { p = make(id); }
+#noinline function store_next(Counted* p) -> void { p = next_of(p); }
+#noinline function store_converted(Counted* p, i64 id) -> void { p = id; }
+#noinline function store_chosen(Counted* p, bool first) -> void { p = first ? make(30) : make(31); }
+#noinline function store_named(Counted* p, const Counted v) -> void { p = v; }
+#noinline function store_pointee(Counted* p, Counted* q) -> void { p = *q; }
+#noinline function store_only(Only* p, i64 id) -> void {
+    Only v = only(id);
+    p = move(v);
+}
+#noinline function store_only_fresh(Only* p, i64 id) -> void { p = only(id); }
+
+#noinline function letters() -> string[] { return ["a", "b", "c"]; }
+
+function check(const char* what, const Counted* c, i64 id, i64 copies, i64 live) -> int {
+    string text = "value ";
+    text << id;
+    string name = what;
+    const bool right = c.id == id && c.text == text && g_copies == copies && g_live == live;
+    if (!right) { name << ": id " << c.id << ", copies " << g_copies << ", live " << g_live; }
+    g_copies = 0;
+    return ok(name, right);
+}
+
+function main() -> int {
+    int fails = 0;
+    {
+        Counted c = make(1);
+        g_copies = 0;
+        store_moved(&c, 2);
+        fails += check("a moved value is moved in", &c, 2, 0, 1);
+        store_fresh(&c, 3);
+        fails += check("a call's value is moved in", &c, 3, 0, 1);
+        store_next(&c);
+        fails += check("one made from the value it replaces", &c, 4, 0, 1);
+        store_converted(&c, 5);
+        fails += check("one made by a converting constructor", &c, 5, 0, 1);
+        store_chosen(&c, true);
+        fails += check("one of two calls' values", &c, 30, 0, 1);
+        store_chosen(&c, false);
+        fails += check("the other", &c, 31, 0, 1);
+
+        Holder h;
+        h.at =@ &c;
+        h.at = make(6);
+        fails += check("through a pointer in a field", &c, 6, 0, 1);
+        Counted*<2> places;
+        places[1] =@ &c;
+        places[1] = make(7);
+        fails += check("through a pointer in a buffer", &c, 7, 0, 1);
+        Counted[] list;
+        push(list, make(8));
+        push(list, make(9));
+        g_copies = 0;
+        &list[0] +@ 1 = make(10);
+        fails += check("through a computed address", &list[1], 10, 0, 3);
+        for list : x { x = make(11); }
+        fails += check("through a loop's cursor", &list[0], 11, 0, 3);
+
+        Counted named = make(12);
+        store_named(&c, named);
+        fails += check("a named value is copied", &c, 12, 1, 4);
+        fails += check("and keeps its own", &named, 12, 0, 4);
+        Counted other = make(13);
+        g_copies = 0;
+        store_pointee(&c, &other);
+        fails += ok("what another pointer points to is copied", c.text == "value 13" && other.text == "value 13" && g_live == 5);
+    }
+    fails += eq_i("every value destroyed once", int(g_live), 0);
+    {
+        Only o = only(1);
+        store_only(&o, 2);
+        fails += ok("a type with no copy constructor, moved in", o.id == 2 && g_live == 1);
+        store_only_fresh(&o, 3);
+        fails += ok("and from a call", o.id == 3 && g_live == 1);
+    }
+    fails += eq_i("those destroyed once too", int(g_live), 0);
+    {
+        string s = "one";
+        string* p = &s;
+        p = string("two");
+        fails += eq_s("a string", s, "two");
+        p = s + " three";
+        fails += eq_s("a string made from the one it replaces", s, "two three");
+        string[] words;
+        string[]* w = &words;
+        push(words, s);
+        w = letters();
+        fails += eq_i("an array", int(len(words)), 3);
+        fails += eq_s("and its last", words[2], "c");
+        w = ["d", "e"];
+        fails += ok("an array from a list", len(words) == 2 && words[1] == "e");
+        w = [words[1], words[0], "f"];
+        fails += ok("a list of what it replaces", len(words) == 3 && words[0] == "e" && words[1] == "d" && words[2] == "f");
+        int[][] rows;
+        int[][]* r = &rows;
+        r = [[1, 2], [3]];
+        fails += ok("a list of lists", len(rows) == 2 && rows[0][1] == 2 && rows[1][0] == 3);
+    }
+    return fails;
+}

@@ -1,0 +1,162 @@
+// Assigning from a value that IS the destination under another name (`v[i] = v[j]` with i == j,
+// `*p = *q` with p == q) or that lives in what the destination owns (`n = n.kids[1]`). The first
+// came back empty: the copy was built over the bytes it read. The second too, for a local: its
+// old value, the child in it, was destroyed before the child was copied.
+import array;
+import string;
+import testkit;
+
+const char* LONG = "long enough to live on the heap, not in the string: ";
+
+struct Node { string name; Node[] kids; };
+struct Named { string name; };
+struct Small { int* unused; string* name; };    // no cleanup: a plain copy, as before
+
+enum Shape { none, leaf(string), pair(Node) };
+
+// A copy constructor and a destructor of its own, counted.
+int g_live = 0;
+struct Counted { int* at; };
+function made(int v) -> Counted {
+    Counted c;
+    c.at =@ malloc(sizeof<int>());
+    *c.at = v;
+    ++g_live;
+    return c;
+}
+function Counted(const Counted* from) -> Counted { return made(*from.at); }
+destructor Counted {
+    if (this.at !=@ null) {
+        free(this.at);
+        --g_live;
+    }
+}
+
+function node(const char* name) -> Node {
+    Node n;
+    n.name << LONG << name;
+    return n;
+}
+
+function family() -> Node {
+    Node a = node("a");
+    push(a.kids, node("b"));
+    push(a.kids, node("c"));
+    push(a.kids[1].kids, node("d"));
+    return a;
+}
+
+function is_named(const Node* n, const char* name, size_t kids) -> bool {
+    string want;
+    want << LONG << name;
+    return n.name == want && len(n.kids) == kids;
+}
+
+#noinline function<T> through(T* p, T* q) -> void { *p = *q; }
+#noinline function<T> bare(T* p, T* q) -> void { p = *q; }
+#noinline function<T> element(T[]* v, i64 i, i64 j) -> void { v[i] = v[j]; }
+#noinline function field(Named* p, Named* q) -> void { p.name = q.name; }
+#noinline function first_kid(Node* n) -> void { *n = n.kids[0]; }
+
+Node g_node;
+#noinline function set_global(const Node n) -> void { g_node = n; }
+
+function same_value() -> int {
+    int fails = 0;
+    string want;
+    want << LONG << "s";
+
+    string s = want;
+    through(&s, &s);
+    fails += ok("*p = *q, one string", s == want);
+    bare(&s, &s);
+    fails += ok("p = *q, one string", s == want);
+    Named h;
+    h.name = want;
+    field(&h, &h);
+    fails += ok("p.f = q.f, one field", h.name == want);
+    string[] v = [want, "another"];
+    element(&v, 0, 0);
+    fails += ok("v[i] = v[j], one element", v[0] == want && v[1] == "another");
+    element(&v, 1, 0);
+    fails += ok("v[i] = v[j], two elements", v[0] == want && v[1] == want);
+
+    Node n = family();
+    through(&n, &n);
+    fails += ok("*p = *q, one struct", is_named(&n, "a", 2));
+    Node[] nodes = [family(), node("e")];
+    element(&nodes, 0, 0);
+    fails += ok("v[i] = v[j], one struct", is_named(&nodes[0], "a", 2));
+    int[] ints = [1, 2, 3];
+    through(&ints, &ints);
+    fails += ok("*p = *q, one array", len(ints) == 3 && ints[2] == 3);
+    g_node = family();
+    set_global(g_node);
+    fails += ok("a global from a parameter that is it", is_named(&g_node, "a", 2));
+    Shape e = Shape::leaf(want);
+    through(&e, &e);
+    fails += ok("*p = *q, one enum", e.tag == Shape::leaf && e.leaf == want);
+    return fails;
+}
+
+function owned_value() -> int {
+    int fails = 0;
+    Node n = family();
+    n = n.kids[1];
+    fails += ok("a local from its child", is_named(&n, "c", 1));
+    n = n.kids[0];
+    fails += ok("and from that one's", is_named(&n, "d", 0));
+    Node m = family();
+    first_kid(&m);
+    fails += ok("*n = n.kids[0]", is_named(&m, "b", 0));
+    Node[] v = [family()];
+    v[0] = v[0].kids[1];
+    fails += ok("an element from its child", is_named(&v[0], "c", 1));
+    Node[] kids = family().kids;
+    kids = kids[1].kids;
+    fails += ok("an array from one inside it", len(kids) == 1 && is_named(&kids[0], "d", 0));
+    Node w = family();
+    for w.kids : k {
+        if (len(k.kids) == 1) {
+            w = *k;
+            break;
+        }
+    }
+    fails += ok("a local from the element a loop is at", is_named(&w, "c", 1));
+    g_node = family();
+    g_node = g_node.kids[1];
+    fails += ok("a global from its child", is_named(&g_node, "c", 1));
+    Shape s = Shape::pair(family());
+    switch (s) {
+        case Shape::pair(inside): s = Shape::pair(inside.kids[1]);
+        default: return fails + 1;
+    }
+    fails += ok("an enum from inside its payload", s.tag == Shape::pair && is_named(&s.pair, "c", 1));
+    return fails;
+}
+
+function counted() -> int {
+    int fails = 0;
+    {
+        Counted a = made(1), b = made(2);
+        a = b;
+        fails += eq_i("two locals", *a.at * 10 + *b.at, 22);
+        through(&a, &a);
+        fails += eq_i("one, by two names", *a.at, 2);
+        fails += eq_i("two alive", g_live, 2);
+        Counted[] v;
+        push(v, made(3));
+        push(v, made(4));
+        element(&v, 1, 1);
+        element(&v, 0, 1);
+        fails += eq_i("elements", *v[0].at * 10 + *v[1].at, 44);
+        fails += eq_i("four alive", g_live, 4);
+    }
+    fails += eq_i("none left", g_live, 0);
+    return fails;
+}
+
+function main() -> int {
+    expect_checks(24);
+    return same_value() + owned_value() + counted();
+}

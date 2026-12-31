@@ -1,4 +1,4 @@
-// Compile bench/wasm_apps.phorm (0) and scripts/selftests/wasm/provider.phorm (1)
+// Compile bench/wasm_apps.phorm (0) and versed-web's test/wasm/provider.phorm (1)
 // at -O2 --target wasm64 with the two compilers to compare. Pass the prefix,
 // e.g. node bench/wasm_apps.cjs trace/wa2 loads trace/wa20base.wasm, trace/wa20new.wasm etc.
 const assert = require('node:assert/strict');

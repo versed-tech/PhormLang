@@ -388,9 +388,10 @@ function run_child(string[] argv, RunOpts o) -> CfgRun {
 // module path, so the pre-warm builds each of them once per opt level before any worker
 // starts. Warming only the first test's imports would leave the rest to the workers, and seven
 // children starting together on a cold module each build it: 147 extra module builds on a cold
-// core sweep. module_prewarm says which lines count.
+// core sweep. module_prewarm says which lines count. Named after this process: two runs at once
+// wrote one file, and one of them compiled the other's half of it.
 function prewarm_script() -> string {
-    return prewarm_program(g_paths, join(temp_dir(), "phorm_selftests_prewarm.phorm"));
+    return prewarm_program(g_paths, join(temp_dir(), `phorm_selftests_prewarm_{current_process_id()}.phorm`));
 }
 
 // The pre-warm compile at `opt`: the whole compile pool (-1, hardware_concurrency/2), since
@@ -932,6 +933,8 @@ function main(int argc, char** argv) -> int {
         if (w0.exit_code != 0 || w2.exit_code != 0) {
             print(`  pmod pre-warm FAILED (rc {w0.exit_code} / {w2.exit_code}) -- {warm}:`);
             print(w0.exit_code != 0 ? w0.out : w2.out);
+        } else {
+            must(remove(warm));
         }
         print(`  pmod pre-warm: {i64(timer_elapsed_us(tw)) / 1000} ms`);
     }

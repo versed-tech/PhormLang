@@ -10622,7 +10622,8 @@ void TypeChecker::checkBinaryOperands(Node& expr, TypeInfo::ConstPointer expecte
         // store THROUGH the pointer, so the RHS is checked as a value of
         // the POINTEE, exactly as it would be assigned to one -- `buf +@ i
         // = 7` means `*(buf +@ i) = u8(7)`, and `p = p > dt ? p - dt : 0.0`
-        // on a float* types its literal arm float as `v = ...` does.
+        // on a float* types its literal arm float as `v = ...` does, and
+        // `w = ["a", "b"]` on a string[]* makes strings of its elements.
         // Without this, a literal would stay `int` or `double`, Case 2
         // (`T* = T`) below would not fire, and the store would be refused
         // as narrowing -- while the explicitly-typed form is accepted. A
@@ -10632,8 +10633,7 @@ void TypeChecker::checkBinaryOperands(Node& expr, TypeInfo::ConstPointer expecte
         // `+=@`/`-=@` take an element COUNT, so neither wants the
         // pointee as literal context.
         TypeInfo::ConstPointer rhsCtx = l;
-        if (l && l->isPointer() && l->base && types.isNumeric(l->base) &&
-            !sym::isPointerAssignmentOp(expr.binary.lexeme)) {
+        if (l && l->isPointer() && l->base && !sym::isPointerAssignmentOp(expr.binary.lexeme)) {
             rhsCtx = l->base;
         }
         r = checkExpr(*expr.binary.right, rhsCtx);
@@ -10838,6 +10838,13 @@ TypeInfo::ConstPointer TypeChecker::checkAssignBetweenPointers(Node& expr, TypeI
                    "'. Use '=@' to rebind the pointer.", expr.getLocation(), "");
         return nullptr;
     }
+    // What a pointer points to stays where it is, so this is always a copy. A handle's is only
+    // warned about, below.
+    if (!types.isCopyable(target) && !types.isHandle(target)) {
+        diag.error(nonCopyableMessage(types, target, "copy-assign", " Use '=@' to rebind the pointer."),
+                   expr.getLocation(), "");
+        return nullptr;
+    }
     warn(Strng("Likely typo: '=' against pointer lvalue auto-derefs and copy-assigns the "
                "pointee. Use '=@' if you meant pointer rebind."), expr.getLocation(), "");
     setInferredType(expr, l->base);
@@ -10953,18 +10960,25 @@ TypeInfo::ConstPointer TypeChecker::checkBinaryAssignment(Node& expr, TypeInfo::
 
     // Case 2: T* = T -> auto-deref LHS, assign value (*lhs = rhs)
     if (l->isPointer() && l->base == r) {
+        if (expr.binary.lexeme == sym::OP_ASSIGN &&
+            rejectNonCopyableCopy(r, expr.binary.right.get(), "copy-assign", expr.getLocation())) {
+            return nullptr;
+        }
         setInferredType(expr, l->base);
         return l->base;
     }
 
     // Case 2b: T* = U, U a non-pointer value that converts to T as an assignment to a T
     // would (`u16* p; p = some_u8`) -> auto-deref LHS, under the same rules: implicit
-    // widening is accepted, narrowing gets the explicit-cast diagnostic. Without this a
+    // widening and a converting constructor (`w = ["a", "b"]` on a `string[]*`) are
+    // accepted, narrowing gets the explicit-cast diagnostic. Without this a
     // value of any type but exactly T would fall through to a pointer-vs-value comparison
     // and be refused as "Cannot assign 'u8' to 'u16*'". IRGen generates the rhs with the
     // pointee as its expected type, which is where the widening happens.
     if (l->isPointer() && l->base && r && !r->isPointer()) {
-        if (typesCompatible(r, l->base)) {
+        if (typesCompatible(r, l->base) ||
+            (expr.binary.lexeme == sym::OP_ASSIGN &&
+             findConvertingCtor(l->base, r, expr.binary.right.get()))) {
             setInferredType(expr, l->base);
             return l->base;
         }

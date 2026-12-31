@@ -521,6 +521,47 @@ TEST_CASE("Wasm folds literal indexing decisions but retains a dynamic choice", 
     CHECK(shape.branches == (g_testOptLevel == OptLevel::O2 ? 1u : 3u));
 }
 
+TEST_CASE("Wasm keeps a struct passed between inlined functions in registers", "[wasm]") {
+    const auto source = testTempDir() / "wparts.phorm";
+    const auto output = testTempDir() / "wparts.wasm";
+    std::ofstream(source) << R"(
+        struct Parts { double scale; double rest; i64 bits; };
+        #inline function split(double x, i64 n) -> Parts { return Parts{x * x, x - x, n}; }
+        #inline function join(Parts p) -> double { return p.scale + p.rest * double(p.bits); }
+        #inline function whole(Parts p) -> double { return join(p); }
+        export function through(double x, i64 n) -> double { return whole(split(x, n)); }
+    )";
+    const auto copies = [&] {
+        REQUIRE(compileWasmFile(source, output, g_testOptLevel));
+        return codeShape(readWasmTestFile(output)).copies;
+    };
+    if (g_testOptLevel != OptLevel::O2) {
+        CHECK(copies() > 0);
+        return;
+    }
+    CHECK(copies() == 0);
+    const FlagOverride memory("wasm-promote-locals", "0");
+    CHECK(copies() > 0);
+}
+
+TEST_CASE("Wasm nests a loop whose exits come before its last block", "[wasm][regression]") {
+    // The quicksort's outer loop is left, and gone round again, from between its inner loops.
+    const auto source = testTempDir() / "wsort.phorm";
+    const auto output = testTempDir() / "wsort.wasm";
+    std::ofstream(source) << R"(
+        import algorithm;
+        import span;
+        export function order(int* data, size_t n) -> void {
+            span<int> s = span<int>(data, n);
+            sort(&s, lambda(const int a, const int b) -> bool { return a < b; });
+        }
+    )";
+    REQUIRE(compileWasmFile(source, output, g_testOptLevel));
+    const auto shape = codeShape(readWasmTestFile(output));
+    CHECK(shape.loops >= 5);
+    CHECK(shape.dispatchLocals == 0);
+}
+
 TEST_CASE("Wasm bounds control nesting independently of block count", "[wasm]") {
     auto output = testTempDir() / "control.wasm";
     REQUIRE(compileWasmFile(repoRoot() + "scripts/selftests/wasm/control.phorm", output, g_testOptLevel));
@@ -540,14 +581,22 @@ TEST_CASE("Wasm bounds control nesting independently of block count", "[wasm]") 
         out.close();
         REQUIRE(compileWasmFile(source, output, g_testOptLevel));
     };
-    // Over 512 basic blocks, but fewer than 512 simultaneous exit labels.
-    compileMany(260);
+    // Over 512 basic blocks with a join each, one after another: few labels open at once.
+    compileMany(600);
     const auto large = codeShape(readWasmTestFile(output));
     CHECK(large.dispatchLocals == 0);
     CHECK(large.loops == 0);
-    CHECK(large.branches >= 260);
+    CHECK(large.branches >= 600);
 
-    compileMany(600);
+    // The joins inside each other.
+    {
+        std::ofstream out(source);
+        out << "export function many(int n) -> int { int answer = 0;\n";
+        for (int i = 0; i < 600; ++i) out << "if (n != " << i << ") {\n";
+        for (int i = 0; i < 600; ++i) out << "answer = answer * 3 + " << i << "; }\n";
+        out << "return answer; }\n";
+    }
+    REQUIRE(compileWasmFile(source, output, g_testOptLevel));
     const auto fallback = codeShape(readWasmTestFile(output));
     CHECK(fallback.dispatchLocals == 1);
     CHECK(fallback.loops == 1);

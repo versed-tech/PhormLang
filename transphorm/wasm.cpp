@@ -15,6 +15,7 @@
 #include <transphorm/callable_registry.h>
 #include <transphorm/comptime_defines.h>
 #include <transphorm/frame_slot.h>
+#include <transphorm/ir_access.h>
 #include <transphorm/ir_core.h>
 #include <transphorm/ir_instruction.h>
 #include <transphorm/irgen.h>
@@ -41,6 +42,7 @@
 #include <transphorm/cfg/transforms/drop_elaboration.h>
 #include <transphorm/cfg/transforms/kill_unwind.h>
 #include <transphorm/cfg/transforms/licm.h>
+#include <transphorm/cfg/transforms/promote_locals.h>
 #include <transphorm/cfg/vreg_minter.h>
 
 #include <algorithm>
@@ -52,6 +54,7 @@
 #include <iterator>
 #include <map>
 #include <memory>
+#include <numeric>
 #include <set>
 #include <stdexcept>
 #include <string>
@@ -66,6 +69,8 @@ Flag kWasmLicm{"wasm-licm", FlagTier::Internal, CacheImpact::ModuleOutput, false
                "try pre-SSA loop-invariant code motion on Wasm bodies at O2"};
 Flag kWasmConstProp{"wasm-const-prop", FlagTier::Internal, CacheImpact::ModuleOutput, false,
                     "try pre-SSA constant propagation and branch folding on Wasm bodies at O2"};
+Flag kWasmPromoteLocals{"wasm-promote-locals", FlagTier::Internal, CacheImpact::ModuleOutput, true,
+                        "keep the fields of a Wasm body's structs in registers at O2 instead of the frame"};
 
 // Wasm consumes the virtual registers directly, without an SSA exit.
 struct WasmLicm final : LoopInvariantCodeMotion {
@@ -82,10 +87,11 @@ void foldWasmConstants(CFG& cfg, AnalysisManager& analyses) {
     }
     // Collapse the surviving arms and forward their copies. Wasm emits
     // compares with their consumers, so DCE must also remove comparisons
-    // left without a reader when a SETcc or jump folded away.
+    // left without a reader when a SETcc or jump folded away. A pass that
+    // removes the reader leaves the comparison to the next one.
     if (mergeBlockIntoPredecessor(cfg)) analyses.invalidate(ChangeKind::Cfg);
     if (!kSkipCopyProp) analyses.runTransform<CopyPropagation>(cfg);
-    analyses.runTransform<DeadCodeElimination>(cfg);
+    while (analyses.runTransform<DeadCodeElimination>(cfg)) {}
 }
 
 constexpr uint8_t I32 = 0x7f;
@@ -136,8 +142,8 @@ uint8_t parameter(const TypeRegistry& types, const TypeInfo* t) {
     if (t->unwrap()->isPointer() || t->isCallable() || types.passByPointer(t)) return I64;
     // Empty dispatch tags still occupy an argument slot before inlining.
     // Preserve the raw register bits of small aggregates internally.
-    if (t->isStruct()) return I64;
-    if (t->isEnum() && !t->hasPayload()) return t->size > 4 ? I64 : I32;
+    if (t->isStruct() || (t->isEnum() && t->hasPayload())) return I64;
+    if (t->isEnum()) return t->size > 4 ? I64 : I32;
     return scalar(types, t);
 }
 
@@ -152,7 +158,7 @@ uint8_t callResultType(const TypeRegistry& types, const TypeInfo* t, bool hidden
     if (t->isEnum() && !t->hasPayload()) return t->size > 4 ? I64 : I32;
     // Small internal aggregates return their raw register contents even
     // when the value owns resources or contains pointers.
-    if (t->isStruct() && !t->returnByAddress()) return I64;
+    if ((t->isStruct() || t->isEnum()) && !t->returnByAddress()) return I64;
     if (t == types.builtins().t_void) return Void;
     return scalar(types, t);
 }
@@ -382,12 +388,60 @@ uint8_t comparison(Op op) {
 
 // Reverse postorder puts the targets of non-back edges after their sources.
 // A loop spans its header through its last back edge. A forward destination
-// needs a block ending just before it, opened inside its enclosing loop.
+// needs a block ending just before it, opened at its first branch or before:
+// exits holds, for each position, the targets of the blocks opened there.
 struct Control {
     std::vector<const BasicBlock*> order;
     std::map<const BasicBlock*, size_t> index;
     std::vector<size_t> loopEnd;
     std::vector<std::vector<size_t>> exits;
+
+    // Reverse postorder can put blocks a loop leaves to between the loop's own
+    // blocks, and then a later loop crosses its last back edge. Bring each
+    // loop's blocks together behind its header, outer loops first, all else in
+    // the order it had. No edge turns around: one into a loop's middle from
+    // outside would make its source a member. Such a loop is left alone, for
+    // plan() to find.
+    void groupLoops() {
+        const size_t n = order.size();
+        std::vector<std::vector<size_t>> sources(n);
+        std::vector<char> header(n, 0);
+        for (size_t i = 0; i < n; ++i) {
+            for (const auto& in : order[i]->instructions) {
+                if (in.op != Op::X86_JMP && !comparison(in.op)) continue;
+                const size_t target = index.at(in.targetBlock());
+                sources[target].push_back(i);
+                if (target <= i) header[target] = 1;
+            }
+        }
+        std::vector<size_t> sequence(n);
+        std::iota(sequence.begin(), sequence.end(), size_t(0));
+        for (size_t h = 0; h < n; ++h) {
+            if (!header[h]) continue;
+            // The blocks that reach a back edge to h without passing h.
+            std::vector<char> member(n, 0);
+            std::vector<size_t> work;
+            member[h] = 1;
+            for (size_t s : sources[h])
+                if (s >= h && !member[s]) { member[s] = 1; work.push_back(s); }
+            bool entered = false;
+            while (!work.empty() && !entered) {
+                const size_t b = work.back();
+                work.pop_back();
+                for (size_t s : sources[b]) {
+                    if (s < h) entered = true;
+                    if (!member[s]) { member[s] = 1; work.push_back(s); }
+                }
+            }
+            if (entered) continue;
+            const auto behind = std::next(std::find(sequence.begin(), sequence.end(), h));
+            std::stable_partition(behind, sequence.end(), [&](size_t b) { return member[b] != 0; });
+        }
+        std::vector<const BasicBlock*> grouped;
+        for (size_t b : sequence) grouped.push_back(order[b]);
+        order = std::move(grouped);
+        for (size_t i = 0; i < n; ++i) index[order[i]] = i;
+    }
 
     bool plan(const Function& fn, const std::map<const BasicBlock*, int32_t>& members) {
         // Large inlined loops can have thousands of blocks but shallow nesting.
@@ -412,6 +466,7 @@ struct Control {
         exits.resize(n + 1);
         std::vector<size_t> first(n, n);
         for (size_t i = 0; i < n; ++i) index[order[i]] = i;
+        groupLoops();
         for (size_t i = 0; i < n; ++i) {
             for (const auto& in : order[i]->instructions) {
                 if (in.op != Op::X86_JMP && !comparison(in.op)) continue;
@@ -421,34 +476,37 @@ struct Control {
                     first[target] = std::min(first[target], i);
             }
         }
-        std::vector<size_t> loops;
-        for (size_t i = 0; i < n; ++i) {
-            while (!loops.empty() && loopEnd[loops.back()] == i) loops.pop_back();
-            if (first[i] != n) {
-                // An edge entering the middle of a loop needs the dispatcher.
-                size_t start = loops.empty() ? 0 : loops.back() + 1;
-                if (first[i] < (loops.empty() ? 0 : loops.back())) return false;
-                exits[start].push_back(i);
+        std::vector<std::vector<size_t>> closing(n + 1);
+        for (size_t i = n; i-- > 0;)
+            if (loopEnd[i]) closing[loopEnd[i]].push_back(i);
+        // The outermost scopes closed so far, side by side, as start and end.
+        // A block opens at its first branch, or further out where it would cut
+        // across a scope. A loop's start is fixed: one that cuts across a
+        // scope is entered in the middle, which needs the dispatcher.
+        std::vector<std::pair<size_t, size_t>> closed;
+        for (size_t i = 0; i <= n; ++i) {
+            for (size_t h : closing[i]) {
+                while (!closed.empty() && closed.back().first >= h) closed.pop_back();
+                if (!closed.empty() && closed.back().second > h) return false;
+                closed.emplace_back(h, i);
             }
-            if (loopEnd[i]) {
-                if (!loops.empty() && loopEnd[i] > loopEnd[loops.back()]) return false;
-                loops.push_back(i);
+            if (i == n || first[i] == n) continue;
+            size_t start = first[i];
+            while (!closed.empty() && closed.back().second > start) {
+                start = std::min(start, closed.back().first);
+                closed.pop_back();
             }
+            closed.emplace_back(start, i);
+            exits[start].push_back(i);
         }
-        // Mirror sequence(): forward labels close at their target, loop
-        // labels close after the last back edge. Bound simultaneous labels.
-        size_t depth = exits[0].size();
-        loops.clear();
+        // Bound the labels open at one time.
+        std::vector<size_t> ending(n + 1, 0);
+        size_t depth = 0;
         for (size_t i = 0; i < n; ++i) {
-            while (!loops.empty() && loopEnd[loops.back()] == i) {
-                loops.pop_back();
-                --depth;
-            }
-            if (first[i] != n) --depth;
-            if (loopEnd[i]) {
-                loops.push_back(i);
-                depth += 1 + exits[i + 1].size();
-            }
+            depth -= ending[i];
+            depth += exits[i].size() + (loopEnd[i] ? 1 : 0);
+            for (size_t target : exits[i]) ++ending[target];
+            if (loopEnd[i]) ++ending[loopEnd[i]];
             if (depth > 512) return false;
         }
         return true;
@@ -1354,6 +1412,27 @@ struct Body {
         return locals.emplace(r, pc + (structured ? 0 : 1) + locals.size()).first->second;
     }
 
+    // The registers used most get the lowest local numbers: one past 127
+    // takes a second byte at every use.
+    void numberLocals(const Control& flow) {
+        std::map<VReg, size_t> uses;
+        VRegList read;
+        auto count = [&](VReg r) {
+            if (x64::isVirtualReg(r) && r != frame.pending) ++uses[r];
+        };
+        for (const BasicBlock* b : flow.order) {
+            for (const auto& in : b->instructions) {
+                read.clear();
+                InstrAccess::getUses(in, read);
+                for (VReg r : read) count(r);
+                count(InstrAccess::getDef(in));
+            }
+        }
+        std::vector<std::pair<VReg, size_t>> order(uses.begin(), uses.end());
+        std::stable_sort(order.begin(), order.end(), [](const auto& a, const auto& b) { return a.second > b.second; });
+        for (const auto& [r, n] : order) slot(r);
+    }
+
     void get(VReg r, bool wide) {
         if (r != NO_REG && r == frame.pending) {
             if (panicGlobal) { code.byte(0x23); code.count(panicGlobal); }
@@ -2010,11 +2089,6 @@ struct Body {
             labels.push_back(flow.order[label]);
             ends.push_back(end);
         };
-        auto openExits = [&](size_t start) {
-            const auto& targets = flow.exits[start];
-            for (auto it = targets.rbegin(); it != targets.rend(); ++it) open(0x02, *it, *it);
-        };
-        openExits(0);
         for (size_t i = 0; i <= flow.order.size(); ++i) {
             while (!ends.empty() && ends.back() == i) {
                 ends.pop_back();
@@ -2022,10 +2096,12 @@ struct Body {
                 code.byte(0x0b);
             }
             if (i == flow.order.size()) break;
-            if (flow.loopEnd[i]) {
-                open(0x03, i, flow.loopEnd[i]);
-                openExits(i + 1);
-            }
+            // The furthest target first. A block past the loop's end goes around the loop.
+            const auto& targets = flow.exits[i];
+            auto target = targets.rbegin();
+            for (; target != targets.rend() && *target >= flow.loopEnd[i]; ++target) open(0x02, *target, *target);
+            if (flow.loopEnd[i]) open(0x03, i, flow.loopEnd[i]);
+            for (; target != targets.rend(); ++target) open(0x02, *target, *target);
             next = i + 1 < flow.order.size() ? flow.order[i + 1] : nullptr;
             block(*flow.order[i]);
         }
@@ -2040,6 +2116,7 @@ struct Body {
         if (!blocks.count(fn.entryOrFirst())) fail("missing entry");
         Control flow;
         structured = flow.plan(fn, blocks);
+        numberLocals(flow);
         if (frame.pending != NO_REG) {
             get(frame.pending, true);
             put(frame.entered, true);
@@ -2186,6 +2263,8 @@ Bytes encode(const Sources& sources, const Runtime::ModuleCompileState& root, Op
             const size_t frame = funcs[i]->stackSize;
             if (frame != originalFrame)
                 FrameLayout::patchPrologue(*funcs[i], int64_t(frame), int32_t(frame), true);
+            if (level == OptLevel::O2 && kWasmPromoteLocals && !kSkipDce && kDceDeadCompares)
+                promoteFrameLocals(*cfg, analyses);
             if (kDumpIr.asBool()) {
                 std::fprintf(stderr, "Wasm IR after cleanup: %s\n", funcs[i]->name.c_str());
                 for (const auto& block : funcs[i]->blocks) {

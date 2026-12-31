@@ -12,6 +12,7 @@
 import std;
 import foreign_handle;   // ForeignOut
 import macro;
+import sheet;
 
 #from "kernel32" {
     extern function GetModuleHandleW(u16* name) -> u8*;
@@ -219,6 +220,17 @@ export function xl_out(double v) -> XLOPER12* { return xl_return(xl_num(v)); }
 export function xl_out(int v) -> XLOPER12* { return xl_return(xl_int(v)); }
 export function xl_out(bool v) -> XLOPER12* { return xl_return(xl_bool(v)); }
 export function xl_out(string v) -> XLOPER12* { return xl_return_string(v); }
+export function xl_out(Date v) -> XLOPER12* { return xl_out(sheet_serial(v)); }
+
+// `rows` x `columns` cells, allocated here, as an array Excel frees.
+function xl_return_array(XLOPER12* cells, int rows, int columns) -> XLOPER12* {
+    XLOPER12 array;
+    array.val.array.lparray =@ cells;
+    array.val.array.rows = rows;
+    array.val.array.columns = columns;
+    array.xltype = xltypeMulti;
+    return xl_return(array);
+}
 
 // A column. Excel has no empty array, so none is #N/A.
 export function xl_out(double[] v) -> XLOPER12* {
@@ -228,12 +240,12 @@ export function xl_out(double[] v) -> XLOPER12* {
         XLOPER12* cell = cells +@ i;
         cell = xl_num(d);
     }
-    XLOPER12 column;
-    column.val.array.lparray =@ cells;
-    column.val.array.rows = int(len(v));
-    column.val.array.columns = 1;
-    column.xltype = xltypeMulti;
-    return xl_return(column);
+    return xl_return_array(cells, int(len(v)), 1);
+}
+export function xl_out(const Date[] v) -> XLOPER12* {
+    double[] serials;
+    for v : d { push(serials, sheet_serial(*d)); }
+    return xl_out(serials);
 }
 
 // The value, or #VALUE! for the error: an Excel error value carries no text.
@@ -269,6 +281,21 @@ export function xl_in_doubles(XLOPER12* v) -> Result<int, double[]> {
     return Result<int, double[]>::ok(out);
 }
 
+// A date, which Excel passes as its serial number.
+export function xl_in_date(double serial) -> Result<int, Date> {
+    switch (sheet_date(serial)) {
+        case Result<string, Date>::ok(d): return Result<int, Date>::ok(d);
+        case Result<string, Date>::error(e): return Result<int, Date>::error(xlerrValue);
+    }
+}
+
+export function xl_in_dates(XLOPER12* v) -> Result<int, Date[]> {
+    Date[] out;
+    const double[] serials = xl_in_doubles(v)!;
+    for serials : s { push(out, xl_in_date(*s)!); }
+    return Result<int, Date[]>::ok(out);
+}
+
 // ---- One value of a Q argument, and an argument that may be left out ----
 
 // A cell left out of the call, or an empty cell.
@@ -301,6 +328,8 @@ export function xl_value_string(XLOPER12* v) -> Result<int, string> {
     return xl_in_string(v.val.str);
 }
 
+export function xl_value_Date(XLOPER12* v) -> Result<int, Date> { return xl_in_date(xl_value_double(v)!); }
+
 // An argument that may be left out: none when it was, else the value as converted (whose
 // error, for a cell that was left out, is not looked at).
 export function<T> xl_optional(bool left_out, Result<int, T> converted) -> Result<int, Optional<T>> {
@@ -308,164 +337,136 @@ export function<T> xl_optional(bool left_out, Result<int, T> converted) -> Resul
     return Result<int, Optional<T>>::ok(Optional<T>::value(converted!));
 }
 
-// ---- Ranges of any values, in and out ----
+// ---- Ranges of any values, in and out (sheet's SheetRange) ----
 
-// One cell, as Excel holds it.
-export enum XlCell : u8 { blank, number(double), text(string), flag(bool), error(int) };
-
-// A rectangle of cells, row by row.
-export struct XlRange {
-    int rows;
-    int columns;
-    XlCell[] cells;
-};
-
-// `rows` x `columns` blank cells.
-export function XlRange(int rows, int columns) -> XlRange {
-    XlRange r;
-    r.rows = rows;
-    r.columns = columns;
-    for 0..rows * columns : i { push(r.cells, XlCell::blank()); }
-    return r;
-}
-
-export function at(const XlRange* r, int row, int column) -> const XlCell* {
-    if (row < 0 || row >= r.rows || column < 0 || column >= r.columns) {
-        panic(`cell ({row}, {column}) of a {r.rows} x {r.columns} range`);
+function xl_error_code(SheetError e) -> int {
+    switch (e) {
+        case SheetError::null_range: return xlerrNull;
+        case SheetError::division: return xlerrDiv0;
+        case SheetError::value: return xlerrValue;
+        case SheetError::reference: return xlerrRef;
+        case SheetError::name: return xlerrName;
+        case SheetError::number: return xlerrNum;
+        case SheetError::not_there: return xlerrNA;
     }
-    return r.cells[row * r.columns + column];
 }
 
-export function set(XlRange* r, int row, int column, const XlCell c) -> void {
-    if (row < 0 || row >= r.rows || column < 0 || column >= r.columns) {
-        panic(`cell ({row}, {column}) of a {r.rows} x {r.columns} range`);
+function xl_error_of(int code) -> SheetError {
+    const auto errors = [SheetError::null_range, SheetError::division, SheetError::reference, SheetError::name,
+                         SheetError::number, SheetError::not_there];
+    for errors : e {
+        if (xl_error_code(*e) == code) { return *e; }
     }
-    r.cells[row * r.columns + column] = c;
+    return SheetError::value;
 }
 
-function xl_cell(XLOPER12* v) -> XlCell {
+function xl_cell(XLOPER12* v) -> SheetCell {
     u32 t = xl_type(v);
-    if (t == xltypeNum) { return XlCell::number(v.val.num); }
-    if (t == xltypeInt) { return XlCell::number(v.val.w); }
-    if (t == xltypeBool) { return XlCell::flag(v.val.xbool != 0); }
-    if (t == xltypeErr) { return XlCell::error(v.val.err); }
+    if (t == xltypeNum) { return SheetCell::number(v.val.num); }
+    if (t == xltypeInt) { return SheetCell::number(v.val.w); }
+    if (t == xltypeBool) { return SheetCell::flag(v.val.xbool != 0); }
+    if (t == xltypeErr) { return SheetCell::error(xl_error_of(v.val.err)); }
     if (t == xltypeStr) {
         switch (xl_counted_text(v.val.str)) {
-            case Result<string, string>::ok(s): return XlCell::text(s);
-            case Result<string, string>::error(e): return XlCell::error(xlerrValue);
+            case Result<string, string>::ok(s): return SheetCell::text(s);
+            case Result<string, string>::error(e): return SheetCell::error(SheetError::value);
         }
     }
-    return XlCell::blank();
+    return SheetCell::blank();
 }
 
 // A range's values, or one value as a 1 x 1 range (Excel type Q).
-export function xl_in_range(XLOPER12* v) -> Result<int, XlRange> {
+export function xl_in_range(XLOPER12* v) -> Result<int, SheetRange> {
     if (xl_type(v) != xltypeMulti) {
-        XlRange one = XlRange(1, 1);
+        SheetRange one = SheetRange(1, 1);
         one.cells[0] = xl_cell(v);
-        return Result<int, XlRange>::ok(one);
+        return Result<int, SheetRange>::ok(one);
     }
     XlArray a = v.val.array;
-    XlRange r;
-    r.rows = a.rows;
-    r.columns = a.columns;
-    for 0..a.rows * a.columns : i { push(r.cells, xl_cell(a.lparray +@ i)); }
-    return Result<int, XlRange>::ok(r);
+    SheetRange r = SheetRange(a.rows, a.columns);
+    for r.cells : cell, i { cell = xl_cell(a.lparray +@ i); }
+    return Result<int, SheetRange>::ok(r);
+}
+export function xl_value_SheetRange(XLOPER12* v) -> Result<int, SheetRange> { return xl_in_range(v); }
+
+// A result's cells: room for a row of the columns' names, written, where Excel is to show them,
+// and then for `n` more, from `body`.
+struct XlCells {
+    XLOPER12* all;
+    XLOPER12* body;
+    int top;           // the names' rows, 0 or 1
+};
+
+function xl_cells(const string[] names, bool headed, int columns, size_t n) -> XlCells {
+    XlCells c;
+    c.top = headed ? 1 : 0;
+    if (headed && len(names) != size_t(columns)) {
+        panic(`a result of {columns} columns has {len(names)} names`);
+    }
+    const size_t above = headed ? len(names) : 0;
+    c.all =@ alloc(sizeof<XLOPER12>() * (above + n));
+    c.body =@ c.all +@ above;
+    if (headed) {
+        for names : name, j {
+            XLOPER12* cell = c.all +@ j;
+            cell = xl_chars(xl_counted(*name));
+        }
+    }
+    return c;
 }
 
 // A range as Excel's array. A blank cell is empty text: Excel shows a nil cell of an
 // array as 0. Excel has no empty array, so none is #N/A.
-export function xl_out(XlRange r) -> XLOPER12* {
-    if (r.rows == 0 || r.columns == 0) { return xl_return(xl_err(xlerrNA)); }
-    XLOPER12* cells = alloc(sizeof<XLOPER12>() * len(r.cells));
+export function xl_out(SheetRange r) -> XLOPER12* {
+    if ((r.rows == 0 && !r.headed) || r.columns == 0) { return xl_return(xl_err(xlerrNA)); }
+    const XlCells to = xl_cells(r.names, r.headed, r.columns, len(r.cells));
     for r.cells : c, i {
-        XLOPER12* cell = cells +@ i;
+        XLOPER12* cell = to.body +@ i;
         switch (*c) {
-            case XlCell::blank(): cell = xl_chars(xl_counted(""));
-            case XlCell::number(d): cell = xl_num(d);
-            case XlCell::text(s): cell = xl_chars(xl_counted(s));
-            case XlCell::flag(b): cell = xl_bool(b);
-            case XlCell::error(e): cell = xl_err(e);
+            case SheetCell::blank(): cell = xl_chars(xl_counted(""));
+            case SheetCell::number(d): cell = xl_num(d);
+            case SheetCell::text(s): cell = xl_chars(xl_counted(s));
+            case SheetCell::flag(b): cell = xl_bool(b);
+            case SheetCell::date(d): cell = xl_num(sheet_serial(d));
+            case SheetCell::error(e): cell = xl_err(xl_error_code(e));
         }
     }
-    XLOPER12 array;
-    array.val.array.lparray =@ cells;
-    array.val.array.rows = r.rows;
-    array.val.array.columns = r.columns;
-    array.xltype = xltypeMulti;
-    return xl_return(array);
+    return xl_return_array(to.all, r.rows + to.top, r.columns);
 }
 
-// ---- Ranges of numbers: Excel's FP12 in, a block of numbers out ----
+// ---- Ranges of numbers: Excel's FP12 in (SheetNumbers), a block of numbers out (SheetMatrix) ----
 
-// A range of numbers as Excel passes one for type K% (an FP12): its rows and columns, then
-// its values row by row, in one block Excel owns for the length of the call. Nothing is
-// copied or looked at per cell; Excel has already made every cell a number (a blank one 0),
+// The FP12 at `fp`, what Excel passes for type K%, as a view: two 32-bit counts, then the
+// doubles from byte 8, row by row, in one block Excel owns for the length of the call. Nothing
+// is copied or looked at per cell; Excel has already made every cell a number (a blank one 0),
 // and answers #VALUE! itself, without calling, for a range holding text or an error, and for
 // the argument left out -- so an argument that may be left out cannot be one.
-export struct XlNumbers {
-    int rows;
-    int columns;
-    const double* values;
-};
-
-// The FP12 at `fp` -- two 32-bit counts, then the doubles from byte 8 -- as a view.
-export function xl_in_numbers(u8* fp) -> XlNumbers {
+export function xl_in_numbers(u8* fp) -> SheetNumbers {
     const int* counts = fp;
-    XlNumbers n;
+    SheetNumbers n;
     n.rows = counts[0];
     n.columns = counts[1];
     n.values =@ fp +@ 8;
     return n;
 }
 
-// A block of numbers, row by row, under a header row of text when `header` names one per
-// column: returned as Excel's array, each cell written as a number straight from `values`.
-export struct XlMatrix {
-    int rows;          // the numbers' rows, the header not counted
-    int columns;
-    double[] values;   // rows x columns of them
-    string[] header;   // none, or one per column
-};
-
-// `rows` x `columns` zeros, no header.
-export function XlMatrix(int rows, int columns) -> XlMatrix {
-    XlMatrix m;
-    m.rows = rows;
-    m.columns = columns;
-    resize(m.values, size_t(rows) * size_t(columns));
-    return m;
-}
-
-// Excel has no empty array, so a matrix of none is #N/A.
-export function xl_out(const XlMatrix m) -> XLOPER12* {
+// Each cell written as a number straight from `values`. Excel has no empty array, so a matrix
+// of none is #N/A.
+export function xl_out(const SheetMatrix m) -> XLOPER12* {
     if (m.rows == 0 || m.columns == 0) { return xl_return(xl_err(xlerrNA)); }
     size_t n = size_t(m.rows) * size_t(m.columns);
     if (len(m.values) != n) {
-        panic(`an XlMatrix of {m.rows} x {m.columns} holds {len(m.values)} values`);
+        panic(`a SheetMatrix of {m.rows} x {m.columns} holds {len(m.values)} values`);
     }
-    if (!empty(m.header) && len(m.header) != size_t(m.columns)) {
-        panic(`an XlMatrix of {m.columns} columns has a header of {len(m.header)}`);
-    }
-    size_t top = empty(m.header) ? 0 : size_t(m.columns);
-    XLOPER12* cells = alloc(sizeof<XLOPER12>() * (top + n));
-    for m.header : h, j {
-        XLOPER12* cell = cells +@ j;
-        cell = xl_chars(xl_counted(*h));
-    }
-    XLOPER12* body = cells +@ top;
+    const XlCells to = xl_cells(m.names, m.headed, m.columns, n);
+    XLOPER12* body = to.body;
     const double* v = begin(m.values);
     for 0..n : i {
         XLOPER12* cell = body +@ i;
         cell.val.num = v[i];
         cell.xltype = xltypeNum;
     }
-    XLOPER12 array;
-    array.val.array.lparray =@ cells;
-    array.val.array.rows = m.rows + (top == 0 ? 0 : 1);
-    array.val.array.columns = m.columns;
-    array.xltype = xltypeMulti;
-    return xl_return(array);
+    return xl_return_array(to.all, m.rows + to.top, m.columns);
 }
 
 // What a generated wrapper returns: the value, or the error code as an error value.
@@ -594,11 +595,15 @@ export function xl_addin_info(XLOPER12* action, string_view name) -> XLOPER12* {
 // generator does from its comment markup: an exported wrapper Excel calls, which
 // converts each argument and the result, and an #on_entry hook declaring the
 // function, so xlAutoOpen registers it. The type text and the argument names come
-// from the signature. Types: double, int and bool (Excel's own B, J and A), string,
-// double[] (a range's numbers), XlRange (a range of any values, in or out), XlNumbers (a
-// range of numbers as Excel's FP12, in, uncopied), XlMatrix (a block of numbers, out), an
-// Optional<double | int | bool | string> argument (none when the cell is left out or
-// empty), and as a result also a Result<E, T> of those, whose error shows as #VALUE!.
+// from the signature. Types: double, int and bool (Excel's own B, J and A), string, Date (a
+// serial number), double[] and Date[] (a range's), sheet's SheetRange (a range of any values,
+// in or out), SheetNumbers (a range of numbers as Excel's FP12, in, uncopied) and SheetMatrix
+// (a block of numbers, out), an Optional<double | int | bool | string | Date | SheetRange>
+// argument (none when the cell is left out or empty), and as a result also a Result<E, T> of
+// those, whose error shows as #VALUE!.
+//
+// @sheet_func and @sheet_addin are the same two in sheet's terms, for functions that
+// phlux_func offers to a Phlux page as well.
 
 // @xl_func's options. Every field may be left out.
 export struct XlFunc {
@@ -617,33 +622,33 @@ export struct XlAddIn {
     string category;      // its functions' default; empty: the name
 };
 
-// `s` as a Phorm string literal.
-function xl_literal(string_view s) -> string {
-    string out = "\"";
-    for 0..int(len(s)) : i {
-        char c = charAt(s, i);
-        if (c == '\n') {
-            out << "\\n";
-            continue;
-        }
-        if (c == '"' || c == '\\') { out << '\\'; }
-        out << c;
+// How an argument arrives from Excel: its type-text code, the wrapper parameter's type, and the
+// function giving the Phorm value from it, which can fail -- the wrapper then returns an error
+// value -- or none, where the value is the parameter with `after` behind it.
+struct XlArrival {
+    const char* code;
+    const char* wrapper_type;
+    const char* reader;
+    const char* after;
+};
+
+function xl_arrival(SheetKind k) -> XlArrival {
+    switch (k) {
+        case SheetKind::number: return XlArrival{"B", "double", null, ""};
+        case SheetKind::whole: return XlArrival{"J", "int", null, ""};
+        case SheetKind::flag: return XlArrival{"A", "i16", null, " != 0"};
+        case SheetKind::text: return XlArrival{"D%", "u16*", "xl_in_string", ""};
+        case SheetKind::day: return XlArrival{"B", "double", "xl_in_date", ""};
+        case SheetKind::numbers: return XlArrival{"Q", "XLOPER12*", "xl_in_doubles", ""};
+        case SheetKind::days: return XlArrival{"Q", "XLOPER12*", "xl_in_dates", ""};
+        case SheetKind::range: return XlArrival{"Q", "XLOPER12*", "xl_in_range", ""};
+        case SheetKind::number_range: return XlArrival{"K%", "u8*", "xl_in_numbers", ""};
+        case SheetKind::none, SheetKind::matrix: panic("not a worksheet function's parameter");
     }
-    out << '"';
-    return out;
 }
 
-// What a `#@` splice takes: each declaration's text, viewing `decls`, which must outlive it.
-function xl_texts(string[] decls) -> char*[] {
-    char*[] texts;
-    for decls : d { push(texts, data(d)); }
-    return texts;
-}
-
-// How an argument of Phorm type `type` arrives from Excel: its type-text code, the
-// wrapper parameter's type, and the expression giving the Phorm value from the
-// wrapper parameter `p` -- with `!` when converting can fail, so the wrapper then
-// returns an error value.
+// An argument of type `t` in the wrapper: its code and type, and the expression giving the Phorm
+// value from the wrapper parameter `p`.
 struct XlArgShape {
     string code;
     string wrapper_type;
@@ -651,73 +656,22 @@ struct XlArgShape {
     bool fallible;
 };
 
-function xl_arg_shape(Syntax param_type, string_view p) -> Result<string, XlArgShape> {
-    string type = param_type.name();
+function xl_arg_shape(const SheetType* t, string_view p) -> XlArgShape {
     XlArgShape s;
-    if (type == "double") {
-        s.code = "B";
-        s.wrapper_type = "double";
-        s.value = p;
-    } else if (type == "int") {
-        s.code = "J";
-        s.wrapper_type = "int";
-        s.value = p;
-    } else if (type == "bool") {
-        s.code = "A";
-        s.wrapper_type = "i16";
-        s.value << p << " != 0";
-    } else if (type == "string") {
-        s.code = "D%";
-        s.wrapper_type = "u16*";
-        s.value << "xl_in_string(" << p << ")!";
-        s.fallible = true;
-    } else if (type == "Array<double>") {
+    if (t.optional) {
         s.code = "Q";
         s.wrapper_type = "XLOPER12*";
-        s.value << "xl_in_doubles(" << p << ")!";
+        s.value << "xl_optional(xl_is_left_out(" << p << "), xl_value_" << t.written << "(" << p << "))!";
         s.fallible = true;
-    } else if (type == "XlRange") {
-        s.code = "Q";
-        s.wrapper_type = "XLOPER12*";
-        s.value << "xl_in_range(" << p << ")!";
-        s.fallible = true;
-    } else if (type == "XlNumbers") {
-        s.code = "K%";
-        s.wrapper_type = "u8*";
-        s.value << "xl_in_numbers(" << p << ")";
-    } else if (starts_with(type, "Optional<") && param_type.field_count() == 2 && param_type.field_name(1) == "value") {
-        // Optional<double | int | bool | string>: none when the cell is left out or empty.
-        // T is the value arm's type: a type argument's name is module-qualified
-        // (Optional<string.string>), the arm's type is named as a parameter's is.
-        string inner = param_type.field_type(1).name();
-        if (inner != "double" && inner != "int" && inner != "bool" && inner != "string") {
-            return Result<string, XlArgShape>::error("has no Excel form (an Optional of double, int, bool or string has)");
-        }
-        s.code = "Q";
-        s.wrapper_type = "XLOPER12*";
-        s.value << "xl_optional(xl_is_left_out(" << p << "), xl_value_" << inner << "(" << p << "))!";
-        s.fallible = true;
-    } else {
-        return Result<string, XlArgShape>::error("has no Excel form");
+        return s;
     }
-    return Result<string, XlArgShape>::ok(s);
-}
-
-// The Phorm types an xl_out converts.
-function xl_out_type(string_view name) -> bool {
-    return name == "double" || name == "int" || name == "bool" || name == "string" ||
-           name == "Array<double>" || name == "XlRange" || name == "XlMatrix";
-}
-
-// Whether a result of Phorm type `type` has an xl_out.
-function xl_result_converts(Syntax type) -> bool {
-    string name = type.name();
-    if (xl_out_type(name)) { return true; }
-    // Result<E, T>: an enum whose second arm, ok, carries T.
-    if (starts_with(name, "Result<") && type.field_count() == 2 && type.field_name(1) == "ok") {
-        return xl_out_type(type.field_type(1).name());
-    }
-    return false;
+    const XlArrival a = xl_arrival(t.kind);
+    s.code = a.code;
+    s.wrapper_type = a.wrapper_type;
+    s.fallible = a.reader !=@ null && t.kind != SheetKind::number_range;    // Excel has checked an FP12
+    if (a.reader ==@ null) { s.value << p << a.after; }
+    else { s.value << a.reader << "(" << p << ")" << (s.fallible ? "!" : ""); }
+    return s;
 }
 
 // The most UTF-16 units Excel registers in each text of a function (its help, an argument's
@@ -774,55 +728,44 @@ export function xl_func(Syntax fn, XlFunc o) -> Syntax {
     bool fallible = false;
     for 0..int(n) : i {
         string p = fn.param_name(i);
-        string type = fn.param_type(i).name();
-        switch (xl_arg_shape(fn.param_type(i), p)) {
-            case Result<string, XlArgShape>::ok(s): {
-                if (i > 0) {
-                    params << ", ";
-                    names << ", ";
-                    args << ", ";
-                    arg_text << ",";
-                }
-                params << s.wrapper_type << " " << p;
-                names << p;
-                args << s.value;
-                arg_codes << s.code;
-                arg_text << p;
-                fallible = fallible || s.fallible;
-            }
-            case Result<string, XlArgShape>::error(why): {
-                string what;
-                what << "takes " << type << " (parameter '" << p << "'), which " << why;
-                return xl_func_error(f, what);
-            }
+        const SheetType t = sheet_type(fn.param_type(i));
+        if (!is_parameter(&t)) {
+            string what;
+            what << "takes " << fn.param_type(i).name() << " (parameter '" << p << "'), which has no Excel form";
+            return xl_func_error(f, what);
         }
+        const XlArgShape s = xl_arg_shape(&t, p);
+        if (i > 0) {
+            params << ", ";
+            names << ", ";
+            args << ", ";
+            arg_text << ",";
+        }
+        params << s.wrapper_type << " " << p;
+        names << p;
+        args << s.value;
+        arg_codes << s.code;
+        arg_text << p;
+        fallible = fallible || s.fallible;
     }
 
     // The result: Excel's own type for a plain number or bool when nothing can fail,
     // else an XLOPER12* (Q), which also carries an error value.
-    string ret = fn.return_type().name();
+    const SheetType ret = sheet_type(fn.return_type());
+    if (!is_result(&ret)) {
+        string why;
+        why << "returns " << fn.return_type().name() << ", which has no Excel form";
+        return xl_func_error(f, why);
+    }
     string[] generated;   // the declarations spliced after the function, one each
-    if (!fallible && (ret == "double" || ret == "int" || ret == "bool")) {
-        string native_type = ret;
-        string result;
-        result << f << "(" << args << ")";
-        if (ret == "double") { type_text = "B"; }
-        if (ret == "int") { type_text = "J"; }
-        if (ret == "bool") {
-            type_text = "A";
-            native_type = "i16";
-            result << " ? 1 : 0";
-        }
+    if (!fallible && !ret.fallible && (ret.kind == SheetKind::number || ret.kind == SheetKind::whole || ret.kind == SheetKind::flag)) {
+        const XlArrival plain = xl_arrival(ret.kind);
+        type_text = plain.code;
         string wrapper;
-        wrapper << "export function " << proc << "(" << params << ") -> " << native_type
-                << " {\n    return " << result << ";\n}";
+        wrapper << "export function " << proc << "(" << params << ") -> " << plain.wrapper_type
+                << " {\n    return " << f << "(" << args << ")" << (ret.kind == SheetKind::flag ? " ? 1 : 0" : "") << ";\n}";
         push(generated, wrapper);
     } else {
-        if (!xl_result_converts(fn.return_type())) {
-            string why;
-            why << "returns " << ret << ", which has no Excel form";
-            return xl_func_error(f, why);
-        }
         type_text = "Q";
         string body = "_xlf_body_";
         body << f;
@@ -845,17 +788,17 @@ export function xl_func(Syntax fn, XlFunc o) -> Syntax {
     string hook;
     hook << "#on_entry function _xlf_declare_" << f << "() -> void {\n"
          << "    XlRegistration r;\n"
-         << "    r.procedure = " << xl_literal(proc) << ";\n"
-         << "    r.type_text = " << xl_literal(type_text) << ";\n"
-         << "    r.function_text = " << xl_literal(excel_name) << ";\n"
-         << "    r.argument_text = " << xl_literal(arg_text) << ";\n"
-         << "    r.category = " << xl_literal(o.category) << ";\n"
-         << "    r.help = " << xl_literal(o.help) << ";\n";
-    for o.args : h { hook << "    push(r.arg_help, " << xl_literal(h) << ");\n"; }
+         << "    r.procedure = " << text_literal(proc) << ";\n"
+         << "    r.type_text = " << text_literal(type_text) << ";\n"
+         << "    r.function_text = " << text_literal(excel_name) << ";\n"
+         << "    r.argument_text = " << text_literal(arg_text) << ";\n"
+         << "    r.category = " << text_literal(o.category) << ";\n"
+         << "    r.help = " << text_literal(o.help) << ";\n";
+    for o.args : h { hook << "    push(r.arg_help, " << text_literal(h) << ");\n"; }
     hook << "    xl_declare(r);\n}";
     push(generated, hook);
 
-    char*[] texts = xl_texts(generated);
+    char*[] texts = decl_texts(generated);
     return quote {
         $fn;
         #@texts;
@@ -892,7 +835,7 @@ function xl_callback(Syntax fn, string_view decorator, string_view role, string_
             entry << "export function " << callback << "() -> int {\n    " << f
                   << "();\n    return 1;\n}";
             string[] entries = [entry];
-            char*[] texts = xl_texts(entries);
+            char*[] texts = decl_texts(entries);
             return quote {
                 $fn;
                 #@texts;
@@ -935,15 +878,34 @@ export function xl_addin(Syntax fn, XlAddIn a) -> Syntax {
     if (empty(category)) { category = name; }
     string open;
     open << "export function xlAutoOpen() -> int {\n    " << f << "();\n    return xl_auto_open("
-         << xl_literal(category) << ");\n}";
+         << text_literal(category) << ");\n}";
     string info;
     info << "export function xlAddInManagerInfo12(XLOPER12* action) -> XLOPER12* {\n"
-         << "    return xl_addin_info(action, " << xl_literal(name) << ");\n}";
+         << "    return xl_addin_info(action, " << text_literal(name) << ");\n}";
     string[] entries = [open, "export function xlAutoFree12(XLOPER12* x) -> void { xl_release(x); }",
                         info];
-    char*[] texts = xl_texts(entries);
+    char*[] texts = decl_texts(entries);
     return quote {
         $fn;
         #@texts;
     };
+}
+
+// ---- The same in sheet's terms ----
+
+// What a page's inputs are told (`inputs`) has no place in Excel.
+export function sheet_func(Syntax fn, SheetFunc o) -> Syntax {
+    XlFunc x;
+    x.name = o.name;
+    x.help = o.help;
+    x.args = o.args;
+    x.volatile = o.volatile;
+    return xl_func(fn, x);
+}
+
+export function sheet_addin(Syntax fn, SheetAddIn a) -> Syntax {
+    XlAddIn x;
+    x.name = a.name;
+    x.category = a.category;
+    return xl_addin(fn, x);
 }

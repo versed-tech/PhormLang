@@ -1156,7 +1156,7 @@ public:
     // its first value. That is the distinction the tail already carries, so it
     // is the same parameter: OldValuePolicy::None means "there is nothing there yet".
     bool emitStoreValueHead(VReg addrReg, VReg valueReg,
-                            TypeInfo::ConstPointer type, bool rhsMayAlias,
+                            TypeInfo::ConstPointer type, bool separate,
                             OldValuePolicy policy, const char* chain);
 
     // valueReg holds the value's ADDRESS exactly when the type is address-carried
@@ -1541,17 +1541,12 @@ public:
     // destReg/srcReg are base addresses; offset is added to both.
     void emitFieldCopy(VReg destReg, VReg srcReg, int32_t offset, TypeInfo::ConstPointer type);
 
-    // Save the current value at *addrReg into a fresh stack slot so its
-    // owned resources can be destroyed AFTER an in-place overwrite (memcpy
-    // or copy-ctor). Returns the stack offset of the saved slot, or
-    // INT32_MIN if no save is needed (type doesn't need cleanup or has no
-    // copy ctor — which means no in-place overwrite by copy-ctor occurs).
-    int32_t emitSaveOldValue(VReg addrReg, TypeInfo::ConstPointer type);
     // The value at `addrReg` moved bitwise into a fresh frame slot, returned for
-    // emitDestroySavedValue: whatever the type, a move needs no copy constructor.
+    // emitDestroySavedValue, so that what it owns is destroyed AFTER an overwrite in
+    // place: whatever the type, a move needs no copy constructor.
     int32_t emitMoveAside(VReg addrReg, TypeInfo::ConstPointer type);
 
-    // Companion to emitSaveOldValue: destroy the resources owned by the
+    // Companion to emitMoveAside: destroy the resources owned by the
     // saved copy. No-op if oldSlot == INT32_MIN.
     void emitDestroySavedValue(int32_t oldSlot, TypeInfo::ConstPointer type);
 
@@ -1589,13 +1584,15 @@ public:
     // around this; this helper assumes the destination holds no live value.
     void copyValueIntoSlot(VReg destAddr, VReg srcReg, TypeInfo::ConstPointer type);
 
-    // Overwrite the value at addrReg with valueReg for a needsCleanup type that
-    // has a copy constructor (element / field / deref assignment). In-place
-    // save-old/copy/destroy fast path when the RHS cannot alias the destination;
-    // clone-first (self-assignment-safe) when it can (rhsMayAlias). The single
-    // home for this shared assignment shape.
-    void assignCopyCtorValue(VReg addrReg, VReg valueReg, TypeInfo::ConstPointer type,
-                             bool rhsMayAlias);
+    // Replace the live value at addrReg with a copy of valueReg, for an owning type: every
+    // assignment from a borrow. The source may BE the destination (`v[i] = v[j]`), which is
+    // then left as it is, or live in what the destination owns (`n = n.kids[0]`), so the old
+    // value is destroyed only after the copy. `separate`: neither can be (separateStorage).
+    void assignCopy(VReg addrReg, VReg valueReg, TypeInfo::ConstPointer type, bool separate);
+
+    // Whether two expressions name two locals, each the owner of its own storage: then
+    // neither one's value, nor anything it owns, is the other's.
+    bool separateStorage(const Node& a, const Node& b);
 
     // Store a deep-copy value into a destination address. Handles reference/string/value types.
     void emitStoreDeepCopyValue(VReg destAddrReg, VReg valueReg, TypeInfo::ConstPointer type);
@@ -2532,15 +2529,15 @@ public:
                                      const std::vector<AsmPendingOutStore>& pendingOutIndexStores);
 
     // LValue handling for assignments
-    void storeToLValue(const Node& lvalue, VReg valueReg, TypeInfo::ConstPointer type, bool valueConstructed, bool rhsMayAlias,
+    void storeToLValue(const Node& lvalue, VReg valueReg, TypeInfo::ConstPointer type, bool valueConstructed, bool separate,
                        int32_t valueOwnedSlot);
     // Assign a value of a needsCleanup `type` to the named variable (local or global)
-    // whose storage is at `destAddr`. Drops the old value in every case. A borrow is then
-    // deep-copied straight into place and false is returned. Otherwise true: `valueReg`
-    // is the OWNED value to move in (a clone for `x = x`, taken before the drop), which
-    // the caller stores in its own form and whose pending owned slot it consumes.
-    bool emitAssignOwning(VReg destAddr, VReg& valueReg, TypeInfo::ConstPointer type,
-                          bool valueConstructed, bool rhsMayAlias);
+    // whose storage is at `destAddr`. A borrow is copied into place (assignCopy) and false
+    // is returned. Otherwise true: the old value is dropped, and `valueReg` is the OWNED
+    // value to move in, which the caller stores in its own form and whose pending owned
+    // slot it consumes.
+    bool emitAssignOwning(VReg destAddr, VReg valueReg, TypeInfo::ConstPointer type,
+                          bool valueConstructed, bool separate);
     VReg genLValueAddr(const Node& lvalue);  // Returns register with memory address
     // Whether a member access's object designates storage genLValueAddr can address: a
     // variable, a deref, an index into storage, or a member reached through a pointer or

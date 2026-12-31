@@ -269,6 +269,21 @@ TEST_CASE("typesuffix - unknown suffix is a parse error", "[generics][typesuffix
     REQUIRE_FALSE(result.success);
 }
 
+// The type parameters after the name, not after `function`. A marker or a hook in front of a
+// declaration that does not parse has nothing to mark: it crashed the compiler.
+TEST_CASE("a marked function that does not parse is an error, not a crash", "[generics][parser]") {
+    for (const char* marker : {"#inline", "#noinline", "#nodiscard", "export #inline",
+                               "#on_entry", "#on_exit"}) {
+        const std::string source = std::string(marker) +
+            " function f<T>(T a) -> T { return a; }\nfunction main() -> int { return 0; }\n";
+        INFO(source);
+        auto result = Runtime().tryTypeCheck(source.c_str());
+        REQUIRE_FALSE(result.success);
+        INFO(result.errorMessage);
+        REQUIRE(result.errorMessage.find("line 1:") != std::string::npos);
+    }
+}
+
 // `const` on a GENERIC parameter. Two halves, and both are load-bearing: the
 // first is the capability, the second is the reason the capability is safe.
 //

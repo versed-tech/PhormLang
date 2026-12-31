@@ -8,6 +8,7 @@
 #include <transphorm/op_registry.h>
 #include <transphorm/phorm_flags.h>
 
+#include <transphorm/cfg/transforms/parallel_move.h>
 #include <transphorm/cfg/transforms/remat.h>   // isRematRootInstr: a cycle broken by a constant
 #include <transphorm/cfg/verify.h>
 
@@ -28,13 +29,7 @@
 // A run of COPYs that read the values from before any of them executes (a call's
 // argument marshal, a parameter-home shuffle, SSA destruction's edge copies) is a
 // parallel move, and emitting it in sequence needs ordering and, for a cycle, a
-// scratch.
-//
-// A REGISTER IS (INDEX, CLASS). After the vreg -> physreg rewrite GPRs and XMMs
-// share the index space 0..15 (RAX and xmm0 are both 0), so every comparison
-// takes the class too. Without it a GPR move and an XMM move read as one
-// register: a false conflict, and a cycle break that redirects the XMM reader to
-// the GPR scratch's index (a lost copy).
+// scratch. The move and its ordering are parallel_move.h's.
 // ===========================================================================
 
 // A constant the group overwrites, defined in the block by an instruction reading no
@@ -45,29 +40,10 @@
 Flag kPmRematConstants{"pm-remat-constants", FlagTier::Internal, CacheImpact::ModuleOutput, true,
     "a parallel move re-defines every constant it overwrites at its readers, not only one per cycle break"};
 
-struct ParallelMove {
-    VReg src;
-    VReg dst;
-    bool isXmm;
-    bool emitted = false;
-    // >= 0 once a memory cycle break redirected this move to read the saved value
-    // from a spill slot; it then reads no register (`src` is NO_REG).
-    int32_t reloadSlot = -1;
-    // Set once a cycle break found `src` holding a constant its block defined before the group
-    // (pmRematSource): the move re-emits that definition into `dst` and reads no register.
-    // `rematOf` is the register it stands for, which the transfer check reads it as.
-    bool remat = false;
-    Instruction rematDef{};
-    VReg rematOf = NO_REG;
-};
-
-// Whether `m`, not yet emitted, still reads register (`reg`, `isXmm`).
 bool pmReads(const ParallelMove& m, VReg reg, bool isXmm) {
     return !m.emitted && m.reloadSlot < 0 && !m.remat && m.src == reg && m.isXmm == isXmm;
 }
 
-// Whether emitting the moves IN ORDER would overwrite a register a later move
-// reads -- the test for "this group needs resolving at all".
 bool pmNeedsOrdering(const std::vector<ParallelMove>& moves) {
     for (size_t i = 0; i < moves.size(); ++i)
         for (size_t j = i + 1; j < moves.size(); ++j)
@@ -75,8 +51,6 @@ bool pmNeedsOrdering(const std::vector<ParallelMove>& moves) {
     return false;
 }
 
-// The first unemitted move whose destination no other unemitted move reads, or
-// -1 when every remaining move is on a cycle.
 int pmNextSafe(const std::vector<ParallelMove>& moves) {
     for (size_t i = 0; i < moves.size(); ++i) {
         const ParallelMove& m = moves[i];
@@ -89,8 +63,6 @@ int pmNextSafe(const std::vector<ParallelMove>& moves) {
     return -1;
 }
 
-// After `m` is emitted with its old destination saved in `scratch`: every
-// unemitted reader of that destination reads `scratch` instead.
 void pmRedirectReaders(std::vector<ParallelMove>& moves, const ParallelMove& m, VReg scratch) {
     for (auto& other : moves)
         if (pmReads(other, m.dst, m.isXmm)) other.src = scratch;

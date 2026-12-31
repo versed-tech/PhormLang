@@ -140,7 +140,7 @@ TEST_CASE("Leak: string reassignment in a loop", "[leak][memleak]") {
 //   `*s = func(*s)` where s is string* aliased to a heap string.
 // storeToLValue's UNARY (deref) path, like genAssignmentOp's auto-deref
 // path (`s = func(s)` where s is T* and rhs is T), must save the old
-// value, copy-construct, then destroy the saved one (emitSaveOldValue /
+// value, copy-construct, then destroy the saved one (emitMoveAside /
 // emitDestroySavedValue): a copy ctor onto the destination without that
 // leaks one heap buffer per iteration.
 // 20 rounds of refilling a 64-byte heap string `buf` and running `overwrite` with `s`

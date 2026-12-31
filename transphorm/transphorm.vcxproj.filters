@@ -421,6 +421,9 @@
     <ClCompile Include="cfg\transforms\phi_destruct.cpp">
       <Filter>cfg\transforms</Filter>
     </ClCompile>
+    <ClCompile Include="cfg\transforms\promote_locals.cpp">
+      <Filter>cfg\transforms</Filter>
+    </ClCompile>
     <ClCompile Include="cfg\transforms\ssa_pipeline.cpp">
       <Filter>cfg\transforms</Filter>
     </ClCompile>
@@ -1239,7 +1242,13 @@
     <ClInclude Include="cfg\transforms\prune_dead_phis.h">
       <Filter>cfg\transforms</Filter>
     </ClInclude>
+    <ClInclude Include="cfg\transforms\parallel_move.h">
+      <Filter>cfg\transforms</Filter>
+    </ClInclude>
     <ClInclude Include="cfg\transforms\phi_destruct.h">
+      <Filter>cfg\transforms</Filter>
+    </ClInclude>
+    <ClInclude Include="cfg\transforms\promote_locals.h">
       <Filter>cfg\transforms</Filter>
     </ClInclude>
     <ClInclude Include="cfg\transforms\ssa_pipeline.h">

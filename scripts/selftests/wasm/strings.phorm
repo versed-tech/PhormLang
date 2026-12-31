@@ -11,6 +11,11 @@ export function first_quote() -> size_t {
 }
 #assert(first_quote() == 36, "expected a quote after 36 digits");
 
+// No environment here: every variable is unset.
+export function unset() -> int {
+    return getenv("PATH") ==@ null && getenv_or("PATH", "none") == "none" ? 1 : 0;
+}
+
 export function read_number(const char* src, double* dst) -> int {
     return parse_double(string(src), dst) ? 1 : 0;
 }

@@ -18,6 +18,7 @@
 #include <transphorm/aot_image.h>
 #include <transphorm/intrinsic_natives.h>
 #include <transphorm/module_format.h>       // getModuleFilename
+#include <transphorm/module_loader.h>
 #include <transphorm/phorm_runtime.h>
 
 #include <conphorm/catch.hpp>
@@ -1681,13 +1682,25 @@ TEST_CASE("AOT shared library: an export C cannot call is refused by name", "[ao
 // The Excel C API is Windows'.
 TEST_CASE("Excel add-in: @xl_func refuses what Excel cannot call, by name", "[aot][diagnostic]") {
     // xlcall's decorator checks a worksheet function at compile time: each case is one
-    // refusal, and its message names the function and what is wrong.
-    auto errorsOf = [](const std::string& decl) {
+    // refusal, and its message names the function and what is wrong. xlcall is the Excel
+    // add-in's and no part of the library: scripts/excel, beside scripts/modules.
+    Runtime::ensureDefaultSearchPaths();
+    std::filesystem::path excel;
+    for (const std::filesystem::path& dir : ModuleLoader::searchPaths()) {
+        const std::filesystem::path beside = dir / ".." / "excel";
+        if (std::filesystem::exists(beside / "xlcall.phorm")) excel = beside.lexically_normal();
+    }
+    REQUIRE(!excel.empty());
+    auto errorsOf = [&](const std::string& decl) {
+        const size_t mark = ModuleLoader::searchPathMark();
+        ModuleLoader::addSearchPath(excel);
         Runtime rt;
         std::string source = "import std;\nimport xlcall;\n" + decl +
                              "\nfunction main() -> int { return 0; }\n";
         rt.run(Strng(source.c_str()), g_testOptLevel);
-        return allDiagnostics(rt);
+        std::string all = allDiagnostics(rt);
+        ModuleLoader::restoreSearchPaths(mark);
+        return all;
     };
     auto has = diagnosticsHave;
     SECTION("a parameter type with no Excel form") {

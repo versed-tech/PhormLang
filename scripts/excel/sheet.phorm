@@ -1,0 +1,229 @@
+// sheet.phorm -- the values of a worksheet function, for whatever calls it.
+//
+// A function that works on a worksheet's values is written once with these types and put
+// under @sheet_func. Excel's side of the decorator is xlcall's, for an add-in built with
+// --aot-shared, and Phlux's is phlux_func's, for one built with --target wasm64:
+//
+//     #if (PLATFORM == "Wasm")
+//     import phlux_func;
+//     #else
+//     import xlcall;
+//     #endif
+//
+//     @sheet_func(.{ name: "Scaled", help: "Numbers times a factor.", args: ["the numbers", "the factor"] })
+//     function scaled(SheetNumbers x, double factor) -> SheetMatrix { ... }
+//
+//     @sheet_addin(.{ name: "My add-in" })    // the last declaration of the file
+//     function on_open() -> void { }
+//
+// A function takes double, int, bool, string, Date, an Optional of one of those (none when it
+// is left out), double[], Date[], SheetRange and SheetNumbers. It gives double, int, bool,
+// string, Date, double[], Date[], SheetRange or SheetMatrix, or a Result<string, T> of one.
+import array;
+import datetime;
+import macro;
+import result;
+import string;
+
+// ---- Dates as a worksheet counts them ----
+
+// 1970-01-01, a Date's day 0, in Excel's count of days.
+export const int SHEET_EPOCH = 25569;
+
+export function sheet_serial(Date d) -> double { return d.rata_die + SHEET_EPOCH; }
+
+// The whole day of a serial number: a time of day is dropped, as Excel's own date functions
+// drop it. From 61, 1900-03-01: Excel counts a 29 February 1900 (serial 60), so its serials
+// before that are a day off the calendar.
+export function sheet_date(double serial) -> Result<string, Date> {
+    if (!(serial >= 61.0) || serial >= 2958466.0) {
+        string why = to_string_shortest(serial);
+        why << " is not a date (a serial number from 61, 1900-03-01, to 9999-12-31)";
+        return Result<string, Date>::error(why);
+    }
+    return Result<string, Date>::ok(from_days(int(serial) - SHEET_EPOCH));
+}
+
+// ---- Ranges of any values ----
+
+export enum SheetError : u8 { null_range, division, value, reference, name, number, not_there };
+
+export enum SheetCell : u8 { blank, number(double), text(string), flag(bool), date(Date), error(SheetError) };
+
+// A rectangle of cells, row by row. `names` are its columns' names, one each or none: what the
+// caller calls the columns where they have names, and where they do not (Excel), a first row of
+// text when `headed`.
+export struct SheetRange {
+    int rows, columns;        // the names not counted
+    SheetCell[] cells;
+    string[] names;
+    bool headed;
+};
+
+// `rows` x `columns` blank cells.
+export function SheetRange(int rows, int columns) -> SheetRange {
+    SheetRange r;
+    r.rows = rows;
+    r.columns = columns;
+    resize(r.cells, size_t(rows) * size_t(columns));
+    return r;
+}
+
+function cell_index(const SheetRange* r, int row, int column) -> size_t {
+    if (row < 0 || row >= r.rows || column < 0 || column >= r.columns) {
+        string why = "cell (";
+        why << row << ", " << column << ") of a " << r.rows << " x " << r.columns << " range";
+        panic(why);
+    }
+    return size_t(row) * size_t(r.columns) + column;
+}
+
+export function at(const SheetRange* r, int row, int column) -> const SheetCell* { return r.cells[cell_index(r, row, column)]; }
+
+export function set(SheetRange* r, int row, int column, const SheetCell c) -> void { r.cells[cell_index(r, row, column)] = c; }
+export function set(SheetRange* r, int row, int column, double x) -> void { set(r, row, column, SheetCell::number(x)); }
+export function set(SheetRange* r, int row, int column, const string s) -> void { set(r, row, column, SheetCell::text(s)); }
+export function set(SheetRange* r, int row, int column, const char* s) -> void { set(r, row, column, SheetCell::text(string(s))); }
+export function set(SheetRange* r, int row, int column, Date d) -> void { set(r, row, column, SheetCell::date(d)); }
+
+export function is_blank(const SheetCell* c) -> bool { return c.tag == SheetCell::blank; }
+
+// A cell's text, empty for any other cell.
+export function text_of(const SheetCell* c) -> string {
+    switch (*c) {
+        case SheetCell::text(s): return s;
+        default: return string();
+    }
+}
+
+// A cell's number into `out`; false for any other cell.
+export function number_of(const SheetCell* c, double* out) -> bool {
+    switch (*c) {
+        case SheetCell::number(x): { *out = x; return true; }
+        default: return false;
+    }
+}
+
+// A cell's date: one, a serial number, or text of the form YYYY-MM-DD.
+export function date_of(const SheetCell* c) -> Result<string, Date> {
+    switch (*c) {
+        case SheetCell::date(d): return Result<string, Date>::ok(d);
+        case SheetCell::number(x): return sheet_date(x);
+        case SheetCell::text(s): return parse_date(s, "%Y-%m-%d");
+        default: return Result<string, Date>::error("not a date");
+    }
+}
+
+// ---- Ranges of numbers ----
+
+// A range of numbers row by row, the caller's own and there for the length of the call. A blank
+// cell is 0, and a range holding anything else never reaches the function.
+export struct SheetNumbers {
+    int rows, columns;
+    const double* values;
+};
+
+// A block of numbers, row by row. `names` and `headed` are as a SheetRange's.
+export struct SheetMatrix {
+    int rows, columns;        // the names not counted
+    double[] values;
+    string[] names;
+    bool headed;
+};
+
+// `rows` x `columns` zeros.
+export function SheetMatrix(int rows, int columns) -> SheetMatrix {
+    SheetMatrix m;
+    m.rows = rows;
+    m.columns = columns;
+    resize(m.values, size_t(rows) * size_t(columns));
+    return m;
+}
+
+// ---- What the decorators take ----
+
+// More of one parameter, for a page that shows an input for each: the choices of a text, and
+// what a new use of the function starts with.
+export struct SheetInput {
+    string of;            // the parameter
+    string[] choices;
+    string example;
+};
+
+export struct SheetFunc {
+    string name;          // in a formula; empty: the function's
+    string help;
+    string[] args;        // a description of each parameter, in order
+    SheetInput[] inputs;  // for those that have more to say
+    bool volatile;        // in Excel, worked out again on every recalculation
+};
+
+export struct SheetAddIn {
+    string name;
+    string category;      // of its functions in Excel; empty: the name
+};
+
+// ---- The types of a function under them ----
+
+export enum SheetKind : u8 { none, number, whole, flag, text, day, numbers, days, range, number_range, matrix };
+
+struct KindName {
+    SheetKind kind;
+    const char* reflected;    // the type's name as a decorator reads it
+    const char* written;      // and in a declaration
+};
+
+const auto KIND_NAMES = [KindName{SheetKind::number, "double", "double"},
+                         KindName{SheetKind::whole, "int", "int"},
+                         KindName{SheetKind::flag, "bool", "bool"},
+                         KindName{SheetKind::text, "string", "string"},
+                         KindName{SheetKind::day, "Date", "Date"},
+                         KindName{SheetKind::numbers, "Array<double>", "double[]"},
+                         KindName{SheetKind::days, "Array<datetime.Date>", "Date[]"},
+                         KindName{SheetKind::range, "SheetRange", "SheetRange"},
+                         KindName{SheetKind::number_range, "SheetNumbers", "SheetNumbers"},
+                         KindName{SheetKind::matrix, "SheetMatrix", "SheetMatrix"}];
+
+export struct SheetType {
+    SheetKind kind;           // none: not a type of a worksheet function
+    string written;           // the type in a declaration, without an Optional or a Result around it
+    bool optional, fallible;  // an Optional<T>, a Result<E, T>
+};
+
+// The type behind an Optional<T> or a Result<E, T> is its second arm's: a type argument's own
+// name is module-qualified (Optional<string.string>), an arm's is as a parameter's.
+export function sheet_type(Syntax type) -> SheetType {
+    SheetType t;
+    const string name = type.name();
+    const bool optional = starts_with(name, "Optional<"), fallible = starts_with(name, "Result<");
+    if (optional || fallible) {
+        t = sheet_type(type.field_type(1));
+        t.optional = optional;
+        t.fallible = fallible;
+        return t;
+    }
+    for KIND_NAMES : k {
+        if (name == k.reflected) {
+            t.kind = k.kind;
+            t.written = k.written;
+        }
+    }
+    return t;
+}
+
+export function is_parameter(const SheetType* t) -> bool {
+    if (t.optional) { return t.kind != SheetKind::none && is_optional(t.kind); }
+    return t.kind != SheetKind::none && t.kind != SheetKind::matrix && !t.fallible;
+}
+
+// Whether a parameter of this kind may be an Optional.
+export function is_optional(SheetKind k) -> bool {
+    switch (k) {
+        case SheetKind::number, SheetKind::whole, SheetKind::flag, SheetKind::text, SheetKind::day, SheetKind::range: return true;
+        case SheetKind::none, SheetKind::numbers, SheetKind::days, SheetKind::number_range, SheetKind::matrix: return false;
+    }
+}
+
+export function is_result(const SheetType* t) -> bool {
+    return t.kind != SheetKind::none && t.kind != SheetKind::number_range && !t.optional;
+}

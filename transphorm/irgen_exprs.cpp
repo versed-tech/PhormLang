@@ -4621,6 +4621,15 @@ bool IRGen::genAssignAutoDeref(const Node& expr, bool isBuiltinCompound) {
     // Auto-deref assignment: write the rvalue into *lhs.
     TypeInfo::ConstPointer valueType = binary.inferredType;
 
+    // A value something owns is moved in, constructed in place or copied by the rule every
+    // other target follows (storeToLValue). Below, a value is only ever copied: so is what a
+    // pointer to a handle points to, which has no copy of its own and which the checker warns of
+    // (checkAssignBetweenPointers).
+    TypeInfo::ConstPointer rhsExprType = getExprType(*binary.right);
+    const bool handleThroughPointer = rhsExprType && rhsExprType->isPointer() &&
+                                      types_.isHandle(valueType) && !types_.isCopyable(valueType);
+    if (!isBuiltinCompound && !types_.movesByCopy(valueType) && !handleThroughPointer) return false;
+
     VReg ptrReg = emitAutoDerefTargetPtr(*binary.left);
 
     // Compound assignment through the auto-deref pointer: *ptr =
@@ -4639,11 +4648,6 @@ bool IRGen::genAssignAutoDeref(const Node& expr, bool isBuiltinCompound) {
 
     // Generate RHS with expected base type
     VReg rhs = genExpr(*binary.right, valueType, NO_REG);
-
-    // Save old *ptr before overwriting so we can destroy its owned
-    // resources after the copy. Without this, `*ptr = func(*ptr)`
-    // (auto-deref form) leaks the old value's heap (e.g. string buf).
-    int32_t oldSlot = emitSaveOldValue(ptrReg, valueType);
 
     // Store through pointer, then deep-copy fields that need it
     bool rhsIsFp = false;
@@ -4670,8 +4674,6 @@ bool IRGen::genAssignAutoDeref(const Node& expr, bool isBuiltinCompound) {
         tagLastAccess(valueType);
     }
 
-    emitDestroySavedValue(oldSlot, valueType);
-
     // Free in the value's OWN class: freeing an XMM vreg through
     // freeGpr corrupts the other file's free list.
     if (rhsIsFp) { freeXmm(rhs); } else { freeGpr(rhs); }
@@ -4688,9 +4690,13 @@ bool IRGen::genAssignConvertingCtor(const Node& expr, TypeInfo::ConstPointer tar
     // Check if RHS needs a converting constructor (e.g., char* literal assigned to string variable).
     // If so, destroy the old value and construct directly in-place -- no temp allocation needed.
     auto rhsExprType = getExprType(*binary.right);
+    // `p = v` through a pointer lvalue: the target is what `p` points to.
+    TypeInfo::ConstPointer lhsExprType = getExprType(*binary.left);
+    const bool throughPointer = lhsExprType && lhsExprType->pointsTo(targetType);
     if (lexeme == sym::OP_ASSIGN && !isPointerAssign && targetType && rhsExprType &&
         rhsExprType != targetType && types_.hasConstructor(targetType) &&
-        (binary.left->kind == NodeKind::IDENTIFIER ||
+        (throughPointer ||
+         binary.left->kind == NodeKind::IDENTIFIER ||
          binary.left->kind == NodeKind::INDEX ||
          binary.left->kind == NodeKind::UNARY ||
          binary.left->kind == NodeKind::MEMBER_ACCESS)) {
@@ -4698,7 +4704,9 @@ bool IRGen::genAssignConvertingCtor(const Node& expr, TypeInfo::ConstPointer tar
         if (ctor) {
             // Get address of the target lvalue
             VReg destReg = NO_REG;
-            if (binary.left->kind == NodeKind::IDENTIFIER) {
+            if (throughPointer) {
+                destReg = emitAutoDerefTargetPtr(*binary.left);
+            } else if (binary.left->kind == NodeKind::IDENTIFIER) {
                 ISymbol name = binary.left->identifier.name;
                 auto lookup = lookupVarOrGlobal(name);
                 // Storage holding the value itself (a slot or a global), or the address of
@@ -4748,7 +4756,7 @@ bool IRGen::genAssignConvertingCtor(const Node& expr, TypeInfo::ConstPointer tar
                 // field-recursive (umap/oset, structs with droppable fields and
                 // no user destructor) has hasDestructor()==false but still owns
                 // resources -- reassigning it must drop the old contents or they
-                // leak. emitSaveOldValue/emitDestroySavedValue handle both user
+                // leak. emitMoveAside/emitDestroySavedValue handle both user
                 // destructors and field-recursive cleanup, exactly as
                 // storeToLValue does; save-first is safe even for a freshly
                 // zero-init'd target (destroying a zeroed value is a no-op).
@@ -4859,6 +4867,9 @@ VReg IRGen::genAssignmentOp(const Node& expr) {
     if (lexeme == sym::OP_ASSIGN || isBuiltinCompound) {
         if (genAssignAutoDeref(expr, isBuiltinCompound)) return targetValue();
     }
+    // Not emitted there, a store through a pointer lvalue is still one into what it points to.
+    if (lexeme == sym::OP_ASSIGN && targetType->pointsTo(binary.inferredType))
+        targetType = binary.inferredType;
 
     // Generate right side value
     // For =@ (pointer assign), don't pass expected type to avoid auto-deref
@@ -4916,14 +4927,9 @@ VReg IRGen::genAssignmentOp(const Node& expr) {
 
     // Store to target - dispatch based on lvalue kind. rhsConstructed tells the
     // store whether the value is an owned temp (move) or a borrow (deep-copy).
-    // rhsMayAlias is the PRECISE self-assignment signal: the RHS is the very same
-    // lvalue expression as the LHS (`x = x`, `arr[i] = arr[i]`, `s.f = s.f`,
-    // `*p = *p`). Only then can the destination alias the source, so only then
-    // must the copy-ctor assignment clone-first. A merely-borrowed RHS (a param,
-    // a different variable, `*slot = value` inside push) is NOT flagged -- an
-    // over-broad flag makes push/freeze clone a transient the materializer then
-    // mishandles.
-    bool rhsMayAlias = astExprEqual(*binary.left, *binary.right);
+    // Only two locals are known to be apart by their names. Any other pair may be one
+    // value under two names, which no comparison of the expressions tells.
+    const bool separate = separateStorage(*binary.left, *binary.right);
     if (kStoreDebug) {
         std::fprintf(stderr,
             "[store] genAssign rhs=%d lvalueKind=%d type='%s' constructed=%d\n",
@@ -4944,7 +4950,7 @@ VReg IRGen::genAssignmentOp(const Node& expr) {
             emit(Instr::mov_rr(value, rhs));
         }
     }
-    storeToLValue(*binary.left, rhs, targetType, rhsConstructed, rhsMayAlias, rhsSlot);
+    storeToLValue(*binary.left, rhs, targetType, rhsConstructed, separate, rhsSlot);
     if (ternaryTempSlot != INT32_MIN) {
         VReg tempAddr = allocGprWord();
         emitFrameAddr(tempAddr, ternaryTempSlot);
@@ -6751,7 +6757,7 @@ void IRGen::emitStoreValueToAddr(VReg addrReg, VReg valueReg,
 
 // See the declaration.
 bool IRGen::emitStoreValueHead(VReg addrReg, VReg valueReg,
-                               TypeInfo::ConstPointer type, bool rhsMayAlias,
+                               TypeInfo::ConstPointer type, bool separate,
                                [[maybe_unused]] OldValuePolicy policy,
                                const char* chain) {
     // The owned-temp move is NOT here: it is a lambda over storeToLValue's
@@ -6761,10 +6767,9 @@ bool IRGen::emitStoreValueHead(VReg addrReg, VReg valueReg,
     // twenty-five are shared.
     if (assignsViaCopyCtor(type)) {
         // Cleanup type WITH a copy ctor (a string element of an Array<string>,
-        // say). The shared helper saves/copies/destroys in place when the RHS
-        // cannot alias, and clones first for a self-assigning `arr[i] = arr[i]`.
+        // say).
         traceStoreArm(chain, "copy-ctor", type);
-        assignCopyCtorValue(addrReg, valueReg, type, rhsMayAlias);
+        assignCopy(addrReg, valueReg, type, separate);
         return true;
     }
     if (emitCopyConstruct(addrReg, valueReg, type)) {
@@ -6839,22 +6844,27 @@ void IRGen::traceStoreArm(const char* chain, const char* arm,
                  type ? type->size : 0);
 }
 
-bool IRGen::emitAssignOwning(VReg destAddr, VReg& valueReg, TypeInfo::ConstPointer type,
-                             bool valueConstructed, bool rhsMayAlias) {
-    if (valueConstructed || rhsMayAlias) {
-        // An owned value is MOVED in; deep-copying it would orphan its buffer. `x = x`
-        // comes here as a clone taken BEFORE the drop, which would otherwise destroy
-        // the source it then copies from. The caller stores it.
-        if (!valueConstructed) valueReg = emitCloneValue(valueReg, type);
+bool IRGen::emitAssignOwning(VReg destAddr, VReg valueReg, TypeInfo::ConstPointer type,
+                             bool valueConstructed, bool separate) {
+    if (valueConstructed) {
+        // An owned value is MOVED in; deep-copying it would orphan its buffer. The
+        // caller stores it.
         emitFieldDestructors(destAddr, 0, type);
         return true;
     }
     // A borrow lives on, so the destination gets its own copy, built straight into
     // place: no temporary to clone into and then move.
-    emitFieldDestructors(destAddr, 0, type);
-    copyValueIntoSlot(destAddr, valueReg, type);
+    assignCopy(destAddr, valueReg, type, separate);
     freeGpr(valueReg);
     return false;
+}
+
+// See the declaration.
+bool IRGen::separateStorage(const Node& a, const Node& b) {
+    if (a.kind != NodeKind::IDENTIFIER || b.kind != NodeKind::IDENTIFIER) return false;
+    const int32_t slotA = ownedHomeSlot(a);
+    const int32_t slotB = ownedHomeSlot(b);
+    return slotA != kNoStackSlot && slotB != kNoStackSlot && slotA != slotB;
 }
 
 // Does `lv` name bytes inside an enum's payload (`e.B`, or `e.B.x` of a struct payload)?
@@ -6873,7 +6883,7 @@ bool IRGen::lvalueIsInEnumPayload(const Node& lv) {
     return false;
 }
 
-void IRGen::storeToLValue(const Node& lvalue, VReg valueReg, TypeInfo::ConstPointer type, bool valueConstructed, bool rhsMayAlias,
+void IRGen::storeToLValue(const Node& lvalue, VReg valueReg, TypeInfo::ConstPointer type, bool valueConstructed, bool separate,
                           int32_t valueOwnedSlot) {
     // A store into an enum payload stays untagged (lvalueIsInEnumPayload).
     struct UntypedStores {
@@ -6907,7 +6917,7 @@ void IRGen::storeToLValue(const Node& lvalue, VReg valueReg, TypeInfo::ConstPoin
     // Counted(v)` would copy the temporary and then destroy it, for nothing.
     auto tryMoveOwnedTempInto = [&](VReg addrReg) -> bool {
         if (!valueConstructed || !type || types_.movesByCopy(type)) return false;
-        emitAssignOwning(addrReg, valueReg, type, valueConstructed, rhsMayAlias);
+        emitAssignOwning(addrReg, valueReg, type, valueConstructed, separate);
         storeThroughPtr(addrReg, valueReg, type);
         consumePending();
         return true;
@@ -6922,12 +6932,20 @@ void IRGen::storeToLValue(const Node& lvalue, VReg valueReg, TypeInfo::ConstPoin
     auto storeThroughAddress = [&](VReg addrReg, const char* chain, OldValuePolicy policy) {
         if (tryMoveOwnedTempInto(addrReg)) {
             traceStoreArm(chain, "move-owned-temp", type);
-        } else if (!emitStoreValueHead(addrReg, valueReg, type, rhsMayAlias, policy, chain)) {
+        } else if (!emitStoreValueHead(addrReg, valueReg, type, separate, policy, chain)) {
             traceStoreArm(chain, "tail", type);
             emitStoreValueToAddr(addrReg, valueReg, type, typeSize, policy, pendingSlot);
         }
         freeGpr(addrReg);
     };
+
+    // `p = v` through a pointer lvalue of any shape: what it points to is a live value, and the
+    // RHS may be that same value.
+    TypeInfo::ConstPointer lvalueType = getExprType(lvalue);
+    if (lvalueType && lvalueType->pointsTo(type)) {
+        storeThroughAddress(emitAutoDerefTargetPtr(lvalue), "AUTODEREF", OldValuePolicy::SaveAndDestroy);
+        return;
+    }
 
     switch (lvalue.kind) {
         case NodeKind::IDENTIFIER: {
@@ -6948,7 +6966,7 @@ void IRGen::storeToLValue(const Node& lvalue, VReg valueReg, TypeInfo::ConstPoin
                 VReg destAddr = storageAddress(info);
                 if (destAddr != NO_REG) {
                     const bool moved = emitAssignOwning(destAddr, valueReg, type,
-                                                        valueConstructed, rhsMayAlias);
+                                                        valueConstructed, separate);
                     freeGpr(destAddr);
                     if (moved) {
                         writeValue(info, valueReg);
@@ -7753,6 +7771,18 @@ VReg IRGen::copyArgumentToTempSlot(const Node& arg, TypeInfo::ConstPointer param
     if (isBorrowed && argByAddress) {
         owned = valueOwned;
         return valueReg;
+    }
+
+    // One owner for a register-carried value too, where a slot has it (an inlined call's
+    // result): the parameter is that slot. Of a copy, a body that takes the value
+    // (`push(v, mk())` empties its `T&&`) or replaces it would leave the slot to drop the
+    // bytes it had.
+    if (isBorrowed && valueOwned != INT32_MIN) {
+        owned = valueOwned;
+        freeGpr(valueReg);
+        VReg ownedAddr = allocGprWord();
+        emitFrameAddr(ownedAddr, valueOwned);
+        return ownedAddr;
     }
 
     // A register-carried OWNED TEMPORARY passed to a borrowed parameter -- `f(mk())`
