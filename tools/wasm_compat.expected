@@ -39,7 +39,7 @@ for_loops_selftest 53
 fp_compare_selftest 4
 fp_default_init_selftest 7
 fp_select_selftest 18
-generics_selftest 168
+generics_selftest 169
 generic_default_ctor_selftest 2
 generic_union_selftest 22
 hash_selftest 50
