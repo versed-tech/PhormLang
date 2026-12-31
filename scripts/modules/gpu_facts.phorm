@@ -12,6 +12,20 @@ import result;
 import fs;
 import cuda;
 
+// Graphics-only clients can import gpu_facts_gl directly to avoid
+// loading the optional CUDA bindings on Intel and AMD machines.
+import gpu_facts_gl;
+export using GraphicsGpuFacts = GlGpuFacts;
+export using GpuGlString = GlStringQuery;
+
+export function gpu_gl_facts(GpuGlString query) -> Result<string, GraphicsGpuFacts> {
+    return gl_gpu_facts(query);
+}
+
+export function gpu_id(const GraphicsGpuFacts* f) -> string {
+    return gl_gpu_id(f);
+}
+
 export struct GpuFacts {
     string name;
     i64 cc_major;

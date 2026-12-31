@@ -3686,7 +3686,7 @@ export struct Window {
     // size, and `swap` blits it into the window.
     Target frame;
     u32 fbo;
-    u32 depthRb;   // X11: the frame's depth-stencil, which the window's config had
+    u32 depthRb;   // Depth-stencil attachment for both X11 and headless frames.
     // Set by `request_close` on a headless surface: nothing else can ask a surface
     // nobody can see to close. An X11 window keeps this in `input.quit`.
     bool quit;
@@ -3744,11 +3744,17 @@ function _glk_queue_cp(X11State* st, int cp) -> void {
 // --- open --------------------------------------------------------------------
 
 export function open(string title, int width, int height) -> GlResult<Window> {
+    return open_egl_core(title,width,height,3,3);
+}
+
+// Linux drivers can return exactly the requested version. Compute clients
+// can request 4.3 without raising the minimum for ordinary GL Kit windows.
+export function open_egl_core(string title, int width, int height, int major, int minor) -> GlResult<Window> {
     if (_glk_mode == _GLK_MODE_UNSET) {
         _glk_mode = _glk_headless_requested() ? _GLK_MODE_HEADLESS : _GLK_MODE_X11;
     }
-    if (_glk_mode == _GLK_MODE_HEADLESS) { return _glk_open_headless(width, height); }
-    return _glk_open_x11(title, width, height);
+    if (_glk_mode == _GLK_MODE_HEADLESS) { return _glk_open_headless(width, height,major,minor); }
+    return _glk_open_x11(title, width, height,major,minor);
 }
 
 // The size a window opens at, which is its surface's too until a render_to block swaps it.
@@ -3760,14 +3766,14 @@ function _glk_size_new(Window* w, int width, int height) -> void {
 }
 
 // No title: a headless surface has no caption to put it in.
-function _glk_open_headless(int width, int height) -> GlResult<Window> {
+function _glk_open_headless(int width, int height, int major, int minor) -> GlResult<Window> {
     Window w;
     _glk_size_new(&w, width, height);
 
     string err;
     if (!_glk_egl_display(&err)) { return GlResult<Window>::error(err); }
 
-    i32<7> xattr = [_EGL_CONTEXT_MAJOR_VERSION, 3, _EGL_CONTEXT_MINOR_VERSION, 3,
+    i32<7> xattr = [_EGL_CONTEXT_MAJOR_VERSION, major, _EGL_CONTEXT_MINOR_VERSION, minor,
                     _EGL_CONTEXT_OPENGL_PROFILE_MASK, _EGL_CONTEXT_OPENGL_CORE_PROFILE_BIT,
                     _EGL_NONE];
     // JOINS THE SHARE GROUP AT CREATION -- EGL's share argument is wglShareLists
@@ -3776,7 +3782,7 @@ function _glk_open_headless(int width, int height) -> GlResult<Window> {
     w.ctx =@ eglCreateContext(_glk_eglDisplay, _glk_eglConfig, _glk_shareRoot,
                               begin(xattr));
     if (w.ctx ==@ null) {
-        return GlResult<Window>::error(_glk_egl_error("eglCreateContext(GL 3.3 core)"));
+        return GlResult<Window>::error(_glk_egl_error(`eglCreateContext(GL {major}.{minor} core)`));
     }
     ++_glk_shareRefs;
     if (_glk_shareRoot ==@ null) { _glk_shareRoot =@ w.ctx; }
@@ -3787,21 +3793,13 @@ function _glk_open_headless(int width, int height) -> GlResult<Window> {
 
     if (!_glk_prepare_gl(&w, &err)) { return GlResult<Window>::error(err); }
 
-    GlResult<Target> fr = target(width, height);
-    if (fr.tag == GlResult<Target>::error) {
-        return GlResult<Window>::error(`headless framebuffer: {fr.error}`);
-    }
-    w.frame = move(fr.ok);
-    w.fbo = w.frame.fbo;
-    _glk_windowFbo = w.fbo;
-    glBindFramebuffer(GL_FRAMEBUFFER, w.fbo);
-    glViewport(0, 0, width, height);
+    if (!_glk_build_frame(&w, width, height, &err)) { return GlResult<Window>::error(err); }
 
     w.ready = true;
     return GlResult<Window>::ok(w);
 }
 
-// --- the X11 window's framebuffer (see Window.frame) ---------------------------
+// --- the Linux window's framebuffer (see Window.frame) -------------------------
 
 // Free the frame. In the window's own context, which the caller has made current: an
 // FBO is a container object and means nothing in another one.
@@ -3858,7 +3856,7 @@ function _glk_apply_size_hints(Window* w) -> void {
     XSetWMNormalHints(_glk_xdpy, w.xwin, &h);
 }
 
-function _glk_open_x11(string title, int width, int height) -> GlResult<Window> {
+function _glk_open_x11(string title, int width, int height, int major, int minor) -> GlResult<Window> {
     Window w;
     _glk_size_new(&w, width, height);
 
@@ -3934,12 +3932,12 @@ function _glk_open_x11(string title, int width, int height) -> GlResult<Window> 
                                 "clientWindow", w.xwin, "focusWindow", w.xwin, null);
     }
 
-    i32<7> xattr = [_EGL_CONTEXT_MAJOR_VERSION, 3, _EGL_CONTEXT_MINOR_VERSION, 3,
+    i32<7> xattr = [_EGL_CONTEXT_MAJOR_VERSION, major, _EGL_CONTEXT_MINOR_VERSION, minor,
                     _EGL_CONTEXT_OPENGL_PROFILE_MASK, _EGL_CONTEXT_OPENGL_CORE_PROFILE_BIT,
                     _EGL_NONE];
     w.ctx =@ eglCreateContext(_glk_eglDisplay, _glk_eglConfig, _glk_shareRoot, begin(xattr));
     if (w.ctx ==@ null) {
-        return GlResult<Window>::error(_glk_egl_error("eglCreateContext(GL 3.3 core)"));
+        return GlResult<Window>::error(_glk_egl_error(`eglCreateContext(GL {major}.{minor} core)`));
     }
     ++_glk_shareRefs;
     if (_glk_shareRoot ==@ null) { _glk_shareRoot =@ w.ctx; }
