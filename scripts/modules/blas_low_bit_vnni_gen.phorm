@@ -221,14 +221,15 @@ function q8_kernel_src(i64 inputs) -> string {
 
 // NVFP4: over `blocks` packed blocks, 8 rows of 64 numbers each: a register of the rows' scales, unpacked by the caller,
 // then two registers for each group of 16, the low four bits of a byte 8 numbers before its high four. A shuffle makes
-// a code its number in halves, plus 12. One step of acc for each group: the scales' product is exact, d rounds it.
+// a code its number in halves, plus 12, which makes it unsigned; an input group's `starts` takes the 12s off again. One
+// step of acc for each group.
 //
 // ymm0-3 each input's acc, 4-7 its isum, 8 and 9 the weights, 10 the mask, 11 the shuffle, 12 an input's numbers,
 // 13 a group's scales, 14 and 15 a step's.
 function fp4_kernel_src(i64 inputs) -> string {
     string s;
     s << "function vnni_fp4_packed_" << inputs << "(const u8* w, const VnniFp4Packed* scales, i64 blocks, "
-      << "const VnniFp4Input* x, i64 xrow, float* acc) -> void {\n"
+      << "const u8* x, i64 xrow, float* acc) -> void {\n"
       << "    #asm in(rcx, w), in(rdx, scales), in(r8, x), in(r9, xrow), in(r10, blocks), in(rbx, acc), in(r11, &VNNI_FP4[0]),\n"
       << "         clobber(rax, rsi, rdi, r12, r13, xmm0, xmm1, xmm2, xmm3, xmm4, xmm5, xmm6, xmm7, xmm8, xmm9, xmm10,\n"
       << "                 xmm11, xmm12, xmm13, xmm14, xmm15, memory)\n    {\n"
@@ -238,7 +239,7 @@ function fp4_kernel_src(i64 inputs) -> string {
     s << "    XOR eax, eax;\n  block:\n";
     for 0..i64(4) : g {
         for 0..inputs : i {
-            s << "    VBROADCASTSS ymm" << 4 + i << ", [" << INPUT_REGS[i] << " + rax + " << 64 + 4 * g << "];\n";
+            s << "    VBROADCASTSS ymm" << 4 + i << ", [" << INPUT_REGS[i] << " + rax + " << 68 + 4 * g << "];\n";
         }
         for 0..i64(2) : t {
             const i64 at = 32 * (1 + 2 * g + t);
@@ -247,15 +248,15 @@ function fp4_kernel_src(i64 inputs) -> string {
               << "    VPSHUFB ymm8, ymm11, ymm8;\n    VPSHUFB ymm9, ymm11, ymm9;\n";
             for 0..inputs : i {
                 for 0..i64(2) : half {
-                    s << "    VBROADCASTSS ymm12, [" << INPUT_REGS[i] << " + rax + " << 16 * g + 8 * half + 4 * t << "];\n"
+                    s << "    VBROADCASTSS ymm12, [" << INPUT_REGS[i] << " + rax + " << 4 + 16 * g + 8 * half + 4 * t << "];\n"
                       << "    VPDPBUSD ymm" << 4 + i << ", ymm" << 8 + half << ", ymm12;\n";
                 }
             }
         }
         s << "    VMOVUPS ymm13, [rdx + " << 32 * g << "];\n";
         for 0..inputs : i {
-            s << "    VBROADCASTSS ymm14, [" << INPUT_REGS[i] << " + rax + " << 80 + 4 * g << "];\n"
-              << "    VBROADCASTSS ymm15, [" << INPUT_REGS[i] << " + rax + 96];\n"
+            s << "    VBROADCASTSS ymm14, [" << INPUT_REGS[i] << " + rax + " << 84 + 4 * g << "];\n"
+              << "    VBROADCASTSS ymm15, [" << INPUT_REGS[i] << " + rax];\n"
               << "    VMULPS ymm14, ymm14, ymm13;\n    VMULPS ymm14, ymm14, ymm15;\n"
               << "    VCVTDQ2PS ymm" << 4 + i << ", ymm" << 4 + i << ";\n"
               << "    VFMADD231PS ymm" << i << ", ymm" << 4 + i << ", ymm14;\n";
@@ -296,7 +297,7 @@ export function packed_kernels() -> Syntax {
                         "w, scales, x, xrow, sums, sums_row, acc"));
     push(keep, pick_src("vnni_q8_packed","const u8* w, i64 blocks, const u8* x, i64 xrow, float* acc",
                         "w, blocks, x, xrow, acc"));
-    push(keep, pick_src("vnni_fp4_packed", "const u8* w, const VnniFp4Packed* scales, i64 blocks, const VnniFp4Input* x, i64 xrow, float* acc",
+    push(keep, pick_src("vnni_fp4_packed", "const u8* w, const VnniFp4Packed* scales, i64 blocks, const u8* x, i64 xrow, float* acc",
                         "w, scales, blocks, x, xrow, acc"));
     char*[] srcs;
     for 0..len(keep) : i { push(srcs, data(&keep[i])); }

@@ -316,15 +316,6 @@ export function vnni_q6_packed_scales(const u8* w, VnniQ6Packed* s) -> void {
 // A packed NVFP4 block's scales over 256, unpacked for its 8 rows: group j's eight, a row each, from 8 j.
 export struct VnniFp4Packed { float<32> scales; }
 
-// An NVFP4 input block unpacked. Weights and inputs are counted in halves, the weights with 12 added, which makes them
-// unsigned. A group's sum starts at -12 times the sum of its inputs, which takes the 12 off again.
-export struct VnniFp4Input {
-    i8<64> halves;                          // each number without its scale, times 2
-    i32<4> starts;
-    float<4> scales;                        // times 64
-    float d;                                // the block's own
-}
-
 // Shuffles, 16 bytes each, and numbers: a code's number in halves, plus 12; the first two bytes of each of four
 // words, one after another as 16-bit numbers; 12 in every byte; 0x7F in every byte; 15 in every byte.
 export const auto VNNI_FP4 = [u8(12), 13, 14, 15, 16, 18, 20, 24, 12, 11, 10, 9, 8, 6, 4, 0,
@@ -372,12 +363,12 @@ export function vnni_fp4_packed_scales(const u8* w, i64 blocks, VnniFp4Packed* s
     }
 }
 
-// `blocks` input blocks from x unpacked.
-export function vnni_fp4_inputs(const u8* x, i64 blocks, VnniFp4Input* out) -> void {
-    const float up = 16384.0f;              // 64, and 256 for the 16-bit float
-    #asm in(rcx, x), in(r8, blocks), in(rdx, out), in(r9, &VNNI_FP4[0]), in(rbx, &up),
-         clobber(rax, r10, r11, xmm0, xmm1, xmm2, xmm3, xmm4, xmm5, xmm6, xmm7, xmm8, xmm9, memory) {
-        MOV  rax, rcx;
+// `blocks` input blocks (blas_low_bit's LowBitFp4Input, 100 bytes) from the NVFP4 blocks that are their last 36 bytes:
+// the numbers in halves, each group's sum times -12, the scales times 64, and `d`.
+export function vnni_fp4_open(u8* out, i64 blocks, float d) -> void {
+    const float<2> given = [16384.0f, d];   // 64, and 256 for the 16-bit float
+    #asm in(rdx, out), in(r8, blocks), in(r9, &VNNI_FP4[0]), in(rbx, &given[0]),
+         clobber(rax, r10, r11, xmm0, xmm1, xmm2, xmm3, xmm4, xmm5, xmm6, xmm7, xmm8, xmm9, xmm10, memory) {
         MOV  r10, rdx;
         MOV  r11, r8;
         VBROADCASTI128 ymm4, [r9];
@@ -385,8 +376,10 @@ export function vnni_fp4_inputs(const u8* x, i64 blocks, VnniFp4Input* out) -> v
         VBROADCASTI128 ymm6, [r9 + 64];
         VPXOR ymm7, ymm7, ymm7;
         VBROADCASTSS xmm8, [rbx];
+        MOV  eax, [rbx + 4];
       fp4_input:
-        VMOVDQU ymm0, [rax + 8];            // eight bytes a group
+        VPMOVZXBD xmm10, [r10 + 64];        // the scales
+        VMOVDQU ymm0, [r10 + 68];           // eight bytes a group
         VPSRLW ymm1, ymm0, 4;
         VPAND ymm0, ymm0, ymm6;
         VPAND ymm1, ymm1, ymm6;
@@ -396,12 +389,12 @@ export function vnni_fp4_inputs(const u8* x, i64 blocks, VnniFp4Input* out) -> v
         VPSHUFB ymm3, ymm4, ymm3;
         VPSUBB ymm0, ymm2, ymm5;
         VPSUBB ymm1, ymm3, ymm5;
-        VMOVDQU [r10], xmm0;
-        VMOVDQU [r10 + 16], xmm1;
+        VMOVDQU [r10 + 4], xmm0;
+        VMOVDQU [r10 + 20], xmm1;
         VEXTRACTI128 xmm0, ymm0, 1;
         VEXTRACTI128 xmm1, ymm1, 1;
-        VMOVDQU [r10 + 32], xmm0;
-        VMOVDQU [r10 + 48], xmm1;
+        VMOVDQU [r10 + 36], xmm0;
+        VMOVDQU [r10 + 52], xmm1;
         // each group's sum of its numbers + 12, less 192, times -12
         VPSADBW ymm2, ymm2, ymm7;
         VPSADBW ymm3, ymm3, ymm7;
@@ -419,22 +412,19 @@ export function vnni_fp4_inputs(const u8* x, i64 blocks, VnniFp4Input* out) -> v
         VMOVD xmm9, r9d;
         VPBROADCASTD xmm9, xmm9;
         VPSUBD xmm0, xmm9, xmm0;
-        VMOVDQU [r10 + 64], xmm0;
-        VPMOVZXBD xmm0, [rax + 4];          // the scales
+        VMOVDQU [r10 + 68], xmm0;
         MOV  r9d, 127;
         VMOVD xmm9, r9d;
         VPBROADCASTD xmm9, xmm9;
-        VPAND xmm0, xmm0, xmm9;
+        VPAND xmm0, xmm10, xmm9;
         VPCMPEQD xmm1, xmm0, xmm9;
         VPANDN xmm0, xmm1, xmm0;
         VPSLLD xmm0, xmm0, 7;
         VPACKUSDW xmm0, xmm0, xmm0;
         VCVTPH2PS xmm0, xmm0;
         VMULPS xmm0, xmm0, xmm8;
-        VMOVUPS [r10 + 80], xmm0;
-        MOV  r9d, [rax];
-        MOV  [r10 + 96], r9d;
-        ADD  rax, 40;
+        VMOVUPS [r10 + 84], xmm0;
+        MOV  [r10], eax;
         ADD  r10, 100;
         SUB  r11, 1;
         JNZ  fp4_input;

@@ -21,11 +21,11 @@
 //          acc = acc - (dmin * dx) * float(msum), msum = sum over groups of mn * sum(q)
 //   Q5_K   as Q4_K
 //   Q6_K   acc = acc + (dw * dx) * float(isum),   isum = sum over groups of sc * sum((code - 32) * q)
-//   NVFP4  acc = acc + ((sw * sx) * d) * sum(code * q), a step for each 16 numbers
+//   NVFP4  acc = acc + ((sw / 256 * t) * d) * float(isum), isum = sum(2 * code * q), a step for each 16 numbers
 //
-// An input for NVFP4 weights is rounded to 4-bit floats as they are: a block is d (float), the same in all of a
-// row's blocks, and an NVFP4 block of the row's numbers over d. d is the row's largest magnitude over 2688
-// (low_bit_inputs) or a given number (low_bit_inputs_fp4).
+// An input block for NVFP4 weights is a LowBitFp4Input. Its numbers are rounded to 4-bit floats as the weights
+// are, over the row's largest magnitude / 2688 (low_bit_inputs) or a given number (low_bit_inputs_fp4), or to
+// 8 bits with a scale for each 16 (low_bit_inputs_fp4_s8). The products take either at the same speed.
 import array;
 import math;            // fabs, fma, round, roundeven
 import memory;          // bit_cast
@@ -67,7 +67,13 @@ export const i64 LOW_BIT_FP4_GROUP_LEN = 16;
 
 const i64 FP4_LEN = 64;
 const i64 FP4_BYTES = 36;
-const i64 FP4_INPUT_BYTES = 40;     // a float, then the block
+const i64 FP4_INPUT_BYTES = 100;
+const i64 FP4_INPUT_CODES = 64;     // where a block of 4-bit floats waits to be opened
+const float FP4_S8_LEAST = 1.0e-30f;    // 16 numbers all smaller are 0 in 8 bits: 127 over them might not fit a float
+
+// 64 numbers of an input for NVFP4 weights: number e is q[e] * (t[e / 16] / 128) * d. A group's `starts` is -12
+// times the sum of its q, for the kernels that add 12 to a weight.
+export struct LowBitFp4Input { float d; i8<64> q; i32<4> starts; float<4> t; }
 
 export function low_bit_name(LowBit kind) -> const char* {
     switch (kind) {
@@ -777,7 +783,99 @@ function encode_fp4_blocks(const float* x, i64 blocks, float scale, u8* out, i64
         VZEROUPPER;
     }
 }
+
+// encode_fp4_s8_row's numbers: the sign's bit, 127, 128 / 127, the smallest number that is not taken for 0, 128 in
+// every byte.
+const auto FP4_S8_NUMBERS = [bit_cast<float>(u32(0x80000000)), 127.0f, 128.0f / 127.0f, FP4_S8_LEAST,
+                             bit_cast<float>(u32(0x80808080))];
+
+// Blocks of 64 finite numbers in 8 bits, each group of 16 over its largest magnitude / 127 and a tie to the even one.
+function encode_fp4_s8_row(const float* x, i64 blocks, u8* out) -> void {
+    if (blocks <= 0) { return; }
+    #asm in(rcx, x), in(rdx, out), in(r8, blocks), in(r9, &FP4_S8_NUMBERS[0]),
+         clobber(rax, rsi, r10, r11, r12, xmm0, xmm1, xmm2, xmm3, xmm4, xmm6, xmm7, xmm8, xmm9, xmm10, xmm11, memory)
+    {
+        MOV  rax, rcx;
+        MOV  r12, rdx;
+        MOV  r10, r8;
+        VPXOR xmm6, xmm6, xmm6;
+        VBROADCASTSS xmm7, [r9 + 16];
+        VMOVSS xmm8, [r9 + 12];
+        VBROADCASTSS ymm9, [r9];
+        VMOVSS xmm10, [r9 + 4];
+        VMOVSS xmm11, [r9 + 8];
+      s8_block:
+        MOV  dword [r12], 1065353216;       // d, 1
+        XOR  r11d, r11d;
+      s8_group:
+        VMOVUPS ymm0, [rax];
+        VMOVUPS ymm1, [rax + 32];
+        VANDNPS ymm2, ymm9, ymm0;
+        VANDNPS ymm3, ymm9, ymm1;
+        VMAXPS ymm2, ymm2, ymm3;
+        VEXTRACTF128 xmm3, ymm2, 1;
+        VMAXPS xmm2, xmm2, xmm3;
+        VSHUFPS xmm3, xmm2, xmm2, 14;
+        VMAXPS xmm2, xmm2, xmm3;
+        VSHUFPS xmm3, xmm2, xmm2, 1;
+        VMAXSS xmm2, xmm2, xmm3;            // the largest magnitude
+        VCMPPS xmm4, xmm8, xmm2, 2;
+        VANDPS xmm2, xmm2, xmm4;
+        VMAXSS xmm3, xmm2, xmm8;
+        VDIVSS xmm3, xmm10, xmm3;
+        VANDPS xmm3, xmm3, xmm4;            // 127 over it, or 0 where it counts as 0
+        VMULSS xmm2, xmm2, xmm11;
+        VMOVSS [r12 + r11 + 84], xmm2;
+        VBROADCASTSS ymm3, xmm3;
+        VMULPS ymm0, ymm0, ymm3;
+        VMULPS ymm1, ymm1, ymm3;
+        VCVTPS2DQ ymm0, ymm0;
+        VCVTPS2DQ ymm1, ymm1;
+        VPACKSSDW ymm0, ymm0, ymm1;
+        VPERMPD ymm0, ymm0, 216;
+        VEXTRACTI128 xmm1, ymm0, 1;
+        VPACKSSWB xmm0, xmm0, xmm1;
+        VMOVDQU [r12 + r11 * 4 + 4], xmm0;
+        VPXOR xmm0, xmm0, xmm7;             // each + 128, whose sums of 8 are quick to take
+        VPSADBW xmm0, xmm0, xmm6;
+        VPSHUFD xmm1, xmm0, 78;
+        VPADDD xmm0, xmm0, xmm1;
+        VMOVD esi, xmm0;
+        SUB  esi, 2048;
+        IMUL esi, esi, -12;
+        MOV  [r12 + r11 + 68], esi;
+        ADD  rax, 64;
+        ADD  r11, 4;
+        CMP  r11, 16;
+        JNE  s8_group;
+        ADD  r12, 100;
+        SUB  r10, 1;
+        JNZ  s8_block;
+        VZEROUPPER;
+    }
+}
 #else
+function encode_fp4_s8_row(const float* x, i64 blocks, u8* out) -> void {
+    for 0..blocks * LOW_BIT_FP4_GROUPS : at {
+        const float* v = x +@ at * LOW_BIT_FP4_GROUP_LEN;
+        LowBitFp4Input* block = out +@ at / LOW_BIT_FP4_GROUPS * FP4_INPUT_BYTES;
+        const i64 g = at % LOW_BIT_FP4_GROUPS;
+        float top = 0.0f;
+        for 0..LOW_BIT_FP4_GROUP_LEN : e { top = fmax(top, fabs(v[e])); }
+        if (top < FP4_S8_LEAST) { top = 0.0f; }
+        const float times = top > 0.0f ? 127.0f / top : 0.0f;
+        i32 sum = 0;
+        for 0..LOW_BIT_FP4_GROUP_LEN : e {
+            const i32 q = i32(roundeven(v[e] * times));
+            block.q[g * LOW_BIT_FP4_GROUP_LEN + e] = i8(q);
+            sum += q;
+        }
+        block.d = 1.0f;
+        block.starts[g] = -12 * sum;
+        block.t[g] = top * (128.0f / 127.0f);
+    }
+}
+
 function fp4_largest(const float* x, i64 blocks) -> float {
     float top = 0.0f;
     for 0..blocks * FP4_LEN : i { top = fmax(top, fabs(x[i])); }
@@ -851,9 +949,33 @@ function encode_k_row(const float* x, i64 k, u8* out) -> void {
     for 0..k / K_LEN : b { encode_k_input(x +@ b * K_LEN, out +@ b * K_INPUT_BYTES); }
 }
 
+// Input blocks of d = `scale` from the NVFP4 blocks that are their last bytes.
+function open_fp4_blocks(u8* out, i64 blocks, float scale) -> void {
+    #if (#defined(X86_HAS_AVXVNNI) && !#defined(LOW_BIT_PLAIN))
+        if (blocks > 0) { vnni_fp4_open(out, blocks, scale); }
+    #else
+        for 0..blocks : b {
+            LowBitFp4Input* to = out +@ b * FP4_INPUT_BYTES;
+            u8<FP4_BYTES> from = noinit;
+            memcpy(&from[0], u8*(to) +@ FP4_INPUT_CODES, FP4_BYTES);
+            to.d = scale;
+            for 0..LOW_BIT_FP4_GROUPS : g {
+                i32 sum = 0;
+                for g * LOW_BIT_FP4_GROUP_LEN..(g + 1) * LOW_BIT_FP4_GROUP_LEN : e {
+                    const i32 halves = low_bit_fp4_halves(&from[0], e);
+                    to.q[e] = i8(halves);
+                    sum += halves;
+                }
+                to.starts[g] = -12 * sum;
+                to.t[g] = 64.0f * low_bit_fp4_scale(from[g]);
+            }
+        }
+    #endif
+}
+
 function encode_fp4_row(const float* x, i64 blocks, float scale, u8* out) -> void {
-    for 0..blocks : b { store_u32(out +@ b * FP4_INPUT_BYTES, bit_cast<u32>(scale)); }
-    encode_fp4_blocks(x, blocks, scale, out +@ 4, FP4_INPUT_BYTES);
+    encode_fp4_blocks(x, blocks, scale, out +@ FP4_INPUT_CODES, FP4_INPUT_BYTES);
+    open_fp4_blocks(out, blocks, scale);
 }
 
 // x's m rows of k numbers, compressed for weights of `kind`, into out (m rows of
@@ -888,6 +1010,20 @@ export function low_bit_inputs_fp4(const float* x, i64 m, i64 k, float scale, u8
         return Result<string, i64>::error(e);
     }
     for 0..m : i { encode_fp4_row(x +@ i * k, k / FP4_LEN, scale, out +@ i * row); }
+    return Result<string, i64>::ok(m * row);
+}
+
+// low_bit_inputs for NVFP4 weights with the numbers rounded to 8 bits instead: much nearer to what they were, for
+// products as fast. Each 16 are whole numbers up to 127 times their largest magnitude / 127, and 0 where that is
+// below 1e-30.
+export function low_bit_inputs_fp4_s8(const float* x, i64 m, i64 k, u8* out) -> i64! {
+    const i64 row = low_bit_input_row_bytes(LowBit::nvfp4, k)!;
+    if (m < 0) {
+        string e = "low_bit_inputs_fp4_s8: ";
+        e << m << " rows";
+        return Result<string, i64>::error(e);
+    }
+    encode_fp4_s8_row(x, m * k / FP4_LEN, out);
     return Result<string, i64>::ok(m * row);
 }
 
@@ -957,20 +1093,15 @@ function ref_dot_q6_k(const u8* x, const u8* w, i64 blocks) -> float {
     return acc;
 }
 
-// The products of 16 codes add up to a whole number of quarters, and a product of two scales fits a float.
 function ref_dot_fp4(const u8* x, const u8* w, i64 blocks) -> float {
     float acc = 0.0f;
     for 0..blocks : b {
-        const u8* xb = x +@ (b * FP4_INPUT_BYTES + 4);
+        const LowBitFp4Input* in_ = x +@ b * FP4_INPUT_BYTES;
         const u8* wb = w +@ b * FP4_BYTES;
-        const float dx = load_f32(xb -@ 4);
         for 0..LOW_BIT_FP4_GROUPS : g {
             i32 isum = 0;
-            for 0..LOW_BIT_FP4_GROUP_LEN : e {
-                const i64 at = g * LOW_BIT_FP4_GROUP_LEN + e;
-                isum += low_bit_fp4_halves(wb, at) * low_bit_fp4_halves(xb, at);
-            }
-            acc = fma(float(isum) * 0.25f, low_bit_fp4_scale(wb[g]) * low_bit_fp4_scale(xb[g]) * dx, acc);
+            for g * LOW_BIT_FP4_GROUP_LEN..(g + 1) * LOW_BIT_FP4_GROUP_LEN : e { isum += low_bit_fp4_halves(wb, e) * i32(in_.q[e]); }
+            acc = fma(isum, low_bit_fp4_scale(wb[g]) * (1.0f / 256.0f) * in_.t[g] * in_.d, acc);
         }
     }
     return acc;
@@ -1411,11 +1542,7 @@ const i64 FP4_BLOCKS_AT_ONCE = 8;
 
 function packed_fp4_rows(const u8* xq, i64 m, const u8* w, i64 blocks, float* y, i64 ldy, i64 from, i64 to) -> void {
     if (m * blocks == 0) { return; }
-    VnniFp4Input[] inputs;
-    resize(inputs, size_t(m * blocks));
-    vnni_fp4_inputs(xq, m * blocks, &inputs[0]);
-    const i64 xrow = blocks * i64(sizeof<VnniFp4Input>());
-    const VnniFp4Input* xp = &inputs[0];
+    const i64 xrow = blocks * FP4_INPUT_BYTES;
     by_sets(m, y, ldy, from, to, closure(i64 r, i64 sets, float* acc) -> void {
         VnniFp4Packed<FP4_BLOCKS_AT_ONCE> scales = noinit;
         for (i64 b = 0; b < blocks; b += FP4_BLOCKS_AT_ONCE) {
@@ -1424,7 +1551,7 @@ function packed_fp4_rows(const u8* xq, i64 m, const u8* w, i64 blocks, float* y,
                 const u8* wb = w +@ ((r + s * PACKED_ROWS) * blocks + b * PACKED_ROWS) * FP4_BYTES;
                 vnni_fp4_packed_scales(wb, some, &scales[0]);
                 for (i64 i = 0; i < m; i += PACKED_INPUTS) {
-                    vnni_fp4_packed(inputs_at_once(m - i), wb, &scales[0], some, xp +@ (i * blocks + b), xrow,
+                    vnni_fp4_packed(inputs_at_once(m - i), wb, &scales[0], some, xq +@ (i * blocks + b) * FP4_INPUT_BYTES, xrow,
                                     acc +@ (s * m + i) * PACKED_ROWS);
                 }
             }
