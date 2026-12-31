@@ -659,6 +659,10 @@ public:
     // null when the template does not exist here (the AST is then dropped).
     Node* addGenericCtor(ISymbol genericName, ISymbol module, std::unique_ptr<Node> ctorAst);
     Node* addGenericDtor(ISymbol genericName, ISymbol module, std::unique_ptr<Node> dtorAst);
+    void addParsedGenericDtor(GenericTypeTemplate* tmpl, std::unique_ptr<Node> dtorAst);
+    void pushDtorTemplates(GenericTypeTemplate* tmpl,
+        const FlatMap<ISymbol, TypeInfo::ConstPointer>& bindings,
+        TypeInfo::ConstPointer specialized, size_t first);
 
     // Deferred generic bodies. A generic imported from a pmod keeps
     // its declaration; its body stays serialized until something needs it. `ctx` decodes it

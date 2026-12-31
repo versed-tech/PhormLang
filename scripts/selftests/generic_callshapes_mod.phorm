@@ -6,6 +6,16 @@
 // failed, which is how the gap survived.
 import array;
 import omap;
+import string;
+
+// Aliases can create both specializations before the destructor is parsed.
+// The generated string-field teardown must still call the user body once.
+export struct<T> LateDrop { string label; T value; int* drops; }
+export using LateInt = LateDrop<int>;
+export using LateDouble = LateDrop<double>;
+destructor<T> LateDrop<T> {
+    if (this.drops !=@ null && this.label == "armed") { *this.drops += 1; }
+}
 
 // A type param that the parameters cannot infer: K appears nowhere in the argument list, so
 // explicit type arguments are the ONLY way to call this at all.

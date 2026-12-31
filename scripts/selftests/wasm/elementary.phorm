@@ -15,6 +15,12 @@ export function right64(u64 x, int n) -> u64 { return x >> n; }
 export function signed32(int x, int n) -> int { return x >> n; }
 export function signed64(i64 x, int n) -> i64 { return x >> n; }
 export function fixed32(int x) -> int { return x >> 7; }
+export function high_nibble(int x) -> int { return u8(x) >> 4; }
+export function promoted_shift(int x,int n) -> int { return u8(x) << n; }
+export function byte_shift(int x,int n) -> int { return u8(x) << u8(n); }
+export function half_shift(int x,int n) -> int { return u16(x) >> u16(n); }
+export function signed_byte(int x,int n) -> int { return i8(x) >> i8(n); }
+export function signed_half(int x) -> int { return i16(x) >> 5; }
 export function fixed64(i64 x) -> i64 { return x >> 39; }
 export function fused(double a, double b, double c) -> double { return fma(a,b,c); }
 export function fused32_test(float a, float b, float c) -> float { return fma(a,b,c); }

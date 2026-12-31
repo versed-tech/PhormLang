@@ -1929,15 +1929,22 @@ struct Body {
         }
         case Op::SHL_RR: case Op::SHR_RR: case Op::SHR_RI:
         case Op::SAR_RR: case Op::SAR_RI: {
-            if (in.size != 4 && in.size != 8) fail("unsupported shift width");
+            if (in.size != 1 && in.size != 2 && in.size != 4 && in.size != 8) fail("unsupported shift width");
             const bool wide = in.size == 8;
             get(in.rs1, wide);
+            // Narrow registers can contain unrelated high bits. Extend before
+            // shifting right, retaining Wasm's usual five-bit i32 count mask.
+            if (in.size < 4) {
+                if (op == Op::SAR_RR || op == Op::SAR_RI) code.byte(in.size == 1 ? 0xc0 : 0xc1);
+                else if (op != Op::SHL_RR) { code.constant(in.size == 1 ? 255 : 65535); code.byte(0x71); }
+            }
             if (op != Op::SHR_RI && op != Op::SAR_RI) get(in.rs2, wide);
             else if (wide) { code.byte(0x42); code.literal(in.imm); }
             else code.constant(int32_t(in.imm));
             if (op == Op::SHL_RR) code.byte(wide ? 0x86 : 0x74);
             else if (op == Op::SAR_RR || op == Op::SAR_RI) code.byte(wide ? 0x87 : 0x75);
             else code.byte(wide ? 0x88 : 0x76);
+            if (in.size < 4 && op == Op::SHL_RR) { code.constant(in.size == 1 ? 255 : 65535); code.byte(0x71); }
             put(in.rd, wide);
             return;
         }
