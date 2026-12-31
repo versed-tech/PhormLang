@@ -28,6 +28,8 @@ struct ComptimeDefine {
 
 class ComptimeDefineRegistry {
 public:
+    // Built from the flags at its first use, so a program that links the compiler and has a
+    // main of its own (an AOT image calling `compile`) has PLATFORM and the target's defines.
     static ComptimeDefineRegistry& instance();
 
     // Apply one `NAME` or `NAME=value` spec; last wins per name. Value type is
@@ -38,7 +40,7 @@ public:
 
     // Clear, define the host's PLATFORM and the target's defines, then replay
     // FlagRegistry::instance().rawDefines() (config < CLI order; last wins per name, so a
-    // --define overrides any of them). Call once after FlagRegistry::init(); idempotent.
+    // --define overrides any of them). Call after the flags have changed; idempotent.
     void rebuildFromFlags();
 
     bool                  contains(const std::string& name) const;

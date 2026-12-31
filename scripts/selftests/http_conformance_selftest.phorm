@@ -60,7 +60,12 @@ string g_connect_err = "";
 const int MAX_CONSECUTIVE_CONNECT_FAILS = 10;
 int g_consecutive_connect_fails = 0;
 
-// Send raw bytes, read response with 2-second timeout.
+// How long a client waits for an answer. A request the server cannot complete is closed by the
+// server (read_timeout_ms, below), so no passing case waits this out, and it is long because an
+// interpreted server under ASan takes over 100 ms to answer a 1 KB request.
+const int ANSWER_WAIT_MS = 5000;
+
+// Send raw bytes, read response within ANSWER_WAIT_MS.
 // Returns total bytes read, 0 for timeout/close, -1 for connect failure.
 function send_raw(char* raw_request, u8* buf, size_t buf_size) -> int {
     if (g_consecutive_connect_fails >= MAX_CONSECUTIVE_CONNECT_FAILS) {
@@ -76,12 +81,11 @@ function send_raw(char* raw_request, u8* buf, size_t buf_size) -> int {
     g_consecutive_connect_fails = 0;
 
     size_t raw_len = strlen(raw_request);
-    // Aggressive 100ms recv timeout — in-process server on localhost
-    // responds in microseconds. Any test that hits this timeout is
-    // exercising the "server waits for more bytes that'll never come"
-    // path (truncated requests, TE:chunked with no body, etc.) and
-    // expect_close accepts total==0 from the timeout.
-    set_recv_timeout(sock, 100);
+    // A test of the "server waits for more bytes that'll never come"
+    // path (truncated requests, TE:chunked with no body, etc.) ends
+    // when the server gives up and closes, and expect_close accepts
+    // that total==0.
+    set_recv_timeout(sock, ANSWER_WAIT_MS);
     io_write_all(sock, raw_request, raw_len);
 
     size_t total = 0;
@@ -527,7 +531,7 @@ function test_connection() -> void {
         ++g_fail;
         return;
     }
-    set_recv_timeout(sock, 100);
+    set_recv_timeout(sock, ANSWER_WAIT_MS);
 
     // First request
     char* req1 = "GET / HTTP/1.1\r\nHost: localhost\r\nConnection: keep-alive\r\n\r\n";
@@ -1790,7 +1794,7 @@ function run_server(int port) -> void {
     cfg.bind_address = "127.0.0.1";
     cfg.bound_port =@ &g_port;
     cfg.keep_alive_max = 0;  // unlimited, like in_process_bench
-    // Shorter than the client's 100ms recv timeout in send_raw() — any
+    // Much shorter than the client's ANSWER_WAIT_MS: any
     // request whose body never arrives (TE: chunked with no chunks,
     // truncated headers, etc.) should fail fast rather than wall-timeout
     // the whole suite.

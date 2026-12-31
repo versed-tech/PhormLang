@@ -70,7 +70,11 @@ static ComptimeDefine parseDefineValue(const std::string& val, bool hasValue) {
 }
 
 ComptimeDefineRegistry& ComptimeDefineRegistry::instance() {
-    static ComptimeDefineRegistry reg;
+    static ComptimeDefineRegistry reg = [] {
+        ComptimeDefineRegistry r;
+        r.rebuildFromFlags();
+        return r;
+    }();
     return reg;
 }
 

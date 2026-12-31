@@ -252,33 +252,60 @@ export function incomparable_mark(string reason) -> string {
     panic(`incomparable_mark: unknown reason '{reason}'`);
 }
 
-// Live CPU turbo ratio via the perf counter (100 == base, >100 == turbo), read
-// SEVERAL TIMES a second apart: `hi` and `lo` receive the extremes.
+// The clock of the CPUs of `cpus` (0: those this process may run on) via the perf counter
+// (100 == base, >100 == turbo), read SEVERAL TIMES a second apart: `hi` receives the highest
+// reading of any CPU, `drift` the most any one of them moved, (highest - lowest) / lowest.
 //
 // A SINGLE SAMPLE CANNOT ANSWER THE QUESTION THE PIN IS ASKED. One instantaneous
-// number, taken at pin time with the machine idle, says nothing about whether the
+// number says nothing about whether the
 // clock then HOLDS -- it cannot tell a
 // pinned clock from one that happened to be passing through base on its way
 // somewhere else. The range can, and it costs one powershell startup either way
 // (the samples come from the same process).
 //
-// Readable WITHOUT admin. ~4s -- called only at pin time, never per-round.
-function _cpu_perf_range(double* lo, double* hi) -> void {
-    lo = 0.0;
+// THE CPUS ARE KEPT BUSY MEANWHILE, by one spinning thread each. An idle CPU's reading wanders
+// under a pin that holds (41 to 69 on the HP, whose busy CPUs all read 81.5), and only a working
+// CPU's clock is the run's.
+//
+// EACH CPU IS COMPARED WITH ITSELF: on a hybrid part the two kinds of core read differently at
+// one steady clock.
+//
+// Readable WITHOUT admin. ~5s -- called only at pin time, never per-round.
+function _cpu_perf_range(u64 cpus, double* hi, double* drift) -> void {
     hi = 0.0;
-    string[] q = ["powershell", "-NoProfile", "-Command",
-        "(Get-Counter '\\Processor Information(_Total)\\% Processor Performance' -MaxSamples 4).CounterSamples | ForEach-Object { $_.CookedValue }"];
-    ProcResult<ProcessResult> r = run(&q, RunOpts());
+    drift = 0.0;
+    string script;
+    script << "$mask = [int64][Diagnostics.Process]::GetCurrentProcess().ProcessorAffinity; "
+           << "$cpus = 0..63 | Where-Object { ($mask -shr $_) -band 1 }; "
+           << "$stop = [hashtable]::Synchronized(@{ now = $false }); "
+           << "$spinners = $cpus | ForEach-Object { $p = [powershell]::Create().AddScript("
+           << "'param($stop) while (-not $stop.now) { for ($i = 0; $i -lt 100000; $i++) {} }').AddArgument($stop); "
+           << "[void]$p.BeginInvoke(); $p }; "
+           << "$counters = $cpus | ForEach-Object { '\\Processor Information(0,' + $_ + ')\\% Processor Performance' }; "
+           << "Get-Counter $counters -MaxSamples 4 | ForEach-Object { $_.CounterSamples } | "
+           << "ForEach-Object { $_.InstanceName + ' ' + $_.CookedValue }; "
+           << "$stop.now = $true";
+    string[] q = ["powershell", "-NoProfile", "-Command", script];
+    RunOpts o = RunOpts();
+    o.affinity_mask = cpus;
+    o.timeout_ms = 60000;
+    ProcResult<ProcessResult> r = run(&q, o);
     if (r.tag != Result<string, ProcessResult>::ok) { return; }
-    bool first = true;
-    for split(bytes_to_string(&r.ok.stdout), '\n') : lv {
-        string t = trim(string(lv));
-        if (empty(t)) { continue; }
-        double v = parse_double_or_zero(t);
+    umap<string, double> lows, highs;   // by CPU, as the counter names it: "0,4"
+    for split(bytes_to_string(&r.ok.stdout), '\n') : line {
+        const string t = trim(string(line));
+        const size_t gap = find(t, ' ');
+        if (gap == NPOS) { continue; }
+        const string cpu = substr(t, 0, gap);
+        const double v = parse_double_or_zero(substr(t, gap + 1));
         if (v <= 0.0) { continue; }
-        if (first || v < lo) { lo = v; }
-        if (first || v > hi) { hi = v; }
-        first = false;
+        if (!contains(lows, cpu) || v < lows[cpu]) { lows[cpu] = v; }
+        if (!contains(highs, cpu) || v > highs[cpu]) { highs[cpu] = v; }
+    }
+    for highs : cpu, top {
+        const double low = lows[cpu];
+        if (top > hi) { hi = *top; }
+        if ((top - low) / low > drift) { drift = (top - low) / low; }
     }
 }
 
@@ -605,14 +632,13 @@ export function powercfg_pin(u64 cpus) -> string {
     //       stop the thread migrating between core classes), not elevate.
     //
     // 3% is deliberately loose. The point is to catch a clock that is plainly
-    // moving, not to certify one that is not -- these samples are taken at IDLE,
-    // so a quiet reading here does not promise a quiet clock under load, and only
-    // the run's own per-row spread can show that.
-    double lo = 0.0;
-    double hi = 0.0;
-    _cpu_perf_range(&lo, &hi);
-    g_turbo_uncapped = (hi > 105.0);
-    g_clock_unsteady = (lo > 0.0) && ((hi - lo) / lo > 0.03);
+    // moving, not to certify one that is not -- these samples are a few seconds
+    // under a light load, so a quiet reading here does not promise a quiet clock
+    // for the whole run, and only the run's own per-row spread can show that.
+    double hi = 0.0, drift = 0.0;
+    _cpu_perf_range(cpus, &hi, &drift);
+    g_turbo_uncapped = hi == 0.0 || hi > 105.0;   // 0: no reading, so nothing shows the cap took
+    g_clock_unsteady = drift > 0.03;
     // Restore token: "<original-scheme> <pinned-plan>". When the pinned plan is a
     // fresh duplicate it differs from the original and restore deletes it.
     return saved + " " + plan;

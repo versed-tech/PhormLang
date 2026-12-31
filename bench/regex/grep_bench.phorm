@@ -1,0 +1,329 @@
+// grep_bench.phorm -- greph, ripgrep and bgrep on the same searches, whole commands timed.
+//
+//   phorm bench/fetch_corpora.phorm                          (writes bench/corpora/logs_48m.txt)
+//   phorm -O2 --aot tools/greph.phorm -o trace/greph.exe
+//   PHORM_MODULES_PATH="scripts/modules;bench" phorm -O2 bench/regex/grep_bench.phorm \
+//       --greph trace/greph.exe --rg PATH --bgrep PATH --tree LLVM \
+//       [--one HEX] [--all HEX] [--rounds N] [--only TEXT] [--unpinned] [--out FILE.md]
+//
+// LLVM is a directory with the LLVM repository's llvm/lib and llvm/include in it (as `git archive`
+// writes them: LF line ends, no .git). Run from the repository root.
+//
+// A time is a whole command's, from its start to its exit, the output going to a file. A round
+// runs each program once, the first one changing from round to round; the table has each program's
+// least time and, in brackets, its median, in ms. Every run's output is compared with ripgrep's,
+// the lines in any order, since each program lists files in an order of its own.
+//
+// "one CPU" rows run on the CPU of `--one` with `-j1`; the others on the CPUs of `--all`, each
+// program choosing its own number of threads. The clock is capped as for the other drivers
+// (`--unpinned`: as it is).
+import algorithm;
+import args;
+import array;
+import fs;
+import os;
+import pipeline;
+import process;
+import string;
+
+#if (PLATFORM == "Windows")
+#from "kernel32" {
+    extern function CreateFileA(const char* path, u32 access, u32 share, void* sa, u32 disposition,
+                                u32 flags, i64 like) -> i64 as _open_file;
+    extern function CloseHandle(i64 h) -> i32 as _close_file;
+    extern function GetStdHandle(i32 which) -> i64 as _std_handle;
+    extern function SetStdHandle(i32 which, i64 h) -> i32 as _set_std_handle;
+}
+
+// Standard output is `path` until this is dropped: a child told to inherit it writes there.
+struct Redirect { i64 file; i64 before; bool ok; }
+function Redirect(const string path) -> Redirect {
+    Redirect r;
+    i64<3> inherited;              // a SECURITY_ATTRIBUTES: its size, no descriptor, inheritable
+    inherited[0] = 24;
+    inherited[2] = 1;
+    // GENERIC_WRITE; share read; CREATE_ALWAYS; FILE_ATTRIBUTE_NORMAL
+    r.file = _open_file(data(path), 0x40000000, 1, begin(inherited), 2, 128, 0);
+    r.before = _std_handle(-11);
+    r.ok = r.file != -1 && _set_std_handle(-11, r.file) != 0;
+    return r;
+}
+destructor Redirect {
+    if (this.ok) { _set_std_handle(-11, this.before); }
+    if (this.file != -1) { _close_file(this.file); }
+}
+#else
+#from "libc.so.6" {
+    extern function open(const char* path, int flags, u32 mode) -> int as _open_file;
+    extern function close(int fd) -> int as _close_file;
+    extern function dup(int fd) -> int as _dup_file;
+    extern function dup2(int from, int to) -> int as _dup_onto;
+}
+
+struct Redirect { int before; bool ok; }
+function Redirect(const string path) -> Redirect {
+    Redirect r;
+    const int file = _open_file(data(path), 0x241, 420);      // O_WRONLY | O_CREAT | O_TRUNC, 0644
+    r.before = _dup_file(1);
+    r.ok = file >= 0 && r.before >= 0 && _dup_onto(file, 1) == 1;
+    if (file >= 0) { _close_file(file); }
+    return r;
+}
+destructor Redirect {
+    if (this.ok) { _dup_onto(this.before, 1); }
+    if (this.before >= 0) { _close_file(this.before); }
+}
+#endif
+
+const auto PROGRAMS = ["greph", "ripgrep", "bgrep"];
+const char* SCRATCH = "trace/grep_bench.out";
+const char* LOG = "bench/corpora/logs_48m.txt";
+const char* SOURCE = "bench/corpora/llvm_48m.txt";
+const char* TINY = "bench/corpora/one_line.txt";
+const size_t SOURCE_BYTES = 48 * 1024 * 1024;
+const double ROW_BUDGET_MS = 6000.0;      // a row past it stops at FEWEST_ROUNDS
+const size_t FEWEST_ROUNDS = 5;
+
+struct Bench {
+    string[] exes;       // in PROGRAMS' order
+    u64 one, all;
+    size_t rounds;
+    string only;         // a row is run when its label holds this
+    string report;
+    int wrong;           // rows in which a run failed or printed something else
+}
+
+const int NOT_RUN = -1;
+
+// One run's wall time in ms; its exit code, or NOT_RUN, into `code`.
+function timed(const string exe, const string[] args, u64 cpus, int* code) -> double {
+    *code = NOT_RUN;
+    string[] argv = [exe];
+    for args : const a { push(argv, *a); }
+    RunOpts o = RunOpts();
+    o.stdin_mode = Stdio::Null;
+    o.stdout_mode = Stdio::Inherit;
+    o.stderr_mode = Stdio::Null;
+    o.affinity_mask = cpus;
+    const Redirect to = SCRATCH;
+    if (!to.ok) { return 0.0; }
+    const u64 t = timer_start();
+    ProcResult<Process> p = start(&argv, o);
+    if (p.tag != ProcResult<Process>::ok) { return 0.0; }
+    const ProcResult<int> ended = wait(&p.ok);
+    const double ms = timer_elapsed_us(t) / 1000.0;
+    if (ended.tag == ProcResult<int>::ok) { *code = ended.ok; }
+    return ms;
+}
+
+// What a run printed, whatever order its lines came in: their number and the sum of their hashes
+// (FNV-1a), `\` as `/` and no `\r`.
+struct Printed { size_t lines; u64 sum; }
+function printed() -> Printed {
+    const u64 START = 14695981039346656037, PRIME = 1099511628211;
+    const string text = must(read_text(SCRATCH));
+    Printed p;
+    u64 h = START;
+    for 0..len(text) : i {
+        const char c = text[i];
+        if (c == '\r') { continue; }
+        if (c == '\n') { ++p.lines; p.sum += h; h = START; continue; }
+        h = (h ^ u8(c == '\\' ? '/' : c)) * PRIME;
+    }
+    p.sum += h;      // a last line without its end
+    return p;
+}
+
+function median_of(const double[] sorted) -> double { return sorted[len(sorted) / 2]; }
+
+function row(Bench* b, const string label, const string[] args, u64 cpus) -> void {
+    if (!empty(b.only) && find(label, b.only) == NPOS) { return; }
+    const size_t n = len(b.exes);
+    double[]<len(PROGRAMS)> times;
+    Printed[]<len(PROGRAMS)> outputs;
+    string wrong;
+    double spent = 0.0;
+    for 0..b.rounds : round {
+        if (round >= FEWEST_ROUNDS && spent > ROW_BUDGET_MS) { break; }
+        for 0..n : k {
+            const size_t e = (round + k) % n;
+            int code;
+            const double ms = timed(b.exes[e], args, cpus, &code);
+            push(times[e], ms);
+            spent += ms;
+            push(outputs[e], printed());
+            // 0 and 1 are answers: a match, and none.
+            if (code != 0 && code != 1) { wrong << ' ' << PROGRAMS[e] << " EXITED WITH " << code << ';'; }
+        }
+    }
+    string line = `| {label} |`;
+    const Printed want = outputs[1][0];
+    for 0..n : e {
+        int differing = 0;
+        for outputs[e] : p { if (p.sum != want.sum || p.lines != want.lines) { ++differing; } }
+        if (differing > 0) {
+            wrong << ' ' << PROGRAMS[e] << " DIFFERS FROM RIPGREP in " << differing << " of " << len(outputs[e]) << ';';
+        }
+        sort(times[e]);
+        line << ' ' << to_fixed(times[e][0], 1) << " (" << to_fixed(median_of(times[e]), 1) << ") |";
+    }
+    line << ' ' << want.lines << " |";
+    if (!empty(wrong)) { line << wrong; ++b.wrong; }
+    print(line);
+    b.report << line << '\n';
+}
+
+function heading(Bench* b, const string text) -> void {
+    string h = `\n## {text}\n\n| |`;
+    for PROGRAMS : p { h << ' ' << *p << " |"; }
+    h << " lines |\n|---|---|---|---|---|";
+    print(h);
+    b.report << h << '\n';
+}
+
+// A `|` inside a table's cell ends the cell.
+function cell(const string pattern) -> string { return replace_all(pattern, "|", "\\|"); }
+
+// The searches of one large file, on one CPU and then on all.
+function file_rows(Bench* b, const char* what, const char* file, const string[][] searches) -> void {
+    for 0..2 : pass {
+        const bool one = pass == 0;
+        heading(b, `{what}, {one ? "one CPU" : "all CPUs"}`);
+        for searches : const s {
+            string label = "`";
+            string[] args;
+            if (one) { push(args, "-j1"); }
+            for *s : const a, i { label << (i > 0 ? " " : "") << cell(*a); push(args, *a); }
+            label << '`';
+            push(args, file);
+            row(b, label, args, one ? b.one : b.all);
+        }
+    }
+}
+
+function tree_rows(Bench* b, const char* what, const string[] roots, const string[][] searches) -> void {
+    heading(b, `{what}, all CPUs`);
+    for searches : const s {
+        string label = "`";
+        string[] args = *s;
+        for *s : const a, i { label << (i > 0 ? " " : "") << cell(*a); }
+        label << '`';
+        for roots : const r { push(args, *r); }
+        row(b, label, args, b.all);
+    }
+}
+
+// The first SOURCE_BYTES of the tree's .cpp and .h files, joined in path order.
+function make_source(const string tree) -> void {
+    if (file_exists(SOURCE)) { return; }
+    string[] paths;
+    for must(walk(tree)) : const e {
+        if (e.is_file && (ends_with(e.path, ".cpp") || ends_with(e.path, ".h"))) {
+            push(paths, replace_all(e.path, "\\", "/"));
+        }
+    }
+    sort(paths);
+    string out;
+    reserve(&out, SOURCE_BYTES + 0x400000);
+    for paths : const p {
+        if (len(out) >= SOURCE_BYTES) { break; }
+        out << must(read_text(*p));
+    }
+    if (len(out) < SOURCE_BYTES) { panic(`{tree} has only {len(out)} bytes of .cpp and .h files`); }
+    must(write_text(SOURCE, substr(out, 0, SOURCE_BYTES)));
+}
+
+function main(int argc, char** argv) -> int {
+    const ArgSpec[] specs = [
+        required(str_opt("greph", '\0', "the greph executable")),
+        required(str_opt("rg", '\0', "the ripgrep executable")),
+        required(str_opt("bgrep", '\0', "the bgrep executable")),
+        required(str_opt("tree", '\0', "a directory holding llvm/lib and llvm/include")),
+        with_default(str_opt("one", '\0', "the CPU of the one-CPU rows, a hex mask"), "4"),
+        with_default(str_opt("all", '\0', "the CPUs of the other rows, a hex mask"), "FFFF"),
+        with_default(int_opt("rounds", '\0', "rounds a row"), "15"),
+        str_opt("only", '\0', "run only the rows whose label holds this"),
+        flag("unpinned", '\0', "leave the clock as it is"),
+        str_opt("out", '\0', "write the tables here too"),
+    ];
+    ArgsResult<ArgResult> parsed = parse_args_strict(args_view(argc, argv), specs);
+    if (parsed.tag != ArgsResult<ArgResult>::ok) {
+        eprint(parsed.error);
+        eprint(format_help("grep_bench", specs));
+        return 2;
+    }
+    const ArgResult* a = &parsed.ok;
+    Bench b;
+    b.exes = [string(get_str(a, "greph").value), string(get_str(a, "rg").value), string(get_str(a, "bgrep").value)];
+    b.one = parse_hex_u64(get_str(a, "one").value);
+    b.all = parse_hex_u64(get_str(a, "all").value);
+    b.rounds = get_int(a, "rounds").value;
+    b.only = get_str(a, "only") ?? "";
+    const string tree = get_str(a, "tree").value;
+    if (!file_exists(LOG)) { eprint(`{LOG} is missing: run bench/fetch_corpora.phorm`); return 2; }
+    make_source(tree);
+    must(write_text(TINY, "import string;\n"));
+
+    const string token = get_flag(a, "unpinned") ? cpu_hold() : powercfg_pin(b.all | b.one);
+    b.report << (turbo_uncapped() ? "Clock not capped.\n" : "Clock capped.\n");
+    print(b.report);
+
+    heading(&b, "One line of text, one CPU");
+    row(&b, "`-c import`", ["-j1", "-c", "import", TINY], b.one);
+
+    const string[][] in_log = [
+        ["-c", "zzzqqq"],
+        ["-c", "PATCH"],
+        ["-c", "-i", "firefox"],
+        ["-c", "Chrome|Firefox|Safari"],
+        ["-c", "(Chrome|Firefox)/1"],
+        ["-c", "(GET|POST) /api/v[0-9]+/users/"],
+        ["-c", "[0-9]+\\.[0-9]+\\.[0-9]+\\.[0-9]+ - carol"],
+        ["-c", "[a-z]+/[0-9]+ HTTP"],
+        ["-c", "(GET|POST|PUT) .*firefox"],
+        ["-c", "[a-z]+[0-9]+[a-z]+[0-9]+"],
+        ["-n", "Safari"],
+        ["-n", "Chrome|Firefox|Safari"],
+        ["-o", "[a-z]+/[a-z]+"],
+        ["-o", "\"[^\"]+\""],
+    ];
+    file_rows(&b, "The 48 MiB access log", LOG, in_log);
+
+    const string[][] in_source = [
+        ["-c", "zzzqqq"],
+        ["-c", "getOperand"],
+        ["-c", "-i", "todo"],
+        ["-c", "TODO|FIXME|XXX"],
+        ["-c", "static (bool|void) \\w+\\("],
+        ["-c", "\\bint \\w+ ="],
+        ["-c", "[A-Z][a-z]+Inst\\b"],
+        ["-c", "^\\s+//"],
+        ["-c", "unsigned .*= 0;"],
+        ["-n", "getOperand"],
+        ["-n", "return (true|false);"],
+        ["-o", "[A-Za-z]+Ptr"],
+    ];
+    file_rows(&b, "48 MiB of LLVM's source", SOURCE, in_source);
+
+    tree_rows(&b, "Phorm's source tree", ["transphorm", "scripts/modules", "conphorm"], [
+        ["-n", "PikeState"],
+        ["-n", "\\bint \\w+ ="],
+        ["-n", "TODO|FIXME"],
+        ["--files"],
+    ]);
+    tree_rows(&b, "LLVM's source tree", [tree], [
+        ["-n", "SelectionDAGISel"],
+        ["-n", "\\bint \\w+ ="],
+        ["-n", "TODO|FIXME"],
+        ["-l", "-i", "copyright"],
+        ["--files"],
+    ]);
+    powercfg_restore(token);
+    if (clock_unsteady()) { b.report << "\nThe clock moved while it was capped.\n"; }
+    const string verdict = `\nRows with a failed run or an output other than ripgrep's: {b.wrong}`;
+    b.report << verdict << '\n';
+    print(verdict);
+    const string out = get_str(a, "out") ?? "";
+    if (!empty(out)) { must(write_text(out, b.report)); }
+    return 0;
+}

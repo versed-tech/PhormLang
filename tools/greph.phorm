@@ -390,13 +390,14 @@ const size_t SAMPLE_BYTES = 65536;
 // A thread's own engine: a search writes to the compiled pattern's DFA cache.
 struct Searcher {
     regex.Re re;
+    const regex.Re* source;   // what `re` is a copy of: never searched with, so any thread can copy it
     regex.CaptureSet caps;
     regex.ReCache cache;
     u8* buf;           // the file being read, reused
     size_t cap;
     i64 file;          // a large file open for this thread, 0 for none
     size_t sampled;    // of SAMPLE_BYTES
-    size_t holding;    // lines of the sample holding the required text
+    size_t holding;    // places in the sample where the required text stands
     size_t stops;      // places in the sample a search has to look closer at
     regex.RequiredPrefix prefix;
     bool prefix_made;
@@ -407,6 +408,12 @@ struct Searcher {
 destructor Searcher {
     free(this.buf);
     if (this.file > 0) { handle_close(this.file); }
+}
+
+// Gives the searcher its own copy of the pattern.
+function take_pattern(Searcher* s, const regex.Re* source) -> void {
+    s.source =@ source;
+    s.re = *source;
 }
 
 // The end of the line's text: before a '\r' that belongs to its line end.
@@ -428,7 +435,8 @@ function line_end(const char* d, size_t from, size_t n) -> size_t {
 // Whether to find d[0, n)'s matching lines by trying each line that holds the text every match
 // contains, rather than by stepping through the matches: whichever has fewer places to look at in
 // the sample. `(GET|POST) /api/v[0-9]+/users/` stops where `GET /api/v` or `POST /api/v` stands,
-// fewer than the lines holding `/api/v`; `[0-9]+ - carol` at every number.
+// fewer than the places holding `/api/v`; `[0-9]+ - carol` at every number. Places and not lines:
+// `(Chrome|Firefox)/1` has two of `/1` in most lines of a log, `HTTP/1.1` the first.
 function tries_lines(Searcher* s, char* d, size_t n) -> bool {
     const string_view needle = required_text(&s.re);
     if (len(needle) == 0) { return false; }
@@ -437,12 +445,13 @@ function tries_lines(Searcher* s, char* d, size_t n) -> bool {
         const size_t left = SAMPLE_BYTES - s.sampled;
         const size_t take = n < left ? n : left;
         const MemmemFinder finder = MemmemFinder(data(&needle), len(needle));
-        for (size_t at = next_required(&s.re, &finder, d, take, 0); at < take;) {
+        // Every place, also those next_required passes over: each ends a run of its scan.
+        for (size_t at = memmem_find(&finder, d, take); at < take;) {
             ++s.holding;
-            const size_t stop = line_end(d, at, take);
-            at = next_required(&s.re, &finder, d, take, stop < take ? stop + 1 : take);
+            at += len(needle);
+            at += memmem_find(&finder, d +@ at, take - at);
         }
-        // One more than the lines settles it.
+        // One more than those settles it.
         const size_t enough = s.holding + 1;
         if (s.stops < enough) { s.stops += search_stops(d, take, s.re, enough - s.stops); }
         s.sampled += take;
@@ -579,7 +588,8 @@ struct Part {
     size_t count;      // the matching lines: len(lines), or counted without making them
     size_t newlines;
     bool binary;       // it holds a NUL
-    string text;       // a streamed part's matching lines, which `lines` then index
+    bool last;         // no part follows whose lines need `newlines`
+    string text;      // a streamed part's matching lines, which `lines` then index
     bool done;         // searched: it can be printed once those before it are
 }
 
@@ -598,12 +608,26 @@ function wants_one(const Options* o) -> bool {
 
 function prints_lines(const Options* o) -> bool { return o.show == Show::Lines || o.show == Show::OnlyMatching; }
 
-function search_part(const Options* o, Searcher* s, char* d, bool numbers, bool walked, Part* p) -> void {
-    char* at = d +@ p.from;
+// `whole`: the part is all of its file.
+function search_part(const Options* o, Searcher* s, char* d, bool numbers, bool walked, bool whole, Part* p) -> void {
+    const size_t HEAD = 4096;
+    const char* at = d +@ p.from;
     const size_t n = p.to - p.from;
     // A file named is searched whatever it holds: a NUL only keeps its lines from being printed.
-    p.binary = !o.text && (walked || prints_lines(o)) && memchr(at, n, 0) < n;
+    const bool asks = !o.text && (walked || prints_lines(o));
+    // Where nothing is found nothing is printed, a NUL or not: past the start, where most binary
+    // files have one, it is looked for only then.
+    const size_t looked = whole && n > HEAD && o.show != Show::FilesWithout ? HEAD : n;
+    p.binary = asks && memchr(at, looked, 0) < looked;
     if (p.binary && walked) { return; }
+    find_lines(o, s, d, numbers, p);
+    if (asks && p.count > 0 && !p.binary) { p.binary = memchr(at +@ looked, n - looked, 0) < n - looked; }
+}
+
+// The part's matching lines, or their number.
+function find_lines(const Options* o, Searcher* s, char* d, bool numbers, Part* p) -> void {
+    char* at = d +@ p.from;
+    const size_t n = p.to - p.from;
     const bool by_line = o.by_line || (o.has_dollar && memchr(at, n, '\r') < n);
     const bool holding = tries_lines(s, at, n);
     const bool from_text = holding && !by_line && has_prefix(s);
@@ -628,7 +652,7 @@ function search_part(const Options* o, Searcher* s, char* d, bool numbers, bool 
         l.start += p.from;
         l.stop += p.from;
     }
-    if (numbers) { p.newlines += count_byte(at +@ counted, n - counted, '\n'); }
+    if (numbers && !p.last) { p.newlines += count_byte(at +@ counted, n - counted, '\n'); }
 }
 
 const size_t PART_BYTES = 262144;     // a part: read once for NULs and again by the regex, so in cache
@@ -690,6 +714,7 @@ function each_part(Searcher* s, Part[]* parts, int threads, Printer* to,
     const size_t count = len(*parts);
     if (count == 0) { return; }
     Part* pp = &(*parts)[0];
+    if (count == 1 && to ==@ null) { work(s, pp); return; }
     atomic<i64> next;
     atomic<i64>* nextp = &next;
     // One part; false: none was left.
@@ -724,7 +749,7 @@ function each_part(Searcher* s, Part[]* parts, int threads, Printer* to,
         while (int(len(others)) + 1 < wanted) {
             Thread t = spawn_thread(closure() -> void {
                 Searcher mine;
-                mine.re = s.re;
+                take_pattern(&mine, s.source);     // not s.re, which is being searched with
                 while (step(&mine)) { }
             });
             if (t.tag != Thread::ok) { threads = 1; break; }     // no more to be had
@@ -775,11 +800,12 @@ function search_buffer(const Options* o, Searcher* s, char* d, size_t n, bool wa
         p.from = from;
         p.to = n - from > PART_BYTES ? line_end(d, from + PART_BYTES, n) + 1 : n;
         if (p.to > n) { p.to = n; }
+        p.last = p.to == n;
         from = p.to;
         push(parts, move(p));
     }
     each_part(s, &parts, threads, null, closure(Searcher* mine, Part* p) -> bool {
-        search_part(o, mine, d, numbers, walked, p);
+        search_part(o, mine, d, numbers, walked, p.last && p.from == 0, p);
         return settles(o, p, walked);
     });
     return gather(o, move(parts), walked, false);
@@ -824,7 +850,7 @@ function stream_part(const Options* o, Searcher* s, i64 h, size_t size, bool wal
     }
     p.from = first;
     p.to = stop < n ? stop + 1 : n;
-    search_part(o, s, d, shows_numbers(o), walked, p);
+    search_part(o, s, d, shows_numbers(o), walked, false, p);
 }
 
 function line_bytes(const Part* p) -> size_t {
@@ -1054,6 +1080,7 @@ struct Dir {
 struct Job {
     Dir dir;
     Target[] files;        // empty: the job is `dir`
+    string listed;         // the names of files only to be listed: nothing is left to do
     size_t slot;           // where its output goes
 }
 
@@ -1134,28 +1161,34 @@ function finish(Crew* c, size_t slot, string&& text) -> void {
 // threads for them while there are fewer than allowed.
 function add_jobs(Crew* c, Job[]&& jobs, size_t slot) -> void {
     if (len(jobs) == 0) { return; }
+    Job[] todo;
     {
         LockGuard g = &c.printing;
         size_t last = slot;
         for jobs : j {
+            const bool made = len(j.listed) > 0;
             Slot s;
+            s.text = move(j.listed);
+            s.done = made;
             s.next = last == NPOS ? NPOS : c.slots[last].next;
             j.slot = len(c.slots);
             push(c.slots, move(s));
             if (last != NPOS) { c.slots[last].next = j.slot; }
             last = j.slot;
+            if (!made) { push(todo, move(j)); }
         }
     }
+    if (len(todo) == 0) { return; }
     int more = 0;
     {
         LockGuard g = &c.lock;
-        c.open += i64(len(jobs));
-        more = int(len(jobs)) - 1 - c.idle;      // the caller goes on to take one
+        c.open += i64(len(todo));
+        more = int(len(todo)) - 1 - c.idle;     // the caller goes on to take one
         if (more > c.o.threads - c.started) { more = c.o.threads - c.started; }
         if (more < 0 || c.stop) { more = 0; }
         c.started += more;
-        size_t i = len(jobs);
-        while (i > 0) { --i; push(c.jobs, move(jobs[i])); }      // the first is taken first
+        size_t i = len(todo);
+        while (i > 0) { --i; push(c.jobs, move(todo[i])); }     // the first is taken first
         notify_all(&c.changed);
     }
     for 0..more : k {
@@ -1184,7 +1217,7 @@ function work(Crew* c) -> void {
         }
         if (len(job.files) == 0) { walk_dir(c, &job); }
         else {
-            if (!compiled && !c.o.list_only) { s.re = *c.re; compiled = true; }
+            if (!compiled && !c.o.list_only) { take_pattern(&s, c.re); compiled = true; }
             search_files(c, &s, &job);
         }
         LockGuard g = &c.lock;
@@ -1230,15 +1263,17 @@ function search_files(Crew* c, Searcher* s, Job* job) -> void {
 // Files
 // ============================================================================
 
-// Reads the open file into the searcher's buffer; the byte count, or -1.
-function read_whole(Searcher* s, i64 h, size_t expect) -> i64 {
+// Reads the open file into the searcher's buffer, no more than `most` bytes of it; the byte count,
+// or -1.
+function read_whole(Searcher* s, i64 h, size_t expect, size_t most) -> i64 {
     size_t n = 0;
     while (true) {
+        if (n == most) { return i64(n); }
         if (s.cap < n + 1 || s.cap < expect + 1) {   // +1: the read that finds the end needs room
             s.cap = 2 * (n > expect ? n : expect) + 65536;
             s.buf =@ realloc(s.buf, s.cap);
         }
-        const i64 got = handle_read(h, s.buf +@ n, s.cap - n);
+        const i64 got = handle_read(h, s.buf +@ n, (s.cap < most ? s.cap : most) - n);
         if (got < 0) { return -1; }
         if (got == 0) { return i64(n); }
         n += size_t(got);
@@ -1371,8 +1406,19 @@ function is_next(Crew* c, size_t slot) -> bool {
 // and is the next to print; false when it could not be read.
 function search_file(Crew* c, Searcher* s, const Target* t, size_t slot, string* out, bool* hit) -> bool {
     const Options* o = c.o;
-    const i64 h = open_read(t.path, t.walked);
+    i64 h = open_read(t.path, t.walked);
     if (h == -1) { return is_unfollowed(t); }
+    if (t.walked) {        // most are small: read without asking how large
+        const i64 n = read_whole(s, h, BIG_BYTES, BIG_BYTES);
+        handle_close(h);
+        if (n < 0) { return false; }
+        if (n < i64(BIG_BYTES)) {
+            *hit = report(o, s, t.path, s.buf, n, true, 1, out);
+            return true;
+        }
+        h = open_read(t.path, true);
+        if (h == -1) { return false; }
+    }
     const i64 size = handle_size(h);
     const bool context = o.before > 0 || o.after > 0;
     if (size >= i64(BIG_BYTES) && !context) {
@@ -1396,7 +1442,7 @@ function search_file(Crew* c, Searcher* s, const Target* t, size_t slot, string*
             return true;
         }
     }
-    const i64 n = read_whole(s, h, size > 0 ? size_t(size) : 0);
+    const i64 n = read_whole(s, h, size > 0 ? size_t(size) : 0, NPOS);
     handle_close(h);
     if (n < 0) { return false; }
     *hit = report(o, s, t.path, s.buf, n, t.walked, 1, out);
@@ -1552,6 +1598,9 @@ function walk_dir(Crew* c, Job* job) -> void {
     sort(kept, closure(const Entry* a, const Entry* b) -> bool { return name_of(np, a) < name_of(np, b); });
 
     Job[] jobs;
+    i64 listed = 0;
+    string below = join(d.path, "x");      // what a listed file's name follows
+    resize(&below, len(below) - 1, ' ');
     for kept : const e {
         if (e.is_dir) {
             const string name = subview(names.text, e.at, e.length - 1);
@@ -1564,6 +1613,15 @@ function walk_dir(Crew* c, Job* job) -> void {
             push(jobs, move(j));
             continue;
         }
+        if (c.o.list_only) {
+            if (len(jobs) == 0 || len(jobs[len(jobs) - 1].listed) == 0) {
+                Job j;
+                push(jobs, move(j));
+            }
+            jobs[len(jobs) - 1].listed << below << name_of(&names, e) << '\n';
+            ++listed;
+            continue;
+        }
         // Not to a full job, nor to the directory before it, which has no files.
         if (len(jobs) == 0 || len(jobs[len(jobs) - 1].files) % FILES_PER_JOB == 0) {
             Job j;
@@ -1574,6 +1632,7 @@ function walk_dir(Crew* c, Job* job) -> void {
         t.walked = true;
         push(jobs[len(jobs) - 1].files, move(t));
     }
+    if (listed > 0) { fetch_add(&c.hits, listed); }
     add_jobs(c, move(jobs), job.slot);
     finish(c, job.slot, "");
 }
@@ -1618,10 +1677,10 @@ function run(const Options* o, const regex.Re* re, const string[] paths, bool de
     return load(&c.hits) > 0 ? 0 : 1;
 }
 
-function search_stdin(const Options* o, regex.Re* re) -> int {
+function search_stdin(const Options* o, const regex.Re* re) -> int {
     set_stdio_binary();
     Searcher s;
-    s.re = *re;
+    take_pattern(&s, re);
     size_t n = 0;
     while (true) {
         if (s.cap - n < 65536) {
@@ -1798,7 +1857,7 @@ function main(int argc, char** argv) -> int {
     regex.Re re;
     if (!list_only) {
         string pattern = build_pattern(patterns, a);
-        string flags = "m";
+        string flags = "mn";     // only where a match stands is asked, never its groups
         const bool smart = get_flag(a, "smart-case") && !has_capital(pattern);
         if (get_flag(a, "ignore-case") || smart) { flags << 'i'; }
         Result<regex.RegexError, regex.Re> c = re_compile(pattern, flags);

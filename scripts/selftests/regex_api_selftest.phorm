@@ -1,6 +1,10 @@
 // Self-test: the `regex` module's text API -- split, replace, replace_all -- and its
 // literals. Each result is stated, and where PCRE2 (`re`, the oracle) takes the same
 // pattern and replacement it must agree: the two modules have one replacement syntax.
+//
+// NOT INTERPRETED AT -O0: its sweeps over generated texts take 45 s there and over 30 minutes
+// under ASan; the interpreter runs it at -O2.
+// selftest-configs: interp-O2 jit-O0 jit-O2
 import array;
 import string;
 import testkit;
@@ -96,6 +100,96 @@ function t_required() -> int {
     f += eq_s("in both arms, so in neither", required_text(/[0-9]+(?:abc|xyz)/), "");
     f += eq_s("optional", required_text(/[0-9]+(?:abc)?/), "");
     f += eq_s("either case", required_text(/[0-9]+abc/i), "");
+    f += eq_s("two bytes", required_text(/[0-9]+: /), ": ");
+    f += eq_s("one is too common", required_text(/[0-9]+:/), "");
+
+    // The last line may have no '\n', and a caller steps over one all the same.
+    const string text = "one abc\ntwo abc";
+    regex.Re r = /[a-z]+ abc/;
+    const string_view lit = required_text(&r);
+    const MemmemFinder finder = MemmemFinder(data(&lit), len(lit));
+    f += eq_z("from the end", next_required(&r, &finder, data(&text), len(text), len(text)), len(text));
+    f += eq_z("from past the end", next_required(&r, &finder, data(&text), len(text), len(text) + 1), len(text));
+    return f;
+}
+
+// How many groups a pattern has, -1 for one that does not compile.
+function _groups(const char* pattern, const char* flags) -> int {
+    const Result<regex.RegexError, regex.Re> r = re_compile(pattern, flags);
+    return r.tag == Result<regex.RegexError, regex.Re>::ok ? r.ok._nfa.num_groups : -1;
+}
+
+// Under `n` a plain group only groups.
+function t_no_capture() -> int {
+    int f = 0;
+    f += eq_i("captures", _groups("(a)(b)", ""), 2);
+    f += eq_i("n: none", _groups("(a)(b)", "n"), 0);
+    f += eq_i("n: a named group captures", _groups("(a)(?<x>b)(?P<y>c)", "n"), 2);
+    f += eq_i("(?n), to the end of its group", _groups("(?:(?n)(a))(b)", ""), 1);
+    f += eq_i("(?-n:...)", _groups("(a)(?-n:(b))", "n"), 1);
+    string text = "x=1 yy=22 z=";
+    regex.CaptureSet all = find_all(&text, /([a-z]+)=(?<v>[0-9]+)/n);
+    f += eq_z("the same matches", count(&all), 2);
+    f += eq_s("the named group is the first", group(&all, 1, 1) ?? "none", "22");
+    f += eq_s("and the match the whole", group(&all, 1, 0) ?? "none", "yy=22");
+    return f;
+}
+
+// Every match's bounds, a step at a time.
+function _bounds(string text, regex.Re r) -> string {
+    regex.CaptureSet at;
+    regex.ReCache cache;
+    string out;
+    size_t from = 0;
+    while (from <= len(text) && find_span_at_bytes(data(&text), len(text), from, r, &at, &cache)) {
+        const size_t start = at.offsets[0], stop = at.offsets[1];
+        out << start << "," << stop << " ";
+        from = stop > start ? stop : stop + 1;
+    }
+    return out;
+}
+
+// What lets a search skip: short words, an opening literal that is often there without a match, and
+// a ^ awaited in the middle of a line. Each pattern finds what it finds with an arm of one byte no
+// text here has, which leaves it nothing to skip by.
+function t_skips() -> int {
+    int f = 0;
+    const char*[] patterns = ["TODO|FIXME|XXX", "abc|cd|TODO", "(?:a|b)c.|XXX", "ab|cd", "[ab][cd]",
+                              "static (?:a|b)+c", "static .*;$", "static \\w*\\b;", "ab.*TODO", "a\\b.*;",
+                              "^\\s+//", "^\\s*a", "^a|b$", "^(?:a|\\s)+$", "\\Aab|^cd", "\\bab|^c", "^\\b\\w+;",
+                              "\\B//|^;", "$\\n^a", "(?-u:\\b)ab|^;", "ab$|cd\\z", "^$|TODO"];
+    const char*[] pieces = ["a", "b", "ab", "c", "cd", "static ", "//", " ", "\n", "\xC3\xA9", "XXX", "TODO", "FIXME",
+                            ";", "\n  ", "ac"];
+    u32 seed = 5;
+    int wrong = 0, hits = 0;
+    for patterns : p {
+        regex.Re r = must(re_compile(*p, "m"));
+        regex.Re oracle = must(re_compile(`(?:{*p})|Q`, "m"));
+        // Short texts, and one with places enough to look at for a skip to be judged.
+        for 0..31 : k {
+            string text;
+            const int count = k < 30 ? 40 : 2000;
+            for 0..count : _ {
+                seed = seed * 1103515245 + 12345;
+                text << pieces[(seed >> 16) % 16];
+            }
+            const string want = _bounds(text, oracle);
+            if (len(want) > 0) { ++hits; }
+            if (_bounds(text, r) != want || _seen(text, r) != _seen(text, oracle)) {
+                if (wrong == 0) { print(`/{*p}/ differs on text {k}: {substr(text, 0, 200)}`); }
+                ++wrong;
+            }
+        }
+        // And over filler, where the skips are long, the text long enough to tune them on.
+        string sparse;
+        for 0..140 : k {
+            for 0..40 : _ { sparse << "other words, "; }
+            sparse << "\n" << pieces[k % 16] << pieces[(k * 7 + k / 16) % 16] << pieces[(k * 5 + 3) % 16] << ";";
+        }
+        if (_bounds(sparse, r) != _bounds(sparse, oracle)) { print(`/{*p}/ differs over filler`); ++wrong; }
+    }
+    f += eq_i("the same matches as with nothing to skip by", wrong, 0);
+    f += ok("most texts hold one", hits > 330);
     return f;
 }
 
@@ -405,6 +499,8 @@ function main() -> int {
     fails += t_word_steps();
     fails += t_anchors();
     fails += t_required();
+    fails += t_no_capture();
+    fails += t_skips();
     fails += t_required_before();
     fails += t_required_holds();
     fails += t_word_sets();

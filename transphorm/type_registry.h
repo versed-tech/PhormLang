@@ -208,6 +208,13 @@ public:
     TypeRegistry();
     ~TypeRegistry();
 
+    // Code generated against this registry passes every aggregate over 8 bytes by address and
+    // a smaller one in a general-purpose register, on every host (the sysv:: rules then answer
+    // as they do on Windows). For a target without the native convention: its bodies and the
+    // host's call each other during #run. Here, because IRGen, the register allocator and
+    // cc_lowering must all apply one rule, and this is what they share.
+    bool aggregatesByAddress = false;
+
     // For `mem-report`: every TypeInfo owned by a registry alive right now, with its
     // registry. A type a program references but no live registry owns is dangling.
     static void liveTypeOwners(FlatMap<const TypeInfo*, const TypeRegistry*>& out);

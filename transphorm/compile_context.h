@@ -33,9 +33,6 @@ struct Node;              // ast.h -- likewise (quoteBodies)
 // evalIR reuse the parent's bodies with no copy. Per-Runtime, so separate Runtimes keep separate
 // segments. The global segment starts empty -- there are no compiler-injected builtin globals.
 struct CompileContext {
-    // Host evaluation and target IR can call into each other's Phorm
-    // bodies during #run. They must agree on aggregate arguments/results.
-    bool portableAggregates = false;
     TypeRegistry types;          // OWNED -- the single home for this compilation's type registry
     CallableRegistry callables;  // OWNED -- references `types` (CallableRegistry(TypeRegistry&))
     RodataSegment rodata;        // OWNED

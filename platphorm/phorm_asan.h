@@ -32,10 +32,12 @@
 #endif
 
 // Memory we map ourselves (VirtualAlloc / mmap) has shadow ASan never maintains, so its
-// owner marks it: addressable when committed, poisoned before it is decommitted or
-// released, so the next mapping at those addresses starts from a known state. Every owner
-// must do both halves -- the JIT's code arena poisons on release, and an owner that does not
-// unpoison on commit reads that poison as use-after-poison.
+// owner marks it: addressable when committed, poisoned while it is decommitted or past the
+// owner's logical end, and addressable again BEFORE the range goes back to the OS. The next
+// owner of those addresses may be code that knows nothing of this rule (the Windows heap, a
+// driver's runtime), and ASan checks its writes too: poison left on a released range is
+// reported there as use-after-poison. Unpoisoning first, not after, because another thread
+// can map the range the moment it is released.
 #ifdef PHORM_ASAN_BUILD
 #  include <sanitizer/asan_interface.h>
 #  define PHORM_ASAN_POISON(addr, size)   __asan_poison_memory_region((addr), (size))

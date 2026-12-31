@@ -260,11 +260,7 @@ ConstRowBuilder& IRGen::constRowBuilder(CallableInfo* ctor, TypeInfo::ConstPoint
     b.refused = whyNotConfined(*b.wrapper, PhysRegSet{physGpr(x64::PARAM_REG[0]), physGpr(x64::PARAM_REG[1])}, ctor);
     if (b.refused.empty() && calls) {
         PhysRegSet handedOver;
-#ifdef _WIN32
-        const bool hiddenPointer = type->returnByAddress();
-#else
-        const bool hiddenPointer = type->returnByAddress() && !type->isPairSizedAggregate();
-#endif
+        const bool hiddenPointer = type->returnByAddress() && !sysv::returnsInRegisterPair(types_, type);
         if (hiddenPointer) handedOver.add(physGpr(x64::PARAM_REG[0]));
         // A struct argument passed by address points into the argument block.
         x64::AbiArgClass cls[64];

@@ -5,10 +5,15 @@
 #include <platphorm/allocator.h>
 #include <platphorm/phorm_asan.h>   // PHORM_ASAN_BUILD; the poison queries
 
+#include <transphorm/code_image.h>  // StableSlotArray
+
 #include <conphorm/catch.hpp>
 
 #include <cstdint>
 #include <cstring>
+#include <future>
+#include <thread>
+#include <utility>
 #include <vector>
 
 // Above 128 KB a request is LARGE: one object in a span of segment slices. Above 16 MB it is
@@ -71,6 +76,36 @@ TEST_CASE("PhormAllocator: a pointer anywhere in a multi-slice block finds its b
     void* huge = phorm_allocator_alloc(kHuge);
     REQUIRE(phorm_allocator_usable_size(huge) >= kHuge);
     phorm_allocator_free(huge);
+}
+
+TEST_CASE("PhormAllocator: a new thread makes only the blocks it uses", "[phorm_allocator]") {
+    // A thread takes over a heap an earlier one left, if there is any, and that one has blocks.
+    // So each thread here holds its heap until one of them gets a new one.
+    constexpr int kThreads = 256;
+    std::promise<void> over;
+    const std::shared_future<void> ended = over.get_future().share();
+    std::vector<std::thread> threads;
+    bool found = false;
+    size_t after = 0;
+    while (!found && threads.size() < kThreads) {
+        std::promise<std::pair<size_t, size_t>> made;   // before the first allocation, and after
+        std::future<std::pair<size_t, size_t>> counts = made.get_future();
+        threads.emplace_back([made = std::move(made), ended]() mutable {
+            const size_t before = phorm_allocator_stats().slabFresh;
+            void* p = phorm_allocator_alloc(40);
+            const size_t now = phorm_allocator_stats().slabFresh;
+            phorm_allocator_free(p);
+            made.set_value({before, now});
+            ended.wait();
+        });
+        const std::pair<size_t, size_t> c = counts.get();
+        found = c.first == 0;
+        after = c.second;
+    }
+    over.set_value();
+    for (std::thread& t : threads) t.join();
+    REQUIRE(found);
+    REQUIRE(after == 1);
 }
 
 // Turns large-block placement off for a test of span reuse, which compares addresses:
@@ -168,9 +203,32 @@ TEST_CASE("PhormAllocator: an entirely free, idle segment goes back to the OS",
 }
 
 #ifdef PHORM_ASAN_BUILD
-// ASan keeps no shadow for memory mapped by hand, so whoever maps it owns its shadow, and an
-// owner poisons what it gives back (the JIT's code arena does). The next mapping at those
-// addresses inherits that poison: the allocator must mark what it commits addressable, or its
+// ASan keeps no shadow for memory mapped by hand, so whoever maps it owns its shadow. A range
+// that goes back to the OS goes back addressable: its next owner can be the Windows heap, which
+// never sets shadow, and poison left there is a use-after-poison in code that did nothing wrong
+// (seen inside a driver's DLL at process exit).
+TEST_CASE("PhormAllocator: memory released to the OS is not left poisoned", "[phorm_allocator]") {
+    uint8_t* huge = static_cast<uint8_t*>(phorm_allocator_alloc(kHuge));
+    phorm_allocator_free(huge);
+    REQUIRE(__asan_region_is_poisoned(huge, kHuge) == nullptr);
+}
+
+TEST_CASE("StableSlotArray: memory released to the OS is not left poisoned", "[phorm_allocator]") {
+    void** slots = nullptr;
+    size_t bytes = 0;
+    {
+        StableSlotArray table;
+        table.resize(3, nullptr);
+        slots = table.data();
+        bytes = table.committedBytes_;
+        // While the table lives, a write past its logical end is caught.
+        REQUIRE(__asan_address_is_poisoned(slots + 3));
+    }
+    REQUIRE(__asan_region_is_poisoned(slots, bytes) == nullptr);
+}
+
+// An owner that leaves poison behind is still possible (code outside this tree), and the next
+// mapping at those addresses inherits it: the allocator must mark what it commits addressable, or its
 // first write to it is a use-after-poison (inside allocSpan). A HUGE block is its own OS region, released at its free, and the next one of
 // the same size is placed in the hole it left -- which is poisoned here as an earlier owner
 // would have left it.

@@ -8,6 +8,10 @@
 // JSONTestSuite (conphorm/json_test_suite); and the writer alone on values built directly --
 // edge and random doubles (NaN and infinities included), random integers, and strings holding
 // every byte value. Each comparison is one check that names its first mismatch.
+//
+// NOT INTERPRETED AT -O0: a sweep over generated documents, 25 s there and over 30 minutes under
+// ASan; the interpreter runs it at -O2.
+// selftest-configs: interp-O2 jit-O0 jit-O2
 import string;
 import array;
 import result;

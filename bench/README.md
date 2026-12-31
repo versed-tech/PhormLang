@@ -440,6 +440,32 @@ environment, interleaved in the same rounds.
 [rebar](https://github.com/BurntSushi/rebar) regex benchmark; its own
 [README](rebar/README.md) has the setup.
 
+### greph against ripgrep and bgrep
+
+`bench/regex/grep_bench.phorm` times three command-line search programs on the same searches:
+`tools/greph.phorm`, [ripgrep](https://github.com/BurntSushi/ripgrep) and
+[bgrep](https://github.com/anomalyco/blood/tree/HEAD/apps/bgrep). The results are in
+[docs/regex.md](../docs/regex.md).
+
+```sh
+# LLVM's sources: a tree to search, and the text its large file is joined from
+git -C <an llvm-project checkout> -c core.autocrlf=false archive -o llvm.tar 4434dabb6991 llvm/lib llvm/include
+mkdir <LLVM> && tar -xf llvm.tar -C <LLVM>      # outside this repository, whose .gitignore would apply
+
+PHORM_MODULES_PATH=scripts/modules phorm bench/fetch_corpora.phorm
+PHORM_MODULES_PATH=scripts/modules phorm -O2 --aot tools/greph.phorm -o trace/greph.exe
+PHORM_MODULES_PATH="scripts/modules;bench" phorm -O2 bench/regex/grep_bench.phorm \
+    --greph trace/greph.exe --rg <ripgrep> --bgrep <bgrep> --tree <LLVM> \
+    [--one HEX] [--all HEX] [--rounds N] [--only TEXT] [--unpinned] [--out FILE.md]
+```
+
+It times whole commands, start-up included, with the output going to a file, and compares every
+output with ripgrep's. `--one` is the CPU of the one-CPU rows, `--all` the CPUs of the others.
+
+After a change to the compiler or to a module, run it once with `--only import` first. On Linux a run
+that compiles its modules has a larger heap, and starting a program from it takes longer: on one
+machine every time was 6 ms too high.
+
 ## HTTP
 
 `bench/http/` benchmarks the web stack.

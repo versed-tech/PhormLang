@@ -288,10 +288,12 @@ function main() -> int {
     fails += eq_s("with_extension", with_extension("file.txt", "md"), "file.md");
     fails += ok("is_absolute(relative) false", !is_absolute("relative/path"));
 
-    // The running executable: phorm.exe (phorm on Linux), absolute, '/'-separated, existing.
+    // The running executable, absolute, '/'-separated, existing: phorm, or this test as an image.
     const string exe = executable_path();
-    fails += ok("executable_path: an absolute path to the running phorm, which exists",
-        is_absolute(exe) && exists(exe) && find(exe, '\\') == NPOS && starts_with(filename(exe), "phorm"));
+    const string exe_name = filename(exe);
+    fails += ok("executable_path: an absolute path to the running program, which exists",
+        is_absolute(exe) && exists(exe) && find(exe, '\\') == NPOS
+        && (starts_with(exe_name, "phorm") || starts_with(exe_name, "fs_selftest")));
 
     // Temp round-trip: write -> exists -> read-back -> remove -> gone.
     // temp_dir() + join() rather than getenv("TEMP") + a literal "\\": TEMP is

@@ -211,6 +211,7 @@ int InlineCostUnits::abiCallsiteCost(const TypeRegistry& types, const TypeInfo::
 #ifdef _WIN32
     return callsiteCost(n);
 #else
+    if (types.aggregatesByAddress) return callsiteCost(n);       // no object is copied, as on Windows
     int cost = instr + callPenalty;                              // the call
     for (size_t i = 1; i <= n; ++i)
         cost += sysv::argInMemory(types, sig[i]) ? wordCopyCost(sig[i]) : instr;

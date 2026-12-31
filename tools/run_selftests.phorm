@@ -90,8 +90,10 @@ bool     g_cold = false;
 bool     g_compile_only = false;
 // --aot : run each test as an AHEAD-OF-TIME IMAGE instead,
 // built at -O0 and at -O2 and executed -- two configs per test, since an image is always
-// native code. Same selection, workers, verdict and report as the ordinary sweep.
+// native code; a test that declares its configs has an image at their opt levels only.
+// Same selection, workers, verdict and report as the ordinary sweep.
 bool     g_aot = false;
+const auto IMAGE_LEVELS = ["-O0", "-O2"];
 // --config (repeatable): which of the four ordinary configs each test runs. Default all;
 // one config alone is how its cost is timed (a JIT -O2 sweep under ASan), and how a sweep
 // spends its time only where a question lives.
@@ -159,8 +161,19 @@ function declared_cfg_mask(string path) -> Result<string, size_t> {
     return Result<string, size_t>::ok(mask);
 }
 
+// Whether a config of `mask` runs at `opt`: --aot then builds the test's image at that level.
+function runs_at(size_t mask, const char* opt) -> bool {
+    for g_cfgs : c, i { if (((mask >> i) & 1) != 0 && c.opt == opt) { return true; } }
+    return false;
+}
+
+// How many runs a test with `mask` is: its images under --aot, else its configs.
 function cfg_count(size_t mask) -> size_t {
     size_t n = 0;
+    if (g_aot) {
+        for IMAGE_LEVELS : opt { if (runs_at(mask, *opt)) { ++n; } }
+        return n;
+    }
     for 0..len(g_cfgs) : c { if (((mask >> c) & 1) != 0) { ++n; } }
     return n;
 }
@@ -322,6 +335,9 @@ function child_opts(bool jit) -> RunOpts {
     // The temp directory, stated rather than left to inheritance (process::push_temp_env).
     push_temp_env(&o);
     o.timeout_ms = g_timeout_ms;
+    // A test's own child compiles end with it: one left by a test that timed out would go on
+    // using the machine, for as long as its own deadline allows.
+    o.kill_tree = true;
     return o;
 }
 
@@ -404,7 +420,7 @@ function phorm_argv(const string opt, const string script) -> string[] {
 // the running program (`parent(args()[0])`) is handed the script by a JIT run, and placing
 // the exe there keeps that answer the same. The exe and its object are removed afterwards.
 // A failed build is reported as the build's output.
-function aot_cfg(string script, string opt) -> CfgRun {
+function aot_cfg(const string script, const string opt) -> CfgRun {
     #if (PLATFORM == "Windows")
     string exe_ext = ".exe";
     string obj_ext = ".obj";
@@ -558,12 +574,18 @@ function run_test(size_t k) -> void {
     string firstbad = "";
     string o2_out = "";
     if (g_aot) {
-        CfgRun a = aot_cfg(script, "-O0");
-        note_cfg(&a, name, "image_O0", "image -O0", &fails, &firstbad);
-        CfgRun b = aot_cfg(script, "-O2");
-        note_cfg(&b, name, "image_O2", "image -O2", &fails, &firstbad);
-        o2_out = b.out;
-        g_cfg_ms[k] = `(image O0 {a.ms} / O2 {b.ms})`;
+        string ms = "";
+        for IMAGE_LEVELS : opt {
+            if (!runs_at(g_cfg_mask[k], *opt)) { continue; }
+            const string flag = *opt;
+            const string level = substr(flag, 1, len(flag) - 1);
+            CfgRun r = aot_cfg(script, flag);
+            note_cfg(&r, name, `image_{level}`, `image -{level}`, &fails, &firstbad);
+            o2_out = r.out;
+            if (!empty(ms)) { ms += " / "; }
+            ms += `{level} {r.ms}`;
+        }
+        g_cfg_ms[k] = `(image {ms})`;
     } else {
         // The report line comes from the interp -O2 run when it ran (the test's own
         // line), else from the last config run.
@@ -825,19 +847,15 @@ function main(int argc, char** argv) -> int {
         const char* set = test_set(e.name);
         if (set ==@ null || !wants_set(&sets, set)) { continue; }
         if (len(glob) > 0 && !glob_match(e.name, glob)) { continue; }
-        // An image sweep has its own two configs; a declaration names ordinary ones.
-        size_t mask = (1 << len(g_cfgs)) - 1;
-        if (!g_aot) {
-            Result<string, size_t> declared = declared_cfg_mask(e.path);
-            if (declared.tag != Result<string, size_t>::ok) {
-                print(`run_selftests: {declared.error}`);
-                return 2;
-            }
-            mask = declared.ok;
-            if (mask == 0) {
-                print(`  not run: {e.name} (its selftest-configs are all outside this sweep's --config)`);
-                continue;
-            }
+        Result<string, size_t> declared = declared_cfg_mask(e.path);
+        if (declared.tag != Result<string, size_t>::ok) {
+            print(`run_selftests: {declared.error}`);
+            return 2;
+        }
+        const size_t mask = declared.ok;
+        if (mask == 0) {
+            print(`  not run: {e.name} (its selftest-configs are all outside this sweep's --config)`);
+            continue;
         }
         FsResult<string> src = read_text(e.path);
         if (src.tag != Result<string, string>::ok) {
@@ -880,7 +898,7 @@ function main(int argc, char** argv) -> int {
     // a run's concurrency is part of what it measured, and a log that omits it cannot be
     // compared with another.
     size_t planned = 0;
-    for g_cfg_mask : m { planned += g_aot ? configs : cfg_count(m); }
+    for g_cfg_mask : m { planned += cfg_count(m); }
     print(`=== Phorm module self-tests, {g_workers} workers x {g_threads} compile threads, {n} tests x {configs} configs ({planned} runs){mode} ===`);
 
     // PRE-WARM, serially, one run per OPT LEVEL. See the header: without this every
@@ -963,7 +981,7 @@ function main(int argc, char** argv) -> int {
         string rep = g_report[i];
         i64 us = g_wall_us[i];
         sum_us += us;
-        size_t ran = g_aot ? configs : cfg_count(g_cfg_mask[i]);
+        size_t ran = cfg_count(g_cfg_mask[i]);
         runs += ran;
         if (g_fail[i] > 0) {
             print(`  [FAIL] {g_names[i]}  ({g_fail[i]} of {ran} configs)`);

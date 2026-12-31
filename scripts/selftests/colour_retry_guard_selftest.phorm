@@ -32,9 +32,11 @@ function main() -> int {
 ";
 
 // The fixture compiled and run by a child under the verifier, with `extra` flags; its output.
+// Four threads: the runner gives each test one (PHORM_PARALLEL_THREADS), and a child compiles
+// every module under the fixture, 20 minutes of one thread's work under ASan.
 function compile_fixture(const string file, string[] extra) -> PhormRun {
     string[] args = ["-O2", "--flag", "verify=1", "--flag", "force-recompile=1", "--flag", "isa=v3",
-                     "--flag", "vector-width=256"];
+                     "--flag", "vector-width=256", "--flag", "parallel-threads=4"];
     for extra : e { args.push(*e); }
     args.push(file);
     return run_phorm(args);

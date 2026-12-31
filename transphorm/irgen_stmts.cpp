@@ -3541,7 +3541,7 @@ void IRGen::genFrameExit(VReg retValue, bool isXmm) {
 
     // Vector2-shaped return: the value is a GPR here, but SysV returns it in
     // XMM0. One bitcast, then the ordinary FP return path.
-    if (nativeAggregates_ && retValue != NO_REG && !isXmm && currentFunc_ &&
+    if (retValue != NO_REG && !isXmm && currentFunc_ &&
         sysv::inXmmAsWholeValue(types_, currentFunc_->returnType)) {
         VReg x = allocXmmChunk(8);   // the aggregate's 8 bytes as a bit pattern
         emit(Instr::movq_xr(x, retValue));

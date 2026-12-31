@@ -155,6 +155,45 @@ TEST_CASE("Wasm run blocks pass complete views to imported host functions", "[wa
     REQUIRE(compileWasmFile(source, dir / "wview_user.wasm", g_testOptLevel));
 }
 
+TEST_CASE("Wasm host evaluation passes structs of doubles by value", "[wasm][comptime][regression]") {
+    const auto dir = testTempDir();
+    // One struct of each shape SysV treats differently: a pair of SSE eightbytes, one alone,
+    // one of each class, and one past sixteen bytes. #noinline keeps every call a call.
+    std::ofstream(dir / "wpair.phorm") << R"(
+        export struct Pair { double a; double b; }
+        export struct Small { float x; float y; }
+        export struct Mixed { double d; i64 n; }
+        export struct Wide { double a; double b; double c; }
+        export function Pair(double a, double b) -> Pair { Pair p; p.a = a; p.b = b; return p; }
+        export #noinline function pair(Pair p) -> double { return p.a * 10.0 + p.b; }
+        export #noinline function pairs(Pair p, double k, Pair q) -> double { return pair(p) + k * pair(q); }
+        export #noinline function small(Small s) -> double { return s.x * 10.0 + s.y; }
+        export #noinline function swapped(Small s) -> Small { Small r; r.x = s.y; r.y = s.x; return r; }
+        export #noinline function mixed(Mixed m, int k) -> double { return m.d * 10.0 + m.n + k; }
+        export #noinline function wide(Wide w, double k) -> double { return w.a * 100.0 + w.b * 10.0 + w.c + k; }
+        export #noinline function doubled(Pair p) -> Pair { return Pair(p.a * 2.0, p.b * 2.0); }
+    )";
+    const auto source = dir / "wpair_user.phorm";
+    std::ofstream(source) << R"(
+        import wpair;
+        function t_pair() -> double { return pair(Pair(1.0, 2.0)); }
+        function t_pairs() -> double { return pairs(Pair(1.0, 2.0), 100.0, Pair(3.0, 4.0)); }
+        function t_small() -> double { Small s; s.x = 1.0f; s.y = 2.0f; return small(swapped(s)); }
+        function t_mixed() -> double { Mixed m; m.d = 1.0; m.n = 2; return mixed(m, 5); }
+        function t_wide() -> double { Wide w; w.a = 1.0; w.b = 2.0; w.c = 3.0; return wide(w, 1000.0); }
+        function t_doubled() -> double { return pair(doubled(Pair(1.0, 2.0))); }
+        #assert(t_pair() == 12.0, "a pair");
+        #assert(t_pairs() == 3412.0, "two pairs around a number");
+        #assert(t_small() == 21.0, "two floats, passed and returned");
+        #assert(t_mixed() == 17.0, "a double and an integer");
+        #assert(t_wide() == 1123.0, "three doubles");
+        #assert(t_doubled() == 24.0, "a pair returned");
+        const double ran = #run { return t_pairs() + t_wide(); };
+        export function answer() -> double { return ran; }
+    )";
+    REQUIRE(compileWasmFile(source, dir / "wpair.wasm", g_testOptLevel));
+}
+
 TEST_CASE("Inline calls in compile-time initializers retain local globals", "[wasm][comptime][regression]") {
     const auto source = testTempDir() / "winline_prefix.phorm";
     std::ofstream(source) << R"(

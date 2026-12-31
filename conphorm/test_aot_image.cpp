@@ -10,6 +10,7 @@
 // compiler. Two boundary checks close the file.
 #include <platphorm/flag_registry.h>        // FlagOverride: a link map for the linkage manifest
 #include <platphorm/image_run.h>           // PhormImageEntries
+#include <platphorm/phorm_asan.h>          // PHORM_ASAN_BUILD
 #include <platphorm/stack_danger.h>        // phormStackDangerBytes: an image's level sets it
 
 #include <objphorm/object_file.h>
@@ -117,6 +118,18 @@ TEST_CASE("AOT image: runtime calls and the heap", "[aot][exec]") {
             return r;
         }
     )PH", 9, "");
+}
+
+TEST_CASE("AOT image: names that differ after a dot have an object each", "[aot][exec]") {
+    checkAotImage("aot_dot.O0", "function main() -> int { return 3; }", 3, "");
+    checkAotImage("aot_dot.O2", "function main() -> int { return 4; }", 4, "");
+#ifdef _WIN32
+    constexpr const char* kObjSuffix = ".obj";
+#else
+    constexpr const char* kObjSuffix = ".o";
+#endif
+    CHECK(std::filesystem::exists(testTempDir() / (std::string("aot_dot.O0") + kObjSuffix)));
+    CHECK(std::filesystem::exists(testTempDir() / (std::string("aot_dot.O2") + kObjSuffix)));
 }
 
 TEST_CASE("AOT image: one imported module and its init hook", "[aot][exec]") {
@@ -283,10 +296,11 @@ TEST_CASE("AOT image: a program that calls the compiler links it", "[aot][exec]"
         function main() -> int {
             CompileResult bad = compile("function main() -> int { return undefined_name; }");
             CompileResult good = compile("function main() -> int { return 0; }");
-            print(`bad={len(bad.diagnostics) > 0} good={len(good.diagnostics)}`);
+            CompileResult host = compile("#if (PLATFORM == \"Wasm\")\nbroken\n#elseif (#defined(X86_LEVEL))\nfunction main() -> int { return 0; }\n#endif");
+            print(`bad={len(bad.diagnostics) > 0} good={len(good.diagnostics)} host={len(host.diagnostics)}`);
             return 0;
         }
-    )PH", 0, lines({"bad=true good=0"}));
+    )PH", 0, lines({"bad=true good=0 host=0"}));
 }
 
 TEST_CASE("AOT image: the loader can place it anywhere", "[aot][exec]") {
@@ -1561,8 +1575,13 @@ TEST_CASE("AOT image: an executable without fibers keeps its crash report and li
     CHECK(rc != 0);
     CHECK(captured.find("[CRASH]") != std::string::npos);
 #ifdef _WIN32
+#ifdef PHORM_ASAN_BUILD
+    // DbgHelp is ASan's there (symbol_resolve.cpp), so the report names a system frame by module.
+    CHECK(captured.find("ntdll.dll+0x") != std::string::npos);
+#else
     // A name only DbgHelp gives: the report found it.
     CHECK(captured.find("KiUserExceptionDispatcher+") != std::string::npos);
+#endif
 #endif
 }
 

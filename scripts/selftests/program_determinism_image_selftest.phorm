@@ -16,7 +16,7 @@ import testkit;
 import test_env;
 
 // The bytes of `path`, or empty (with a message) when it cannot be read.
-function file_bytes(string path) -> u8[] {
+function file_bytes(const string path) -> u8[] {
     FsResult<u8[]> r = read_bytes(path);
     u8[] none;
     if (r.tag == FsResult<u8[]>::error) {
@@ -26,7 +26,7 @@ function file_bytes(string path) -> u8[] {
     return move(r.ok);
 }
 
-function same_bytes(string a, string b) -> bool {
+function same_bytes(const string a, const string b) -> bool {
     u8[] x = file_bytes(a);
     u8[] y = file_bytes(b);
     if (len(x) == size_t(0) || len(x) != len(y)) { return false; }
@@ -49,12 +49,11 @@ function same_cold_warm_image(string what, string src, string dir) -> int {
     PhormRun w = run_phorm([string("-O2"), string("--aot"), src, string("-o"), warmExe]);
     fails += ok(`{what}: both images built`, c.ran && w.ran && c.exitCode == 0 && w.exitCode == 0);
     #if (PLATFORM == "Windows")
-    const string obj = ".obj";
+    const string coldObj = join(dir, "cold.obj"), warmObj = join(dir, "warm.obj");
     #else
-    const string obj = ".o";
+    const string coldObj = coldExe + ".o", warmObj = warmExe + ".o";
     #endif
-    fails += ok(`{what}: the objects are the same bytes`,
-                same_bytes(join(dir, string("cold") + obj), join(dir, string("warm") + obj)));
+    fails += ok(`{what}: the objects are the same bytes`, same_bytes(coldObj, warmObj));
     fails += ok(`{what}: the images are the same bytes`, same_bytes(coldExe, warmExe));
     return fails;
 }

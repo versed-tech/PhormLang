@@ -493,3 +493,32 @@ TEST_CASE("SsaLiveness: what a parallel copy group both reads and writes is live
     REQUIRE(result.has_value());
     CHECK(*result == 0);
 }
+
+// The register audit of a debug listing builds its rows from the flat ones, which exist only
+// under the flag, and compares the two. No other caller lays rows out from the flat result.
+TEST_CASE("SsaLiveness: the register audit's rows, built from the flat ones, agree with them "
+          "(needs PHORM_REGIONAL_VERIFY=1 and PHORM_CFG_DEBUG=1)", "[.regional-verified]") {
+    requireLegFlag("regional-verify", 1, "regional-verified");
+    requireLegFlag("cfg-debug", 1, "regional-verified");
+    OutputCapture cap(OutputCapture::Out, OutputCapture::Layer::Descriptor);
+    Runtime rt;
+    auto result = rt.run(R"(
+        #noinline function audited_rows(int n, int step) -> int {
+            int sum = 0;
+            for 0..n : i {
+                if ((i & 1) == 0) sum += i * step;
+                else sum ^= i;
+            }
+            return sum;
+        }
+        function main() -> int { return audited_rows(5, 3) == 16 ? 0 : 1; }
+    )", g_testOptLevel);
+    const std::string trace = cap.out();
+    INFO(trace);
+    REQUIRE(result.has_value());
+    CHECK(*result == 0);
+    CHECK(countOf(trace, "headroom=") > 0);
+    CHECK(countOf(trace, " mism=0") > 0);
+    CHECK(countOf(trace, "flat cross-check skipped") == 0);
+    CHECK(countOf(trace, "mismatch") == 0);
+}

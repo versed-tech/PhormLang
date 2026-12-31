@@ -37,7 +37,8 @@
 // server is a Phorm program its thread must compile first. A refused loopback connect
 // fails after ~2 s on Windows (the SYN is retried), so ONE connect after a fixed sleep
 // races a cold compile; the client waits for the listener, not the clock.
-static constexpr auto kClientConnectWindow = std::chrono::seconds(10);
+// A failed run alone waits this long, so it allows for a compile under ASan.
+static constexpr auto kClientConnectWindow = std::chrono::milliseconds(60000);
 
 // The calling thread's last socket error, for a failure's reason.
 static int lastSocketError() {
@@ -739,8 +740,8 @@ static Strng phormEchoClient(uint16_t port, const std::string& message) {
     const std::string src = R"(
         import net;
         function main() -> int {
-            // Connect to server
-            Socket sock = connect("127.0.0.1", __PORT__);
+            // The server may still be compiling: wait for its listener.
+            Socket sock = connect_when_listening(__PORT__, )" + std::to_string(kClientConnectWindow.count()) + R"();
             if (sock.tag == Socket::error) {
                 return -1;
             }
@@ -1248,20 +1249,22 @@ TEST_CASE("IO - Phorm client connects to Phorm server", "[io_backend][client][ph
         runPhormProgram(serverSource, "Phorm server", serverResult, serverDone);
     });
 
-    // Give server time to compile + start
-    std::this_thread::sleep_for(std::chrono::milliseconds(250));
-
     std::atomic<bool> clientDone{false};
     std::atomic<int> clientResult{0};
 
-    // Start Phorm client
+    // Start Phorm client: it waits for the server's listener itself
     std::thread clientThread([&]() {
         runPhormProgram(clientSource, "Phorm client", clientResult, clientDone);
     });
-
-    // Wait for client
-    waitFor(clientDone, std::chrono::seconds(20));
     clientThread.join();
+
+    // The server's accept has no deadline. A client that never reached it would leave the join
+    // below waiting forever, so another one releases the server and the checks report the failure.
+    if (clientResult < 0 && !serverDone) {
+        std::atomic<bool> released{false}, releaseDone{false};
+        std::string why;
+        runTestClient(TEST_PORT, "x", released, releaseDone, why);
+    }
     serverThread.join();
 
     INFO("Server result: " << serverResult.load());

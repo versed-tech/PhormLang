@@ -2923,7 +2923,10 @@ void linkAotObject(const ObjectFile& object, bool linksCompiler,
 #ifdef _WIN32
     objPath.replace_extension(".obj");
 #else
-    objPath.replace_extension(".o");
+    // An executable's name has no extension here: what follows a dot in it (`prog.O2`) is part of
+    // the name, and two such images side by side need an object each.
+    if (kind == AotOutputKind::Executable) objPath += ".o";
+    else objPath.replace_extension(".o");
 #endif
     {
         std::ofstream out(objPath, std::ios::binary | std::ios::trunc);

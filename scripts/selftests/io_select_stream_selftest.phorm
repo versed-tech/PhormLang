@@ -17,15 +17,16 @@ import testkit;
 const int PAIRS = 4;
 const int BYTES = 400000;
 const int MESSAGES = 100000;
+const int STOPS = 8;    // times in a stream its client holds back until the deadline has fired
 
 i64 g_bytes = 0;
 i64 g_gaps = 0;
 i64 g_errors = 0;
-i64 g_timeouts = 0;
+i64<PAIRS> g_timeouts;    // each server's, as it runs: its client reads it
 i64 g_messages = 0;
 i64 g_connect_failures = 0;
 
-actor server(int listen_sock) receives int {
+actor server(int listen_sock, int pair) receives int {
     Socket l = Socket::handle(listen_sock);
     Socket client = accept(l);
     if (client.tag == Socket::error) {
@@ -37,7 +38,6 @@ actor server(int listen_sock) receives int {
     int got = 0;
     int gaps = 0;
     int errors = 0;
-    int timeouts = 0;
     int messages = 0;
     while (got < BYTES) {
         SelectResult r = io_select(client, &buf[0], 512, 1);
@@ -57,7 +57,7 @@ actor server(int listen_sock) receives int {
         } else if (r.tag == SelectResult::Error) {
             ++errors;
         } else {
-            ++timeouts;
+            atomic_fetch_add_at(&g_timeouts[pair], i64(1));
         }
     }
     close_socket(client);
@@ -66,7 +66,6 @@ actor server(int listen_sock) receives int {
     atomic_fetch_add_at(&g_bytes, i64(got));
     atomic_fetch_add_at(&g_gaps, i64(gaps));
     atomic_fetch_add_at(&g_errors, i64(errors));
-    atomic_fetch_add_at(&g_timeouts, i64(timeouts));
     atomic_fetch_add_at(&g_messages, i64(messages));
 }
 
@@ -77,7 +76,19 @@ actor spammer(actor<server>* target) receives int {
     }
 }
 
-actor client(int port) receives int {
+// Returns just after the pair's server has met its deadline once more, so that what the client sends
+// next arrives while the server is selecting again. A server slower than its client (the interpreter
+// under ASan) always has bytes waiting and would never meet its deadline otherwise. Bounded, for a
+// deadline that never fires: the check at the end says so.
+function until_deadline_fires(int pair) -> void {
+    const i64 before = atomic_load_at(&g_timeouts[pair]);
+    for 0..60000 : _ {
+        if (atomic_load_at(&g_timeouts[pair]) != before) { return; }
+        sleep_ms(1);
+    }
+}
+
+actor client(int port, int pair) receives int {
     Socket s = connect("127.0.0.1", port);
     if (s.tag == Socket::error) {
         print(`io_select_stream: connect to {port}: {s.error}`);
@@ -86,8 +97,12 @@ actor client(int port) receives int {
     }
     // 97: not a divisor of the server's 512, so the reads and the writes do not line up.
     u8<97> chunk;
-    int sent = 0;
+    int sent = 0, stops = 0;
     while (sent < BYTES) {
+        if (sent >= BYTES / STOPS * stops) {
+            until_deadline_fires(pair);
+            ++stops;
+        }
         const int n = BYTES - sent < 97 ? BYTES - sent : 97;
         for 0..n : i { chunk[i] = u8((sent + i) % 256); }
         if (io_write_all(s, &chunk[0], n).tag != SocketRW::bytes) { break; }
@@ -113,19 +128,21 @@ function main() -> int {
             fails += ok(`listen on a free port: {l.tag == Socket::error ? l.error : string("no local port")}`, false);
             return fails;
         }
-        actor<server>* srv = spawn(server, l.handle);
+        actor<server>* srv = spawn(server, l.handle, int(p));
         servers.push(srv);
         spawn(spammer, srv);
-        spawn(client, port);
+        spawn(client, port, int(p));
     }
-    for 0..servers.len() : p { wait_for_actor(servers[p], 60000); }
+    for 0..servers.len() : p { wait_for_actor(servers[p], 120000); }
+    i64 least = g_timeouts[0];
+    for g_timeouts : t { if (t < least) { least = *t; } }
     fails += ok(`every client connected ({g_connect_failures} failed)`, g_connect_failures == 0);
     fails += ok(`every byte arrived ({g_bytes} of {PAIRS * BYTES})`, g_bytes == i64(PAIRS * BYTES));
     fails += ok(`none skipped ({g_gaps} gaps)`, g_gaps == 0);
     fails += ok(`no select errors ({g_errors})`, g_errors == 0);
     // Not a check of the fix itself, but of the test: without both the deadline firing and the
     // messages arriving, the windows it exists for are never open.
-    fails += ok(`the deadline fired and messages arrived ({g_timeouts} timeouts, {g_messages} messages)`,
-                g_timeouts > 0 && g_messages > 0);
+    fails += ok(`every server's deadline fired and messages arrived (at least {least} timeouts, {g_messages} messages)`,
+                least >= STOPS && g_messages > 0);
     return fails;
 }

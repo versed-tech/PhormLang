@@ -23,7 +23,9 @@ import tls_testkit;
 import umap;
 
 const string PASSWORD = "open sesame";
-const int SERVER_WAIT_MS = 10000;
+// How long either side waits for the other. Only a broken conversation waits it out, and it is long
+// because the interpreter under ASan can take seconds between two commands.
+const int WAIT_MS = 60000;
 
 struct Kind {
     FtpProtocol protocol;
@@ -70,7 +72,7 @@ function hear(Talk* t) -> string? {
             return string?::value(line);
         }
         u8<4096> buf;
-        const SocketRW r = tls_or_plain_read(t.sock.sock, t.secure ? &t.tls : null, begin(buf), len(buf), SERVER_WAIT_MS);
+        const SocketRW r = tls_or_plain_read(t.sock.sock, t.secure ? &t.tls : null, begin(buf), len(buf), WAIT_MS);
         if (r.tag != SocketRW::bytes || r.bytes <= 0) { return string?::none(); }
         append(&t.unread, begin(buf), size_t(r.bytes));
     }
@@ -112,7 +114,7 @@ function receive_all(Talk* t, OwnedSocket* listening, TlsServer* srv) -> string 
     if (!files_connection(t, listening, srv, &d)) { return got; }
     u8<4096> buf;
     while (true) {
-        const SocketRW r = tls_or_plain_read(d.sock.sock, d.secure ? &d.tls : null, begin(buf), len(buf), SERVER_WAIT_MS);
+        const SocketRW r = tls_or_plain_read(d.sock.sock, d.secure ? &d.tls : null, begin(buf), len(buf), WAIT_MS);
         if (r.tag != SocketRW::bytes || r.bytes <= 0) { break; }
         append(&got, begin(buf), size_t(r.bytes));
     }
@@ -221,7 +223,7 @@ function begin_with(const Kind k, const string password, bool trusted) -> FtpRes
 
     FtpServer s = FtpServer(k.protocol, "localhost");
     s.port = g_port;
-    s.timeout_ms = empty(k.silent_at) ? 10000 : 300;
+    s.timeout_ms = empty(k.silent_at) ? WAIT_MS : 300;
     if (trusted) { s.trust_pem = TLS_TEST_CERT_PEM; }
     return ftp_connect_to(s, ftp_login("me", password));
 }
@@ -250,6 +252,7 @@ function every_byte() -> string {
 
 function works(const string label, const Kind k) -> int {
     int fails = 0;
+    const string big = every_byte();    // before the login: the server waits while it is built
     FtpResult<Ftp> made = begin_with(k, PASSWORD, k.protocol != FtpProtocol::ftp);
     if (made.tag == FtpResult<Ftp>::error) { return ok(label + ": " + made.error, false) + ended(label); }
     {
@@ -257,7 +260,6 @@ function works(const string label, const Kind k) -> int {
         fails += eq_s(label + ": a file", text_of(ftp_get(&f, "today.csv")), "tenor,rate\r\n2,3.5\n");
         fails += eq_s(label + ": one that is not there", text_of(ftp_get(&f, "none.csv")), "(none.csv: 550 there is no such file)");
 
-        const string big = every_byte();
         fails += eq_s(label + ": stored", said(ftp_put(&f, "a name.bin", big)), "done");
         fails += ok(label + ": as it was", get(g_files, "a name.bin") == big);
         const FtpResult<string> back = ftp_get(&f, "a name.bin");

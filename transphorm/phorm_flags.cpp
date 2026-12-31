@@ -5,6 +5,8 @@
 
 #include <transphorm/phorm_flags.h>
 
+#include <platphorm/phorm_asan.h>   // PHORM_ASAN_BUILD: kPoolStallAbortMs's default
+
 #include <algorithm>   // std::max: copyTierMemcpyMin
 #include <stdexcept>
 #include <string>
@@ -1465,7 +1467,14 @@ Flag kInlineStats          {"inline-stats",           FlagTier::Debug,  CacheImp
 // The actor, heap and tracing knobs the runtime reads are in platphorm/runtime_flags.cpp.
 Flag kParallelThreads     {"parallel-threads",       FlagTier::Stable, CacheImpact::RuntimeOnly, -1,    "parallel-pool participant count incl. the main thread; 1 = no workers (main-only), -1 = default (the physical cores with an L3 cache)"};
 Flag kPoolPerturb          {"pool-perturb",           FlagTier::Debug,  CacheImpact::RuntimeOnly, false, "work-stealing pool torture mode: tiny deques + yields at the lock-free windows (pop/steal CAS, deque growth, registration, pre-sleep) to widen Chase-Lev races. Test-only"};
-Flag kPoolStallAbortMs     {"pool-stall-abort-ms",    FlagTier::Stable, CacheImpact::RuntimeOnly, 60000, "end the process (exit 124) after a compile-pool wait finds no work this many ms while its job is unfinished; 0 = wait forever"};
+// One large function's back end is seconds in Release and over a minute under ASan with the
+// verifier on, so an ASan build waits ten times as long before it calls a job stuck.
+#ifdef PHORM_ASAN_BUILD
+static const int kPoolStallAbortDefaultMs = 600000;
+#else
+static const int kPoolStallAbortDefaultMs = 60000;
+#endif
+Flag kPoolStallAbortMs     {"pool-stall-abort-ms",    FlagTier::Stable, CacheImpact::RuntimeOnly, kPoolStallAbortDefaultMs, "end the process (exit 124) after a compile-pool wait finds no work this many ms while its job is unfinished; 0 = wait forever"};
 // Scheduling order only; output is byte-identical. fe-priority and critpath-sched order the
 // jobs only where rank-jobs is off.
 Flag kFePriority           {"fe-priority",            FlagTier::Debug,  CacheImpact::RuntimeOnly, false, "route critical-path FE / Load / may-suspend module jobs to a high-priority queue drained ahead of the backend flood, so the serial FE spine is not starved"};

@@ -1,13 +1,13 @@
 // bench/fetch_corpora.phorm -- bench corpora populator.
 //
-// Builds four files under bench/corpora/ that the regex bench (and
-// any future input-throughput benches) read instead of generating a
-// synthetic corpus inline :
+// Builds the files under bench/corpora/ that the regex benches read
+// instead of generating a synthetic corpus inline :
 //
 //   sherlock_50k.txt    Sherlock Holmes prose, ~50 KB    Project Gutenberg #1661
 //   sherlock_1m.txt     Sherlock Holmes prose, ~1 MB     (slice + repeat)
 //   logs_50k.txt        HAProxy/nginx-style access log, ~50 KB  synthesised here
 //   logs_1m.txt         HAProxy/nginx-style access log, ~1 MB
+//   logs_48m.txt        the same, 48 MB (bench/regex/grep_bench.phorm)
 //   ru_*, zh_*, mixed_* Unicode text, 50 KB / 1 MB          (see _fetch_unicode)
 //
 // Run :
@@ -30,6 +30,7 @@ const string SHERLOCK_URL =
 
 const size_t SIZE_50K = 50 * 1024;
 const size_t SIZE_1M  = 1 * 1024 * 1024;
+const size_t SIZE_48M = 48 * 1024 * 1024;
 
 function _ensure_dir() -> bool {
     if (file_exists(CORPUS_DIR)) { return true; }
@@ -41,7 +42,7 @@ function _ensure_dir() -> bool {
     return true;
 }
 
-function _write_if_missing(string path, string content) -> bool {
+function _write_if_missing(const string path, const string content) -> bool {
     if (file_exists(path)) {
         print(`  {path} : already present ({len(content)} bytes would be written ; skipping)`);
         return true;
@@ -205,19 +206,12 @@ function _synth_logs(size_t target) -> string {
 }
 
 function _gen_logs() -> bool {
-    string path_50k = "bench/corpora/logs_50k.txt";
-    string path_1m  = "bench/corpora/logs_1m.txt";
-    if (!file_exists(path_50k)) {
-        string l50 = _synth_logs(SIZE_50K);
-        if (!_write_if_missing(path_50k, l50)) { return false; }
-    } else {
-        print(`  {path_50k} : already present`);
-    }
-    if (!file_exists(path_1m)) {
-        string l1m = _synth_logs(SIZE_1M);
-        if (!_write_if_missing(path_1m, l1m)) { return false; }
-    } else {
-        print(`  {path_1m} : already present`);
+    const auto NAMES = ["logs_50k.txt", "logs_1m.txt", "logs_48m.txt"];
+    const size_t<len(NAMES)> SIZES = [SIZE_50K, SIZE_1M, SIZE_48M];
+    for NAMES : name, i {
+        const string path = `{CORPUS_DIR}/{*name}`;
+        if (file_exists(path)) { print(`  {path} : already present`); }
+        else if (!_write_if_missing(path, _synth_logs(SIZES[i]))) { return false; }
     }
     return true;
 }

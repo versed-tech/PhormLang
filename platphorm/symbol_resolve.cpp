@@ -62,10 +62,23 @@ static void ensureSymInit() {
         // right trade, since ASan's own symbolized report is the better artifact.
         g_symInitOk = false;
 #else
-        if (!loadDbgHelp()) return;
+        // Names are missing from the whole report without DbgHelp: say why, once.
+        if (!loadDbgHelp()) {
+            std::fprintf(stderr, "[symbols] DbgHelp could not be loaded: error %lu\n", GetLastError());
+            return;
+        }
         g_symSetOptions(SYMOPT_DEFERRED_LOADS | SYMOPT_LOAD_LINES |
                         SYMOPT_UNDNAME | SYMOPT_NO_PROMPTS);
-        g_symInitOk = g_symInitialize(GetCurrentProcess(), nullptr, TRUE) != FALSE;
+        // DbgHelp lists the system's processes, asking for the list's size first: one started in
+        // between fails the call with STATUS_INFO_LENGTH_MISMATCH, and the next try succeeds.
+        constexpr DWORD kListGrew = 0xC0000004;
+        DWORD error = kListGrew;
+        for (int tries = 0; tries < 10 && error == kListGrew; ++tries) {
+            g_symInitOk = g_symInitialize(GetCurrentProcess(), nullptr, TRUE) != FALSE;
+            error = g_symInitOk ? ERROR_SUCCESS : GetLastError();
+        }
+        if (!g_symInitOk)
+            std::fprintf(stderr, "[symbols] SymInitialize failed: error %lu\n", error);
 #endif
     });
 }

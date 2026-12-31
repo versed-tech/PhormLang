@@ -6,6 +6,10 @@
 // classic miss), and past 32768 bytes, where memmem switches from the SSE loop to the AVX2
 // kernel. These replace conphorm's test_simd_intrinsics.cpp, which tested the C++ intrinsics
 // this module took over from (docs/plans/simd_modules.md).
+//
+// NOT INTERPRETED AT -O0: its sweeps against the scalar reference take 28 s there and over 30
+// minutes under ASan; the interpreter runs it at -O2.
+// selftest-configs: interp-O2 jit-O0 jit-O2
 import simd_scan;
 import unicode_utf8;
 import string;

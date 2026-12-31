@@ -71,7 +71,6 @@ IRGen::IRGen(Runtime* owner, CompileContext& ctx)
     , ctx_(ctx)
     , callables_(ctx.callables)
     , types_(ctx.types)
-    , nativeAggregates_(!ctx.portableAggregates)
 {
 }
 
@@ -3497,7 +3496,7 @@ void IRGen::initFunctionEntry(Function* func) {
 
     genFrameEnter();
 
-    if (nativeAggregates_ && sysv::returnsInRegisterPair(types_, func->returnType)) {
+    if (sysv::returnsInRegisterPair(types_, func->returnType)) {
         // SysV, aggregate of 16 bytes or less: the caller passes NO hidden
         // pointer, because the value comes back in RAX:RDX / XMM0:XMM1.
         //
@@ -8285,7 +8284,7 @@ void IRGen::setupParams(const std::vector<std::pair<ISymbol, TypeInfo::ConstPoin
     for (size_t i = 0; i < params.size(); ++i) {
         const auto& [name, type] = params[i];
 
-        if (nativeAggregates_ && setupParamAbiSplit(name, type, paramLoc[i], st)) continue;
+        if (setupParamAbiSplit(name, type, paramLoc[i], st)) continue;
 
         setupParamValue(name, type, st);
     }

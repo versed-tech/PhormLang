@@ -65,8 +65,8 @@ static bool emitIR(const Instruction& in, MachBuffer& mb) {
 
 // ASan doesn't track VirtualAlloc/mmap -- (un)poison explicitly so the shadow
 // matches the executable pages we hand-manage (PHORM_ASAN_POISON / _UNPOISON,
-// phorm_asan.h). POISON the arena before MEM_RELEASE so a later mapping at the
-// same address doesn't inherit stale "addressable" shadow.
+// phorm_asan.h). UNPOISON a range before MEM_RELEASE: the next mapping at those
+// addresses may be code that never sets its own shadow (the Windows heap).
 
 // ============================================================================
 // CodeCache
@@ -278,10 +278,10 @@ void CodeCache::freeAll() {
     pages.clear();
 
     // Release the one arena reservation (a single call frees its reserved +
-    // committed range). Poison the committed span first so ASan doesn't carry
-    // stale "addressable" shadow for an address range the OS may remap later.
+    // committed range). The committed span goes back addressable, for whoever the
+    // OS hands these addresses to next (phorm_asan.h).
     if (arenaBase_) {
-        if (arenaCommitted_) PHORM_ASAN_POISON(arenaBase_, arenaCommitted_);
+        if (arenaCommitted_) PHORM_ASAN_UNPOISON(arenaBase_, arenaCommitted_);
 #ifdef _WIN32
         VirtualFree(arenaBase_, 0, MEM_RELEASE);
 #else
@@ -574,10 +574,10 @@ static void publishDispatchTable(JitFunctionTable& table) {
 
 StableSlotArray::~StableSlotArray() {
     if (!slots_) return;
-    // Poison before releasing, so a later mapping at the same address does not
-    // inherit stale "addressable" shadow -- the same reason CodeCache poisons
-    // its arena before MEM_RELEASE.
-    if (committedBytes_) PHORM_ASAN_POISON(slots_, committedBytes_);
+    // The slots past the logical end are poisoned (resize), and that must not
+    // outlive the reservation: unpoison before releasing, as CodeCache does
+    // for its arena before MEM_RELEASE.
+    if (committedBytes_) PHORM_ASAN_UNPOISON(slots_, committedBytes_);
 #ifdef _WIN32
     VirtualFree(slots_, 0, MEM_RELEASE);
 #else

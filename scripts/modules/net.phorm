@@ -118,9 +118,11 @@ export function connect(string_view host, int port) -> Socket {
 
 // `connect` to `port` on loopback once something listens there, retrying every 10 ms for up to
 // `timeout_ms`: for a client racing a server it started itself (a test's server thread), which
-// fails loudly when the server never comes up rather than hanging.
+// fails loudly when the server never comes up rather than hanging. The clock is read, not the
+// sleeps counted: a refused connect takes about 2 s of its own on Windows.
 export function connect_when_listening(int port, int timeout_ms) -> Socket {
-    for (int waited = 0; waited < timeout_ms; waited += 10) {
+    const u64 started = timer_start();
+    while (timer_elapsed_ms(started) < timeout_ms) {
         Socket s = connect("127.0.0.1", port);
         if (s.tag == Socket::handle) { return s; }
         sleep_ms(10);

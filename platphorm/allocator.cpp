@@ -120,13 +120,14 @@ constexpr unsigned SEGMENT_BITS     = 25;                            // log2(SEG
 constexpr unsigned CHUNK_BITS       = 16;                            // log2(CHUNK)
 constexpr unsigned ADDRESS_BITS     = 47;                            // user address space
 constexpr size_t MEDIUM_SLICES      = 16;                            // a 1 MB slab block
+constexpr size_t COMMIT_SLICES      = 16;                            // committed at once, if free
 constexpr size_t LARGE_MAX          = SEGMENT_SIZE / 2;              // mimalloc's large limit
 
 // ----------------------------------------------------------------------------
 // OS memory: reserve address space at an alignment, commit and decommit pages in it,
 // release it. Under ASan the shadow of these pages is ours to keep (phorm_asan.h): a commit
-// makes them addressable whatever an earlier owner of the addresses left there, and a
-// decommit or release poisons them.
+// makes them addressable whatever an earlier owner of the addresses left there, a decommit
+// poisons them, and a release makes the whole range addressable for whoever maps it next.
 // ----------------------------------------------------------------------------
 
 #ifdef _WIN32
@@ -155,7 +156,7 @@ void os_decommit(void* p, size_t bytes) {
     VirtualFree(p, bytes, MEM_DECOMMIT);
 }
 void os_release(void* p, size_t bytes) {
-    PHORM_ASAN_POISON(p, bytes);
+    PHORM_ASAN_UNPOISON(p, bytes);
     VirtualFree(p, 0, MEM_RELEASE);
 }
 #else
@@ -182,7 +183,7 @@ void os_decommit(void* p, size_t bytes) {
     mprotect(p, bytes, PROT_NONE);
 }
 void os_release(void* p, size_t bytes) {
-    PHORM_ASAN_POISON(p, bytes);
+    PHORM_ASAN_UNPOISON(p, bytes);
     munmap(p, bytes);
 }
 #endif
@@ -616,12 +617,22 @@ private:
             if (!recent_) recent_ = &seg.slices[first + count];   // the warm span's rest
         }
         for (size_t i = first; i < first + count;) {   // commit decommitted runs
-            if (seg.slices[i].committed) { seg.slices[i].free = false; ++i; continue; }
+            if (seg.slices[i].committed) { ++i; continue; }
             size_t end = i;
             while (end < first + count && !seg.slices[end].committed) ++end;
+            // With the last run, the free slices after it: a commit takes the process's lock on
+            // its address space, so threads making one for every small block wait on each other.
+            // Those not used are decommitted like any others, once idle for the release delay.
+            if (end == first + count) {
+                const size_t ahead = std::min(i + COMMIT_SLICES, SLICES_PER_SEGMENT);
+                const int64_t now = steadyNowMs();
+                for (; end < ahead && seg.slices[end].free && !seg.slices[end].committed; ++end)
+                    seg.slices[end].freed_at = now;
+            }
             if (!os_commit(seg.addressOf(i), (end - i) * CHUNK)) throw std::bad_alloc();
-            for (; i < end; ++i) { seg.slices[i].committed = true; seg.slices[i].free = false; }
+            for (; i < end; ++i) seg.slices[i].committed = true;
         }
+        for (size_t i = first; i < first + count; ++i) seg.slices[i].free = false;
         for (size_t i = first; i < first + count; ++i) seg.span_of[i] = static_cast<uint16_t>(first);
         seg.free_slices -= count;
 
@@ -813,12 +824,9 @@ private:
     }
 
 public:
-    ThreadHeap() {
-        // Prime each small bucket so the first allocations don't pay the
-        // create-block cost. One alloc+free per bucket is enough to spawn
-        // a block and push it onto the avail list.
-        for (size_t size = 8; size <= 256; size += 8) freeLocal(allocate(size), nullptr);
-    }
+    // No block is made ahead of its first use: each costs a commit and a page fault, and a thread
+    // often uses a few classes only.
+    ThreadHeap() = default;
 
     // The whole of an allocation that the fast path did not finish.
     PHORM_NOINLINE void* allocate(size_t size) {

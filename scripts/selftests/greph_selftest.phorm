@@ -71,6 +71,9 @@ function t_lines(const Tool* t) -> int {
     f += eq_s("-v", said(t, ["-nv", "fish", "a.txt"]), "0|3:\n4:red Fish\n5:blue\n");
     f += eq_s("-vc", said(t, ["-vc", "fish", "a.txt"]), "0|3\n");
     f += eq_s("-o", said(t, ["-no", "[a-z]+ f", "a.txt"]), "0|1:one f\n2:two f\n6:last f\n");
+    // From the text every match holds, to a last line without a newline.
+    f += eq_s("the last line, uncut", said(t, ["-c", "\\w+ fish", "a.txt"]), "0|3\n");
+    f += eq_s("the last line, by two bytes", said(t, ["-c", "\\w+ f", "a.txt"]), "0|3\n");
     f += eq_s("-m", said(t, ["-m", "2", "fish", "a.txt"]), "0|one fish\ntwo fish\n");
     f += eq_s("-w", said(t, ["-w", "f|blue", "a.txt"]), "0|blue\n");
     f += eq_s("-x", said(t, ["-x", "blue|red", "a.txt"]), "0|blue\n");
@@ -140,6 +143,18 @@ function t_tree(const Tool* t) -> int {
     f += eq_s("its lines counted", said(t, ["-c", "needle", "repo/bin.dat"]), "0|1\n");
     f += eq_s("its name", said(t, ["-l", "needle", "repo/bin.dat"]), "0|repo/bin.dat\n");
     f += eq_s("and not one the walk finds", said(t, ["-c", "--no-ignore", "needle", "-g", "bin.dat", "repo"]), "1|");
+    // Its only NUL far from its start.
+    string late = "needle\n";
+    for 0..1000 : _ { late << "nothing here\n"; }
+    push_back(&late, char(0));
+    put(t, "late/.git/HEAD", "");
+    put(t, "late/bin.dat", late);
+    put(t, "late/text.txt", "needle\n");
+    f += eq_s("a NUL far in, named", said(t, ["needle", "late/bin.dat"]), "0|binary file matches\n");
+    f += eq_s("and walked", said(t, ["-n", "needle", "late"]), "0|late/text.txt:1:needle\n");
+    f += eq_s("counted", said(t, ["-c", "needle", "late"]), "0|late/text.txt:1\n");
+    f += eq_s("without a match", said(t, ["--files-without-match", "absent", "late"]), "0|late/text.txt\n");
+    f += eq_s("the other lines", said(t, ["-vl", "absent", "late"]), "0|late/text.txt\n");
     return f;
 }
 
@@ -189,6 +204,60 @@ function t_large(const Tool* t) -> int {
     f += ok("the lines around its text", from_text.out == one.out);
     f += eq_s("a line of many places and one match", said(t, ["-nm2", "[a-z]/users/[0-9]+x", "long.txt"]), "0|2:" + many + "\n4:c/users/7x\n");
     f += eq_s("the others up to -m", said(t, ["-nvm2", "[a-z]/users/[0-9]+x", "long.txt"]), "0|1:a/users/x\n3:/users/7x\n");
+    return f;
+}
+
+// The walk reads a file before it knows how large it is, and one too large for that in parts: around
+// that size, 1 MiB, and in several parts, against the same files named, whose size is asked first.
+function t_sizes(const Tool* t) -> int {
+    const auto SIZES = [1048575, 1048576, 1048577, 1500000];
+    put(t, "sizes/.git/HEAD", "");
+    string want = "0|";
+    string[] named = ["-nC1", "needle"];
+    for 0..len(SIZES) : i {
+        const size_t size = SIZES[i];
+        string text;
+        while (len(text) + 64 < size) { text << "a line of no interest\n"; }
+        while (len(text) + 8 < size) { text << 'x'; }
+        text << "\nneedle\n";
+        const string name = `sizes/f{size}.txt`;
+        put(t, name, text);
+        push(named, name);
+        want << name << ':' << count_of(text, '\n') << ":needle\n";
+    }
+    int f = eq_s("the last line's number, one thread", said(t, ["-n", "-j1", "needle", "sizes"]), want);
+    f += eq_s("eight threads", said(t, ["-n", "-j8", "needle", "sizes"]), want);
+    f += ok("with the lines around it", said(t, ["-nC1", "needle", "sizes"]) == said(t, named));
+    return f;
+}
+
+// The other threads start while the first is searching: each has to begin from a pattern nobody is
+// searching with. Where a match can start depends on each of the last letters here, so the first
+// thread's search is still building its states then.
+function t_threads_start(const Tool* t) -> int {
+    const int LINES = 120000;                  // about 5 MB, some 20 parts
+    const char* PATTERN = "a[a-d]{10}b[a-d]{3}ac";
+    string text;
+    int hits = 0;
+    u32 x = 12345;
+    for 0..LINES : _ {
+        string line;
+        x = x * 1103515245 + 12345;
+        for 0..30 + (x >> 16) % 30 : _ {
+            x = x * 1103515245 + 12345;
+            push_back(&line, "abcd"[(x >> 16) % 4]);
+        }
+        for 0..len(line) - 16 : i {
+            if (line[i] == 'a' && line[i + 11] == 'b' && line[i + 15] == 'a' && line[i + 16] == 'c') { ++hits; break; }
+        }
+        text << line << '\n';
+    }
+    put(t, "varied.txt", text);
+    const string want = `0|{hits}\n`;
+    int f = eq_s("many states, one thread", said(t, ["-c", "-j1", PATTERN, "varied.txt"]), want);
+    for 0..4 : run {
+        f += eq_s(`many states, eight threads, run {run}`, said(t, ["-c", "-j8", PATTERN, "varied.txt"]), want);
+    }
     return f;
 }
 
@@ -275,6 +344,9 @@ function t_order(const Tool* t) -> int {
     put(t, "deep/a0.txt", "hit\n");
     f += eq_s("a directory among files that share its name's start", said(t, ["-l", "hit", "deep"]),
               "0|deep/a-b.txt\ndeep/a.txt\ndeep/a/x.txt\ndeep/a0.txt\n");
+    f += eq_s("the same, listed", said(t, ["--files", "deep"]),
+              "0|deep/a-b.txt\ndeep/a.txt\ndeep/a/x.txt\ndeep/a0.txt\n");
+    f += eq_s("none to list", said(t, ["--files", "-g", "*.none", "deep"]), "1|");
     for 0..40 : i {
         for 0..20 : k { put(t, `wide/d{i % 7}/e{i}/f{k}.txt`, k % 3 == 0 ? "hit\nmiss\n" : "miss\n"); }
         put(t, `wide/d{i % 7}/e{i}/.ignore`, "f1*.txt\n");
@@ -284,6 +356,9 @@ function t_order(const Tool* t) -> int {
     f += ok("one thread and eight print the same", one == many);
     // f0, f3, f6 and f9 of each: .ignore leaves out f12, f15 and f18.
     f += eq_z("their number", count_of(one, '\n'), 160);
+    const string listed = said(t, ["--files", "-j1", "wide"]);
+    f += ok("and list the same", listed == said(t, ["--files", "-j8", "wide"]));
+    f += eq_z("the files listed", count_of(listed, '\n'), 360);
     f += eq_s("two roots, in the order given", said(t, ["-l", "hit", "deep/a0.txt", "deep/a"]), "0|deep/a0.txt\ndeep/a/x.txt\n");
     return f;
 }
@@ -295,7 +370,7 @@ function count_of(const string s, char c) -> size_t {
 }
 
 function main() -> int {
-    expect_checks(57);
+    expect_checks(76);
     Tool t;
     t.dir = scratch_dir("greph");
 #if (PLATFORM == "Windows")
@@ -311,6 +386,8 @@ function main() -> int {
     fails += t_tree(&t);
     fails += t_errors(&t);
     fails += t_large(&t);
+    fails += t_sizes(&t);
+    fails += t_threads_start(&t);
     fails += t_printed(&t);
     fails += t_unicode(&t);
     fails += t_order(&t);

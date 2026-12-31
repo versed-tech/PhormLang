@@ -215,7 +215,9 @@ inline bool isAggregate(TypeInfo::ConstPointer t) {
 // call cannot disagree. That is why there is no IR flag for any of it: a flag
 // is a second copy of the answer, and a second copy is what drifts.
 //
-// Both compile to `false` on Windows, so the Win64 path is untouched.
+// Both compile to `false` on Windows, so the Win64 path is untouched. They and the
+// questions built on them also answer `false` for a registry whose code passes
+// aggregates by address on every host (TypeRegistry::aggregatesByAddress).
 
 // Is this an aggregate returned in REGISTERS under SysV?
 //
@@ -233,7 +235,7 @@ inline bool returnsInRegisters(const TypeRegistry& types, TypeInfo::ConstPointer
     (void)types; (void)t;
     return false;
 #else
-    return isAggregate(t) && classify(types, t).inRegisters();
+    return !types.aggregatesByAddress && isAggregate(t) && classify(types, t).inRegisters();
 #endif
 }
 
@@ -268,7 +270,7 @@ inline bool inXmmAsWholeValue(const TypeRegistry& types, TypeInfo::ConstPointer 
     (void)types; (void)t;
     return false;
 #else
-    if (!isAggregate(t) || !t->size || t->size > 8) return false;
+    if (types.aggregatesByAddress || !isAggregate(t) || !t->size || t->size > 8) return false;
     if (t->kind == TypeInfo::Kind::BUFFER) return false;
     const Aggregate a = classify(types, t);
     return a.count == 1 && a.eightbyte[0] == Cls::SSE;
@@ -367,7 +369,7 @@ inline bool argInRegisterPair(const TypeRegistry& types, TypeInfo::ConstPointer 
     (void)types; (void)t;
     return false;
 #else
-    if (!isAggregate(t) || t->size <= 8 || t->size > 16) return false;
+    if (types.aggregatesByAddress || !isAggregate(t) || t->size <= 8 || t->size > 16) return false;
     // NOT a buffer. `T<N>` is Phorm's array-like type and is passed BY ADDRESS
     // regardless of size -- the caller materialises it in memory and hands over
     // a pointer, the same decay C gives an array parameter. Splitting one into
@@ -410,7 +412,7 @@ inline bool argInMemory(const TypeRegistry& types, TypeInfo::ConstPointer t) {
     (void)types; (void)t;
     return false;
 #else
-    if (!isAggregate(t) || t->size <= 16) return false;
+    if (types.aggregatesByAddress || !isAggregate(t) || t->size <= 16) return false;
     if (t->kind == TypeInfo::Kind::BUFFER) return false;
     return !types.needsCleanup(t);
 #endif
