@@ -126,9 +126,15 @@ Flag kLoopVecFlipFold{"loop-vectorize-flip-fold", FlagTier::Internal, CacheImpac
                       "at 256 bits, the sign flip an unsigned lane compare needs goes into the add or subtract of a loop constant that made the value (`(x - k) ^ sign` is `x - (k ^ sign)`); =0 flips in the loop"};
 Flag kLoopVecScalarFirst{"loop-vectorize-scalar-first", FlagTier::Tuning, CacheImpact::ModuleOutput, 16,
                          "a sentinel search (no trip count: a strlen) runs up to this many iterations as a scalar loop before its vector loop's windows, so a short one never pays for them; 0 goes straight to the windows"};
+Flag kLoopVecShortSearch{"loop-vectorize-short-search", FlagTier::Tuning, CacheImpact::ModuleOutput, 8,
+                         "a find-first loop bounded by an unsigned count runs scalar when it is entered for fewer iterations than this: its windows' set-up costs more; 0 asks nothing"};
+Flag kLoopVecUnsignedSearch{"loop-vectorize-unsigned-search", FlagTier::Tuning, CacheImpact::ModuleOutput, true,
+                            "a find-first loop bounded by an unsigned 64-bit count (`for 0..n` of a size_t) tests whole windows, as one with a signed bound does; =0 leaves it scalar"};
 
 Flag kLoopVecFilter{"loop-vectorize-filter", FlagTier::Tuning, CacheImpact::ModuleOutput, true,
                     "a loop that keeps some of its elements (`if (p) { out[k] = x; ++k; }`) packs each vector's kept lanes and stores them at k under their own mask; =0 leaves it scalar"};
+Flag kLoopVecCounts{"loop-vectorize-counts", FlagTier::Tuning, CacheImpact::ModuleOutput, true,
+                    "a count of the elements a condition holds of (`if (a[i] == t) { ++n; }`) compares at the elements' width and adds each vector's POPCNT to a scalar n of any width; =0 leaves it to the lanes' own sums"};
 
 static std::mutex g_loopVecReportsMu;
 static std::vector<LoopVecReport> g_loopVecReports;
@@ -180,17 +186,18 @@ static VecElem elemOf(Op op) {
     }
 }
 
-// How an integer op widens at element width `bytes` (4 or 8): `packed` over operands `a`
+// How an integer op widens at element width `bytes` (1, 2, 4 or 8): `packed` over operands `a`
 // and `b`, each the scalar's rs1, its rs2, its immediate (broadcast), or the constant `k`
 // (NEG is 0 - x, NOT x ^ -1, INC / DEC x +- 1). A shift by an immediate keeps it as the
 // packed op's count (`shift`). A compare has no packed op: it only sets the flags a select
-// reads, and `a` / `b` are what the mask compares. A multiply only at i32 (AVX2 has no
+// reads, and `a` / `b` are what the mask compares. A multiply only at i16 and i32 (AVX2 has no
 // VPMULLQ). An arithmetic right shift of i64 (`sraq`: AVX2 has no VPSRAQ) is the logical shift
 // with the sign mask (VPCMPGTQ against zero) shifted into the vacated top bits. A rotate by an
 // immediate (`rot`: AVX2 has no packed rotate) is the two shifts' OR, `packed` the left one.
-// Byte lanes (`bytes` 1) take the compares and the ops whose result's low byte reads only its
-// operands' low bytes and that x86 has for bytes: add, sub and the bit logic (no byte multiply
-// or shift). Such an op computes the byte at any width; its bits above the byte are no lane's.
+// Narrow lanes (`bytes` 1 or 2) take the compares and the ops whose result's low `bytes` read only
+// their operands' own: add, sub, the bit logic, and of words a multiply and a left shift (x86 has
+// neither for bytes). Such an op computes the lane at any width; its bits above the lane are no
+// lane's. A right shift of words brings bits in from above: narrowShiftOf.
 struct IntLaneForm {
     enum class Src { Rs1, Rs2, Imm, Const };
     Op packed = OpRegistry::NOP;
@@ -211,9 +218,8 @@ static bool intLaneFormOf(const Instruction& in, uint8_t bytes, IntLaneForm& f) 
             break;
         default: return false;
     }
-    const bool w4 = bytes == 4;
-    const Op add = bytes == 1 ? Op::VPADDB_RR : w4 ? Op::VPADDD_RR : Op::VPADDQ_RR;
-    const Op sub = bytes == 1 ? Op::VPSUBB_RR : w4 ? Op::VPSUBD_RR : Op::VPSUBQ_RR;
+    const Op add = packedIntOf(Op::ADD_RR, bytes), sub = packedIntOf(Op::SUB_RR, bytes),
+             mul = packedIntOf(Op::IMUL_RR, bytes);
     auto form = [&](Op packed, S a, S b, int64_t k) {
         f = {packed, a, b, k, false, false, false};
         return true;
@@ -223,8 +229,8 @@ static bool intLaneFormOf(const Instruction& in, uint8_t bytes, IntLaneForm& f) 
         case Op::ADD_RI:  return form(add, S::Rs1, S::Imm, 0);
         case Op::SUB_RR:  return form(sub, S::Rs1, S::Rs2, 0);
         case Op::SUB_RI:  return form(sub, S::Rs1, S::Imm, 0);
-        case Op::IMUL_RR: return w4 && form(Op::VPMULLD_RR, S::Rs1, S::Rs2, 0);
-        case Op::IMUL_RI: return w4 && form(Op::VPMULLD_RR, S::Rs1, S::Imm, 0);
+        case Op::IMUL_RR: return mul != OpRegistry::NOP && form(mul, S::Rs1, S::Rs2, 0);
+        case Op::IMUL_RI: return mul != OpRegistry::NOP && form(mul, S::Rs1, S::Imm, 0);
         case Op::AND_RR:  return form(Op::VPAND_RR, S::Rs1, S::Rs2, 0);
         case Op::AND_RI:  return form(Op::VPAND_RR, S::Rs1, S::Imm, 0);
         case Op::OR_RR:   return form(Op::VPOR_RR, S::Rs1, S::Rs2, 0);
@@ -244,7 +250,7 @@ static bool intLaneFormOf(const Instruction& in, uint8_t bytes, IntLaneForm& f) 
             // shift and saturates the packed one.
             if (in.imm <= 0 || in.imm >= 8 * bytes) return false;
             {
-                const bool sraq = in.op == Op::SAR_RI && !w4;
+                const bool sraq = in.op == Op::SAR_RI && bytes == 8;
                 form(packedShiftImmOf(sraq ? Op::SHR_RI : in.op, bytes), S::Rs1, S::Imm, 0);
                 f.sraq = sraq;
             }
@@ -397,9 +403,9 @@ static Instruction broadcastOf(ScevExpander& exp, bool f64, VReg scalar, uint8_t
     return broadcastInto(exp.mintVector(width), scalar, f64);
 }
 
-// `scalar` in every lane of `laneBytes` (1, 4 or 8) of a `width`-byte vector, appended to
+// `scalar` in every lane of `laneBytes` (1, 2, 4 or 8) of a `width`-byte vector, appended to
 // `out`: an XMM value broadcast, a GPR one (integer lanes, a sum's identity bits) moved across
-// first. A byte lane takes the GPR's low byte.
+// first. A byte or word lane takes the GPR's low ones.
 static VReg splatOf(ScevExpander& exp, InstrVec& out, int laneBytes, bool gpr, VReg scalar, uint8_t width) {
     const bool wide = laneBytes == 8;
     if (gpr) {
@@ -410,11 +416,11 @@ static VReg splatOf(ScevExpander& exp, InstrVec& out, int laneBytes, bool gpr, V
         out.push_back(mv);
         scalar = mv.rd;
     }
-    if (laneBytes != 1) {
+    if (laneBytes >= 4) {
         out.push_back(broadcastOf(exp, wide, scalar, width));
         return out.back().rd;
     }
-    Instruction bc{Op::VPBROADCASTB_RR};
+    Instruction bc{laneBytes == 1 ? Op::VPBROADCASTB_RR : Op::VPBROADCASTW_RR};
     bc.rd = exp.mintVector(width);
     bc.rs1 = scalar;
     bc.size = width;
@@ -833,10 +839,11 @@ struct VecPlan {
     // loop safe for any width).
     int parts = 1;
     bool carriedDistance = false;
-    // An all-integer loop, every data element `intBytes` (4 or 8) wide. `intData` is
+    // An all-integer loop, its lanes `intBytes` (1, 2, 4 or 8) wide. `intData` is
     // its lane data: what flows from the integer data loads and the sums.
     bool intLanes = false;
     uint8_t intBytes = 0;
+    bool narrowLanes() const { return intBytes == 1 || intBytes == 2; }
     // A descending loop (IV step -1 under a `>` / `>=` latch): a vector iteration is the VF
     // iterations k .. k-VF+1, lane 0 the lowest address (k-VF+1), every stream stepping down
     // by its element.
@@ -953,14 +960,14 @@ struct VecPlan {
     // offset` at 64 bits (WidenRun::emitWideIvExt; gcc's split_constant_offset under -fwrapv,
     // proven from the range), so no narrow index sum reaches the unroller.
     FlatMap<const Instruction*, int64_t> wideIvExt;
-    // Byte lanes (`intBytes` 1: compares, copies, selects and the byte arithmetic whose low byte
-    // reads only its operands' low bytes): whether the loads sign-extend; each compare at a
-    // wider width, with whether its bytes are sign-extended there (`byteCmpSx`); and each
-    // invariant such a compare reads (byteGuards). The compare matches the byte compare only
-    // while the invariant is in the extended byte's range; VC0 sends any other value to the
+    // Narrow lanes (narrowLanes: compares, copies, selects and the arithmetic whose lane reads only
+    // its operands' lanes, intLaneFormOf): whether the loads sign-extend; each compare at a
+    // wider width, with whether its lanes are sign-extended there (`narrowCmpSx`); and each
+    // invariant such a compare reads (narrowGuards). The compare matches the lanes' compare only
+    // while the invariant is in the extended lane's range; VC0 sends any other value to the
     // scalar loop.
-    bool byteSigned = false;
-    FlatMap<const Instruction*, bool> byteCmpSx;
+    bool narrowSigned = false;
+    FlatMap<const Instruction*, bool> narrowCmpSx;
     // Loads of an element narrower than the lanes, which extend into them as they load
     // (extendingLoadOf): the bytes of an int or i64 loop, the ints of an i64 one.
     FlatSet<const Instruction*> extLoads;
@@ -1043,12 +1050,12 @@ struct VecPlan {
         std::vector<std::pair<const Scev*, int64_t>> stores;    // each stream's start and step
     };
     std::vector<GatherScan> gatherScans;
-    struct ByteGuard {
+    struct NarrowGuard {
         VReg reg;
         uint8_t width;
-        bool sx;   // the compare's bytes are sign-extended (its range [-128, 127], else [0, 255])
+        bool sx;   // the compare's lanes are sign-extended (its range a signed lane's, else an unsigned one's)
     };
-    std::vector<ByteGuard> byteGuards;
+    std::vector<NarrowGuard> narrowGuards;
     AffineIV iv;
     const Instruction* latchCmp = nullptr;
     const Instruction* advance = nullptr;
@@ -1131,15 +1138,35 @@ struct VecPlan {
         int keepBlock = -1;
         std::vector<const Instruction*> keepStores{};
         std::vector<const Instruction*> keepAddr{};
+        // A count of a condition with no block of its own (`n += a[i] == t`): each step adds or
+        // subtracts a truth, 1 or 0, that nothing else reads, `truths` those values' definitions
+        // (planCounts). `count`: taken as one -- `ordered`, a scalar VB carries, each truth in VB
+        // the number of lanes it holds in, so n's width is not the lanes'. Else an integer sum.
+        // Also a count some paths of the body step and others do not (`if (a && b) { ++n; }`,
+        // planPathCount), those merged by `join`: it grows by the lanes that took a stepping one
+        // (emitPathCounts), or shrinks by them (`down`).
+        bool count = false;
+        bool down = false;
+        std::vector<const Instruction*> truths{};
+        bool counted() const { return filter || count; }
     };
     std::vector<Reduction> reductions;
-    // The instructions a filter's count, addresses and stores are, which only emitFilter makes.
+    // The instructions a filter's count, addresses and stores are, which only emitFilter makes, and
+    // a path count's steps and merges, which only emitPathCounts does.
     FlatSet<const Instruction*> filterOps;
-    // The first filter, or null.
     const Reduction* filter() const {
         const auto it = std::find_if(reductions.begin(), reductions.end(), [](const Reduction& r) { return r.filter; });
         return it == reductions.end() ? nullptr : &*it;
     }
+    // The conditions counts count, each by the instruction that reads its flags, with the CMOVcc
+    // whose condition it is (truthCondition), and what is between them and the counts' steps, those
+    // included: scalars in the vector loop, no lane data (WidenRun::emitCount).
+    FlatMap<const Instruction*, Op> countConds;
+    FlatSet<const Instruction*> countOps;
+    // The path counts' steps, each with the condition (of countConds) it is under within its block,
+    // null for none, and the conditions so read. (Their merges: pathMerges.)
+    FlatMap<const Instruction*, const Instruction*> pathSteps;
+    FlatSet<const Instruction*> pathConds;
     // FP loads at an address the loop does not move: loaded once in VP, broadcast.
     std::vector<const Instruction*> hoisted;
     // Interleave groups under an IV of step 1 (cmul_aos's real and imaginary parts): two
@@ -1248,10 +1275,12 @@ struct VecPlan {
         }
     };
     Predicate pred;
-    // The scalar compare and move a mask branch tests (an FP `==`: `vcmpss ; movd ; test`):
-    // the branch's lane mask, widened with it, not ops of their own (maskBranchCompare).
+    std::vector<Blend> pathMerges;   // the path counts' phis, no blends of lanes (pathSteps)
+    // The scalar compare and move a mask branch or a count's condition tests (an FP `==`:
+    // `vcmpss ; movd ; test`): the test's lane mask, widened with it, not ops of their own
+    // (maskBranchCompare).
     FlatSet<const Instruction*> maskFeeds;
-    FlatMap<const Instruction*, const Instruction*> maskCmpOf;   // the branch's `test` -> its vcmp
+    FlatMap<const Instruction*, const Instruction*> maskCmpOf;   // the `test` -> its vcmp
     // Calls made one lane at a time (a pure callee in a conditional arm, FP lanes in and out:
     // a library function's rare slow path -- fmod's out-of-window path, sin's huge-argument
     // reduction). Its arm is branched over when no lane takes it, and in the arm each lane
@@ -1282,6 +1311,10 @@ struct VecPlan {
         FlatSet<const CFGBlock*> scalarBlocks;
     };
     EarlyExit early;
+    // A find-first loop under an unsigned `i < bound` (a `size_t` count), 64 bits wide. Its first
+    // window starts up to VF - 1 below `init`, so positions are signed; the entry check on
+    // `bound` keeps them where both readings agree.
+    bool unsignedSearch() const { return early.cmp && !early.sentinel && !iv.cmpSigned; }
     // An address the loop does not move, against one stream of the loop: overlap anywhere in
     // the trip sends it to the scalar loop (`p - start + pBytes - 1 <u trip*step + pBytes - 1`).
     // With `pointStep` the "point" is a stream of its own, of another step (an interleave
@@ -1335,6 +1368,20 @@ const Instruction* loopVecConstDef(VReg v, const DefInstrMap& defIns) {
     for (int hops = 0; d && (d->op == Op::COPY || d->op == Op::MOV_RR) && hops < 8; ++hops)
         d = defInstrOf(defIns, d->rs1);
     return d && d->op == Op::MOV_RI ? d : nullptr;
+}
+
+// The CMOVcc whose condition holds where `in` makes 1, `in` making 0 elsewhere: a SETcc's, or a
+// CMOVcc's of the constants 1 and 0. NOP for any other instruction.
+Op truthCondition(const Instruction& in, const DefInstrMap& defIns) {
+    if (const Op cc = setccAsCmovcc(in.op); cc != OpRegistry::NOP) return cc;
+    const Op taken = cmovccToJcc(in.op);
+    if (taken == OpRegistry::NOP) return OpRegistry::NOP;
+    const Instruction* unset = loopVecConstDef(in.rs1, defIns);   // rd = cond ? rs2 : rs1
+    const Instruction* set = loopVecConstDef(in.rs2, defIns);
+    if (!unset || !set) return OpRegistry::NOP;
+    if (unset->imm == 0 && set->imm == 1) return in.op;
+    if (unset->imm == 1 && set->imm == 0) return jccToCmovcc(invertJccOp(taken));
+    return OpRegistry::NOP;
 }
 
 // Whether the in-loop value `v` is computed from a lane's bits: a move of an FP value into a
@@ -1599,12 +1646,14 @@ static VReg sumRoot(const Function& fn, const DefInstrMap& defIns, const LoopDef
 
 // A sum's step kind: FP (fp-reassociate) adds / subtracts of one width, or integer adds /
 // subtracts or multiplies of one lane width (integer, exact) -- one family a sum keeps to. 0: none.
+// (An integer sum of 1 or 2 bytes widens only as a count: chooseLaneType.)
 static int sumStepFamily(const Instruction& u) {
     const bool intW = u.size == 4 || u.size == 8;
     switch (u.op) {
         case Op::ADDSD_RR: case Op::SUBSD_RR: return 1;
         case Op::ADDSS_RR: case Op::SUBSS_RR: return 2;
-        case Op::ADD_RR: case Op::SUB_RR: case Op::ADD_RI: case Op::SUB_RI: return intW ? 16 + u.size : 0;
+        case Op::ADD_RR: case Op::SUB_RR: case Op::ADD_RI: case Op::SUB_RI:
+            return intW || u.size == 1 || u.size == 2 ? 16 + u.size : 0;
         case Op::IMUL_RR: case Op::IMUL_RI: return intW ? 32 + u.size : 0;
         default: return 0;
     }
@@ -1758,7 +1807,7 @@ static bool orderedSumsOfLoadsOnly(const Function& fn, const VecPlan& p) {
     if (p.reductions.empty()) return false;
     FlatSet<const Instruction*> steps;
     for (const VecPlan::Reduction& r : p.reductions) {
-        if (!r.ordered || r.filter) return false;
+        if (!r.ordered || r.counted()) return false;
         steps.insert(r.chain.begin(), r.chain.end());
     }
     for (const Instruction* in : p.body) {
@@ -2093,6 +2142,74 @@ static bool blockBranch(const CFG& cfg, const CFGBlock* B, const Instruction*& c
             break;
         }
     return cmp && isBranchCompare(cmp->op);
+}
+
+// A register plus a constant; NO_REG: the constant.
+struct RegPlusConst {
+    VReg reg;
+    int64_t add;
+};
+
+// `v` through its copies and the constants added to it (at most 16): `add v2, v1, 32 ; mov v3, v2`
+// is v1 + 32. A sum's wrap is not asked about.
+RegPlusConst regPlusConst(VReg v, const DefInstrMap& defIns) {
+    int64_t add = 0;
+    for (int k = 0; k < 16; ++k) {
+        const Instruction* d = defInstrOf(defIns, v);
+        if (!d) break;
+        if (d->op == Op::MOV_RI) return {NO_REG, add + d->imm};
+        if (d->size != 8 || d->rs1 == NO_REG) break;
+        if (d->op == Op::ADD_RI) add += d->imm;
+        else if (d->op == Op::SUB_RI) add -= d->imm;
+        else if (d->op != Op::MOV_RR && d->op != Op::COPY) break;
+        v = d->rs1;
+    }
+    return {v, add};
+}
+
+// Whether `bound - init` is at most `most` on the edge from -> to, by the branches taken on every
+// way there: `n < 32` above a loop from 0, or `i + 32 > n` out of the loop that ran before it. A
+// phi of `from` that `init` is takes its value on each way (a rotated loop's two ways out). For a
+// loop's cost only (regPlusConst's sums). `depth` bounds the walk. The values are read off their
+// defs, not as SCEVs: a loop counter's step names the counter as an opaque value there, and the
+// two of one counter would not cancel.
+bool edgeHoldsRangeUnder(const CFG& cfg, const DefInstrMap& defIns, const CFGBlock* from, const CFGBlock* to,
+                         const RegPlusConst& bound, const RegPlusConst& init, int64_t most, int depth) {
+    const Instruction *cmp, *jcc, *jmp;
+    if (from->successors.size() == 2 && blockBranch(cfg, from, cmp, jcc, jmp) &&
+        (cmp->op == Op::CMP_RR || cmp->op == Op::CMP_RI)) {
+        const int rel = orderedCmpKind(jcc->targetBlock() == to->irBlock ? jcc->op : invertJccOp(jcc->op));
+        if (rel >= 0) {
+            RegPlusConst less = regPlusConst(cmp->rs1, defIns);
+            RegPlusConst more = cmp->op == Op::CMP_RI ? RegPlusConst{NO_REG, cmp->imm} : regPlusConst(cmp->rs2, defIns);
+            const auto holds = static_cast<OrderedCmp>(rel);
+            if (holds == OrderedCmp::Gt || holds == OrderedCmp::Ge) std::swap(less, more);
+            const bool strict = holds == OrderedCmp::Lt || holds == OrderedCmp::Gt;
+            // less - more is at most 0 (-1): so is bound - init past what the two differ by.
+            if (less.reg == bound.reg && more.reg == init.reg &&
+                (bound.add - less.add) + (more.add - init.add) - (strict ? 1 : 0) <= most)
+                return true;
+        }
+    }
+    if (depth == 0 || from->predecessors.empty()) {
+        CFG_DEBUG_PRINT("LoopVec", "%s: %s -> %s: no branch holds v%u%+lld at most %lld above v%u%+lld\n",
+                        cfg.function->name.c_str(), blockId(from).c_str(), blockId(to).c_str(),
+                        static_cast<unsigned>(bound.reg.num()), static_cast<long long>(bound.add),
+                        static_cast<long long>(most), static_cast<unsigned>(init.reg.num()),
+                        static_cast<long long>(init.add));
+        return false;
+    }
+    for (size_t k = 0; k < from->predecessors.size(); ++k) {
+        RegPlusConst start = init;
+        for (const Instruction& in : from->irBlock->instructions) {
+            if (in.op != OpRegistry::PHI) break;
+            if (init.reg == NO_REG || in.rd != init.reg || k >= in.callArgs.size() || in.callArgs[k] == NO_REG) continue;
+            start = regPlusConst(in.callArgs[k], defIns);
+            start.add += init.add;
+        }
+        if (!edgeHoldsRangeUnder(cfg, defIns, from->predecessors[k], from, bound, start, most, depth - 1)) return false;
+    }
+    return true;
 }
 
 // A find-first loop: the header H branching to a block X outside L that only H enters (the early exit)
@@ -2449,14 +2566,25 @@ static bool maskBranchPredicate(const Instruction& vcmp, Op taken, AvxPred& pr) 
     return true;
 }
 
-// How many instructions read `v` (`test v, v` is one), in the blocks that name it.
+// The lanes CMOVcc `cc`'s condition holds in after compare `cmp`: a flag writer (laneCondOf), or
+// the vcmp a mask test reads (maskBranchCompare).
+bool laneCondAfter(Op cc, const Instruction& cmp, LaneCond& c) {
+    if (cmp.op != Op::VCMPSS_RRRI && cmp.op != Op::VCMPSD_RRRI) return laneCondOf(cc, laneFlagsOf(cmp.op), c);
+    AvxPred pr;
+    if (!maskBranchPredicate(cmp, cmovccToJcc(cc), pr)) return false;
+    c = {LaneMask::Fp, false, pr};
+    return true;
+}
+
+// How many instructions read `v` (`test v, v` is one; a phi on any edge), in the blocks that name it.
 static size_t readsOf(VReg v, const MentionIndex& mentions) {
     size_t n = 0;
     VRegList uses;
     for (CFGBlock* b : mentions.blocksOf(v))
         for (const Instruction& in : b->irBlock->instructions) {
             uses.clear();
-            InstrAccess::getUses(in, uses);
+            if (in.op == OpRegistry::PHI) uses.assign(in.callArgs.begin(), in.callArgs.end());
+            else InstrAccess::getUses(in, uses);
             if (std::find(uses.begin(), uses.end(), v) != uses.end()) ++n;
         }
     return n;
@@ -2708,11 +2836,12 @@ static Op extendingLoadOf(uint8_t from, uint8_t lane, bool sx) {
 // A `movx` of lane data that changes nothing: its operand, through copies, is a load that
 // already made that extension of the same low bytes. IRGen widens an operand to the width
 // it compares or computes at, after the load did.
-// At byte lanes any extension of a byte is: a lane is the byte, and how the scalar register
-// extends it matters only to a compare at a wider width (byteLaneExtension).
+// At byte and word lanes any extension from the lane's width or more is: it leaves the lane's own
+// bits, and how the scalar register extends them matters only to a compare or a right shift at a
+// wider width (narrowLaneExtension).
 static bool isIdentityExtension(const VecPlan& p, const Instruction& in, const DefInstrMap& defIns) {
     if (in.op != Op::MOVX_RR || !p.intData.count(in.rs1)) return false;
-    if (p.intBytes == 1) return in.extendSourceBytes() == 1;
+    if (p.narrowLanes()) return in.extendSourceBytes() >= p.intBytes;
     const bool sx = in.hasFlag(FLAG_SIGNED);
     const Instruction* d = defInstrOf(defIns, in.rs1);
     for (int hops = 0; d && hops < 8 &&
@@ -2782,62 +2911,82 @@ static bool mulHiOf(const Instruction& imul, const std::vector<const Instruction
     return true;
 }
 
-// How byte lane value `v`'s scalar register extends its byte, through copies: 1 sign-extended (a
-// `movsx` load or re-extension), 0 zero-extended, -1 neither (byte arithmetic, whose bits above
-// the byte no lane holds).
-static int byteLaneExtension(VReg v, const DefInstrMap& defIns) {
+// A narrow lane's name in a decline: 1 or 2 bytes.
+std::string narrowName(uint8_t lane) { return lane == 1 ? "byte" : "word"; }
+
+// How the scalar register of `lane`-byte lane value `v` (1 or 2) extends its lane, through copies:
+// 1 sign-extended (a `movsx` load or re-extension), 0 zero-extended, -1 neither (narrow arithmetic,
+// whose bits above the lane no lane holds).
+int narrowLaneExtension(VReg v, uint8_t lane, const DefInstrMap& defIns) {
     const Instruction* d = defInstrOf(defIns, v);
     for (int hops = 0; d && hops < 8 && (d->op == Op::MOV_RR || d->op == Op::COPY); ++hops)
         d = defInstrOf(defIns, d->rs1);
     if (!d) return -1;
-    if ((d->op == Op::MOVX_RR && d->extendSourceBytes() == 1) || (d->op == Op::MOVX_RM && d->size == 1))
+    if ((d->op == Op::MOVX_RR && d->extendSourceBytes() == lane) || (d->op == Op::MOVX_RM && d->size == lane))
         return d->hasFlag(FLAG_SIGNED) ? 1 : 0;
     return -1;
 }
 
-// A compare reading byte lane data, at the compare's width w. At w 1 it is the byte compare.
-// Wider, each lane operand is its byte extended one way (byteLaneExtension: a value byte
-// arithmetic computed has no extension, so it declines), and the compare orders as a byte
-// compare -- unsigned for zero-extended bytes, as the Jcc says for sign-extended ones
-// (laneMask, by VecPlan::byteCmpSx) -- while each other operand lies in the extended byte's
-// range: a constant checked here, an invariant at VC0 (a ByteGuard), so it must be defined
-// before the loop.
-static void planByteCompare(VecPlan& p, const Instruction& in, const LoopInfo* L, const DefBlockMap& defBlk,
-                            const DefInstrMap& defIns, std::vector<std::string>& declines) {
-    const uint8_t w = in.size;
+// The shift of `lane`-byte lanes that immediate shift `in` is: its own op, but for a right shift
+// wider than a narrow lane, which brings in the bits above it -- the lane's sign or zeros, as its
+// operand's register extends it, whatever the scalar op does with its own top bits (a count is
+// under the lane's width). OpRegistry::NOP where no extension is known.
+Op narrowShiftOf(const Instruction& in, uint8_t lane, const DefInstrMap& defIns) {
+    if (lane >= 4 || in.op == Op::SHL_RI || in.size == lane) return in.op;
+    const int e = narrowLaneExtension(in.rs1, lane, defIns);
+    return e < 0 ? OpRegistry::NOP : e == 1 ? Op::SAR_RI : Op::SHR_RI;
+}
+
+// A compare reading narrow lane data (bytes or words), at the compare's width w. At the lanes' own
+// width it is their compare. Wider, each lane operand is its lane extended one way
+// (narrowLaneExtension: a value narrow arithmetic computed has no extension, so it declines), and the
+// compare orders as the lanes' compare -- unsigned for zero-extended lanes, as the Jcc says for
+// sign-extended ones (laneMask, by VecPlan::narrowCmpSx) -- while each other operand lies in the
+// extended lane's range: a constant checked here, an invariant at VC0 (a NarrowGuard), so it must be
+// defined before the loop.
+void planNarrowCompare(VecPlan& p, const Instruction& in, const LoopInfo* L, const DefBlockMap& defBlk,
+                       const DefInstrMap& defIns, std::vector<std::string>& declines) {
+    const uint8_t w = in.size, lane = p.intBytes;
+    const std::string name = narrowName(lane);
     if (w != 1 && w != 2 && w != 4 && w != 8) {
-        declines.push_back("a byte compare with no width (" + renderInstr(in) + ")");
+        declines.push_back("a " + name + " compare with no width (" + renderInstr(in) + ")");
         return;
     }
-    if (w == 1) return;
+    if (w < lane) {
+        declines.push_back("a compare of part of a " + name + " lane (" + renderInstr(in) + ")");
+        return;
+    }
+    if (w == lane) return;
     int ext = -2;
     for (VReg r : {in.rs1, in.op == Op::CMP_RR ? in.rs2 : NO_REG}) {
         if (r == NO_REG || !p.intData.count(r)) continue;
-        const int e = byteLaneExtension(r, defIns);
+        const int e = narrowLaneExtension(r, lane, defIns);
         if (e < 0) {
-            declines.push_back("a byte compared wider than the byte, of a value with no extension (" +
+            declines.push_back("a " + name + " compared wider than the " + name + ", of a value with no extension (" +
                                renderInstr(in) + ")");
             return;
         }
         if (ext >= 0 && e != ext) {
-            declines.push_back("a compare of bytes extended both ways (" + renderInstr(in) + ")");
+            declines.push_back("a compare of " + name + "s extended both ways (" + renderInstr(in) + ")");
             return;
         }
         ext = e;
     }
     const bool sx = ext == 1;
-    p.byteCmpSx[&in] = sx;
-    // `v` as the compare reads it: sign-extended from w for sign-extended bytes, else unsigned.
+    p.narrowCmpSx[&in] = sx;
+    // `v` as the compare reads it: sign-extended from w for sign-extended lanes, else unsigned.
+    const int64_t values = int64_t(1) << (8 * lane);
     auto inRange = [&](int64_t v) {
         if (w < 8) {
             const int sh = 64 - 8 * w;
             v = sx ? (static_cast<int64_t>(static_cast<uint64_t>(v) << sh) >> sh)
                    : static_cast<int64_t>((static_cast<uint64_t>(v) << sh) >> sh);
         }
-        return sx ? v >= -128 && v <= 127 : v >= 0 && v <= 255;
+        return sx ? v >= -values / 2 && v < values / 2 : v >= 0 && v < values;
     };
     auto rangeDecline = [&]() {
-        declines.push_back("a byte compared with a constant outside the byte's range (" + renderInstr(in) + ")");
+        declines.push_back("a " + name + " compared with a constant outside the " + name + "'s range (" +
+                           renderInstr(in) + ")");
     };
     if (in.op == Op::CMP_RI && !inRange(in.imm)) rangeDecline();
     for (VReg r : {in.rs1, in.op == Op::CMP_RR ? in.rs2 : NO_REG}) {
@@ -2848,13 +2997,13 @@ static void planByteCompare(VecPlan& p, const Instruction& in, const LoopInfo* L
         }
         auto d = defBlk.find(r);
         if (d != defBlk.end() && L->contains(d->second)) {
-            declines.push_back("a byte compared with an invariant the loop computes (" + renderInstr(in) + ")");
+            declines.push_back("a " + name + " compared with an invariant the loop computes (" + renderInstr(in) + ")");
             continue;
         }
-        const bool have = std::any_of(p.byteGuards.begin(), p.byteGuards.end(), [&](const VecPlan::ByteGuard& g) {
+        const bool have = std::any_of(p.narrowGuards.begin(), p.narrowGuards.end(), [&](const VecPlan::NarrowGuard& g) {
             return g.reg == r && g.width == w && g.sx == sx;
         });
-        if (!have) p.byteGuards.push_back({r, w, sx});
+        if (!have) p.narrowGuards.push_back({r, w, sx});
     }
 }
 
@@ -2925,7 +3074,7 @@ static bool planFlatGroups(VecPlan& p, const std::vector<FlatGroup>& groups, con
     // An FP sum only reassociated (fp-reassociate): the flat order adds the members across
     // the iterations, the source within each.
     const bool fpSum = !r.isInt && !r.ordered && !p.intLanes;
-    if (!(r.isInt || fpSum) || r.product || r.minmax || r.load || r.store || r.widenExt || !r.phi) {
+    if (!(r.isInt || fpSum) || r.counted() || r.product || r.minmax || r.load || r.store || r.widenExt || !r.phi) {
         why = "not a sum kept in a register (an FP one only under fp-reassociate)";
         return false;
     }
@@ -3828,7 +3977,12 @@ struct PlanRun {
 
     void findShape();
     void planBody();
+    const Instruction* carriedMerge(const Instruction& phi, VReg& init) const;
     bool planFilter(const Instruction& phi, std::string& why);
+    const Instruction* soleTruth(VReg v, std::vector<const Instruction*>& between) const;
+    bool planPathCount(const Instruction& phi, std::string& why);
+    void checkCounts();
+    void noteCountFeeds();
     void checkFilter();
     void planFilterChecks();
     void planPhis();
@@ -3837,6 +3991,8 @@ struct PlanRun {
     void planWideIvExts();
     void indexBody();
     void groupStrided();
+    void planCounts();
+    void takeCount(PlanReduction& r);
     void chooseLaneType();
     void checkF32Accesses();
     void markBitLanes();
@@ -4177,6 +4333,19 @@ void PlanRun::planBody() {
 
 }
 
+// The merge in the body header phi `phi` takes its next value from, and what it starts at in
+// `init`; null where the next value is no phi of the body.
+const Instruction* PlanRun::carriedMerge(const Instruction& phi, VReg& init) const {
+    const auto& preds = L->header->predecessors;
+    VReg next = NO_REG;
+    for (size_t k = 0; k < preds.size() && k < phi.callArgs.size(); ++k)
+        (preds[k] == p.iv.preheader ? init : next) = phi.callArgs[k];
+    const Instruction* join = next == NO_REG ? nullptr : defInstrOf(defIns, resolveCopy(L, next));
+    if (init == NO_REG || !join || join->op != OpRegistry::PHI) return nullptr;
+    const auto at = defBlk.find(join->rd);
+    return at != defBlk.end() && L->contains(at->second) && at->second != L->header ? join : nullptr;
+}
+
 // The header phi `phi` as a filter's count (VecPlan::Reduction::filter): stepped by one in one
 // block B not every lane runs, merged with its old value at the block B leads to, and read in the
 // loop by nothing but that step, that merge and the addresses of stores in B, each one element a
@@ -4184,16 +4353,11 @@ void PlanRun::planBody() {
 bool PlanRun::planFilter(const Instruction& phi, std::string& why) {
     static const bool on = kLoopVecFilter.asBool();
     if (!on || !p.pred.any() || p.early.exitBlock || p.iv.step != 1 || p.descending) return false;
-    const auto& preds = L->header->predecessors;
-    VReg init = NO_REG, next = NO_REG;
-    for (size_t k = 0; k < preds.size() && k < phi.callArgs.size(); ++k)
-        (preds[k] == p.iv.preheader ? init : next) = phi.callArgs[k];
+    VReg init = NO_REG;
     const VReg k0 = phi.rd;
-    const Instruction* join = next == NO_REG ? nullptr : defInstrOf(defIns, resolveCopy(L, next));
-    if (init == NO_REG || !join || join->op != OpRegistry::PHI) return false;
-    const auto joinBlk = defBlk.find(join->rd);
-    if (joinBlk == defBlk.end() || !L->contains(joinBlk->second)) return false;
-    const CFGBlock* J = joinBlk->second;
+    const Instruction* join = carriedMerge(phi, init);
+    if (!join) return false;
+    const CFGBlock* J = defBlk.at(join->rd);
     // The merge: the step from B's edge alone, the old count from every other.
     const Instruction* step = nullptr;
     const CFGBlock* B = nullptr;
@@ -4309,6 +4473,174 @@ bool PlanRun::planFilter(const Instruction& phi, std::string& why) {
     return true;
 }
 
+// The truth of this loop (truthCondition) `v` is, that only `v`'s reader reads, through the copies
+// and extensions `between` takes; null where it is none.
+const Instruction* PlanRun::soleTruth(VReg v, std::vector<const Instruction*>& between) const {
+    for (;;) {
+        const auto at = defBlk.find(v);
+        if (at == defBlk.end() || !L->contains(at->second) || readsOf(v, mentions) != 1) return nullptr;
+        const Instruction* d = defInstrOf(defIns, v);
+        if (!d) return nullptr;
+        if (d->op != Op::COPY && d->op != Op::MOV_RR && d->op != Op::MOVX_RR)
+            return truthCondition(*d, defIns) == OpRegistry::NOP ? nullptr : d;
+        between.push_back(d);
+        v = d->rs1;
+    }
+}
+
+// What a count's step adds to the count `base`: 1 or -1 of its own, 0 for any other instruction.
+int countStep(const Instruction& d, VReg base, const std::function<VReg(VReg)>& root) {
+    if (d.op != Op::ADD_RI && d.op != Op::SUB_RI && d.op != Op::INC_R && d.op != Op::DEC_R) return 0;
+    if (root(d.rs1) != base) return 0;
+    if (d.op == Op::INC_R) return 1;
+    if (d.op == Op::DEC_R) return -1;
+    if (d.imm != 1 && d.imm != -1) return 0;
+    return (d.op == Op::ADD_RI) == (d.imm == 1) ? 1 : -1;
+}
+
+// The header phi `phi` as a path count (VecPlan::Reduction::count): its next value a merge of paths
+// each of which leaves it, steps it by one, or steps it under one more condition (`if (a && b)
+// { ++n; }` once the inner `if` is a select: n, or b ? n + 1 : n), every step the same way, and
+// nothing in the loop reads it but those. False with why; empty where no merge carries it round.
+bool PlanRun::planPathCount(const Instruction& phi, std::string& why) {
+    static const bool on = kLoopVecCounts.asBool();
+    if (!on || !p.pred.any() || p.early.exitBlock) return false;
+    VReg init = NO_REG;
+    const Instruction* join = carriedMerge(phi, init);
+    if (!join) return false;
+    const VReg n0 = phi.rd;
+    const std::function<VReg(VReg)> root = [&](VReg v) { return resolveCopy(L, v); };
+    FlatSet<const Instruction*> own;   // the steps, the merges and the copies between them
+    FlatMap<const Instruction*, const Instruction*> steps;
+    FlatMap<const Instruction*, Op> conds;
+    std::vector<VecPlan::Blend> merges;
+    const Instruction* first = nullptr;
+    int by = 0;
+    auto step = [&](const Instruction* d) {   // is `d` the count's step, as the others are
+        const int s = d ? countStep(*d, n0, root) : 0;
+        if (s == 0 || (by != 0 && s != by) || (first && first->size != d->size)) return false;
+        by = s;
+        if (!first) first = d;
+        own.insert(d);
+        return true;
+    };
+    enum class Steps { Never, Sometimes, Always, Unknown };
+    std::function<Steps(VReg)> walk = [&](VReg v) {
+        v = root(v);
+        if (v == n0) return Steps::Never;
+        const auto at = defBlk.find(v);
+        const Instruction* d = defInstrOf(defIns, v);
+        if (at == defBlk.end() || !L->contains(at->second) || !d) return Steps::Unknown;
+        if (steps.count(d)) return steps.at(d) ? Steps::Sometimes : Steps::Always;
+        if (step(d)) {
+            steps[d] = nullptr;
+            return Steps::Always;
+        }
+        if (isCmovccRR(d->op) && cmovccToJcc(d->op) != OpRegistry::NOP) {   // rd = cond ? rs2 : rs1
+            const bool stepsIf = root(d->rs1) == n0;
+            if (!stepsIf && root(d->rs2) != n0) return Steps::Unknown;
+            const Instruction* s = defInstrOf(defIns, root(stepsIf ? d->rs2 : d->rs1));
+            if (!step(s) || d->operandBytes() < s->operandBytes()) return Steps::Unknown;
+            conds[d] = stepsIf ? d->op : jccToCmovcc(invertJccOp(cmovccToJcc(d->op)));
+            steps[d] = d;
+            return Steps::Sometimes;
+        }
+        if (d->op == Op::ADD_RR || d->op == Op::SUB_RR) {   // of a truth
+            const bool onRight = root(d->rs1) == n0;
+            if (!onRight && (d->op == Op::SUB_RR || root(d->rs2) != n0)) return Steps::Unknown;
+            std::vector<const Instruction*> between;
+            const Instruction* truth = soleTruth(onRight ? d->rs2 : d->rs1, between);
+            const int s = d->op == Op::ADD_RR ? 1 : -1;
+            if (!truth || (by != 0 && s != by) || (first && first->size != d->size)) return Steps::Unknown;
+            by = s;
+            if (!first) first = d;
+            own.insert(d);
+            own.insert(between.begin(), between.end());
+            conds[truth] = truthCondition(*truth, defIns);
+            steps[d] = truth;
+            return Steps::Sometimes;
+        }
+        if (d->op != OpRegistry::PHI) return Steps::Unknown;
+        const auto bl = std::find_if(p.pred.blends.begin(), p.pred.blends.end(),
+                                     [&](const VecPlan::Blend& b) { return b.phi == d; });
+        if (bl == p.pred.blends.end()) return Steps::Unknown;
+        if (own.insert(d).second) merges.push_back(*bl);
+        bool never = true, always = true;
+        for (size_t a = 0; a < d->callArgs.size(); ++a) {
+            if (bl->edgeOf[a] < 0) continue;   // no path of the body
+            const Steps s = walk(d->callArgs[a]);
+            if (s == Steps::Unknown) return s;
+            never = never && s == Steps::Never;
+            always = always && s == Steps::Always;
+        }
+        return never ? Steps::Never : always ? Steps::Always : Steps::Sometimes;
+    };
+    if (walk(join->rd) != Steps::Sometimes || !first) {
+        why = "its merge takes a value that is not the count or the count a step on (" + renderInstr(*join) + ")";
+        return false;
+    }
+    // Nothing else of the loop reads the count on any path.
+    VRegSet onCount{n0};
+    for (const Instruction* in : own)
+        if (steps.count(in) || in->op == OpRegistry::PHI || countStep(*in, n0, root) != 0) onCount.insert(in->rd);
+    for (const auto& [in, cond] : conds)
+        if (steps.count(in)) onCount.insert(in->rd);
+    for (const CFGBlock* blk : bodyBlocks)
+        for (const Instruction& in : blk->irBlock->instructions) {
+            if (&in == &phi || own.count(&in) || steps.count(&in)) continue;
+            VRegList uses;
+            InstrAccess::getUses(in, uses);
+            if (in.op == OpRegistry::PHI) uses.assign(in.callArgs.begin(), in.callArgs.end());
+            if (std::none_of(uses.begin(), uses.end(), [&](VReg u) { return onCount.count(u) != 0; })) continue;
+            if (!isRegToRegMove(in.op) || in.isRdFP()) {
+                why = "the count is read in the loop (" + renderInstr(in) + ")";
+                return false;
+            }
+            onCount.insert(in.rd);
+            own.insert(&in);
+        }
+    PlanReduction r;
+    r.count = true;
+    r.down = by < 0;
+    r.ordered = true;
+    r.isInt = true;
+    r.bytes = first->size;
+    r.phi = &phi;
+    r.update = first;
+    r.acc = n0;
+    r.next = join->rd;
+    r.init = init;
+    r.join = join;
+    p.filterOps.insert(own.begin(), own.end());
+    std::erase_if(p.body, [&](const Instruction* in) { return own.count(in) != 0; });
+    std::erase_if(p.pred.blends, [&](const VecPlan::Blend& b) { return own.count(b.phi) != 0; });
+    for (const auto& [in, cond] : steps) {
+        p.pathSteps[in] = cond;
+        if (cond) p.pathConds.insert(cond);
+    }
+    for (const auto& [in, cc] : conds) p.countConds[in] = cc;
+    p.pathMerges.insert(p.pathMerges.end(), merges.begin(), merges.end());
+    p.reductions.push_back(std::move(r));
+    notes.push_back("a count of the paths that step v" + std::to_string(static_cast<int>(n0.num())) + ", " +
+                    std::to_string(first->size) + " bytes");
+    return true;
+}
+
+// Counts once the lanes are known. A path count's masks are its blocks' and its conditions', read
+// after the body: no region holding one of those blocks is branched over.
+void PlanRun::checkCounts() {
+    if (std::none_of(p.reductions.begin(), p.reductions.end(), [](const PlanReduction& r) { return r.count; })) return;
+    if (p.flatU || p.mapG) declines.push_back("a count beside a flat sum or map");
+    FlatSet<int> read;
+    for (const VecPlan::Blend& m : p.pathMerges) {
+        read.insert(m.block);
+        for (const VecPlan::InEdge& e : p.pred.blocks[static_cast<size_t>(m.block)].in) read.insert(e.src);
+    }
+    for (const Instruction* c : p.pathConds) read.insert(p.pred.blockOf.at(c));
+    for (VecPlan::Region& g : p.pred.regions)
+        if (std::any_of(read.begin(), read.end(), [&](int b) { return b >= g.first && b <= g.last; })) g.skip = false;
+}
+
 // A filter once the lanes are known: every value it stores one element a lane of the loop's
 // vector, in a loop of no other machinery.
 void PlanRun::checkFilter() {
@@ -4320,6 +4652,7 @@ void PlanRun::checkFilter() {
         p.halfF32 || p.pairF64 || !points.empty())
         declines.push_back("a filter beside a group, a gather, a lane call, lanes of two widths or an invariant access");
     const int lane = p.intLanes ? p.intBytes : p.f64 ? 8 : 4;
+    if (lane < 4) declines.push_back("a filter of byte lanes (the pack tables move dwords and qwords)");
     for (const Instruction* st : f->keepStores) {
         const bool fp = isPlainFpMove(st->op);
         if (elementBytes(*st) != lane || fp == p.intLanes || (!fp && (st->op != Op::MOV_MR || !laneOperand(st->rs1))))
@@ -4407,9 +4740,12 @@ void PlanRun::planPhis() {
             }
             std::string filterWhy;
             if (planFilter(in, filterWhy)) continue;
+            std::string pathWhy;
+            if (planPathCount(in, pathWhy)) continue;
             declines.push_back("integer carried value v" + std::to_string(static_cast<int>(in.rd.num())) +
                                " is no sum: " + (why.empty() ? "not an integer add" : why) +
-                               (filterWhy.empty() ? std::string() : "; no filter's count: " + filterWhy));
+                               (filterWhy.empty() ? std::string() : "; no filter's count: " + filterWhy) +
+                               (pathWhy.empty() ? std::string() : "; no path count: " + pathWhy));
             continue;
         }
         if (xmm && shapeOk && kFpReassociate) {
@@ -4921,13 +5257,74 @@ void PlanRun::groupStrided() {
     }
 }
 
+// The integer sums that only count (VecPlan::Reduction::truths): each step adds or subtracts a
+// truth of this loop (truthCondition) that nothing else reads, through copies and extensions.
+// chooseLaneType says which of them run as counts.
+void PlanRun::planCounts() {
+    static const bool on = kLoopVecCounts.asBool();
+    if (!on) return;
+    for (PlanReduction& r : p.reductions) {
+        if (!r.isInt || r.counted() || r.product || r.minmax || r.load || r.store || !r.phi) continue;
+        std::vector<const Instruction*> truths, between;
+        VReg sum = r.acc;   // what the next step adds to
+        for (const Instruction* step : r.chain) {
+            if (step->op != Op::ADD_RR && step->op != Op::SUB_RR) break;
+            const Instruction* d = soleTruth(sumRoot(fn, defIns, L, step->rs1) == sum ? step->rs2 : step->rs1, between);
+            if (!d) break;
+            truths.push_back(d);
+            sum = step->rd;
+        }
+        if (truths.size() == r.chain.size()) r.truths = std::move(truths);
+    }
+}
+
+// `r`, whose steps add truths, as a count: a scalar, its truths and steps no lane data.
+void PlanRun::takeCount(PlanReduction& r) {
+    r.count = true;
+    r.ordered = true;
+    for (size_t k = 0; k < r.chain.size(); ++k) {
+        const Instruction* step = r.chain[k];
+        const Instruction* truth = r.truths[k];
+        p.countConds[truth] = truthCondition(*truth, defIns);
+        p.countOps.insert(step);
+        for (VReg from : {step->rs1, step->rs2}) {   // the operand that leads to the truth
+            std::vector<const Instruction*> between;
+            if (soleTruth(from, between) == truth) p.countOps.insert(between.begin(), between.end());
+        }
+    }
+    notes.push_back("a count of " + std::to_string(r.truths.size()) + " condition(s) at v" +
+                    std::to_string(static_cast<int>(r.acc.num())) + ", " + std::to_string(r.bytes) + " bytes");
+}
+
+// The mask tests whose flags only counts' conditions read (`n += x == t` of FP values): the vcmp's
+// lanes are the condition's, and the vcmp and its move no ops of their own while nothing else
+// reads them (noteMaskFeeds, for a branch's).
+void PlanRun::noteCountFeeds() {
+    for (size_t i = 0; i < p.body.size(); ++i) {
+        const Instruction* mv = nullptr;
+        const Instruction* test = p.body[i];
+        const Instruction* vcmp = maskBranchCompare(*test, defIns, mv);
+        if (!vcmp || p.pred.isBranchCmp(test) || test == p.early.cmp || readsOf(mv->rd, mentions) != 1) continue;
+        bool counts = false, others = false;
+        for (size_t k = i + 1; k < p.body.size(); ++k) {
+            if (InstrAccess::flagUses(*p.body[k], fn) != 0) (p.countConds.count(p.body[k]) ? counts : others) = true;
+            if (InstrAccess::flagDefs(*p.body[k], fn) != 0) break;
+        }
+        if (!counts || others) continue;
+        if (readsOf(vcmp->rd, mentions) == 1) p.maskFeeds.insert(vcmp);
+        p.maskFeeds.insert(mv);
+        p.maskCmpOf[test] = vcmp;
+    }
+}
+
 void PlanRun::chooseLaneType() {
     // An all-integer loop. Its lanes are as wide as its widest integer element -- a
     // store's, a sum's, a load's -- and a narrower load extends into them as it loads
     // (extendingLoadOf), giving its readers the value the scalar `movzx` / `movsx` /
     // `movsxd` made. An `int` loads as `movsxd` (MOVX_RM of 4 bytes) into an i32 lane all
     // the same: the lane validation below admits only 4-byte readers of it. Bytes alone make
-    // byte lanes, which compare, copy, select and do byte arithmetic (planned below).
+    // byte lanes and words word lanes, which compare, copy, select and do the arithmetic whose
+    // lane reads only its operands' lanes (planned below).
     // A loop that converts between float and double, or holds both, is an f64 loop whose
     // floats are half-width lanes (halfF32): four a vector iteration, as its doubles are. Its
     // float data must be unit-stride streams or a pair store group (each lane's two floats one
@@ -5008,7 +5405,7 @@ void PlanRun::chooseLaneType() {
     if (sawIntData && sawF64 != sawF32 && kLoopVecBitLanes && !p.descending) {
         const uint8_t w = sawF64 ? 8 : 4;
         bool all = std::none_of(p.reductions.begin(), p.reductions.end(),
-                                [](const PlanReduction& r) { return r.isInt && !r.filter; }) &&
+                                [](const PlanReduction& r) { return r.isInt && !r.counted() && r.truths.empty(); }) &&
                    std::none_of(p.gathers.begin(), p.gathers.end(),
                                 [](const VecPlan::Gather& g) { return g.elem == VecElem::Int && !g.computed; });
         for (const VecAccess& a : accesses) {
@@ -5043,7 +5440,7 @@ void PlanRun::chooseLaneType() {
     // counts, a sum of squares): the reduction is the lane data, its width the lanes'.
     const bool reductionOnly = !sawIntData && !sawF64 && !sawF32 && !p.reductions.empty() &&
                                std::all_of(p.reductions.begin(), p.reductions.end(),
-                                           [](const PlanReduction& r) { return r.isInt && !r.load; });
+                                           [](const PlanReduction& r) { return r.isInt && !r.load && !r.counted(); });
     if (reductionOnly) sawIntData = true;
     if (sawIntData && !kLoopVecInt) declines.push_back("integer data (loop-vectorize-int off)");
     if (sawIntData && kLoopVecInt) {
@@ -5058,21 +5455,29 @@ void PlanRun::chooseLaneType() {
         // sum is as wide as the lanes.
         uint8_t laneW = accessW;
         for (PlanReduction& r : p.reductions) {
-            if (!r.isInt || r.filter) continue;
+            if (!r.isInt || r.counted() || !r.truths.empty()) continue;
             if (accessW == 4) r.widenExt = widenedAddend(fn, defIns, L, r, p.body);
             if (!r.widenExt) laneW = std::max(laneW, r.bytes);
         }
-        bool sawByteLoad = false;
+        // A sum of truths of the lanes' own width stays one: `acc - mask` a vector, where a count
+        // is a mask move, a POPCNT and an add. Of any other width it is a count.
+        for (PlanReduction& r : p.reductions) {
+            if (r.truths.empty()) continue;
+            if (accessW != 0 && (r.bytes != laneW || laneW < 4)) takeCount(r);
+            else laneW = std::max(laneW, r.bytes);
+        }
+        if (std::any_of(p.reductions.begin(), p.reductions.end(),
+                        [](const PlanReduction& r) { return r.isInt && !r.counted() && r.bytes < 4; }))
+            declines.push_back("an integer sum of 1 or 2 bytes");
+        bool sawNarrowLoad = false;
         for (const VecAccess& a : accesses) {
             if (a.elem != VecElem::Int || !a.affine || a.step == 0 || p.gatherIdx.count(a.in)) continue;
             const uint8_t w = a.in->size;
             const bool extends = a.in->op == Op::MOVX_RM || (!a.store && loadZeroExtends(*a.in));
-            const bool byteLoad = extends && w == 1 && laneW == 1;
+            const bool narrowLoad = extends && w == laneW && laneW < 4;
             if (w != 1 && w != 2 && w != 4 && w != 8)
-                declines.push_back("an integer element of " + std::to_string(w) + " bytes (integer lanes widen 1, 4 and 8)");
-            else if (w == 2 && laneW == 2)
-                declines.push_back("2-byte lanes (a 2-byte element loads only into lanes of 4 or 8: " +
-                                   renderInstr(*a.in) + ")");
+                declines.push_back("an integer element of " + std::to_string(w) +
+                                   " bytes (integer lanes widen 1, 2, 4 and 8)");
             else if (w < laneW && (a.store || !extends ||
                                    extendingLoadOf(w, laneW, a.in->hasFlag(FLAG_SIGNED)) == OpRegistry::NOP))
                 declines.push_back("an integer element of " + std::to_string(w) + " bytes in lanes of " +
@@ -5084,17 +5489,20 @@ void PlanRun::chooseLaneType() {
                                 opToString(extendingLoadOf(w, laneW, a.in->hasFlag(FLAG_SIGNED))) + " (" +
                                 renderInstr(*a.in) + ")");
             p.intBytes = laneW;
-            if (byteLoad) {
+            if (narrowLoad) {
                 const bool sx = a.in->hasFlag(FLAG_SIGNED);
-                if (sawByteLoad && sx != p.byteSigned)
-                    declines.push_back("byte loads of both signednesses (" + renderInstr(*a.in) + ")");
-                p.byteSigned = sx;
-                sawByteLoad = true;
+                if (sawNarrowLoad && sx != p.narrowSigned)
+                    declines.push_back(narrowName(laneW) + " loads of both signednesses (" + renderInstr(*a.in) + ")");
+                p.narrowSigned = sx;
+                sawNarrowLoad = true;
             }
         }
         if (reductionOnly || !p.gathers.empty()) p.intBytes = laneW;   // no lane access may set it
         p.intLanes = p.intBytes != 0;
     }
+    if (!sawIntData)   // an FP loop has no integer sums, only counts
+        for (PlanReduction& r : p.reductions)
+            if (!r.truths.empty()) takeCount(r);
     if (sawF64 && sawF32) declines.push_back("mixed f32 and f64 data");
     if (!sawF64 && !sawF32 && !sawIntData) declines.push_back("no unit-stride data (nothing to widen)");
     p.f64 = !(sawF32 && !sawF64);
@@ -5240,6 +5648,21 @@ void PlanRun::markBitLanes() {
             flagsFrom = in;
             continue;
         }
+        // The mask test a count's condition reads: its vcmp's lanes.
+        if (const auto m = p.maskCmpOf.find(in);
+            m != p.maskCmpOf.end() && !p.pred.isBranchCmp(in) && in != p.early.cmp) {
+            if (!fpCompareHasLanes(p, m->second->op == Op::VCMPSD_RRRI))
+                declines.push_back("a count on an FP compare of the other element type (" + renderInstr(*m->second) + ")");
+            flagsFrom = m->second;
+            continue;
+        }
+        // A count's condition (VecPlan::countConds): the lanes a compare of FP lanes or bit lanes holds in.
+        if (const auto cond = p.countConds.find(in); cond != p.countConds.end()) {
+            LaneCond c;
+            if (!flagsFrom || !laneCondAfter(cond->second, *flagsFrom, c))
+                declines.push_back("a count of a condition that is no lane compare's (" + renderInstr(*in) + ")");
+            continue;
+        }
         const Instruction* setsFlags = InstrAccess::flagDefs(*in, fn) != 0 ? in : nullptr;
         // A select on a bit-lane compare's flags: the compare's mask picks each lane. At the
         // lanes' width or wider (a u32's cmov at 8 bytes): a select moves each bit where it is,
@@ -5261,6 +5684,7 @@ void PlanRun::markBitLanes() {
             continue;
         }
         if (setsFlags) flagsFrom = nullptr;
+        if (p.countOps.count(in)) continue;
         // A compare's chain into a branch or an exit (an FP == moved to a GPR and tested) is
         // the lane mask's, which scanAccesses passed over the same way.
         if (p.pred.isBranchCmp(in) || in == p.early.cmp || p.maskFeeds.count(in)) continue;
@@ -5571,8 +5995,8 @@ void PlanRun::planInvariantPoints() {
 void PlanRun::checkReductionTypes() {
     for (const PlanReduction& r : p.reductions) {
         if (r.filter) continue;   // a count, no lane's (checkFilter)
-        const bool same = r.isInt ? (p.intLanes && (r.bytes == p.intBytes || r.widenExt))
-                                  : (!p.intLanes && r.f64 == p.f64);
+        const bool same = r.count || (r.isInt ? (p.intLanes && (r.bytes == p.intBytes || r.widenExt))
+                                              : (!p.intLanes && r.f64 == p.f64));
         if (!same) declines.push_back("a sum of the other element type (" + renderInstr(*r.update) + ")");
         if (p.grouped) declines.push_back("a sum in a hand-unrolled body (a hand-unrolled body widens maps only)");
     }
@@ -5580,7 +6004,7 @@ void PlanRun::checkReductionTypes() {
         declines.push_back("in-order FP sums of values as loaded (the lanes compute nothing; the add chain bounds it)");
     if (!p.reductions.empty()) {
         const auto ordered = std::count_if(p.reductions.begin(), p.reductions.end(),
-                                           [](const PlanReduction& r) { return r.ordered; });
+                                           [](const PlanReduction& r) { return r.ordered && !r.count; });
         notes.push_back(std::to_string(p.reductions.size()) + " sum(s), " +
                         (ordered ? std::to_string(ordered) + " in order (a scalar, the lanes added one by one)"
                                  : std::string("one partial sum a lane")));
@@ -5598,7 +6022,7 @@ void PlanRun::growLaneData() {
     for (const VecPlan::Gather& g : p.gathers)   // its offsets may be the gather's own
         if (g.elem == VecElem::Int) p.intData.insert(g.load->rd);
     for (const PlanReduction& r : p.reductions) {
-        if (r.filter) continue;
+        if (r.counted()) continue;
         p.intData.insert(r.acc);
         p.intData.insert(r.next);
     }
@@ -5622,6 +6046,7 @@ void PlanRun::growLaneData() {
         grew = false;
         bool laneFlags = false;
         for (const Instruction* inp : p.body) {
+            if (p.countConds.count(inp)) continue;   // a scalar, the lanes it holds in
             const VReg d = InstrAccess::getDef(*inp);
             const bool lane = readsLaneData(*inp) || (laneFlags && InstrAccess::flagUses(*inp, fn) != 0);
             if (InstrAccess::flagDefs(*inp, fn) != 0) laneFlags = lane;
@@ -5677,25 +6102,31 @@ void PlanRun::checkLaneReaders() {
         const Instruction& in = *inp;
         const bool readsFlags = InstrAccess::flagUses(in, fn) != 0;
         // (Lane data the IV alone computes reads none, but is widened all the same.)
-        const bool readsData = readsLaneData(in) || (readsFlags && flagSrc) || fromLanes.count(inp);
+        const auto cond = p.countConds.find(inp);
+        const bool counts = cond != p.countConds.end();
+        const bool readsData = counts || readsLaneData(in) || (readsFlags && flagSrc) || fromLanes.count(inp);
         const bool writesFlags = InstrAccess::flagDefs(in, fn) != 0;
         const Instruction* src = flagSrc;
         if (writesFlags) flagSrc = readsLaneData(in) ? &in : nullptr;
         if (!readsData) continue;
         if (widenSumOf(p, inp) >= 0) continue;   // a widening sum's extension or update
         if (readsFlags) {
+            // A truth is its condition's lanes, 1 or 0 (truthLanes); a counted one their number.
+            const Op truth = counts ? cond->second : setccAsCmovcc(in.op);
+            const bool select = truth == OpRegistry::NOP;
             LaneCond c;
             if (!src)
                 declines.push_back("a select of lane data on flags the loop moves (" + renderInstr(in) + ")");
-            else if (!laneFlagSource(*src, p.intBytes) || !laneCondOf(in.op, laneFlagsOf(src->op), c))
+            else if (!laneFlagSource(*src, p.intBytes) ||
+                     !laneCondOf(select ? in.op : truth, laneFlagsOf(src->op), c))
                 declines.push_back("a flag reader with no integer lane form (" + renderInstr(in) + " after " +
                                    renderInstr(*src) + ")");
-            else if (!laneOperand(in.rs1) || !laneOperand(in.rs2))
+            else if (select && (!laneOperand(in.rs1) || !laneOperand(in.rs2)))
                 declines.push_back("a select of a value the loop moves (" + renderInstr(in) + ")");
-            // Byte arithmetic's flags are the byte's only at the byte's width.
-            else if (p.intBytes == 1 && laneFlagsOf(src->op) != LaneFlags::Cmp && src->size != 1)
-                declines.push_back("a select on the flags of byte arithmetic wider than the byte (" +
-                                   renderInstr(in) + " after " + renderInstr(*src) + ")");
+            // Narrow arithmetic's flags are the lane's only at the lane's width.
+            else if (p.narrowLanes() && laneFlagsOf(src->op) != LaneFlags::Cmp && src->size != p.intBytes)
+                declines.push_back("a select on the flags of " + narrowName(p.intBytes) + " arithmetic wider than the " +
+                                   narrowName(p.intBytes) + " (" + renderInstr(in) + " after " + renderInstr(*src) + ")");
             continue;
         }
         // A LEA computes, not addresses: `base + index * scale + disp` lane for lane
@@ -5726,12 +6157,18 @@ void PlanRun::checkLaneReaders() {
         }
         if (in.op == Op::MOV_RR || in.op == Op::COPY || isIdentityExtension(p, in, defIns)) continue;
         IntLaneForm f;
-        if (p.intBytes == 1) {
-            if (intLaneFormOf(in, 1, f) && laneSources(in, f)) {
-                if (f.packed == OpRegistry::NOP) planByteCompare(p, in, L, defBlk, defIns, declines);
+        if (p.narrowLanes()) {
+            const std::string name = narrowName(p.intBytes);
+            // A test's flags are the lane's only at its width (as any arithmetic's, above).
+            const bool test = in.op == Op::TEST_RR || in.op == Op::TEST_RI;
+            if (in.size >= p.intBytes && intLaneFormOf(in, p.intBytes, f) && laneSources(in, f) &&
+                !(test && in.size != p.intBytes)) {
+                if (f.packed == OpRegistry::NOP) planNarrowCompare(p, in, L, defBlk, defIns, declines);
+                else if (f.shift && !f.rot && narrowShiftOf(in, p.intBytes, defIns) == OpRegistry::NOP)
+                    declines.push_back("a right shift of a " + name + " with no extension (" + renderInstr(in) + ")");
                 continue;
             }
-            declines.push_back("byte lane data read by an op with no byte lane form (" + renderInstr(in) + ")");
+            declines.push_back(name + " lane data read by an op with no " + name + " lane form (" + renderInstr(in) + ")");
             continue;
         }
         if (intLaneFormOf(in, p.intBytes, f) && in.size == p.intBytes && laneSources(in, f)) continue;
@@ -6112,7 +6549,7 @@ void PlanRun::planGathers() {
         const bool fpGather = std::any_of(p.gathers.begin(), p.gathers.end(),
                                           [](const VecPlan::Gather& g) { return g.elem != VecElem::Int; });
         if (fpGather && std::any_of(p.reductions.begin(), p.reductions.end(),
-                                    [](const PlanReduction& r) { return r.ordered; }))
+                                    [](const PlanReduction& r) { return r.ordered && !r.counted(); }))
             declines.push_back("an FP gather feeding a sum kept in order (the add chain bounds it)");
         // A loop that stores: every store a stream, each one the type system does not separate
         // from a gather checked against the bytes that gather can read (VecPlan::GatherScan).
@@ -6298,9 +6735,11 @@ void PlanRun::planEarlyExit() {
     // The find-first loop. The vector loop reads aligned windows ahead of the scalar
     // loop's reads (safe: an aligned 32-byte window lies in the page of an element the
     // scalar loop reads), so it may only READ: no store, no carried value but the IV, no
-    // load hoisted out of the loop. The IV steps by 1 under a signed `<`, so a window may
-    // start below `init` (the first, aligned down) and `w < bound` ends the windows. The exit
-    // compare must give a lane mask, as an arm's.
+    // load hoisted out of the loop. The IV steps by 1 under a signed `<`, or an unsigned one at
+    // 64 bits (VecPlan::unsignedSearch; a narrower one's index is zero-extended, and a window
+    // below 0 would read 4 GiB off), so a window may start below `init` (the first, aligned
+    // down) and `w < bound` ends the windows. The exit compare must give a lane mask, as an
+    // arm's.
     if (p.early.cmp) {
         const Instruction& c = *p.early.cmp;
         // A constant trip under two vector iterations is the full unroll's
@@ -6309,6 +6748,15 @@ void PlanRun::planEarlyExit() {
         if (trip >= 0 && trip < 2 * static_cast<int64_t>(p.vf))
             declines.push_back("a find-first loop of a constant " + std::to_string(trip) +
                                " iterations, under two vector iterations (the full unroll's)");
+        // What a loop of whole windows leaves, or a length under one: no window of it is whole.
+        const RegPlusConst bound = p.iv.boundIsConst ? RegPlusConst{NO_REG, p.iv.boundConst}
+                                                     : regPlusConst(p.iv.boundReg, defIns);
+        const RegPlusConst init = p.iv.initIsConst ? RegPlusConst{NO_REG, p.iv.initConst}
+                                                   : regPlusConst(p.iv.ivInit, defIns);
+        if (!p.early.sentinel && trip < 0 && p.iv.preheader &&
+            edgeHoldsRangeUnder(cfg, defIns, p.iv.preheader, L->header, bound, init, p.vf, 5))
+            declines.push_back("a find-first loop of at most " + std::to_string(p.vf) +
+                               " iterations by the branches before it, one vector's");
         for (const VecAccess& a : accesses)
             if (a.store) declines.push_back("a store in a find-first loop (" + renderInstr(*a.in) + ")");
         if (!points.empty()) declines.push_back("a find-first loop reads an address the loop does not move");
@@ -6316,8 +6764,11 @@ void PlanRun::planEarlyExit() {
         // Its windows are aligned at one element width in every stream.
         if (!p.extLoads.empty() || !p.cvtLoads.empty())
             declines.push_back("a find-first loop over elements of two widths");
-        if (!p.early.sentinel && (p.iv.step != 1 || !p.iv.cmpSigned || p.iv.cmpKind != 0))
-            declines.push_back("a find-first loop's latch is not a signed `i < bound` of step 1");
+        const bool wideIv = p.iv.cmpWidth == 8 && (!p.advance || p.advance->size == 8);
+        if (!p.early.sentinel && (p.iv.step != 1 || p.iv.cmpKind != 0 || (p.unsignedSearch() && !wideIv)))
+            declines.push_back("a find-first loop's latch is not an `i < bound` of step 1, signed or 64 bits wide");
+        if (p.unsignedSearch() && !kLoopVecUnsignedSearch.asBool())
+            declines.push_back("a find-first loop under an unsigned bound (loop-vectorize-unsigned-search=0)");
         // A sentinel loop's vector code never reaches its exit: the scalar loop does.
         if (p.early.sentinel && !p.liveOut.empty())
             declines.push_back("a sentinel loop's IV read past its exit block");
@@ -6335,8 +6786,9 @@ void PlanRun::planBranches() {
     // declines, but for a gather that cannot fault (planGathers checked it). A value a block
     // merges is a blend of FP lanes (VecPlan::Blend), made only where something reads it.
     if (!p.pred.any()) return;
-    if (p.intBytes == 1)
-        declines.push_back("a branch over byte lanes (AVX2 has no byte masked load or store)");
+    if (p.narrowLanes())
+        declines.push_back("a branch over " + narrowName(p.intBytes) + " lanes (AVX2 has no " + narrowName(p.intBytes) +
+                           " masked load or store)");
     for (const VecPlan::Branch& b : p.pred.branches) declineNoLaneMask(p, *b.cmp, b.jcc, defIns, uniform, declines);
     size_t masked = 0;
     for (const Instruction* in : p.body) {
@@ -6867,8 +7319,9 @@ bool PlanRun::shortTripKeeps256(int zmmLanes) {
 // Why the plan keeps 256 bits at a 512-bit target, or empty when it takes 512.
 std::string PlanRun::refusalAt512() {
     const char* why = nullptr;
+    if (p.intLanes && p.intBytes == 2) return "word lanes (no k-mask compare, blend or masked move of words)";
     if (std::any_of(p.reductions.begin(), p.reductions.end(),
-                    [](const VecPlan::Reduction& r) { return r.ordered && !r.filter; }))
+                    [](const VecPlan::Reduction& r) { return r.ordered && !r.counted(); }))
         why = "an in-order FP sum";
     else if (std::any_of(p.reductions.begin(), p.reductions.end(), [](const VecPlan::Reduction& r) {
                  return r.minmax && !r.fpMinMax && packedMinMaxOf(r.bytes, r.isMax, r.minmaxUnsigned) == OpRegistry::NOP;
@@ -7315,7 +7768,9 @@ VecPlan planLoop(CFG& cfg, ScalarEvolution& sev, ScevExpander& exp, LoopInfo* L,
     { CFG_PASS_TIME("LoopVec::P.planWideIvExts"); run.planWideIvExts(); }
     { CFG_PASS_TIME("LoopVec::P.indexBody"); run.indexBody(); }
     { CFG_PASS_TIME("LoopVec::P.groupStrided"); run.groupStrided(); }
+    { CFG_PASS_TIME("LoopVec::P.planCounts"); run.planCounts(); }
     { CFG_PASS_TIME("LoopVec::P.chooseLaneType"); run.chooseLaneType(); }
+    { CFG_PASS_TIME("LoopVec::P.noteCountFeeds"); run.noteCountFeeds(); }
     { CFG_PASS_TIME("LoopVec::P.markBitLanes"); run.markBitLanes(); }
     { CFG_PASS_TIME("LoopVec::P.checkSentinelNarrow"); run.checkSentinelNarrow(); }
     { CFG_PASS_TIME("LoopVec::P.planGroupedAndDescending"); run.planGroupedAndDescending(); }
@@ -7332,6 +7787,7 @@ VecPlan planLoop(CFG& cfg, ScalarEvolution& sev, ScevExpander& exp, LoopInfo* L,
     { CFG_PASS_TIME("LoopVec::P.planInterleaves"); run.planInterleaves(); }
     { CFG_PASS_TIME("LoopVec::P.planEarlyExit"); run.planEarlyExit(); }
     { CFG_PASS_TIME("LoopVec::P.planBranches"); run.planBranches(); }
+    { CFG_PASS_TIME("LoopVec::P.checkCounts"); run.checkCounts(); }
     { CFG_PASS_TIME("LoopVec::P.checkFilter"); run.checkFilter(); }
     { CFG_PASS_TIME("LoopVec::P.checkF32Accesses"); run.checkF32Accesses(); }
     { CFG_PASS_TIME("LoopVec::P.chooseVectorWidth"); run.chooseVectorWidth(); }
@@ -7353,7 +7809,7 @@ static void reportPlan(const Function& fn, ScalarEvolution& sev, const VecPlan& 
     for (const OverlapCheck& c : p.checks)
         checks.push_back(sev.str(c.baseA) + " vs " + sev.str(c.baseB) + " (d not in [" +
                          std::to_string(c.dLo) + ", " + std::to_string(c.dHi) + "])");
-    for (const VecPlan::ByteGuard& g : p.byteGuards)
+    for (const VecPlan::NarrowGuard& g : p.narrowGuards)
         checks.push_back("v" + std::to_string(static_cast<int>(g.reg.num())) + " in the byte's range at width " +
                          std::to_string(g.width));
     for (const VecPlan::PointCheck& c : p.pointChecks)
@@ -7376,7 +7832,7 @@ static void reportPlan(const Function& fn, ScalarEvolution& sev, const VecPlan& 
         report.verdict = checks.empty() ? LoopVecVerdict::Widen : LoopVecVerdict::WidenWithCheck;
         report.vf = p.vf;
         verdict = std::string(checks.empty() ? "WIDEN " : "WIDEN-WITH-CHECK ") +
-                  (p.intLanes ? (p.intBytes == 1 ? (p.byteSigned ? "i8" : "u8") : p.intBytes == 4 ? "i32" : "i64")
+                  (p.intLanes ? (p.narrowLanes() ? (p.narrowSigned ? "i" : "u") : "i") + std::to_string(8 * p.intBytes)
                               : (p.f64 ? "f64" : p.pairF64 ? "f32 (f64 pairs)" : "f32")) +
                   " VF " + std::to_string(p.vf) + (p.parts > 1 ? " x" + std::to_string(p.parts) + " parts" : "");
     }
@@ -7707,7 +8163,7 @@ struct WidenRun {
         bool bConst = false;       // a compare's b is the constant `bImm` (its immediate)
         int64_t bImm = 0;
         const Instruction* fpCmp = nullptr;   // Fp: the compare, whose operands each mask reads
-        bool byteSx = false;       // a byte compare at a wider width: its bytes sign-extended (byteCmpSx)
+        bool narrowSx = false;     // a narrow compare at a wider width: its lanes sign-extended (narrowCmpSx)
     };
     LaneFlagState flags{LaneFlags::Cmp, NO_REG, NO_REG, 0};
     std::map<LaneMask, VReg> masks;
@@ -7894,6 +8350,7 @@ struct WidenRun {
     VReg maskOfBlock(const Instruction* inp);
     VReg sideLanes(int branch, bool taken);
     VReg edgeMask(int block, int edge);
+    VReg edgeMaskModulo(int k, int e, const std::vector<VReg>& terms);
     VReg sideWithin(int src, int branch, bool taken);
     VReg sideWithinMask(VReg lanes, int branch, bool taken);
     struct ModLanes { VReg lanes; bool own; };
@@ -7932,6 +8389,20 @@ struct WidenRun {
     bool emitHoistedLoad(const Instruction* inp);
     bool emitWidenSum(const Instruction* inp);
     bool emitOrderedSum(const Instruction* inp);
+    Instruction carriedPhi(const PlanReduction& r);
+    VReg truthMask(const Instruction& in, Op cc, bool full);
+    VReg truthLanes(const Instruction& in);
+    VRegMap<VReg> truthOf;   // truthLanes' vector -> the all-ones mask it was made from (256 bits)
+    void foldTruthStep(Instruction& v) const;
+    VReg lanesAsBits(VReg mask);
+    VReg bitsSet(VReg bits);
+    VReg lanesHeld(VReg mask);
+    VRegSet countBits;       // lanesAsBits' results: a masked tail's leave out the lanes past it
+    bool emitCount(const Instruction* inp);
+    FlatMap<const Instruction*, VReg> pathLanes;   // a path count's condition -> the lanes it holds in
+    std::optional<VReg> steppedLanes(VReg v, VReg within);
+    void growCount(const PlanReduction& r, VReg by);
+    void emitPathCounts();
     void emitFilter();
     bool emitGather(const Instruction* inp);
     void setGatherMask(Instruction& v, VReg armMask);
@@ -8078,18 +8549,22 @@ void WidenRun::makeBlocks() {
     // the type the counter wraps and the window is read 4 GiB off (a byte search with
     // n = INT_MAX crashed). So `bound` must lie at least VF - 1 below the maximum and `init`
     // that far above the minimum, else the scalar loop: the same range the sentinel form's
-    // wrap check asks of its `init`. A constant that fits needs no check (`i = 0`).
+    // wrap check asks of its `init`. A constant that fits needs no check (`i = 0`). An unsigned
+    // search (VecPlan::unsignedSearch) has the same maximum for `bound`; its `init`, below
+    // `bound` past the entry test, is then not negative and needs none.
     guardWidth = iv.cmpWidth;
     if (p.early.cmp && !p.early.sentinel) {
         guardWidth = std::min(iv.cmpWidth, ivSize);
-        if (guardWidth == 0 || guardWidth > 8 || !iv.cmpSigned)
-            throw std::logic_error("widenLoop: a bounded find-first loop with no signed compare width: " +
+        if (guardWidth == 0 || guardWidth > 8 || (p.unsignedSearch() && guardWidth != 8))
+            throw std::logic_error("widenLoop: a bounded find-first loop with no usable compare width: " +
                                    renderInstr(*p.latchCmp));
         const int bits = 8 * guardWidth;
         const int64_t hi = bits == 64 ? INT64_MAX : (int64_t(1) << (bits - 1)) - 1;
         findLo = bits == 64 ? INT64_MIN : -(int64_t(1) << (bits - 1));
-        if (!(iv.boundIsConst && iv.boundConst <= hi - (p.vf - 1))) headroom += p.vf - 1;
-        findLowGuard = !(iv.initIsConst && iv.initConst >= findLo + (p.vf - 1));
+        const bool boundFits = iv.boundIsConst && iv.boundConst <= hi - (p.vf - 1) &&
+                               (iv.cmpSigned || iv.boundConst >= 0);
+        if (!boundFits) headroom += p.vf - 1;
+        findLowGuard = iv.cmpSigned && !(iv.initIsConst && iv.initConst >= findLo + (p.vf - 1));
     }
     if (headroom > 0) vcs.push_back(cfgMakeBlock(cfg, "vec.check.max").ir);
     // A sentinel loop has no bound to test, and a constant trip of at least one passes it: its
@@ -8120,7 +8595,7 @@ void WidenRun::makeBlocks() {
     firstNarrow = vcs.size();
     for (size_t k = 0; k < expanded.narrowStarts.size(); ++k) vcs.push_back(cfgMakeBlock(cfg, "vec.narrow").ir);
     firstGuard = vcs.size();
-    for (size_t k = 0; k < p.byteGuards.size(); ++k) vcs.push_back(cfgMakeBlock(cfg, "vec.byte.range").ir);
+    for (size_t k = 0; k < p.narrowGuards.size(); ++k) vcs.push_back(cfgMakeBlock(cfg, "vec.byte.range").ir);
     wrapCheck = vcs.size();
     if (p.early.sentinel && p.early.wrapWidth) vcs.push_back(cfgMakeBlock(cfg, "vec.wrap.check").ir);
     findLowCheck = vcs.size();
@@ -8211,7 +8686,7 @@ VReg WidenRun::laneOnes() {
 }
 
 VReg WidenRun::scaleByElem(InstrVec& out, VReg v, bool down) {
-    const uint8_t lg = eb == 8 ? 3 : eb == 4 ? 2 : 0;
+    const uint8_t lg = eb == 8 ? 3 : eb == 4 ? 2 : eb == 2 ? 1 : 0;
     if (lg == 0) return v;
     const VReg r = exp.mint();
     out.push_back(down ? Instr::shr_ri(r, v, lg) : Instr::shl_ri(r, v, lg));
@@ -8237,13 +8712,23 @@ void WidenRun::emitEntryCheck() {
                                    renderInstr(*p.latchCmp));
         const int bits = 8 * guardWidth;
         // The largest bound the vector loop takes: the type's maximum less the headroom
-        // (unsigned 64-bit read as the bit pattern; the compare is unsigned there).
-        const int64_t maxv = iv.cmpSigned ? (bits == 64 ? INT64_MAX : (int64_t(1) << (bits - 1)) - 1)
+        // (unsigned 64-bit read as the bit pattern; the compare is unsigned there), the signed
+        // maximum for an unsigned search's signed positions.
+        const int64_t maxv = iv.cmpSigned || p.unsignedSearch() ? (bits == 64 ? INT64_MAX : (int64_t(1) << (bits - 1)) - 1)
                                           : (bits == 64 ? int64_t(-1) : (int64_t(1) << bits) - 1);
         const int64_t minv = iv.cmpSigned ? (bits == 64 ? INT64_MIN : -(int64_t(1) << (bits - 1))) : 0;
         const VReg mx = exp.mint();
         InstrVec& cm = vcs[0]->instructions;
-        if (p.descending) {                       // the smallest bound the vector loop takes
+        const int64_t shortest = kLoopVecShortSearch.asInt();
+        if (p.unsignedSearch() && !p.descending && iv.initIsConst && iv.initConst >= 0 && iv.initConst <= 4096) {
+            // One signed compare for both ends: `bound + headroom` is negative for a bound past
+            // the maximum, below `headroom` where the add wraps, and else tells a trip too
+            // short for the windows' set-up. A search is entered often for a few elements (a
+            // needle's bytes behind a filter), and then this is all it adds.
+            cm.push_back(Instr::add_ri(mx, bound, headroom));
+            cm.push_back(withSize(Instr::cmp_ri(mx, headroom + iv.initConst + shortest), iv.cmpWidth));
+            cm.push_back(Instr::jl(SF));
+        } else if (p.descending) {                // the smallest bound the vector loop takes
             cm.push_back(Instr::mov_ri(mx, minv + headroom));
             cm.push_back(withSize(Instr::cmp_rr(bound, mx), iv.cmpWidth));
             cm.push_back(iv.cmpSigned ? Instr::jl(SF) : Instr::jb(SF));
@@ -8448,12 +8933,13 @@ void WidenRun::emitRangeChecks() {
         }
         B->instructions.push_back(Instr::jmp(checkAfter(firstNarrow + k + 1)));
     }
-    // A byte compare's invariant read at the compare's width, outside the extended byte's
-    // range (zero-extended: [0, 255]; sign-extended: [-128, 127], biased by 128), enters the
-    // scalar loop.
-    for (size_t k = 0; k < p.byteGuards.size(); ++k) {
+    // A narrow compare's invariant read at the compare's width, outside the extended lane's
+    // range (of bytes, zero-extended: [0, 255]; sign-extended: [-128, 127], biased by 128), enters
+    // the scalar loop.
+    const int64_t narrowValues = int64_t(1) << (8 * (p.narrowLanes() ? p.intBytes : 1));
+    for (size_t k = 0; k < p.narrowGuards.size(); ++k) {
         BasicBlock* B = vcs[firstGuard + k];
-        const VecPlan::ByteGuard& g = p.byteGuards[k];
+        const VecPlan::NarrowGuard& g = p.narrowGuards[k];
         VReg v = g.reg;
         if (g.width < 8) {
             Instruction ext{Op::MOVX_RR};
@@ -8466,10 +8952,10 @@ void WidenRun::emitRangeChecks() {
         }
         if (g.sx) {
             const VReg t = exp.mint();
-            B->instructions.push_back(Instr::add_ri(t, v, 128));
+            B->instructions.push_back(Instr::add_ri(t, v, narrowValues / 2));
             v = t;
         }
-        B->instructions.push_back(Instr::cmp_ri(v, 255));
+        B->instructions.push_back(Instr::cmp_ri(v, narrowValues - 1));
         B->instructions.push_back(Instr::ja(SF));
         B->instructions.push_back(Instr::jmp(checkAfter(firstGuard + k + 1)));
     }
@@ -8672,6 +9158,7 @@ void WidenRun::startBody() {
 // A constant in every lane, one broadcast per value (a narrower lane keeps the low bits).
 VReg WidenRun::vectorOfImm(int64_t imm) {
     if (laneBytes == 1) imm = static_cast<int8_t>(imm);
+    else if (laneBytes == 2) imm = static_cast<int16_t>(imm);
     else if (!wideLanes) imm = static_cast<int32_t>(imm);
     if (auto it = constSplat.find(imm); it != constSplat.end()) return it->second;
     const VReg b = splatOfImm(imm);
@@ -8804,6 +9291,20 @@ VReg WidenRun::bswapControl() {
     return bswapCtl;
 }
 
+// A phi for reduction `r` as the vector loop carries it, no operands yet: a vector of partial
+// results, or the scalar of one kept in order or counted.
+Instruction WidenRun::carriedPhi(const PlanReduction& r) {
+    if (r.ordered) {
+        Instruction phi = *r.phi;
+        phi.rd = exp.mintLike(r.acc);
+        phi.callArgs.clear();
+        return phi;
+    }
+    Instruction phi = Instr::phi(exp.mintVector(W), {});
+    phi.size = W;
+    return phi;
+}
+
 void WidenRun::emitAccumulatorPhis() {
     // Each sum's partial sums, VB phis after the IV's (fixup indices 1..), from the add
     // identity -0.0 in every lane (x + -0.0 is x for every x, +0.0 included). planLoop
@@ -8811,9 +9312,7 @@ void WidenRun::emitAccumulatorPhis() {
     // The scalars VB carries in order (an ordered sum and its copies), which no vector names.
     for (const PlanReduction& r : p.reductions) {
         if (r.ordered) {                         // one scalar, from `init` itself
-            Instruction phi = *r.phi;
-            phi.rd = exp.mintLike(r.acc);
-            phi.callArgs.clear();
+            const Instruction phi = carriedPhi(r);
             VB->instructions.push_back(phi);
             identity.push_back(r.init);
             vacc.push_back(phi.rd);
@@ -9244,8 +9743,7 @@ void WidenRun::maskAccess(Instruction& c, VReg k) {
 VReg WidenRun::flippedThroughSum(VReg x, int64_t signBits) {
     static const bool on = kLoopVecFlipFold.asBool();
     if (!on || !regionStack.empty()) return NO_REG;
-    const Op add = laneBytes == 1 ? Op::VPADDB_RR : laneBytes == 4 ? Op::VPADDD_RR : Op::VPADDQ_RR;
-    const Op sub = laneBytes == 1 ? Op::VPSUBB_RR : laneBytes == 4 ? Op::VPSUBD_RR : Op::VPSUBQ_RR;
+    const Op add = packedIntOf(Op::ADD_RR, laneBytes), sub = packedIntOf(Op::SUB_RR, laneBytes);
     const auto d = std::find_if(VB->instructions.rbegin(), VB->instructions.rend(),
                                 [&](const Instruction& in) { return in.rd == x; });
     if (d == VB->instructions.rend() || (d->op != add && d->op != sub) || d->size != W) return NO_REG;
@@ -9270,10 +9768,10 @@ VReg WidenRun::flippedThroughSum(VReg x, int64_t signBits) {
 }
 
 VReg WidenRun::laneMask(LaneMask m) {
-    // A byte compared wider (planByteCompare): zero-extended bytes order unsigned
+    // A narrow lane compared wider (planNarrowCompare): zero-extended lanes order unsigned
     // whatever the Jcc; sign-extended ones keep the Jcc's order, since sign extension
-    // keeps both the signed and the unsigned order of the bytes.
-    if (laneBytes == 1 && !flags.byteSx && flags.width > 1) {
+    // keeps both the signed and the unsigned order of the lanes.
+    if (laneBytes < 4 && !flags.narrowSx && flags.width > laneBytes) {
         if (m == LaneMask::Gt) m = LaneMask::UGt;
         else if (m == LaneMask::Lt) m = LaneMask::ULt;
     }
@@ -9312,7 +9810,8 @@ VReg WidenRun::laneMask(LaneMask m) {
         return v.rd;
     };
     // Unsigned order is signed order with every sign bit flipped.
-    const int64_t signBits = laneBytes == 1 ? INT8_MIN : laneBytes == 4 ? INT32_MIN : INT64_MIN;
+    const int64_t signBits = laneBytes == 1 ? INT8_MIN : laneBytes == 2 ? INT16_MIN
+                           : laneBytes == 4 ? INT32_MIN : INT64_MIN;
     auto biased = [&](VReg x) {
         // A constant b's flip is the constant's own (one splat), not an xor every iteration.
         if (x == flags.b && flags.bConst) return vectorOfImm(flags.bImm ^ signBits);
@@ -9321,8 +9820,7 @@ VReg WidenRun::laneMask(LaneMask m) {
     };
     // The lanes' width: an int loop's elements, or a float loop's bit lanes (not w4 alone,
     // which would give qword compares on a float loop's dwords).
-    const Op gt = laneBytes == 1 ? Op::VPCMPGTB_RR : laneBytes == 4 ? Op::VPCMPGTD_RR : Op::VPCMPGTQ_RR;
-    const Op eq = laneBytes == 1 ? Op::VPCMPEQB_RR : laneBytes == 4 ? Op::VPCMPEQD_RR : Op::VPCMPEQQ_RR;
+    const Op gt = packedCmpGtOf(laneBytes), eq = packedCmpEqOf(laneBytes);
     VReg r = NO_REG;
     switch (m) {
         case LaneMask::Gt:   r = emit(gt, flags.a, flags.b); break;
@@ -9331,7 +9829,11 @@ VReg WidenRun::laneMask(LaneMask m) {
         case LaneMask::ULt:  r = emit(gt, biased(flags.b), biased(flags.a)); break;
         case LaneMask::Eq:   r = emit(eq, flags.a, flags.b); break;
         case LaneMask::Zero: r = emit(eq, flags.a, vectorOfImm(0)); break;
-        case LaneMask::Sign: r = flags.a; break;   // VBLENDV reads each lane's sign bit
+        case LaneMask::Sign:
+            // VBLENDV reads each lane's sign bit; words have none, and VPBLENDVB and VPMOVMSKB read
+            // each byte's.
+            r = laneBytes == 2 ? emit(gt, vectorOfImm(0), flags.a) : flags.a;
+            break;
         case LaneMask::Fp:
             throw std::logic_error("widenLoop: an FP compare's lanes are fpCompareMask's, not laneMask's");
     }
@@ -9406,7 +9908,7 @@ Instruction WidenRun::laneSelect(const Instruction& in) {
         if (x == zero->second) return vop(Op::VPAND_RR, exp.mintVector(W), m, y, W);
         if (y == zero->second) return vop(Op::VPANDN_RR, exp.mintVector(W), m, x, W);
     }
-    const Op blend = laneBytes == 1? Op::VPBLENDVB_RR : laneBytes == 4 ? Op::VBLENDVPS_RR : Op::VBLENDVPD_RR;
+    const Op blend = laneBytes < 4 ? Op::VPBLENDVB_RR : laneBytes == 4 ? Op::VBLENDVPS_RR : Op::VBLENDVPD_RR;
     return Instr::vblendv_rr(blend, exp.mintVector(W), x, y, m, W);
 }
 
@@ -9523,6 +10025,20 @@ WidenRun::ModLanes WidenRun::maskModulo(int k, const std::vector<VReg>& terms) {
     return {sideWithinMask(up.lanes, in.branch, in.taken), false};
 }
 
+// In-edge `e` of block `k`'s lanes, modulo `terms` (maskModulo).
+VReg WidenRun::edgeMaskModulo(int k, int e, const std::vector<VReg>& terms) {
+    const VecPlan::PBlock& b = p.pred.blocks[static_cast<size_t>(k)];
+    const VecPlan::InEdge& ed = b.in[static_cast<size_t>(e)];
+    static const bool orChain = kLoopVecOrChain.asBool();
+    if (cfgDebugActive())
+        CFG_DEBUG_PRINT("LoopVec", "  mask %s: edge from %s, branch %d (lanes %s)\n", blockId(b.blk).c_str(),
+                        blockId(p.pred.blocks[static_cast<size_t>(ed.src)].blk).c_str(), ed.branch,
+                        ed.branch < 0 ? "-" : (branchLanes[static_cast<size_t>(ed.branch)].taken != NO_REG ? "made"
+                                               : branchLanes[static_cast<size_t>(ed.branch)].lazy ? "lazy" : "NONE"));
+    const ModLanes mod = orChain ? maskModulo(ed.src, terms) : ModLanes{NO_REG, true};
+    return mod.own ? edgeMask(k, e) : sideWithinMask(mod.lanes, ed.branch, ed.taken);
+}
+
 // The lanes running block `k`: the OR of its in-edges' (LLVM's createBlockInMask), NO_REG for a
 // block every lane runs (VecPlan::PBlock::all, the header among them).
 VReg WidenRun::blockMask(int k) {
@@ -9540,15 +10056,7 @@ VReg WidenRun::blockMask(int k) {
     for (const size_t e : order) {
         // An edge's lanes modulo what acc already holds (maskModulo): `a || b || c`'s block is
         // a | b | c, not a | (~a & b) | (~a & ~b & c), and `a || (b && c)`'s is a | (b & c).
-        const VecPlan::InEdge& ed = b.in[e];
-        static const bool orChain = kLoopVecOrChain.asBool();
-        if (cfgDebugActive())
-            CFG_DEBUG_PRINT("LoopVec", "  mask %s: edge from %s, branch %d (lanes %s)\n", blockId(b.blk).c_str(),
-                            blockId(p.pred.blocks[static_cast<size_t>(ed.src)].blk).c_str(), ed.branch,
-                            ed.branch < 0 ? "-" : (branchLanes[static_cast<size_t>(ed.branch)].taken != NO_REG ? "made"
-                                                   : branchLanes[static_cast<size_t>(ed.branch)].lazy ? "lazy" : "NONE"));
-        const ModLanes mod = orChain ? maskModulo(ed.src, terms) : ModLanes{NO_REG, true};
-        const VReg m = mod.own ? edgeMask(k, static_cast<int>(e)) : sideWithinMask(mod.lanes, ed.branch, ed.taken);
+        const VReg m = edgeMaskModulo(k, static_cast<int>(e), terms);
         terms.push_back(m);
         if (m == NO_REG)
             throw std::logic_error("widenLoop: an every-lane edge into a block not every lane runs (" +
@@ -9858,6 +10366,7 @@ void WidenRun::emitBody() {
     }
     while (cur + 1 < p.pred.blocks.size()) enterBlock(++cur);
     while (!regionStack.empty()) leaveRegion();
+    emitPathCounts();
     emitFilter();
     if (VB != VT) {   // past a lane call or a region: into the block closing the loop
         VB->instructions.push_back(Instr::jmp(VT));
@@ -10385,6 +10894,7 @@ void WidenRun::emitScheduled(const Instruction* inp, int chunk) {
     if (emitHoistedLoad(inp)) return;
     const Instruction& in = *inp;
     if (emitWidenSum(inp)) return;
+    if (emitCount(inp)) return;
     if ((isFpRegMove(in.op) || in.op == Op::COPY) && scalarSum.count(in.rs1)) {
         if (auto it = M.find(in.rs1); it != M.end()) M[in.rd] = it->second;
         scalarSum.insert(in.rd);
@@ -10516,21 +11026,8 @@ bool WidenRun::emitBitMove(const Instruction* inp, int chunk) {
         vec.insert(d);
         return true;
     }
-    if (const Op cc = setccAsCmovcc(in.op); cc != OpRegistry::NOP) {   // a SETcc: 1 where it holds
-        LaneCond c;
-        if (!laneCondOf(cc, flags.kind, c))
-            throw std::logic_error("widenLoop: a SETcc of bit lanes with no lane mask: " + renderInstr(in));
-        VReg m = condMask(c);
-        if (c.swap) m = maskNot(m);
-        if (kMasks()) {   // a k mask's lanes as all-ones lanes, then the same shift
-            const Instruction v = vop(laneBytes == 8 ? Op::VPMOVM2Q_RK : Op::VPMOVM2D_RK, exp.mintVector(W), m, NO_REG, W);
-            VB->instructions.push_back(v);
-            m = v.rd;
-        }
-        Instruction one = vop(packedShiftImmOf(Op::SHR_RI, laneBytes), exp.mintVector(W), m, NO_REG, W);
-        one.imm = 8 * laneBytes - 1;
-        VB->instructions.push_back(one);
-        M[d] = one.rd;
+    if (setccAsCmovcc(in.op) != OpRegistry::NOP) {   // a SETcc: 1 where it holds
+        M[d] = truthLanes(in);
         vec.insert(d);
         return true;
     }
@@ -10622,6 +11119,179 @@ bool WidenRun::emitWidenSum(const Instruction* inp) {
     return false;
 }
 
+// The lanes where CMOVcc `cc`'s condition holds on the flags `in` reads: all ones there and zero
+// elsewhere, or a k mask. At 256 bits, unless `full`, a lane's top bit alone may say so.
+VReg WidenRun::truthMask(const Instruction& in, Op cc, bool full) {
+    LaneCond c;
+    const bool known = flags.kind == LaneFlags::Fp ? flags.fpCmp && laneCondAfter(cc, *flags.fpCmp, c)
+                                                   : flags.a != NO_REG && laneCondOf(cc, flags.kind, c);
+    if (!known) throw std::logic_error("widenLoop: a truth with no lane mask: " + renderInstr(in));
+    if (c.swap)
+        if (const VReg s = strictAgainstConst(c.mask); s != NO_REG) return s;
+    VReg m = condMask(c);
+    if (full && c.mask == LaneMask::Sign && !kMasks() && laneBytes != 2) {   // the sign bit alone is set: through the lane
+        const Instruction v = vop(packedCmpGtOf(laneBytes), exp.mintVector(W), vectorOfImm(0), m, W);
+        VB->instructions.push_back(v);
+        m = v.rd;
+    }
+    return c.swap ? maskNot(m) : m;
+}
+
+// Truth `in` as lanes of 1 and 0.
+VReg WidenRun::truthLanes(const Instruction& in) {
+    const VReg m = truthMask(in, truthCondition(in, defIns), true);
+    Instruction one;
+    if (kMasks()) {
+        one = kBlend(vectorOfImm(0), vectorOfImm(1), m);
+    } else if (laneBytes == 1) {   // no byte shift
+        one = vop(Op::VPAND_RR, exp.mintVector(W), m, vectorOfImm(1), W);
+    } else {
+        one = vop(packedShiftImmOf(Op::SHR_RI, laneBytes), exp.mintVector(W), m, NO_REG, W);
+        one.imm = 8 * laneBytes - 1;
+    }
+    VB->instructions.push_back(one);
+    if (!kMasks()) truthOf.emplace(one.rd, m);
+    return one.rd;
+}
+
+// A lane add or subtract of a truth is the other way round of its mask, whose lanes are 0 or -1:
+// `acc + (a == t)` is `acc - mask`, and the truth's own lanes are left to be deleted.
+void WidenRun::foldTruthStep(Instruction& v) const {
+    const bool add = v.op == Op::VPADDB_RR || v.op == Op::VPADDW_RR || v.op == Op::VPADDD_RR || v.op == Op::VPADDQ_RR;
+    const bool sub = v.op == Op::VPSUBB_RR || v.op == Op::VPSUBW_RR || v.op == Op::VPSUBD_RR || v.op == Op::VPSUBQ_RR;
+    if (!add && !sub) return;
+    if (add && !truthOf.count(v.rs2) && truthOf.count(v.rs1)) std::swap(v.rs1, v.rs2);
+    const auto t = truthOf.find(v.rs2);
+    if (t == truthOf.end()) return;
+    v.rs2 = t->second;
+    switch (v.op) {
+        case Op::VPADDB_RR: v.op = Op::VPSUBB_RR; break;
+        case Op::VPADDW_RR: v.op = Op::VPSUBW_RR; break;
+        case Op::VPSUBW_RR: v.op = Op::VPADDW_RR; break;
+        case Op::VPADDD_RR: v.op = Op::VPSUBD_RR; break;
+        case Op::VPADDQ_RR: v.op = Op::VPSUBQ_RR; break;
+        case Op::VPSUBB_RR: v.op = Op::VPADDB_RR; break;
+        case Op::VPSUBD_RR: v.op = Op::VPADDD_RR; break;
+        case Op::VPSUBQ_RR: v.op = Op::VPADDQ_RR; break;
+        default: throw std::logic_error("foldTruthStep: no lane add or subtract: " + renderInstr(v));
+    }
+}
+
+// Lane mask `mask` in a GPR, a bit a lane; of words two, a bit a byte.
+VReg WidenRun::lanesAsBits(VReg mask) {
+    Instruction bits = Instr::kmovq_rk(exp.mint(), mask);
+    if (!kMasks()) {
+        bits.op = laneBytes < 4 ? Op::VPMOVMSKB_YMM_RR : laneBytes == 4 ? Op::VMOVMSKPS_YMM_RR : Op::VMOVMSKPD_YMM_RR;
+        bits.size = 4;
+    }
+    VB->instructions.push_back(bits);
+    countBits.insert(bits.rd);
+    return bits.rd;
+}
+
+VReg WidenRun::bitsSet(VReg bits) {
+    Instruction n{Op::POPCNT_RR};
+    n.rd = exp.mint();
+    n.rs1 = bits;
+    n.size = 8;
+    VB->instructions.push_back(n);
+    return n.rd;
+}
+
+// How many lanes `mask` holds in.
+VReg WidenRun::lanesHeld(VReg mask) {
+    const VReg bits = bitsSet(lanesAsBits(mask));
+    if (kMasks() || laneBytes != 2) return bits;
+    const VReg lanes = exp.mint();
+    VB->instructions.push_back(Instr::shr_ri(lanes, bits, 1));
+    return lanes;
+}
+
+// A count's condition (VecPlan::countConds): how many lanes it holds in, a scalar its steps add as
+// they add the one 1 or 0, at the count's own width; or a path count's, the lanes kept.
+bool WidenRun::emitCount(const Instruction* inp) {
+    const Instruction& in = *inp;
+    if (const auto cond = p.countConds.find(inp); cond != p.countConds.end()) {
+        const VReg lanes = truthMask(in, cond->second, false);
+        if (p.pathConds.count(inp)) pathLanes[inp] = lanes;
+        else M[in.rd] = lanesHeld(lanes);
+        return true;
+    }
+    if (!p.countOps.count(inp)) return false;
+    if (in.op != Op::ADD_RR && in.op != Op::SUB_RR) {   // a copy or an extension: at most VF
+        M[in.rd] = M.at(in.rs1);
+        return true;
+    }
+    Instruction step = cfgCloneRemap(in, M);
+    step.rd = exp.mintLike(in.rd);
+    VB->instructions.push_back(step);
+    M[in.rd] = step.rd;
+    return true;
+}
+
+// The lanes of `within` (NO_REG: every lane) in which path count value `v` is a step on from what
+// the iteration started with; none where no path to it steps.
+std::optional<VReg> WidenRun::steppedLanes(VReg v, VReg within) {
+    const Instruction* d = defInstrOf(defIns, resolveCopy(L, v));
+    if (!d) return std::nullopt;
+    auto inside = [&](VReg lanes) {
+        return within == NO_REG ? lanes : lanes == NO_REG ? within : maskAnd(within, lanes);
+    };
+    if (const auto s = p.pathSteps.find(d); s != p.pathSteps.end())
+        return s->second ? inside(pathLanes.at(s->second)) : within;
+    const auto m = std::find_if(p.pathMerges.begin(), p.pathMerges.end(),
+                                [&](const VecPlan::Blend& b) { return b.phi == d; });
+    if (m == p.pathMerges.end()) return std::nullopt;   // the count as the iteration started
+    // Its paths, those every lane on them steps on first and each group in blockMask's order: each is
+    // taken modulo the lanes before it, so `a || b` is a | b, not a | (~a & b). A path that leaves
+    // the count has no mask made.
+    struct Path { bool under; int src; size_t arg; };
+    const VecPlan::PBlock& b = p.pred.blocks[static_cast<size_t>(m->block)];
+    std::vector<Path> paths;
+    for (size_t a = 0; a < d->callArgs.size(); ++a) {
+        if (m->edgeOf[a] < 0) continue;
+        const Instruction* value = defInstrOf(defIns, resolveCopy(L, d->callArgs[a]));
+        const auto s = p.pathSteps.find(value);
+        const bool merge = value && std::any_of(p.pathMerges.begin(), p.pathMerges.end(),
+                                                [&](const VecPlan::Blend& q) { return q.phi == value; });
+        if (s == p.pathSteps.end() && !merge) continue;
+        paths.push_back({merge || s->second != nullptr, b.in[static_cast<size_t>(m->edgeOf[a])].src, a});
+    }
+    std::stable_sort(paths.begin(), paths.end(), [](const Path& x, const Path& y) {
+        return std::tie(x.under, x.src) < std::tie(y.under, y.src);
+    });
+    std::vector<VReg> terms;
+    std::optional<VReg> all;
+    for (const Path& path : paths) {
+        const size_t a = path.arg;
+        const std::optional<VReg> lanes = steppedLanes(d->callArgs[a], edgeMaskModulo(m->block, m->edgeOf[a], terms));
+        if (!lanes) continue;
+        if (*lanes == NO_REG) return within;
+        terms.push_back(*lanes);
+        all = all ? maskOr(*all, *lanes) : *lanes;
+    }
+    if (!all) return std::nullopt;
+    return inside(*all);
+}
+
+// Count `r`, merged by its `join`, stepped by `by`.
+void WidenRun::growCount(const PlanReduction& r, VReg by) {
+    const VReg count = exp.mintLike(r.acc), acc = M.at(r.acc);
+    VB->instructions.push_back(withSize(r.down ? Instr::sub_rr(count, acc, by) : Instr::add_rr(count, acc, by), r.bytes));
+    M[r.join->rd] = count;
+    M[r.next] = count;
+}
+
+void WidenRun::emitPathCounts() {
+    for (const PlanReduction& r : p.reductions) {
+        if (!r.count || !r.join) continue;
+        const std::optional<VReg> lanes = steppedLanes(r.join->rd, NO_REG);
+        if (!lanes || *lanes == NO_REG)
+            throw std::logic_error("widenLoop: a path count that no lane steps, or every one: " + renderInstr(*r.join));
+        growCount(r, lanesHeld(*lanes));
+    }
+}
+
 bool WidenRun::emitOrderedSum(const Instruction* inp) {
     const Instruction& in = *inp;
     // An ordered sum's steps: at the last, each lane's steps applied to the scalar in
@@ -10685,18 +11355,11 @@ bool WidenRun::emitOrderedSum(const Instruction* inp) {
 // is the table's; at 512 they are the k mask VPCOMPRESS takes, and the store's is `kept` low bits.
 // (VPCOMPRESS to memory is one instruction fewer and microcoded on Zen 4: over 100 cycles.)
 void WidenRun::emitFilter() {
+    InstrVec& out = VB->instructions;
     const PlanReduction* f = p.filter();
     if (!f) return;
-    InstrVec& out = VB->instructions;
     const VReg lanes = blockMask(f->keepBlock);
-    auto countOf = [&](VReg bits) {
-        Instruction n{Op::POPCNT_RR};
-        n.rd = exp.mint();
-        n.rs1 = bits;
-        n.size = 8;
-        out.push_back(n);
-        return n.rd;
-    };
+    const VReg bits = lanesAsBits(lanes), kept = bitsSet(bits);
     auto cloneAddresses = [&] {
         for (const Instruction* in : f->keepAddr) {
             Instruction c = cfgCloneRemap(*in, M);
@@ -10705,18 +11368,9 @@ void WidenRun::emitFilter() {
             M[in->rd] = c.rd;
         }
     };
-    auto growCount = [&](VReg kept) {
-        const VReg count = exp.mintLike(f->acc);
-        out.push_back(withSize(Instr::add_rr(count, M.at(f->acc), kept), f->bytes));
-        M[f->join->rd] = count;
-        M[f->next] = count;
-    };
     if (kMasks()) {
         const VReg ones = exp.mint(), low = exp.mint(), store = exp.mintMask();
         ph.push_back(Instr::mov_ri(ones, -1));
-        const VReg bits = exp.mint();
-        out.push_back(Instr::kmovq_rk(bits, lanes));
-        const VReg kept = countOf(bits);
         out.push_back(Instr::bzhi_rr(low, ones, kept));
         out.push_back(Instr::kmovq_kr(store, low));
         cloneAddresses();
@@ -10733,7 +11387,7 @@ void WidenRun::emitFilter() {
             maskAccess(c, store);
             out.push_back(c);
         }
-        growCount(kept);
+        growCount(*f, kept);
         return;
     }
     auto load = [&](Op op, VReg base, VReg index, int8_t scale, int32_t disp) {
@@ -10750,16 +11404,10 @@ void WidenRun::emitFilter() {
     table.imm = static_cast<int64_t>(qwords ? PoolTable::PackQwords : PoolTable::PackDwords);
     table.size = 8;
     ph.push_back(table);
-    Instruction bits{qwords ? Op::VMOVMSKPD_YMM_RR : Op::VMOVMSKPS_YMM_RR};
-    bits.rd = exp.mint();
-    bits.rs1 = lanes;
-    bits.size = 4;
-    out.push_back(bits);
-    const VReg kept = countOf(bits.rd);
     const VReg keptBytes = exp.mint(), maskAt = exp.mint();
     out.push_back(Instr::shl_ri(keptBytes, kept, qwords ? 3 : 2));
     out.push_back(Instr::sub_rr(maskAt, table.rd, keptBytes));
-    const VReg order = load(Op::VPMOVZXBD_RM, table.rd, bits.rd, 8, kPackRows);
+    const VReg order = load(Op::VPMOVZXBD_RM, table.rd, bits, 8, kPackRows);
     const VReg keep = load(Op::VMOVDQU_RM, maskAt, NO_REG, 0, kPackRows / 2);
     cloneAddresses();
     for (const Instruction* st : f->keepStores) {
@@ -10772,7 +11420,7 @@ void WidenRun::emitFilter() {
         c.size = W;
         out.push_back(c);
     }
-    growCount(kept);
+    growCount(*f, kept);
 }
 
 // The address of permute `g`'s table, made in VP from its global's (a clone of the GLOBAL_ADDR,
@@ -11012,11 +11660,11 @@ bool WidenRun::emitFpBranch(const Instruction* inp) {
     const Instruction& in = *inp;
     auto mk = p.maskCmpOf.find(inp);
     const Instruction* vcmp = mk == p.maskCmpOf.end() ? nullptr : mk->second;
-    // An FP compare only selects read: the lane flags, each select's mask made where it reads
-    // its predicate.
-    if (targets.empty() && p.fpSelCmps.count(inp)) {
+    // An FP compare only selects or counts' conditions read: the lane flags, each reader's mask
+    // made where it reads its predicate.
+    if (targets.empty() && (vcmp || p.fpSelCmps.count(inp))) {
         flags = LaneFlagState{LaneFlags::Fp, NO_REG, NO_REG, in.size};
-        flags.fpCmp = inp;
+        flags.fpCmp = vcmp ? vcmp : inp;
         fpMasks.clear();
         return true;
     }
@@ -11479,6 +12127,11 @@ bool WidenRun::emitIntLane(const Instruction* inp, int chunk) {
         vec.insert(d);
         return true;
     }
+    if (setccAsCmovcc(in.op) != OpRegistry::NOP) {
+        M[d] = truthLanes(in);
+        vec.insert(d);
+        return true;
+    }
     if (InstrAccess::flagUses(in, fn) != 0) {   // a select on the lane flags
         const Instruction v = laneSelect(in);
         M[d] = v.rd;
@@ -11611,13 +12264,14 @@ void WidenRun::emitIntLaneForm(const Instruction* inp, int chunk, VReg d, bool s
             r = push(vop(Op::VPOR_RR, exp.mintVector(W), push(hi), push(lo), W));
         } else {
             // A shift's op is the lanes it shifts (shiftLanes: dwords for a dword op on qword lanes).
-            const Op sop = f.shift ? packedShiftImmOf(in.op, shiftLanes) : f.packed;
+            const Op sop = f.shift ? packedShiftImmOf(narrowShiftOf(in, shiftLanes, defIns), shiftLanes) : f.packed;
             if (sop == OpRegistry::NOP)
                 throw std::logic_error("widenLoop: no packed shift of " + std::to_string(shiftLanes) +
                                        "-byte lanes for " + renderInstr(in));
             Instruction v = f.shift ? vop(sop, exp.mintVector(W), operand(f.a), NO_REG, W)
                                     : vop(sop, exp.mintVector(W), operand(f.a), operand(f.b), W);
             if (f.shift) v.imm = in.imm;
+            else foldTruthStep(v);
             r = push(v);
         }
         if (dq) r = zeroHighDwords(r);   // the r32 write's zero extension
@@ -11636,7 +12290,7 @@ void WidenRun::emitIntLaneForm(const Instruction* inp, int chunk, VReg d, bool s
                 flags.bConst = true;
                 flags.bImm = f.b == IntLaneForm::Src::Imm ? in.imm : f.k;
             }
-            if (auto sx = p.byteCmpSx.find(inp); sx != p.byteCmpSx.end()) flags.byteSx = sx->second;
+            if (auto sx = p.narrowCmpSx.find(inp); sx != p.narrowCmpSx.end()) flags.narrowSx = sx->second;
         } else {
             const VReg nb = in.op == Op::NEG_R ? vectorOf(in.rs1) : NO_REG;
             flags = dq ? LaneFlagState{k, shiftedUp(r), shiftedUp(nb), flagBytes} : LaneFlagState{k, r, nb, flagBytes};
@@ -11858,7 +12512,7 @@ VReg WidenRun::laneOf(VReg v, int lane, const LaneParts& parts, uint8_t elemByte
 // `lane`-byte lanes -- an integer loop's, a bit lane's, or 4 for a 32-bit LEA on qword lanes
 // (whose caller clears the high dwords: dwordOnQword).
 VReg WidenRun::laneLea(const Instruction& in, uint8_t lane) {
-    const Op add = lane == 4 ? Op::VPADDD_RR : Op::VPADDQ_RR;
+    const Op add = packedIntOf(Op::ADD_RR, lane);
     auto sum = [&](VReg x, VReg y) {
         if (x == NO_REG) return y;
         const Instruction v = vop(add, exp.mintVector(W), x, y, W);
@@ -12213,8 +12867,8 @@ bool WidenRun::tailEligible() const {
     // bits of the mask (pairMaskOf); the tail's one lane mask by iteration is not split for them.
     if (p.pairF64) return false;
     for (const PlanReduction& r : p.reductions)
-        if (r.ordered || r.fpMinMax || r.widenExt) return false;
-    return true;
+        if ((r.ordered && !r.counted()) || r.fpMinMax || r.widenExt) return false;
+    return p.filter() == nullptr;
 }
 
 // A map of several parts with no masked tail. choosePartCount gave parts only to a straight-line
@@ -12338,6 +12992,12 @@ void WidenRun::snapshotTail() {
         const VReg acc = b[1 + ri].rd;
         const VReg next = M.at(p.reductions[ri].next);
         std::pair<size_t, size_t> at{tailBlocks.size(), 0};
+        if (p.reductions[ri].counted()) {   // a scalar add: its lanes are left out of its bits (countBits)
+            tailAccPhi.push_back(acc);
+            tailUpdate.push_back(at);
+            tailSwap.push_back(false);
+            continue;
+        }
         for (size_t bi = 0; bi < tailBlocks.size(); ++bi)
             for (size_t j = 0; j < tailBlocks[bi].size(); ++j)
                 if (InstrAccess::getDef(tailBlocks[bi][j]) == next) at = {bi, j};
@@ -12383,8 +13043,7 @@ void WidenRun::emitTail() {
     InstrVec& tx = TX->instructions;
     std::vector<VReg> txAcc;
     for (size_t ri = 0; ri < p.reductions.size(); ++ri) {
-        Instruction phi = Instr::phi(exp.mintVector(W), {});
-        phi.size = W;
+        const Instruction phi = carriedPhi(p.reductions[ri]);
         tx.push_back(phi);
         txAcc.push_back(phi.rd);
         addPhiFixup(fixups, TX, static_cast<int>(ri), "loopvec-tail-exit-sum",
@@ -12395,8 +13054,7 @@ void WidenRun::emitTail() {
     InstrVec& tc = TC->instructions;
     const VReg tcIv = tailCheckIv();
     for (size_t ri = 0; ri < p.reductions.size(); ++ri) {
-        Instruction phi = Instr::phi(exp.mintVector(W), {});
-        phi.size = W;
+        const Instruction phi = carriedPhi(p.reductions[ri]);
         tc.push_back(phi);
         tcAcc.push_back(phi.rd);
         addPhiFixup(fixups, TC, static_cast<int>(1 + ri), "loopvec-tail-sum",
@@ -12456,7 +13114,11 @@ void WidenRun::emitTail() {
                     return both.rd;
                 };
                 const auto upd = std::find(tailUpdate.begin(), tailUpdate.end(), std::make_pair(bi, i));
-                if (isMemLoad(c.op) || isMemStore(c.op)) {
+                if (countBits.count(in.rd)) {
+                    const Instruction both = Instr::k_rrr(Op::KANDQ_KKK, exp.mintMask(), c.rs1, k);
+                    out.push_back(both);
+                    c.rs1 = both.rd;
+                } else if (isMemLoad(c.op) || isMemStore(c.op)) {
                     const VReg m = underTail(c);
                     c.mask = NO_REG;
                     c.evexBits = 0;
@@ -13034,14 +13696,7 @@ void WidenRun::emitMiddlePhis() {
     // Each accumulator leaves VB through a phi of VM (loop-closed form): the unroller
     // that interleaves VB takes a carried value read after the loop only so.
     for (size_t ri = 0; ri < p.reductions.size(); ++ri) {
-        const PlanReduction& r = p.reductions[ri];
-        Instruction phi = Instr::phi(exp.mintVector(W), {});
-        phi.size = W;
-        if (r.ordered) {
-            phi = *r.phi;
-            phi.rd = exp.mintLike(r.acc);
-            phi.callArgs.clear();
-        }
+        const Instruction phi = carriedPhi(p.reductions[ri]);
         VM->instructions.push_back(phi);
         // With a tail the sum reaches VM from it: TC with nothing left, a masked iteration after
         // the last it ran.
@@ -13573,10 +14228,10 @@ struct OuterExpanded {
     VReg tripK = NO_REG;
 };
 
-static const Scev* ivBoundScev(ScalarEvolution& sev, const AffineIV& iv) {
+const Scev* ivBoundScev(ScalarEvolution& sev, const AffineIV& iv) {
     return iv.boundIsConst ? sev.getConstant(iv.boundConst) : sev.getSCEV(iv.boundReg);
 }
-static const Scev* ivInitScev(ScalarEvolution& sev, const AffineIV& iv) {
+const Scev* ivInitScev(ScalarEvolution& sev, const AffineIV& iv) {
     return iv.initIsConst ? sev.getConstant(iv.initConst) : sev.getSCEV(iv.ivInit);
 }
 
@@ -14814,7 +15469,9 @@ static bool touchesPromotableLocal(const CFG& cfg, const LoopInfo* L, const Memo
 // loop runs up to `trips` iterations as a scalar copy in front (cloneAsBoundedPrefix), and
 // the windows start where that stops -- wide_scan's hand-off after its first windows, for
 // the same reason. A round holds such a loop back (`pending`); vectorizeLoops copies it and
-// has it planned again, `done` keeping that to once a loop.
+// has it planned again, `done` keeping that to once a loop. (A counted search asks its count at
+// the entry instead, emitEntryCheck's: the copy cost it twice the scalar loop's time
+// at 12 to 20 elements, where its windows already win.)
 struct ScalarFirst {
     int trips = 0;
     FlatSet<const BasicBlock*> done;

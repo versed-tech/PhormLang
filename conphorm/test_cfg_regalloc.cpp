@@ -1095,8 +1095,10 @@ static size_t regToRegMovzx(const std::string& body) {
 // prefers: the element just compared dies at the compare and left the result its own
 // register. The byte loop is the case that depended on it. Counts worked out by hand: i * 37
 // mod 101 runs through 0..100 once every 101 elements, twice in 202, and element 202 is 0.
+// The loops stay scalar: vectorized for 512 bits they count under a mask to the last element.
 TEST_CASE("RegAlloc: a compare's result is zeroed ahead of the compare, not widened after it",
           "[regalloc][exec]") {
+    const FlagOverride scalar("loop-vectorize", "0");
     const std::string src = R"(
         #noinline function less(i64 a, i64 b) -> bool { return a < b; }
         #noinline function above(const int* a, int n, int t) -> int {

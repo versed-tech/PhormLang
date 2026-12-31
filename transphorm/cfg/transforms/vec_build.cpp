@@ -209,6 +209,43 @@ Instruction broadcastInto(VReg rd, VReg scalar, bool f64) {
     return b;
 }
 
+// Lanes of 1, 2, 4 or 8 bytes as 0 .. 3, the row of the tables below.
+int laneRow(int laneBytes) {
+    switch (laneBytes) {
+        case 1: return 0;
+        case 2: return 1;
+        case 4: return 2;
+        case 8: return 3;
+        default: throw std::logic_error("vec_build: an integer lane of " + std::to_string(laneBytes) + " bytes");
+    }
+}
+
+Op packedIntOf(Op rr, int laneBytes) {
+    static const Op add[4] = {Op::VPADDB_RR, Op::VPADDW_RR, Op::VPADDD_RR, Op::VPADDQ_RR};
+    static const Op sub[4] = {Op::VPSUBB_RR, Op::VPSUBW_RR, Op::VPSUBD_RR, Op::VPSUBQ_RR};
+    static const Op mul[4] = {OpRegistry::NOP, Op::VPMULLW_RR, Op::VPMULLD_RR, OpRegistry::NOP};
+    const int row = laneRow(laneBytes);
+    switch (rr) {
+        case Op::ADD_RR: return add[row];
+        case Op::SUB_RR: return sub[row];
+        case Op::AND_RR: return Op::VPAND_RR;
+        case Op::OR_RR:  return Op::VPOR_RR;
+        case Op::XOR_RR: return Op::VPXOR_RR;
+        case Op::IMUL_RR: return mul[row];
+        default: return OpRegistry::NOP;
+    }
+}
+
+Op packedCmpEqOf(int laneBytes) {
+    static const Op eq[4] = {Op::VPCMPEQB_RR, Op::VPCMPEQW_RR, Op::VPCMPEQD_RR, Op::VPCMPEQQ_RR};
+    return eq[laneRow(laneBytes)];
+}
+
+Op packedCmpGtOf(int laneBytes) {
+    static const Op gt[4] = {Op::VPCMPGTB_RR, Op::VPCMPGTW_RR, Op::VPCMPGTD_RR, Op::VPCMPGTQ_RR};
+    return gt[laneRow(laneBytes)];
+}
+
 Op packedShiftImmOf(Op scalarShift, int laneBytes) {
     const int lane = laneBytes == 2 ? 0 : laneBytes == 4 ? 1 : laneBytes == 8 ? 2 : -1;
     if (lane < 0) return OpRegistry::NOP;

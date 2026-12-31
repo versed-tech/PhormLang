@@ -195,6 +195,11 @@ bool evalConstCmpJcc(Op op, int64_t a, int64_t b, uint8_t size, bool& taken);
 // carries no signedness to ask (IRGen deliberately leaves FLAG_SIGNED off it).
 bool isSignedOrderedJump(Op op);
 
+// The relation an ordered jump tests, as an OrderedCmp's number (0=< 1=<= 2=> 3=>=), or -1
+// for a jump that is not ordered (JE/JNE etc.). Signed and unsigned share a number: the trip
+// math works on the resolved constants, which are non-negative for a counted loop either way.
+int orderedCmpKind(Op op);
+
 // Follow MOV/COPY chains from `v` back to the value's origin, with def lookup
 // scoped to `L` (single-def-in-loop). Thin loop-scoped wrapper over
 // InstrAccess::traceCopyOrigin, the copy-follow shared with TCO / regalloc.

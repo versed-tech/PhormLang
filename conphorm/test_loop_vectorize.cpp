@@ -2175,6 +2175,45 @@ static const char* kVecFindSrc = R"(
         for 0..n : i { if (a[i] != b[i]) { return int(i); } }
         return n;
     }
+    #noinline function first_sized(const int* a, size_t n, int want) -> size_t {
+        for 0..n : i { if (a[i] == want) { return i; } }
+        return n;
+    }
+    #noinline function first_u32(const int* a, u32 n, int want) -> u32 {
+        for 0..n : i { if (a[i] == want) { return i; } }
+        return n;
+    }
+    #noinline function place8(const int* a, int want) -> size_t {
+        for 0..8 : k { if (a[k] == want) { return k; } }
+        return 8;
+    }
+    // The search's last loop has under 8 elements left, whichever way it is reached.
+    #noinline function after_blocks(const int* a, size_t n, int want) -> size_t {
+        size_t i = 0;
+        while (i + 8 <= n) {
+            const size_t at = place8(a +@ i, want);
+            if (at < 8) { return i + at; }
+            i += 8;
+        }
+        while (i < n) {
+            if (a[i] == want) { return i; }
+            ++i;
+        }
+        return n;
+    }
+    // The same with the first loop left early too: any number of elements may remain.
+    #noinline function after_break(const int* a, size_t n, int want) -> size_t {
+        size_t i = 0;
+        while (i + 8 <= n) {
+            if (place8(a +@ i, want) < 8) { break; }
+            i += 8;
+        }
+        while (i < n) {
+            if (a[i] == want) { return i; }
+            ++i;
+        }
+        return n;
+    }
     #noinline function copy_until_neg(int* a, int* c, int n) -> int {
         for 0..n : i {
             if (a[i] < 0) { return int(i); }
@@ -2210,6 +2249,10 @@ static const char* kVecFindSrc = R"(
                 if (first_eq64(l, int(n), i64(-7)) != e) { bad += 1; }
                 if (first_neg(d, int(n)) != e) { bad += 1; }
                 if (mismatch(b1, b2, int(n)) != (hitAt < n ? int(hitAt) : int(n))) { bad += 1; }
+                if (first_sized(b2, n, -1) != (hitAt < n ? hitAt : n)) { bad += 1; }
+                if (first_u32(b2, u32(n), -1) != u32(hitAt < n ? hitAt : n)) { bad += 1; }
+                if (after_blocks(b2, n, -1) != (hitAt < n ? hitAt : n)) { bad += 1; }
+                if (after_break(b2, n, -1) != (hitAt < n ? hitAt : n)) { bad += 1; }
                 if (copy_until_neg(b2, c, int(n)) != (hitAt < n ? int(hitAt) : int(n))) { bad += 1; }
             }
         }
@@ -2219,8 +2262,11 @@ static const char* kVecFindSrc = R"(
 )";
 
 TEST_CASE("LoopVec E4: find-first loops test aligned windows and keep every answer", "[vec][loopvec]") {
-    checkLoopVecVerdicts(kVecFindSrc, {"first_gt@", "first_eq64@", "first_neg@", "mismatch@"},
-                         {{"copy_until_neg@", "a store in a find-first loop"}});
+    checkLoopVecVerdicts(kVecFindSrc,
+                         {"first_gt@", "first_eq64@", "first_neg@", "mismatch@", "first_sized@", "after_break@"},
+                         {{"copy_until_neg@", "a store in a find-first loop"},
+                          {"after_blocks@", "iterations by the branches before it, one vector's"},
+                          {"first_u32@", "not an `i < bound` of step 1, signed or 64 bits wide"}});
 }
 
 // Byte lanes: u8 / i8 data at VF 32. A byte compared at int width
@@ -2588,6 +2634,10 @@ static const char* kVecExitAtHitSrc = R"(
         }
         return i;
     }
+    #noinline function key_index(const int* a, size_t n, int key) -> size_t {
+        for 0..n : i { if (a[i] == key) { return i; } }
+        return n;
+    }
     #noinline function byte_at(u8* s, int i) -> u8 { return s[i]; }
     function main() -> int {
         u8* text = alloc(2048);
@@ -2624,6 +2674,13 @@ static const char* kVecExitAtHitSrc = R"(
                 if (find_key(recs, int(from), n, -5) != n) { bad |= 16; }
             }
         }
+        for 1..9 : from {                 // past the scalar start's 16, and the groups' 32 lanes
+            for 0..90 : len {
+                const int* a = recs +@ from;
+                for 0..len : h { if (key_index(a, len, a[h]) != h) { bad |= 32; } }
+                if (key_index(a, len, recs[from - 1]) != len || key_index(a, len, a[len]) != len) { bad |= 64; }
+            }
+        }
         free(text); free(recs);
         return bad;
     }
@@ -2650,9 +2707,10 @@ TEST_CASE("LoopVec: a find-first hit hands the scalar loop the iteration that le
 // A sentinel search has no trip count, so nothing tells a short one from a long one: its
 // first iterations run as a scalar copy of the loop, and the windows start where that stops
 // (the same strings as above, walked in 2.2x the scalar loop's time when every search went
-// through a window). A counted search has its trip and gets no copy.
+// through a window). A counted search has its trip, so it gets no copy; one under a size_t
+// count sends a short trip to the scalar loop at the entry.
 TEST_CASE("LoopVec: a sentinel search runs its first iterations scalar, then the windows", "[vec][loopvec]") {
-    checkLoopVecVerdicts(kVecExitAtHitSrc, {"slen_at@", "find_key@"}, {});
+    checkLoopVecVerdicts(kVecExitAtHitSrc, {"slen_at@", "find_key@", "key_index@"}, {});
     if (g_testOptLevel != OptLevel::O2) return;
     const std::string dump = asmOfZeroExit(kVecExitAtHitSrc);
     const std::string sentinel = functionAsm(dump, "slen_at@");
@@ -2660,9 +2718,14 @@ TEST_CASE("LoopVec: a sentinel search runs its first iterations scalar, then the
     CHECK(countOf(sentinel, ".first.test.") >= 1);
     // One window compare: VPCMPEQB, or at 512 VPCMPB into k (predicate 0, equality).
     CHECK(countOf(sentinel, std::string(targetVecReg()) == "zmm" ? "  vpcmpb k" : "  vpcmpeqb ") == 1);
-    const std::string counted = functionAsm(dump, "find_key@");
-    INFO(counted);
-    CHECK(countOf(counted, ".first.test.") == 0);
+    for (const char* fn : {"find_key@", "key_index@"}) {   // a signed count, and a size_t
+        const std::string counted = functionAsm(dump, fn);
+        INFO(counted);
+        CHECK(countOf(counted, ".first.test.") == 0);
+        CHECK(countOf(counted, "\nvec.body.") >= 1);
+    }
+    // The size_t bound's one entry test covers both ends: no 64-bit constant is loaded for it.
+    CHECK(functionAsm(dump, "key_index@").find("92233720368547") == std::string::npos);
 }
 
 // A counted search's windows are counted at the IV's own width: the first begins up to a
@@ -3136,8 +3199,7 @@ TEST_CASE("LoopVec: an i32 sum weighted by a value affine in the loop widens its
 
 // 2-byte elements extend into i32 lanes (vpmovzxwd / vpmovsxwd) and i64 lanes (vpmovzxwq /
 // vpmovsxwq): a u16 weight times a byte, signed and unsigned word sums at both widths,
-// negative words, trips 0..119. A loop of only 2-byte data has no lanes to extend into: it
-// declines.
+// negative words, trips 0..119. A loop of only 2-byte data runs in word lanes.
 static const char* kVecWordLoadSrc = R"(
     #noinline function uw(u16* w, u8* p, int n) -> u32 {
         u32 s = 0;
@@ -3198,7 +3260,55 @@ static const char* kVecWordLoadSrc = R"(
 )";
 
 TEST_CASE("LoopVec mixed widths: 2-byte elements extend into i32 and i64 lanes", "[vec][loopvec]") {
-    checkLoopVecVerdicts(kVecWordLoadSrc, {"uw@", "sw@", "uq@", "sq@"}, {{"copy16@", "2-byte lanes"}});
+    checkLoopVecVerdicts(kVecWordLoadSrc, {"uw@", "sw@", "uq@", "sq@", "copy16@"}, {});
+}
+
+// Word lanes: what a word's own bits decide widens (a product, a right shift of a word as read, a
+// select, a count, a search); a right shift of a sum, whose 17th bit no lane holds, does not. The
+// values are word_lanes_selftest's to check over every trip.
+static const char* kVecWordLaneSrc = R"(
+    #noinline function scale(i16* d, const i16* a, i64 n, i16 by) -> void {
+        for 0..n : i { d[i] = i16(a[i] * by + 3); }
+    }
+    #noinline function high(u16* d, const u16* a, i64 n) -> void {
+        for 0..n : i { d[i] = u16(int(a[i]) >> 9); }
+    }
+    #noinline function most(i16* d, const i16* a, const i16* b, i64 n) -> void {
+        for 0..n : i { d[i] = a[i] > b[i] ? a[i] : b[i]; }
+    }
+    #noinline function count(const u16* a, i64 n, u16 t) -> i64 {
+        i64 c = 0;
+        for 0..n : i { if (a[i] == t) { ++c; } }
+        return c;
+    }
+    #noinline function find(const u16* a, i64 n, u16 t) -> i64 {
+        for 0..n : i { if (a[i] == t) { return i; } }
+        return -1;
+    }
+    #noinline function middle(u16* d, const u16* a, const u16* b, i64 n) -> void {
+        for 0..n : i { d[i] = u16((int(a[i]) + int(b[i])) >> 1); }
+    }
+    function main() -> int {
+        i16<67> a, b, d;
+        u16<67> u, v, w;
+        for 0..67 : i { a[i] = i16(i * 977 - 30000); b[i] = i16(20000 - i * 611); u[i] = u16(i * 977); v[i] = u16(65535 - i); }
+        int bad = 0;
+        scale(d.begin(), a.begin(), 67, -7);
+        for 0..67 : i { if (d[i] != i16(int(a[i]) * -7 + 3)) { ++bad; } }
+        most(d.begin(), a.begin(), b.begin(), 67);
+        for 0..67 : i { if (int(d[i]) != (int(a[i]) > int(b[i]) ? int(a[i]) : int(b[i]))) { ++bad; } }
+        high(w.begin(), u.begin(), 67);
+        for 0..67 : i { if (int(w[i]) != int(u[i]) / 512) { ++bad; } }
+        middle(w.begin(), u.begin(), v.begin(), 67);
+        for 0..67 : i { if (int(w[i]) != (int(u[i]) + int(v[i])) / 2) { ++bad; } }
+        if (find(u.begin(), 67, u[41]) != 41 || find(u.begin(), 67, 5) != -1 || count(u.begin(), 67, u[66]) != 1) { ++bad; }
+        return bad;
+    }
+)";
+
+TEST_CASE("LoopVec: words run in word lanes", "[vec][loopvec]") {
+    checkLoopVecVerdicts(kVecWordLaneSrc, {"scale@", "high@", "most@", "count@", "find@"},
+                         {{"middle@", "a right shift of a word with no extension"}});
 }
 
 // Integer min / max reductions: exact in any order, every lane starts at `init`, the middle
@@ -12047,6 +12157,95 @@ TEST_CASE("LoopVec: a loop that keeps some elements packs each vector's kept lan
         INFO(describe(d));
         CHECK(d.verdict == LoopVecVerdict::Decline);
     }
+}
+
+// Counts (VecPlan::Reduction::count): the lanes are the elements' whatever the counter's width, an
+// FP `==` (a vcmp's mask moved to a GPR and tested) counts as any compare does, and paths that step
+// a count merge into one (`&&`, `||`, an `if` in an `if`). `same`, whose counter has the elements'
+// width, stays a sum of lanes; `stored` has its truths for elements. `reads` declines: the loop
+// reads its count. scripts/selftests/count_loop_selftest.phorm runs every trip, type and order.
+static const char* kVecCountSrc = R"(
+    #noinline function bytes(const u8* a, i64 n, u8 t) -> i64 {
+        i64 k = 0;
+        for 0..n : i { if (a[i] == t) { ++k; } }
+        return k;
+    }
+    #noinline function wide(const int* a, i64 n, int t) -> i64 {
+        i64 k = 0;
+        for 0..n : i { if (a[i] < t) { ++k; } }
+        return k;
+    }
+    #noinline function same(const int* a, i64 n, int t) -> int {
+        int k = 0;
+        for 0..n : i { if (a[i] == t) { ++k; } }
+        return k;
+    }
+    #noinline function floats(const float* a, i64 n, float t) -> i64 {
+        i64 k = 0;
+        for 0..n : i { if (a[i] == t) { ++k; } }
+        return k;
+    }
+    #noinline function both(const int* a, const int* b, i64 n, int lo, int hi) -> i64 {
+        i64 k = 0;
+        for 0..n : i { if (a[i] > lo && b[i] < hi) { ++k; } }
+        return k;
+    }
+    #noinline function either(const int* a, const int* b, i64 n, int lo, int hi) -> i64 {
+        i64 k = 0;
+        for 0..n : i { if (a[i] > lo || b[i] < hi) { ++k; } }
+        return k;
+    }
+    #noinline function nested(const int* a, const int* b, i64 n, int lo, int hi, i64* outer) -> i64 {
+        i64 k = 0, all = 0;
+        for 0..n : i { if (a[i] > lo) { ++all; if (b[i] < hi) { ++k; } } }
+        *outer = all;
+        return k;
+    }
+    #noinline function stored(int* o, const int* a, i64 n, int t) -> void {
+        for 0..n : i { o[i] = a[i] == t ? 1 : 0; }
+    }
+    #noinline function reads(const int* a, i64 n, int t, i64* sum) -> i64 {
+        i64 k = 0, s = 0;
+        for 0..n : i { if (a[i] > t) { ++k; } s += k; }
+        *sum = s;
+        return k;
+    }
+    function main() -> int {
+        u8<100> c;
+        int<100> a, b, o;
+        float<100> f;
+        for 0..100 : i { a[i] = int(i * 7 % 100); b[i] = 99 - a[i]; c[i] = u8(i % 10); f[i] = i % 4; }
+        int bad = 0;
+        if (bytes(c.begin(), 100, 3) != 10) { bad += 1; }
+        if (wide(a.begin(), 100, 30) != 30) { bad += 2; }
+        if (same(a.begin(), 100, 30) != 1) { bad += 4; }
+        if (floats(f.begin(), 100, 2.0f) != 25) { bad += 8; }
+        if (both(a.begin(), b.begin(), 100, 49, 20) != 20) { bad += 16; }
+        if (either(a.begin(), b.begin(), 100, 79, 50) != 50) { bad += 32; }
+        i64 outer = 0;
+        if (nested(a.begin(), b.begin(), 100, 49, 20, &outer) != 20 || outer != 50) { bad += 64; }
+        stored(o.begin(), a.begin(), 100, 7);
+        if (o[0] != 0 || o[1] != 1 || o[99] != 0) { bad += 128; }
+        i64 sum = 0;
+        if (reads(a.begin(), 100, 49, &sum) != 50 || sum == 0) { bad += 256; }
+        return bad;
+    }
+)";
+
+TEST_CASE("LoopVec: a count widens at its elements' width", "[vec][loopvec][vec-differential]") {
+    if (g_testOptLevel != OptLevel::O2) return;   // the SSA loop pipeline is -O2
+    const std::vector<LoopVecReport> reports = requireScalarResult(kVecCountSrc, 0);
+    if (!vecVerdictsApply()) return;
+    for (const auto& [fn, elemBytes] : {std::pair<const char*, int>{"bytes@", 1}, {"wide@", 4}, {"same@", 4},
+                                        {"floats@", 4}, {"both@", 4}, {"either@", 4}, {"nested@", 4}, {"stored@", 4}}) {
+        const LoopVecReport r = reportFor(reports, fn);
+        INFO(describe(r));
+        CHECK(r.verdict != LoopVecVerdict::Decline);
+        CHECK(r.vf == targetLanes(elemBytes));
+    }
+    const LoopVecReport reads = reportFor(reports, "reads@");
+    INFO(describe(reads));
+    CHECK(reads.verdict == LoopVecVerdict::Decline);
 }
 
 // An 8-byte struct passed BY VALUE to an inline function, and on from it to another: the inliner

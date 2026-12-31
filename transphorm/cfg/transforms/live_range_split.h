@@ -141,8 +141,9 @@ std::vector<EdgeInsertResult> insertOnEdges(CFG& cfg, const std::vector<EdgeInse
                                             const char* splitLabel);
 
 // insertOnEdges for edges the caller has found CRITICAL, each of which must get a block of its
-// own: the code is live on that edge only. Returns the minted blocks in order; throws, naming
-// `who`, for an edge that was not split.
+// own: the code is live on that edge only, or, with no instructions, the block itself is what is
+// wanted (a loop's preheader). Returns the minted blocks in order; throws, naming `who`, for an
+// edge that is not critical.
 std::vector<CFGBlock*> insertOnSplitEdges(CFG& cfg, const std::vector<EdgeInsertion>& edges,
                                           const char* splitLabel, const char* who);
 

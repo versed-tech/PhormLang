@@ -121,8 +121,10 @@ Cls fixedRs1Class(Op op);
 // encoder instructions.
 bool rdIsXmm(const InstrCore& in);
 bool rs1IsXmm(const InstrCore& in);
-// Their three-way form: the register file of rd / rs1 (Xmm is RegCls::Vec), the class the op
-// fixes, else the register's own (RegCls::Invalid for an absent one).
+// Their three-way form, a mask register's file its own: the register file a slot of class
+// `fixed` holding `r` names (Xmm is RegCls::Vec), `fixed` where the op fixes one, else the
+// register's own (RegCls::Invalid for an absent one). rdCls / rs1Cls ask it of rd / rs1.
+RegCls slotRegCls(Cls fixed, VReg r);
 RegCls rdCls(const InstrCore& in);
 RegCls rs1Cls(const InstrCore& in);
 

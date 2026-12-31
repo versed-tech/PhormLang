@@ -20,6 +20,7 @@ import algorithm;
 import atomic;
 import fs;
 import memory;
+import needle_scan;
 import optional;
 import os;
 import regex;
@@ -205,6 +206,7 @@ struct Options {
     size_t before;
     size_t after;
     int threads;
+    int threads_at_first;  // for a tree: see THREADS_AT_FIRST
     bool list_only;        // --files
     Rule[] globs;          // -g, relative to `here`
     bool has_include;      // at least one glob is not a `!` one
@@ -381,13 +383,8 @@ function absolute_dir(const string path) -> string {
 // Searching a buffer
 // ============================================================================
 
-// A line to print: [start, stop) without its '\n', and how many lines precede it.
-struct Line {
-    size_t start;
-    size_t stop;
-    size_t number;
-    size_t skip;       // no match starts in the line's first `skip` bytes
-}
+// A line to print. No match starts in its first `skip` bytes.
+using Line = HoldingLine;
 
 // How much of what a thread searches is sampled to choose between trying the lines that hold the
 // text every match contains and stepping through the matches (tries_lines).
@@ -511,26 +508,29 @@ function has_prefix(Searcher* s) -> bool {
     return s.prefix.usable;
 }
 
-// matching_lines for a pattern that is one text, a batch at a time.
-function lines_with_text(Searcher* s, const char* d, size_t n, size_t limit, Line[]* out) -> void {
-    HoldingLine<128> found = noinit;
+// matching_lines for a pattern with a line scan, a batch at a time. `newlines` unless null: the lines
+// are numbered on from it, and it becomes the number of the line after the last one found.
+function scanned_lines(Searcher* s, char* d, size_t n, size_t limit, Line[]* out, size_t* newlines) -> void {
+    Line<128> first = noinit;   // the first batch: most files have no such line and need no array
     size_t at = 0;
     while (at < n && len(*out) < limit) {
-        const size_t room = limit - len(*out);
-        const size_t most = room < len(found) ? room : len(found);
-        const size_t count = text_lines(d +@ at, n - at, &s.re, most, &found[0]);
-        size_t low = at;
-        for 0..count : k {
-            Line l;
-            const size_t from = at + found[k].at;
-            l.start = line_start(d, from, low);
-            l.stop = at + found[k].stop;
-            l.skip = from - l.start;
-            low = l.stop + 1;
-            push(out, l);
+        const size_t before = len(*out);
+        const size_t most = limit - before < len(first) ? limit - before : len(first);
+        Line* found = before == 0 ? &first[0] : emplaceSlots(out, most);
+        const size_t count = scan_lines(d +@ at, n - at, s.re, most, found, newlines);
+        if (count == 0) {
+            resize(*out, before);
+            return;
         }
+        for 0..count : k {
+            Line* l = found +@ k;
+            l.start += at;
+            l.stop += at;
+        }
+        if (before == 0) { memcpy(emplaceSlots(out, count), found, count * sizeof<Line>()); }
+        else { resize(*out, before + count); }
         if (count < most) { return; }
-        at = low;
+        at = (found +@ (count - 1)).stop + 1;
     }
 }
 
@@ -538,7 +538,6 @@ function lines_with_text(Searcher* s, const char* d, size_t n, size_t limit, Lin
 // only the lines holding the text every match contains are tried.
 function matching_lines(Searcher* s, char* d, size_t n, bool by_line, bool holding, size_t limit,
                         Line[]* out) -> void {
-    if (!by_line && !holding && is_text(&s.re)) { lines_with_text(s, d, n, limit, out); return; }
     string_view needle;
     if (holding) { needle = required_text(&s.re); }
     const MemmemFinder finder = MemmemFinder(data(&needle), len(needle));
@@ -625,18 +624,23 @@ function search_part(const Options* o, Searcher* s, char* d, bool numbers, bool 
     // Where nothing is found nothing is printed, a NUL or not: past the start, where most binary
     // files have one, it is looked for only then.
     const size_t looked = whole && n > HEAD && o.show != Show::FilesWithout ? HEAD : n;
-    p.binary = asks && memchr(at, looked, 0) < looked;
+    // Of a part whose line ends are counted, the NULs are looked for with them.
+    const bool with_ends = asks && !walked && numbers && !p.last;
+    p.binary = asks && !with_ends && memchr(at, looked, 0) < looked;
     if (p.binary && walked) { return; }
-    find_lines(o, s, d, numbers, p);
-    if (asks && p.count > 0 && !p.binary) { p.binary = memchr(at +@ looked, n - looked, 0) < n - looked; }
+    find_lines(o, s, d, numbers, with_ends, p);
+    if (asks && !with_ends && p.count > 0 && !p.binary) {
+        p.binary = memchr(at +@ looked, n - looked, 0) < n - looked;
+    }
 }
 
-// The part's matching lines, or their number.
-function find_lines(const Options* o, Searcher* s, char* d, bool numbers, Part* p) -> void {
+// The part's matching lines, or their number. `with_nuls`: whether it holds a NUL as well.
+function find_lines(const Options* o, Searcher* s, char* d, bool numbers, bool with_nuls, Part* p) -> void {
     char* at = d +@ p.from;
     const size_t n = p.to - p.from;
     const bool by_line = o.by_line || (o.has_dollar && memchr(at, n, '\r') < n);
-    const bool holding = tries_lines(s, at, n);
+    const bool scan = !by_line && has_line_scan(&s.re);
+    const bool holding = !scan && tries_lines(s, at, n);
     const bool from_text = holding && !by_line && has_prefix(s);
     if (o.show == Show::Count && !o.invert && o.max_count == NPOS && !by_line && (from_text || !holding)) {
         p.count = from_text ? required_lines(s, at, n, NPOS, null)
@@ -645,13 +649,19 @@ function find_lines(const Options* o, Searcher* s, char* d, bool numbers, Part* 
     }
     const size_t limit = wants_one(o) ? 1 : o.max_count;
     const size_t most = o.invert ? NPOS : limit;
-    if (from_text) { required_lines(s, at, n, most, &p.lines); }
+    const bool numbered = scan && numbers && !o.invert;   // the scan numbers its lines itself
+    if (scan) { scanned_lines(s, at, n, most, &p.lines, numbered ? &p.newlines : null); }
+    else if (from_text) { required_lines(s, at, n, most, &p.lines); }
     else { matching_lines(s, at, n, by_line, holding, most, &p.lines); }
     if (o.invert) { p.lines = other_lines(at, n, p.lines, limit); }
     p.count = len(p.lines);
-    size_t counted = 0;
+    size_t counted = 0;   // the '\n' of at[0..counted) are in p.newlines
+    if (numbered && p.count > 0) {
+        const size_t stop = p.lines[p.count - 1].stop;
+        counted = stop < n ? stop + 1 : n;
+    }
     for p.lines : l {
-        if (numbers) {
+        if (numbers && !numbered) {
             p.newlines += count_byte(at +@ counted, l.start - counted, '\n');
             l.number = p.newlines;
             counted = l.stop;
@@ -660,11 +670,16 @@ function find_lines(const Options* o, Searcher* s, char* d, bool numbers, Part* 
         l.start += p.from;
         l.stop += p.from;
     }
-    if (numbers && !p.last) { p.newlines += count_byte(at +@ counted, n - counted, '\n'); }
+    if (with_nuls) {
+        bool nul = false;
+        p.newlines += count_newlines(at +@ counted, n - counted, &nul);
+        p.binary = nul || memchr(at, counted, 0) < counted;
+    } else if (numbers && !p.last) { p.newlines += count_byte(at +@ counted, n - counted, '\n'); }
 }
 
 const size_t PART_BYTES = 262144;     // a part: read once for NULs and again by the regex, so in cache
 const size_t BIG_BYTES = 1048576;     // a file searched in parts, not read whole
+const size_t FIRST_BYTES = 8192;      // of a file the walk found, read and looked at for a NUL before the rest
 
 // A large file printed as it is searched, so what is held is a few parts and not all it prints.
 // One thread prints at a time and none waits to: a thread that finds another printing leaves it its
@@ -714,10 +729,11 @@ function settles(const Options* o, const Part* p, bool walked) -> bool {
     return (wants_one(o) && len(p.lines) > 0) || (walked && p.binary);
 }
 
-// `work(searcher, part)` over the parts, by `threads` threads, `s` this thread's searcher. True
-// from it: the search is settled, the parts not taken yet are left.
+// `work(searcher, part)` over the parts, `s` this thread's searcher. True from it: the search is
+// settled, the parts not taken yet are left. `allowed`: how many threads it may have, asked as it
+// goes on, since others may end their work meanwhile.
 // `to`: what prints the parts as they come, which holds the threads back; or null.
-function each_part(Searcher* s, Part[]* parts, int threads, Printer* to,
+function each_part(Searcher* s, Part[]* parts, closure() -> int allowed, Printer* to,
                    closure(Searcher*, Part*) -> bool work) -> void {
     const size_t count = len(*parts);
     if (count == 0) { return; }
@@ -739,6 +755,7 @@ function each_part(Searcher* s, Part[]* parts, int threads, Printer* to,
     i64[] others;
     double printing = 0.0;
     size_t done = 0;
+    bool refused = false;      // the system gives no more threads
     step(s);           // not counted: its buffers are new memory, which can take longer than the search
     s.spent = 0.0;
     s.printing = 0.0;
@@ -746,7 +763,9 @@ function each_part(Searcher* s, Part[]* parts, int threads, Printer* to,
     while (step(s)) {
         ++done;
         const i64 taken = load(nextp);
-        if (int(len(others)) + 1 >= threads || taken >= i64(count)) { continue; }
+        if (refused || taken >= i64(count)) { continue; }
+        const int threads = allowed();
+        if (int(len(others)) + 1 >= threads) { continue; }
         if (to !=@ null) {
             LockGuard g = &to.lock;
             if (to.behind) { continue; }
@@ -760,7 +779,7 @@ function each_part(Searcher* s, Part[]* parts, int threads, Printer* to,
                 take_pattern(&mine, s.source);     // not s.re, which is being searched with
                 while (step(&mine)) { }
             });
-            if (t.tag != Thread::ok) { threads = 1; break; }     // no more to be had
+            if (t.tag != Thread::ok) { refused = true; break; }
             push(others, t.ok);
         }
     }
@@ -825,7 +844,7 @@ function search_buffer(const Options* o, Searcher* s, char* d, size_t n, bool wa
         from = p.to;
         push(parts, move(p));
     }
-    each_part(s, &parts, threads, null, closure(Searcher* mine, Part* p) -> bool {
+    each_part(s, &parts, closure() -> int { return threads; }, null, closure(Searcher* mine, Part* p) -> bool {
         search_part(o, mine, d, numbers, walked, p.last && p.from == 0, p);
         return settles(o, p, walked);
     });
@@ -898,8 +917,8 @@ function keep_lines(Searcher* s, Part* p) -> void {
 // Searches a large file a part at a time: a thread's one buffer stays in its cache, where a mapping
 // would take a page fault for every 4 KB. A handle per thread, since reads through one wait for
 // each other. `searched` is given each part, in the order they are done, as each_part's `work`.
-function stream_parts(const Options* o, Searcher* s, const Target* t, size_t size, int threads, Part[]* parts,
-                      Printer* to, closure(Searcher*, Part*) -> bool searched) -> void {
+function stream_parts(const Options* o, Searcher* s, const Target* t, size_t size, closure() -> int allowed,
+                      Part[]* parts, Printer* to, closure(Searcher*, Part*) -> bool searched) -> void {
     size_t from = 0;
     while (from < size) {
         const size_t bytes = from == 0 && s.held > 0 ? s.held : PART_BYTES;   // this thread takes the first
@@ -909,7 +928,7 @@ function stream_parts(const Options* o, Searcher* s, const Target* t, size_t siz
         from = p.to;
         push(parts, move(p));
     }
-    each_part(s, parts, threads, to, closure(Searcher* mine, Part* p) -> bool {
+    each_part(s, parts, allowed, to, closure(Searcher* mine, Part* p) -> bool {
         if (mine.file == 0) { mine.file = open_read(t.path, t.walked); }
         stream_part(o, mine, mine.file, size, t.walked, p);
         return searched(mine, p);
@@ -919,9 +938,9 @@ function stream_parts(const Options* o, Searcher* s, const Target* t, size_t siz
 }
 
 // The lines to print of a large file.
-function search_stream(const Options* o, Searcher* s, const Target* t, size_t size, int threads) -> Found {
+function search_stream(const Options* o, Searcher* s, const Target* t, size_t size, closure() -> int allowed) -> Found {
     Part[] parts;
-    stream_parts(o, s, t, size, threads, &parts, null, closure(Searcher* mine, Part* p) -> bool {
+    stream_parts(o, s, t, size, allowed, &parts, null, closure(Searcher* mine, Part* p) -> bool {
         if (prints_lines(o)) { keep_lines(mine, p); }
         return settles(o, p, t.walked);
     });
@@ -989,11 +1008,52 @@ function put_context(const Options* o, const string path, char* d, const Line* l
     *out << '\n';
 }
 
+// Lines of d[0, n) printed whole and without colour, each after its `path:12:`: straight into the
+// buffer, with room for all of them made first.
+function put_plain_lines(const Options* o, const string path, const char* d, size_t n, const Line[] lines,
+                         string* out) -> void {
+    const size_t BLOCK = 64;   // a line is copied so many bytes at a time, up to BLOCK past its end
+    const size_t named = o.filenames && !o.heading ? len(path) : 0;
+    const bool numbered = o.line_numbers;
+    size_t bytes = len(*out) + BLOCK + len(lines) * (named + DECIMAL_ROOM + 3);   // two ':', a '\n'
+    for lines : const l { bytes += l.stop - l.start; }
+    reserve(out, bytes);
+    const char* name = data(path);
+    char* begin = data(*out);
+    size_t at = len(*out);
+    for lines : const l {
+        if (named > 0) {
+            memcpy(begin +@ at, name, named);
+            at += named;
+            begin[at] = ':';
+            ++at;
+        }
+        if (numbered) {
+            at += write_decimal(begin +@ at, l.number + 1);
+            begin[at] = ':';
+            ++at;
+        }
+        const char* from = d +@ l.start;
+        const size_t length = l.stop - l.start;
+        if (l.stop + BLOCK <= n) {
+            for (size_t k = 0; k < length; k += BLOCK) { memcpy(begin +@ (at + k), from +@ k, BLOCK); }
+        } else { memcpy(begin +@ at, from, length); }
+        at += length;
+        begin[at] = '\n';
+        ++at;
+    }
+    set_len(out, at);
+}
+
 // The lines with `before` and `after` lines around each, `--` between groups that do not touch.
 function put_lines(const Options* o, Searcher* s, const string path, char* d, size_t n,
                    const Line[] lines, string* out) -> void {
     const bool context = o.before > 0 || o.after > 0;
     const bool in_line = o.show == Show::OnlyMatching || (o.colour && !o.invert);
+    if (!context && !in_line && !o.colour) {
+        put_plain_lines(o, path, d, n, lines, out);
+        return;
+    }
     size_t next = 0;           // the first byte not printed yet
     bool any = false;
     for lines : const l, i {
@@ -1102,6 +1162,19 @@ struct Dir {
     bool in_repo;          // below a directory holding .git: .gitignore applies
 }
 
+// A place in the output. A directory's is followed by those of what it holds, put in when it is
+// listed, so the output is in path order however the jobs finish. Until it is done it is its job's
+// alone, so that takes no lock.
+struct Slot {
+    string text;
+    i64 state;             // SLOT_OPEN, SLOT_FIRST or SLOT_DONE
+    Slot* next;            // null: the last
+    Slot[] below;          // a directory's: what it holds
+}
+const i64 SLOT_OPEN = 0;
+const i64 SLOT_FIRST = 1;  // open, and all before it is printed: who finishes it prints on from it
+const i64 SLOT_DONE = 2;
+
 // A directory to list, or a few files to search.
 struct Job {
     Dir dir;
@@ -1110,15 +1183,7 @@ struct Job {
     string below;
     bool walked;
     string listed;         // the names of files only to be listed: nothing is left to do
-    size_t slot;           // where its output goes
-}
-
-// A place in the output. A directory's is followed by those of what it holds, put in when it is
-// listed, so the output is in path order however the jobs finish.
-struct Slot {
-    string text;
-    bool done;
-    size_t next;           // NPOS: the last
+    Slot* slot;            // where its output goes
 }
 
 struct Crew {
@@ -1131,12 +1196,13 @@ struct Crew {
     i64 open;              // jobs waiting or being done
     int idle;
     int started;           // threads, this one included
+    int allowed;           // as many may be started now
+    u64 began;             // when the search did
     i64[] threads;       // the handles of the others
     stable_array<RuleSet, 8> sets;
     bool stop;             // -q found a match, or the reader went away
-    Mutex printing;        // the slots and what follows
-    Slot[] slots;
-    size_t at;             // the first slot not printed
+    Slot[] slots;          // of the paths given
+    Mutex printing;        // what follows
     string pending;
     bool any;              // something was written: a heading is preceded by a blank line
     atomic<i64> hits;
@@ -1164,13 +1230,14 @@ function stop(Crew* c) -> void {
     notify_all(&c.changed);
 }
 
-// The job's output; prints as far as every slot is done.
-function finish(Crew* c, size_t slot, string&& text) -> void {
+// The job's output; prints as far as every slot is done, if all before it is printed.
+function finish(Crew* c, Slot* slot, string&& text) -> void {
+    slot.text = move(text);
+    if (atomic_exchange_at(&slot.state, SLOT_DONE) != SLOT_FIRST) { return; }
     LockGuard g = &c.printing;
-    c.slots[slot].text = move(text);
-    c.slots[slot].done = true;
-    while (c.at != NPOS && c.slots[c.at].done) {
-        const string t = move(c.slots[c.at].text);
+    Slot* at = slot;
+    while (true) {
+        const string t = move(at.text);
         if (len(t) > 0) {
             if (len(t) >= 65536) {            // large: written from where it is
                 add_group(c.o, c.any, "", &c.pending);
@@ -1181,51 +1248,81 @@ function finish(Crew* c, size_t slot, string&& text) -> void {
             }
             c.any = true;
         }
-        c.at = c.slots[c.at].next;
         if (len(c.pending) >= 65536) { flush(c); }
+        if (at.next ==@ null) { break; }
+        at =@ at.next;
+        i64 open = SLOT_OPEN;
+        if (atomic_cas_at(&at.state, &open, SLOT_FIRST)) { break; }
     }
     if (c.o.colour) { flush(c); }        // a terminal: show it now
 }
 
-// Adds jobs, their output in this order after `slot` (NPOS: they are the first), and starts
-// threads for them while there are fewer than allowed.
-function add_jobs(Crew* c, Job[]&& jobs, size_t slot) -> void {
+// Adds jobs, their output in this order after that of `dir`, whose job adds them (null: they are the
+// first), and starts threads for them while there are fewer than allowed.
+function add_jobs(Crew* c, Job[]&& jobs, Slot* dir) -> void {
     if (len(jobs) == 0) { return; }
+    Slot[] slots;
+    resize(slots, len(jobs));
+    if (dir ==@ null) { slots[0].state = SLOT_FIRST; }
+    Slot* next = null;
+    if (dir !=@ null) {
+        next =@ dir.next;
+        dir.next =@ &slots[0];
+    }
     Job[] todo;
-    {
-        LockGuard g = &c.printing;
-        size_t last = slot;
-        for jobs : j {
-            const bool made = len(j.listed) > 0;
-            Slot s;
-            s.text = move(j.listed);
-            s.done = made;
-            s.next = last == NPOS ? NPOS : c.slots[last].next;
-            j.slot = len(c.slots);
-            push(c.slots, move(s));
-            if (last != NPOS) { c.slots[last].next = j.slot; }
-            last = j.slot;
-            if (!made) { push(todo, move(j)); }
+    for 0..len(jobs) : i {
+        Slot* s = &slots[i];
+        s.next =@ next;
+        if (i + 1 < len(jobs)) { s.next =@ &slots[i + 1]; }
+        if (len(jobs[i].listed) > 0) {
+            s.text = move(jobs[i].listed);
+            s.state = SLOT_DONE;
+        } else {
+            jobs[i].slot =@ s;
+            push(todo, move(jobs[i]));
         }
     }
+    if (dir ==@ null) { c.slots = move(slots); } else { dir.below = move(slots); }     // they stay where they are
     if (len(todo) == 0) { return; }
     int more = 0;
     {
         LockGuard g = &c.lock;
         c.open += i64(len(todo));
-        more = int(len(todo)) - 1 - c.idle;     // the caller goes on to take one
-        if (more > c.o.threads - c.started) { more = c.o.threads - c.started; }
-        if (more < 0 || c.stop) { more = 0; }
-        c.started += more;
+        more = claim_threads(c, int(len(todo)) - 1);     // the caller goes on to take one
         size_t i = len(todo);
         while (i > 0) {                                         // the first is taken first
             --i;
             if (todo[i].files == 0) { push(c.dirs, move(todo[i])); }
             else { push(c.jobs, move(todo[i])); }
         }
-        notify_all(&c.changed);
+        // Waking more than have a job to do has them all wait for the lock, to find nothing.
+        for 1..min(len(todo), size_t(c.idle) + 1) : _ { notify_one(&c.changed); }
     }
     start_threads(c, more);
+}
+
+// How many threads to start for `jobs` jobs that wait, besides those that are idle; they count as
+// started. Under the lock.
+function claim_threads(Crew* c, int jobs) -> int {
+    int more = jobs - c.idle;
+    if (more > c.allowed - c.started) { more = c.allowed - c.started; }
+    if (more < 0 || c.stop) { more = 0; }
+    c.started += more;
+    return more;
+}
+
+// A tree is searched by so many threads at first, and by all allowed from LATER_US on. Most searches
+// wait for the system to open and read files, which more threads do no sooner: 7,096 files take 16
+// threads of a Ryzen 9950X 5.5 ms and 32 of them 6.3. One that computes takes longer, and then the
+// others help: 20 ms instead of 26 (2026-12-31).
+const int THREADS_AT_FIRST = 16;
+const double LATER_US = 8000.0;
+
+// claim_threads for the others, when it is time for them. Under the lock.
+function claim_late_threads(Crew* c) -> int {
+    if (c.allowed == c.o.threads || timer_elapsed_us(c.began) < LATER_US) { return 0; }
+    c.allowed = c.o.threads;
+    return claim_threads(c, int(len(c.jobs) + len(c.dirs)));
 }
 
 // Starts `n` threads, which `started` counts already: one that starts half of the others itself, then
@@ -1245,7 +1342,7 @@ function start_threads(Crew* c, int n) -> void {
 // work sleeps, and waking it takes as long as searching several files.
 function take_job(Crew* c, Job* job) -> bool {
     const size_t FILE_JOBS_PER_THREAD = 4;
-    const bool list = len(c.dirs) > 0 && len(c.jobs) < c.o.threads * FILE_JOBS_PER_THREAD;
+    const bool list = len(c.dirs) > 0 && len(c.jobs) < c.allowed * FILE_JOBS_PER_THREAD;
     if (list) { *job = pop(c.dirs); return true; }
     if (len(c.jobs) == 0) { return false; }
     *job = pop(c.jobs);
@@ -1284,21 +1381,29 @@ function work(Crew* c) -> void {
     Timeline seen = Timeline();
     double since = timer_elapsed_us(timeline_began);
 #endif
+    bool had_job = false;
     while (true) {
         Job job;
+        int late = 0;
         {
             LockGuard g = &c.lock;
+            if (had_job) {
+                --c.open;
+                if (c.open == 0) { break; }
+            }
             while (len(c.jobs) == 0 && len(c.dirs) == 0 && c.open > 0 && !c.stop) {
                 ++c.idle;
                 wait(&c.changed, &c.lock);
                 --c.idle;
             }
-#if (#defined(GREPH_TIMELINE))
-            note(&seen, "wait", since, 0, "");
-            since = timer_elapsed_us(timeline_began);
-#endif
             if (c.stop || !take_job(c, &job)) { return; }
+            late = claim_late_threads(c);
         }
+#if (#defined(GREPH_TIMELINE))
+        note(&seen, "wait", since, 0, "");           // not under the lock, which it would lengthen
+        since = timer_elapsed_us(timeline_began);
+#endif
+        start_threads(c, late);
         if (job.files == 0) { walk_dir(c, &job); }
         else {
             if (!compiled && !c.o.list_only) { take_pattern(&s, c.re); compiled = true; }
@@ -1309,19 +1414,16 @@ function work(Crew* c) -> void {
         note(&seen, walked ? "walk" : "search", since, job.files, walked ? job.dir.path : job.below);
         since = timer_elapsed_us(timeline_began);
 #endif
-        {
-            LockGuard g = &c.lock;
-            --c.open;
-            if (c.open > 0) { continue; }
-#if (#defined(GREPH_TIMELINE))
-            notify_all(&c.changed);
-            return;
-#endif
-        }
-        // All is done: waking the others, for each to end, takes as long as listing many directories.
-        flush(c);
-        end_program(status(c));
+        had_job = true;
     }
+#if (#defined(GREPH_TIMELINE))
+    LockGuard g = &c.lock;
+    notify_all(&c.changed);
+#else
+    // All is done: waking the others, for each to end, takes as long as listing many directories.
+    flush(c);
+    end_program(status(c));
+#endif
 }
 
 function status(Crew* c) -> int {
@@ -1375,10 +1477,9 @@ function search_files(Crew* c, Searcher* s, Job* job) -> void {
 // Files
 // ============================================================================
 
-// Reads the open file into the searcher's buffer, no more than `most` bytes of it; the byte count,
-// or -1.
-function read_whole(Searcher* s, i64 h, size_t expect, size_t most) -> i64 {
-    size_t n = 0;
+// Reads the open file on into the searcher's buffer, which holds its first `n` bytes, until it has
+// `most`; the byte count, or -1.
+function read_whole(Searcher* s, i64 h, size_t n, size_t expect, size_t most) -> i64 {
     while (true) {
         if (n == most) { return i64(n); }
         if (s.cap < n + 1 || s.cap < expect + 1) {   // +1: the read that finds the end needs room
@@ -1420,17 +1521,17 @@ function put_runs(Crew* c, const char* d, const Line[] lines) -> void {
     }
 }
 
-// The next part, after those before it, its lines in `d`; by the thread that set to.busy. The us
+// The next part, after those before it, its lines in d[0, n); by the thread that set to.busy. The us
 // it took.
-function print_part(Crew* c, Searcher* s, const string path, Part* p, char* d, Printer* to) -> double {
+function print_part(Crew* c, Searcher* s, const string path, Part* p, char* d, size_t n, Printer* to) -> double {
     const u64 began = timer_start();
-    put_part(c, s, path, p, d, to);
+    put_part(c, s, path, p, d, n, to);
     const double spent = timer_elapsed_us(began);
     s.printing += spent;
     return spent;
 }
 
-function put_part(Crew* c, Searcher* s, const string path, Part* p, char* d, Printer* to) -> void {
+function put_part(Crew* c, Searcher* s, const string path, Part* p, char* d, size_t n, Printer* to) -> void {
     const Options* o = c.o;
     if (load(&to.over) != 0) { return; }
     LockGuard g = &c.printing;
@@ -1450,7 +1551,7 @@ function put_part(Crew* c, Searcher* s, const string path, Part* p, char* d, Pri
     for p.lines : l { l.number += to.newlines; }
     to.newlines += p.newlines;
     if (prints_as_is(o)) { put_runs(c, d, p.lines); }
-    else { put_lines(o, s, path, d, 0, p.lines, &c.pending); }   // 0: no context, so nothing after them is read
+    else { put_lines(o, s, path, d, n, p.lines, &c.pending); }
     if (len(c.pending) >= 65536 || o.colour) { flush(c); }
     if (to.left == 0 || c.stop) { store(&to.over, 1); }   // stopped: the reader went away
     Line[] none;
@@ -1464,7 +1565,7 @@ function print_stream(Crew* c, Searcher* s, const Target* t, size_t size) -> boo
     Printer* to = &printer;
     Part[] parts;
     Part[]* all = &parts;
-    stream_parts(c.o, s, t, size, helpers(c), all, to, closure(Searcher* mine, Part* p) -> bool {
+    stream_parts(c.o, s, t, size, closure() -> int { return helpers(c); }, all, to, closure(Searcher* mine, Part* p) -> bool {
         hand_over(c, mine, t.path, all, p, to);
         return load(&to.over) != 0;
     });
@@ -1481,7 +1582,7 @@ function hand_over(Crew* c, Searcher* s, const string path, Part[]* parts, Part*
     if (printing) { to.busy = true; }
     unlock(&to.lock);
     double spent = 0.0;
-    if (printing) { spent = print_part(c, s, path, p, s.buf, to); }
+    if (printing) { spent = print_part(c, s, path, p, s.buf, p.to, to); }
     else { keep_lines(s, p); }
 
     lock(&to.lock);
@@ -1496,7 +1597,7 @@ function hand_over(Crew* c, Searcher* s, const string path, Part[]* parts, Part*
         if (to.at == len(*parts) || !(*parts)[to.at].done) { to.busy = false; break; }
         Part* next = &(*parts)[to.at];
         unlock(&to.lock);
-        spent = print_part(c, s, path, next, data(next.text), to);
+        spent = print_part(c, s, path, next, data(next.text), len(next.text), to);
         lock(&to.lock);
         ++to.at;
         to.printing += spent;
@@ -1510,21 +1611,26 @@ function hand_over(Crew* c, Searcher* s, const string path, Part[]* parts, Part*
 }
 
 // Whether all output before the slot's is printed; it stays so until the slot is finished.
-function is_next(Crew* c, size_t slot) -> bool {
-    LockGuard g = &c.printing;
-    return c.at == slot;
-}
+function is_next(Slot* slot) -> bool { return atomic_load_at(&slot.state) == SLOT_FIRST; }
 
 // Searches one file, whose output goes to `out`, or straight on where `slot` is only this file's
 // and is the next to print; false when it could not be read.
-function search_file(Crew* c, Searcher* s, const Target* t, size_t slot, string* out, bool* hit) -> bool {
+function search_file(Crew* c, Searcher* s, const Target* t, Slot* slot, string* out, bool* hit) -> bool {
     const Options* o = c.o;
     i64 h = open_read(t.path, t.walked);
     if (h == -1) { return is_unfollowed(t); }
     const bool context = o.before > 0 || o.after > 0;
     if (t.walked) {        // most are small: read without asking how large
         const size_t most = context ? BIG_BYTES : PART_BYTES;
-        const i64 n = read_whole(s, h, most, most);
+        i64 n = read_whole(s, h, 0, most, FIRST_BYTES);
+        if (n == i64(FIRST_BYTES)) {
+            // A binary file the walk found prints nothing, and can be a disk's worth.
+            if (!o.text && memchr(s.buf, FIRST_BYTES, 0) < FIRST_BYTES) {
+                handle_close(h);
+                return true;
+            }
+            n = read_whole(s, h, FIRST_BYTES, most, most);
+        }
         if (n < i64(most)) {
             handle_close(h);
             if (n < 0) { return false; }
@@ -1542,11 +1648,11 @@ function search_file(Crew* c, Searcher* s, const Target* t, size_t slot, string*
     if ((size >= i64(BIG_BYTES) || s.held > 0) && !context) {
         s.file = h;                    // stream_parts closes it
         // A file the walk found prints nothing if a NUL turns up: it is searched whole first.
-        if (prints_lines(o) && !t.walked && is_next(c, slot)) {
+        if (prints_lines(o) && !t.walked && is_next(slot)) {
             *hit = print_stream(c, s, t, size);
             return true;
         }
-        Found found = search_stream(o, s, t, size, helpers(c));
+        Found found = search_stream(o, s, t, size, closure() -> int { return helpers(c); });
         *hit = print_found(o, s, t.path, null, 0, &found, t.walked, out);
         return true;
     }
@@ -1560,7 +1666,7 @@ function search_file(Crew* c, Searcher* s, const Target* t, size_t slot, string*
             return true;
         }
     }
-    const i64 n = read_whole(s, h, size > 0 ? size_t(size) : 0, NPOS);
+    const i64 n = read_whole(s, h, 0, size > 0 ? size_t(size) : 0, NPOS);
     handle_close(h);
     if (n < 0) { return false; }
     *hit = report(o, s, t.path, s.buf, n, t.walked, 1, out);
@@ -1590,7 +1696,7 @@ struct Entry {
     size_t at;
     size_t length;
     bool is_dir;
-    bool is_link;          // a junction or a directory symlink: following one can loop
+    bool is_link;          // a junction or a symbolic link: following one can loop
 }
 struct Names {
     string text;
@@ -1706,7 +1812,11 @@ function walk_dir(Crew* c, Job* job) -> void {
     Entry[] kept;
     string abs = d.abs;
     for names.entries : const e {
-        if (e.is_dir && e.is_link) { continue; }
+#if (PLATFORM == "Windows")
+        if (e.is_link && e.is_dir) { continue; }     // a file's may be cloud storage's, not a link
+#else
+        if (e.is_link) { continue; }
+#endif
         resize(&abs, len(d.abs), ' ');       // one buffer, its tail rewritten for each entry
         const string_view name = subview(names.text, e.at, e.is_dir ? e.length - 1 : e.length);
         abs << name;
@@ -1764,6 +1874,8 @@ function run(const Options* o, const regex.Re* re, const string[] paths, bool de
     c.o =@ o;
     c.re =@ re;
     c.started = 1;
+    c.allowed = o.threads_at_first;
+    c.began = timer_start();
     Job[] jobs;
     for paths : const p {
         Job j;
@@ -1782,8 +1894,7 @@ function run(const Options* o, const regex.Re* re, const string[] paths, bool de
         }
         push(jobs, move(j));
     }
-    c.at = len(jobs) > 0 ? 0 : NPOS;
-    add_jobs(c, move(jobs), NPOS);
+    add_jobs(c, move(jobs), null);
     work(c);
 
     // A stop can leave a thread still being started: wait until all are known.
@@ -1958,7 +2069,9 @@ function main(int argc, char** argv) -> int {
     o.before = positive(a, "before-context", around);
     o.after = positive(a, "after-context", around);
     o.threads = int(positive(a, "threads", 0));
-    if (o.threads == 0) { o.threads = allowed_cpus(); }
+    const bool given = o.threads > 0;
+    if (!given) { o.threads = allowed_cpus(); }
+    o.threads_at_first = !given && o.threads > THREADS_AT_FIRST ? THREADS_AT_FIRST : o.threads;
     o.colour = colour == "always" || (colour == "auto" && terminal);
     o.line_numbers = (terminal || get_flag(a, "line-number")) && !get_flag(a, "no-line-number");
     o.heading = contains(a.values, string_view("heading")) ? get_flag(a, "heading") : terminal;

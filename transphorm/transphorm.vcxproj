@@ -394,6 +394,7 @@
     <ClCompile Include="cfg\transforms\loop_rotation.cpp" />
     <ClCompile Include="cfg\transforms\loop_strength_reduce.cpp" />
     <ClCompile Include="cfg\transforms\loop_deletion.cpp" />
+    <ClCompile Include="cfg\transforms\lane_logic.cpp" />
     <ClCompile Include="cfg\transforms\loop_idiom.cpp" />
     <ClCompile Include="cfg\transforms\loop_unswitch.cpp" />
     <ClCompile Include="cfg\transforms\loop_vectorize.cpp" />
@@ -576,6 +577,7 @@
     <ClInclude Include="cfg\transforms\slp_vectorize.h" />
     <ClInclude Include="cfg\transforms\if_convert_arms.h" />
     <ClInclude Include="cfg\transforms\loop_deletion.h" />
+    <ClInclude Include="cfg\transforms\lane_logic.h" />
     <ClInclude Include="cfg\transforms\loop_idiom.h" />
     <ClInclude Include="cfg\transforms\loop_tail_dup.h" />
     <ClInclude Include="cfg\transforms\libcall_simplify.h" />

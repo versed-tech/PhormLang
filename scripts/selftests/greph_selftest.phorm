@@ -155,6 +155,41 @@ function t_tree(const Tool* t) -> int {
     f += eq_s("counted", said(t, ["-c", "needle", "late"]), "0|late/text.txt:1\n");
     f += eq_s("without a match", said(t, ["--files-without-match", "absent", "late"]), "0|late/text.txt\n");
     f += eq_s("the other lines", said(t, ["-vl", "absent", "late"]), "0|late/text.txt\n");
+    // A NUL at the end of what is read first, right after it, and in a later part; -a searches them.
+    const auto PLACES = [65535, 65536, 400000];
+    put(t, "nuls/.git/HEAD", "");
+    for PLACES : place {
+        string text = "needle\n";
+        while (len(text) < *place) { text << (len(text) % 50 == 49 ? '\n' : 'x'); }
+        push_back(&text, '\0');
+        while (len(text) < 500000) { text << 'y'; }
+        put(t, `nuls/at{*place}.dat`, text);
+    }
+    f += eq_s("a NUL anywhere, walked", said(t, ["-c", "needle", "nuls"]), "1|");
+    f += eq_s("with context", said(t, ["-C1", "needle", "nuls"]), "1|");
+    f += eq_s("as text", said(t, ["-la", "needle", "nuls"]), "0|nuls/at400000.dat\nnuls/at65535.dat\nnuls/at65536.dat\n");
+    return f;
+}
+
+// A link the walk finds is neither searched nor listed: a file's is found where it is, a directory's
+// can loop. One named is followed. Only POSIX makes links here (fs_selftest's t_is_symlink).
+function t_links(const Tool* t) -> int {
+    int f = 0;
+    #if (PLATFORM != "Windows")
+        put(t, "links/.git/HEAD", "");
+        put(t, "links/dir/a.txt", "needle\n");
+        const auto LINKS = [["a.txt", "links/dir/link.txt"], ["dir", "links/loop"], ["nothing", "links/dir/gone.txt"]];
+        for LINKS : link {
+            string[] argv = ["ln", "-s", (*link)[0], join(t.dir, (*link)[1])];
+            RunOpts o = RunOpts();
+            o.timeout_ms = 10000;
+            const ProcResult<ProcessResult> made = process.run(&argv, o);
+            f += ok("ln -s made the link", made.tag == ProcResult<ProcessResult>::ok && made.ok.exit_code == 0);
+        }
+        f += eq_s("links are not listed", said(t, ["--files", "links"]), "0|links/dir/a.txt\n");
+        f += eq_s("nor searched", said(t, ["-c", "needle", "links"]), "0|links/dir/a.txt:1\n");
+        f += eq_s("one named is", said(t, ["-c", "needle", "links/dir/link.txt"]), "0|1\n");
+    #endif
     return f;
 }
 
@@ -207,10 +242,11 @@ function t_large(const Tool* t) -> int {
     return f;
 }
 
-// The walk reads a file before it knows how large it is, and one too large for that in parts: around
-// that size, 1 MiB, and in several parts, against the same files named, whose size is asked first.
+// The walk reads a file before it knows how large it is: its first 64 KiB, then up to 256 KiB or, with
+// context, 1 MiB, and what is larger in parts. Around those sizes, against the same files named, whose
+// size is asked first.
 function t_sizes(const Tool* t) -> int {
-    const auto SIZES = [1048575, 1048576, 1048577, 1500000];
+    const auto SIZES = [1048575, 1048576, 1048577, 1500000, 262143, 262144, 262145, 65535, 65536, 65537];   // by name
     put(t, "sizes/.git/HEAD", "");
     string want = "0|";
     string[] named = ["-nC1", "needle"];
@@ -409,6 +445,7 @@ function main() -> int {
     fails += t_lines(&t);
     fails += t_line_ends(&t);
     fails += t_tree(&t);
+    fails += t_links(&t);
     fails += t_errors(&t);
     fails += t_large(&t);
     fails += t_sizes(&t);

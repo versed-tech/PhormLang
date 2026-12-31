@@ -6953,7 +6953,10 @@ static bool ifConvFpTestOf(const CFG& cfg, const MentionIndex& mentions, const I
 // the merge's phi slots, one select per leading phi, and the select's form.
 struct IfConvDiamond {
     // One select per leading phi: its output and the value each arm brings it.
-    struct PhiSelect { VReg out, thenVal, elseVal; };
+    struct PhiSelect {
+        VReg out, thenVal, elseVal;
+        bool oneConst;   // both arms bring the same integer constant: a copy, not a select
+    };
     CmpKlass klass;
     Op cmovOp;
     CFGBlock* thenBlk;
@@ -7121,7 +7124,7 @@ static bool tryIfConvertSsaDiamond(CFG& cfg, CFGBlock& entry, AnalysisManager& a
         if (InstrAccess::isMaskVirtual(ph.rd, cfg.function) ||
             InstrAccess::isMaskVirtual(t, cfg.function) || InstrAccess::isMaskVirtual(e, cfg.function))
             return decline("selects a mask value");
-        sels.push_back({ph.rd, t, e});
+        sels.push_back({ph.rd, t, e, false});
     }
     // An FP compare selecting integers is a CMOVcc on the compare's own flags, the ones the
     // branch read: one Jcc, so an unordered compare takes the arm it took (LLVM's select of an
@@ -7187,9 +7190,20 @@ static bool tryIfConvertSsaDiamond(CFG& cfg, CFGBlock& entry, AnalysisManager& a
         return ifConvFitsPressure(cfg, am, region, L, slot, extra, xmm);
     };
     if (klass == CmpKlass::Gpr) {
-        // Each CMOV holds its thenVal and elseVal live together where the branch held
-        // one: +1 GPR per select. See ifConvGprBudget.
-        if (!diamondFits(static_cast<int>(nPhis), /*xmm=*/false)) return decline("no register headroom");
+        // Each CMOV holds its thenVal and elseVal live together where the branch held one: +1
+        // GPR per select (see ifConvGprBudget). Two constants hold none where no CMOV stays:
+        // the same one twice is a copy, and 1 and 0 are the compare's bit (SelectSetcc).
+        int held = 0;
+        for (PhiSelect& s : sels) {
+            const Instruction* t = constDefThroughCopies(cfg, mentions, s.thenVal);
+            const Instruction* e = constDefThroughCopies(cfg, mentions, s.elseVal);
+            // A loop counter's 0, made in each arm: a select of the two would hide the start
+            // from every pass that asks for a constant one.
+            s.oneConst = t && e && t->imm == e->imm && t->operandBytes() == e->operandBytes();
+            const bool bit = t && e && ((t->imm == 1 && e->imm == 0) || (t->imm == 0 && e->imm == 1));
+            if (!s.oneConst && !bit) ++held;
+        }
+        if (held > 0 && !diamondFits(held, /*xmm=*/false)) return decline("no register headroom");
         static const bool keepStateBranches = kIfConvKeepStateBranch.asBool();
         if (keepStateBranches)
             for (const PhiSelect& s : sels)
@@ -7433,14 +7447,21 @@ static bool applyIfConvDiamond(CFG& cfg, CFGBlock& entry, IfConvLiveness& L, VRe
         CFG_DEBUG_PRINT("IfConvertSsa", "  %s: FP select -> vcmp pred 0x%02X + %zu blend(s)\n",
                         blockId(&entry).c_str(), static_cast<unsigned>(fpPred), sels.size());
     }
-    ein.push_back(op);
+    const bool plainCmov = klass == CmpKlass::Gpr && !isAbs && umaxX == NO_REG;
+    bool droppedConst = false;
+    auto pushSelect = [&](const IfConvDiamond::PhiSelect& s, const Instruction& sel) {
+        const bool copy = plainCmov && s.oneConst;
+        droppedConst |= copy;
+        ein.push_back(copy ? Instr::mov_rr(sel.rd, s.thenVal) : sel);
+    };
+    pushSelect(sels.front(), op);
     // The other phis' selects read the same flags (a CMOV writes none) or the same mask.
     for (size_t p = 1; p < sels.size(); ++p) {
         Instruction sel = op;
         sel.rd  = sels[p].out;
         sel.rs1 = sels[p].thenVal;
         sel.rs2 = sels[p].elseVal;
-        ein.push_back(sel);
+        pushSelect(sels[p], sel);
     }
     Instruction newJmp{Op::X86_JMP};
     newJmp.setTargetBlock(mergeBlk->irBlock);
@@ -7504,9 +7525,9 @@ static bool applyIfConvDiamond(CFG& cfg, CFGBlock& entry, IfConvLiveness& L, VRe
         // being live into it: the sweep's live-outs above are now over-approximate, so
         // rebuild them at the next gate query. So does a max / min: it reads the compare's
         // operands, and an arm's value equal to one (a copy, or the same constant made
-        // twice) that was defined above the entry is read no more. Only a SHRINK is legal;
-        // growth still throws.
-        const bool mayShrink = umaxX != NO_REG || (klass != CmpKlass::Gpr && !fpBlend);
+        // twice) that was defined above the entry is read no more, nor the second of two equal
+        // constants (oneConst). Only a SHRINK is legal; growth still throws.
+        const bool mayShrink = umaxX != NO_REG || droppedConst || (klass != CmpKlass::Gpr && !fpBlend);
         if (mayShrink && !(entryInAfter == entryInBefore) &&
             (entryInAfter & entryInBefore) == entryInAfter) {
             L.built = false;
@@ -13372,8 +13393,7 @@ static void auditOverlapClass(CFG& cfg, const VRegToInt& colors, const char* cls
                             // def in a function containing any #asm reports as a pin
                             // marshal (measured: asm_selftest t_loops at -O0).
                             const bool defGpr =
-                                slotCls(opshape::operandShape(ins[i].op).rd, d, ins[i].isRdFP()) ==
-                                RegCls::Gpr;
+                                opshape::slotRegCls(opshape::fixedRdClass(ins[i].op), d) == RegCls::Gpr;
                             // A copy of a contiguous input group is one parallel move with its
                             // siblings (forEachAsmPinWindowValue): a source on a sibling's pin is
                             // resolved, not overwritten. A value live past the group is checked

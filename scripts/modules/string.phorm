@@ -1,6 +1,7 @@
 // string.phorm — String, StringView, to_string
 
 import array;
+import bits;           // write_decimal: ctz
 import thin_array;   // the heap arm: one pointer, so the union stays 15 bytes
 import hash;   // `mix64` + the wyhash seeds behind _hash_bytes
 import unicode_utf8;   // the one UTF-8 implementation; the UTF-8 helpers below wrap it
@@ -1713,39 +1714,39 @@ export function hash(string_view sv) -> size_t {
 
 // =============================================================================
 // to_string — Convert primitive types to string
-// Integers by a digit loop; floating point through snprintf via FFI.
+// Integers by write_decimal; floating point through snprintf via FFI.
 // =============================================================================
 
-// `val`'s decimal digits written backward into buf, ending before `end`; returns where they
-// start. A u64 has at most 20 digits. A libc `snprintf("%llu")` per number parsed its format
-// string every time: an HTTP response's Content-Length made it a per-request cost.
-function _decimal_into(char* buf, size_t end, u64 val) -> size_t {
-    size_t at = end;
-    // Two digits a step: each waits for the division before it, a pair's own does not hold up the next.
-    while (val >= 10) {
-        const u64 rest = val / 100;
-        const u64 two = val - rest * 100;
-        const u64 tens = two / 10;
-        at -= 2;
-        buf[at] = char('0' + tens);
-        buf[at + 1] = char('0' + (two - tens * 10));
-        val = rest;
-        if (val == 0) { return at; }
-    }
-    --at;
-    buf[at] = char('0' + val);
-    return at;
+// The eight decimal digits of val < 10^8, one to a byte, the first in the lowest: halves of four
+// digits, then pairs, then digits, each step's divisions done side by side by one multiplication.
+#inline function _eight_digits(u64 val) -> u64 {
+    const u64 high = val / 10000;
+    const u64 halves = high | ((val - high * 10000) << 32);
+    const u64 hundreds = ((halves * 10486) >> 20) & 0x0000007F0000007F;
+    const u64 pairs = hundreds | ((halves - hundreds * 100) << 16);
+    const u64 tens = ((pairs * 103) >> 10) & 0x000F000F000F000F;
+    return tens | ((pairs - tens * 10) << 8);
 }
 
-function _decimal_digits(u64 val) -> size_t {
-    size_t digits = 1;
-    while (val >= 10000) {
-        digits += 4;
-        val /= 10000;
+// The room write_decimal needs: a u64 has at most 20 digits.
+export const size_t DECIMAL_ROOM = 20;
+
+// Writes `val` in decimal from `at` on, and returns how many digits it has. All DECIMAL_ROOM bytes
+// there may be written. Eight digits go in one store, with no branch on how many there are.
+export function write_decimal(char* at, u64 val) -> size_t {
+    const u64 ZEROS = 0x3030303030303030, BLOCK = 100000000;
+    if (val < BLOCK) {
+        const u64 digits = _eight_digits(val);
+        const size_t leading = ctz(digits | (u64(1) << 56)) & 56;   // the bits of the zeros before it
+        const u64 text = (digits | ZEROS) >> leading;
+        memcpy(at, &text, 8);
+        return 8 - leading / 8;
     }
-    if (val >= 1000) { return digits + 3; }
-    if (val >= 100) { return digits + 2; }
-    return val >= 10 ? digits + 1 : digits;
+    const u64 high = val / BLOCK;
+    const size_t before = write_decimal(at, high);
+    const u64 text = _eight_digits(val - high * BLOCK) | ZEROS;
+    memcpy(at +@ before, &text, 8);
+    return before + 8;
 }
 
 // PRINTABLE: a value of the type has a text of its own. `print`, `<<` and interpolation take
@@ -1764,10 +1765,9 @@ export function to_string(u16 val) -> string { return _to_string_unsigned(val); 
 // would bind the SIGNED i64 overload below and u32 the int one, so both would print negative
 // at their top bit (`u64 x = u64(0) - u64(1)` gives -1).
 function _to_string_unsigned(size_t val) -> string {
-    // `noinit`: _decimal_into writes the digits from the end, and only [at, 20) is read.
-    char<20> buf = noinit;
-    const size_t at = _decimal_into(begin(buf), 20, val);
-    return string(begin(buf) +@ at, 20 - at);
+    char<DECIMAL_ROOM> buf = noinit;   // only the digits written are read
+    const size_t digits = write_decimal(begin(buf), val);
+    return string(begin(buf), digits);
 }
 
 export function to_string(size_t val) -> string { return _to_string_unsigned(val); }
@@ -1782,11 +1782,10 @@ export function to_string(i64 val) -> string {
     if (val >= 0) { return _to_string_unsigned(val); }
     // The magnitude in u64: -INT64_MIN does not fit an i64. `noinit` as in _to_string_unsigned:
     // only the digits and the sign written below are read.
-    char<21> buf = noinit;
-    size_t at = _decimal_into(begin(buf), 21, u64(0) - u64(val));
-    --at;
-    buf[at] = '-';
-    return string(begin(buf) +@ at, 21 - at);
+    char<DECIMAL_ROOM + 1> buf = noinit;
+    buf[0] = '-';
+    const size_t digits = write_decimal(begin(buf) +@ 1, u64(0) - u64(val));
+    return string(begin(buf), digits + 1);
 }
 
 #if (PLATFORM == "Wasm")
@@ -2078,16 +2077,17 @@ export function to_string(const string s) -> string {
 export function append(string* s, const char* src) -> string* { return append_cstr(s, src); }
 export function append(string* s, char x)    -> string* { push_back(s, x); return s; }
 
-// An integer's digits, written where they stay: a copy of them right after they are written, a byte
-// at a time, has to wait for those bytes to leave the store buffer (about 60 cycles, Zen 5).
+// An integer's digits, written where they stay when the buffer has the room write_decimal needs.
 function _append_decimal(string* s, u64 val, bool negative) -> string* {
+    if (negative) { push_back(s, '-'); }
     const size_t slen = len(*s);
-    const size_t end = slen + _decimal_digits(val) + (negative ? 1 : 0);
-    ensure_capacity(s, end);
-    _decimal_into(data(*s), end, val);
-    if (negative) { *(data(*s) +@ slen) = '-'; }
-    set_len(s, end);
-    return s;
+    if (capacity(*s) >= slen + DECIMAL_ROOM) {
+        set_len(s, slen + write_decimal(data(*s) +@ slen, val));
+        return s;
+    }
+    char<DECIMAL_ROOM> buf = noinit;
+    const size_t digits = write_decimal(begin(buf), val);
+    return append(s, begin(buf), digits);
 }
 export function append(string* s, u64 x)     -> string* { return _append_decimal(s, x, false); }
 export function append(string* s, size_t x)  -> string* { return _append_decimal(s, x, false); }

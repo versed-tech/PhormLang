@@ -130,26 +130,20 @@ static CFGBlock* mintEdgeBlock(CFG& cfg, CFGBlock* pred, CFGBlock* succ,
     return made.cfgb;
 }
 
-std::vector<EdgeInsertResult> insertOnEdges(CFG& cfg, const std::vector<EdgeInsertion>& edges,
-                                            const char* splitLabel) {
-    std::vector<EdgeInsertResult> out(edges.size(), EdgeInsertResult{ nullptr, false });
-    // Every edge classified before any is edited.
-    std::vector<size_t> critical;
-    std::set<std::pair<CFGBlock*, CFGBlock*>> seen;
-    for (size_t i = 0; i < edges.size(); ++i) {
-        const EdgeInsertion& e = edges[i];
-        if (!edgeUsable(cfg, e.pred, e.succ, e.instrs)) continue;
-        if (!seen.insert({ e.pred, e.succ }).second)
-            throw std::logic_error("insertOnEdges: edge " + blockId(e.pred) + " -> " +
-                                   blockId(e.succ) + " given twice");
-        if (edgeCritical(e.pred, e.succ)) critical.push_back(i);
-    }
-    for (size_t i = 0; i < edges.size(); ++i) {
-        const EdgeInsertion& e = edges[i];
-        if (!edgeUsable(cfg, e.pred, e.succ, e.instrs) || edgeCritical(e.pred, e.succ)) continue;
-        out[i].at = insertNonCritical(e.pred, e.succ, e.instrs);
-    }
-    if (critical.empty()) return out;
+using EdgeSet = std::set<std::pair<CFGBlock*, CFGBlock*>>;
+
+void requireNewEdge(EdgeSet& seen, const EdgeInsertion& e) {
+    if (!seen.insert({ e.pred, e.succ }).second)
+        throw std::logic_error("insertOnEdges: edge " + blockId(e.pred) + " -> " +
+                               blockId(e.succ) + " given twice");
+}
+
+// A block on each of `edges`' entries listed in `critical`, reported in `out`; the CFG's
+// edges and every phi are right again on return.
+void splitCriticalEdges(CFG& cfg, const std::vector<EdgeInsertion>& edges,
+                        const std::vector<size_t>& critical, const char* splitLabel,
+                        std::vector<EdgeInsertResult>& out) {
+    if (critical.empty()) return;
 
     // Snapshot phi inputs BY PREDECESSOR before any edge edit: after rebuildEdges
     // the positional callArgs<->predecessors parallelism is gone and which value
@@ -157,8 +151,7 @@ std::vector<EdgeInsertResult> insertOnEdges(CFG& cfg, const std::vector<EdgeInse
     // successors': rebuildEdges re-derives every predecessor list in block order, so
     // a phi elsewhere whose list was in another order is misaligned too (a
     // fixPhiReloadSlots split can leave loop-header phis two blocks away reading the
-    // preheader's operand off the back edge). Taken AFTER the non-critical
-    // insertions, which add only after a block's phis.
+    // preheader's operand off the back edge).
     FlatMap<CFGBlock*, std::vector<PhiArgsByPred>> capsOf;
     for (auto& blk : cfg.blocks) cfgSnapshotBlockPhis(blk.get(), capsOf[blk.get()]);
 
@@ -181,20 +174,46 @@ std::vector<EdgeInsertResult> insertOnEdges(CFG& cfg, const std::vector<EdgeInse
             e.instrs.size(), capsOf[e.succ].size());
     }
     for (auto& [blk, caps] : capsOf) cfgRealignPhis(caps, [](CFGBlock*) { return true; });
+}
+
+std::vector<EdgeInsertResult> insertOnEdges(CFG& cfg, const std::vector<EdgeInsertion>& edges,
+                                            const char* splitLabel) {
+    std::vector<EdgeInsertResult> out(edges.size(), EdgeInsertResult{ nullptr, false });
+    // Every edge classified before any is edited.
+    std::vector<size_t> critical;
+    EdgeSet seen;
+    for (size_t i = 0; i < edges.size(); ++i) {
+        const EdgeInsertion& e = edges[i];
+        if (!edgeUsable(cfg, e.pred, e.succ, e.instrs)) continue;
+        requireNewEdge(seen, e);
+        if (edgeCritical(e.pred, e.succ)) critical.push_back(i);
+    }
+    for (size_t i = 0; i < edges.size(); ++i) {
+        const EdgeInsertion& e = edges[i];
+        if (!edgeUsable(cfg, e.pred, e.succ, e.instrs) || edgeCritical(e.pred, e.succ)) continue;
+        out[i].at = insertNonCritical(e.pred, e.succ, e.instrs);
+    }
+    // After the insertions above, which add only after a block's phis.
+    splitCriticalEdges(cfg, edges, critical, splitLabel, out);
     return out;
 }
 
 std::vector<CFGBlock*> insertOnSplitEdges(CFG& cfg, const std::vector<EdgeInsertion>& edges,
                                           const char* splitLabel, const char* who) {
-    const std::vector<EdgeInsertResult> placed = insertOnEdges(cfg, edges, splitLabel);
-    std::vector<CFGBlock*> blocks;
-    for (size_t i = 0; i < placed.size(); ++i) {
-        if (!placed[i].at || !placed[i].split)
-            throw std::runtime_error(std::string(who) + ": code for " + blockId(edges[i].pred) +
-                                     " -> " + blockId(edges[i].succ) +
-                                     " was not placed on a split edge");
-        blocks.push_back(placed[i].at);
+    std::vector<size_t> critical;
+    EdgeSet seen;
+    for (size_t i = 0; i < edges.size(); ++i) {
+        const EdgeInsertion& e = edges[i];
+        if (!e.pred || !e.succ || !edgeCritical(e.pred, e.succ))
+            throw std::runtime_error(std::string(who) + ": the edge " + blockId(e.pred) + " -> " +
+                                     blockId(e.succ) + " is not critical");
+        requireNewEdge(seen, e);
+        critical.push_back(i);
     }
+    std::vector<EdgeInsertResult> placed(edges.size(), EdgeInsertResult{ nullptr, false });
+    splitCriticalEdges(cfg, edges, critical, splitLabel, placed);
+    std::vector<CFGBlock*> blocks;
+    for (const EdgeInsertResult& p : placed) blocks.push_back(p.at);
     return blocks;
 }
 

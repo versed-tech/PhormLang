@@ -4,7 +4,7 @@
 //   phorm -O2 tools/vec_check.phorm [--list] [--log FILE]
 //
 // From the repository root, scripts/modules on PHORM_MODULES_PATH; about ten seconds. Two checks:
-//   1. No loop that builds a mask over a window of 16 or 32 bytes is refused, whatever function it
+//   1. No loop that builds a mask over a window of 16, 32 or 64 bytes is refused, whatever function it
 //      is in, but for REFUSED below. A new scan is covered the day it is written.
 //   2. Every function in EXPECTED still has its vector loop. A loop whose shape drifts until the
 //      vectorizer no longer takes it for a window is refused by nothing, so check 1 cannot see it.
@@ -51,8 +51,11 @@ function expected() -> Expected[] {
         Expected("simd_scan.memrchr", Vec::Window),   // backward: not widened further
         Expected("simd_scan.memmem_sse", Vec::Scan),
         Expected("simd_scan.ascii_prefix", Vec::Scan),
-        Expected("simd_scan._next_pairs", Vec::Scan),
-        Expected("simd_scan._next_pairs_folded", Vec::Scan),
+        Expected("needle_scan.lines_holding", Vec::Window),   // 64 bytes a window: not widened further
+        Expected("needle_scan.count_lines_holding", Vec::Window),
+        Expected("needle_scan.leading_lines", Vec::Window),
+        Expected("needle_scan.memmem_triple", Vec::Window),
+        Expected("simd_scan.count_newlines", Vec::Window),
         Expected("simd_scan.count_byte", Vec::Window),
         Expected("simd_scan.pair_mask", Vec::Window),
         Expected("simd_scan.pair_mask_folded", Vec::Window),
@@ -70,7 +73,8 @@ function expected() -> Expected[] {
         Expected("regex._next_line_anchor_candidate", Vec::Window),
         Expected("regex._ss_scan_to_match", Vec::Window),
         Expected("regex._chain_fastpath_match_at_lineseg", Vec::Window),
-        Expected("regex._scan_prefilter_literal", Vec::Window),
+        Expected("regex._teddy_next", Vec::Window),
+        Expected("regex._alt_next", Vec::Window),
         Expected("regex._scan_for_letter_ci_asm", Vec::Window),
         Expected("regex._batch_mask_byte", Vec::Window),
         Expected("regex._first_byte_mask16", Vec::Window),
@@ -80,8 +84,14 @@ function expected() -> Expected[] {
     ];
 }
 
-// Loops of 16 or 32 turns that build no byte mask, though they carry a value as a mask is carried.
+// Loops of 16, 32 or 64 turns that build no byte mask, though they carry a value as a mask is carried
+// or have a mask's trip.
 const char*[] REFUSED = [
+    "rng.jump_by",                             // a turn for each bit of a jump's polynomial
+    "rng.stream",
+    "regex._detect_class_anchor_class",        // compare a class's 32 bytes, up to the first unlike
+    "regex._is_dotstar_node",
+    "regex.hir_to_nfa",
     "float_decimal._f64_round_digits_stuck",   // writes 16 hex digits into a message
     "os.allowed_cpus",                         // adds up the bits of 16 words (Linux)
 ];
@@ -92,7 +102,7 @@ const char*[] NO_WINDOW = [
     "not innermost",
     "no counted affine IV",
     "the IV is not {0,+,1}",
-    "the trip is not a constant 16 or 32",
+    "the trip is not a constant 16, 32 or 64",
     "the latch does not test the stepped IV",
     "no value carried besides the IV",
 ];

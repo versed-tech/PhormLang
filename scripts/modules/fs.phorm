@@ -152,11 +152,11 @@ function _FindFirstFile(const char* pattern, void* findData) -> i64 {
     extern function inotify_rm_watch(int fd, int wd) -> int as _c_inotify_rm;
 }
 
-// Fill the shared 320-byte findData buffer from a filename + directory flag.
-function _fs_fill_find(void* findData, char* name, bool isDir) -> void {
+// Fill the shared 320-byte findData buffer from a filename and its attributes.
+function _fs_fill_find(void* findData, char* name, int attributes) -> void {
     memset(findData, 0, WIN32_FIND_DATA_SIZE);
     u32* attrp = findData;
-    *attrp = isDir ? u32(FILE_ATTRIBUTE_DIRECTORY) : u32(0);
+    *attrp = u32(attributes);
     char* dst = char*(u8*(findData) +@ WIN32_FIND_FILENAME_OFFSET);
     size_t n = _c_fs_strlen(name);
     memcpy(dst, name, n + 1);
@@ -170,7 +170,10 @@ function _fs_read_into(i64 dirp, void* findData) -> bool {
     if (de ==@ null) { return false; }
     u8 dtype = *(de +@ 18);
     char* dname = char*(de +@ 19);
-    _fs_fill_find(findData, dname, dtype == u8(4));   // DT_DIR
+    int attributes = 0;
+    if (dtype == 4) { attributes = FILE_ATTRIBUTE_DIRECTORY; }        // DT_DIR
+    if (dtype == 10) { attributes = FILE_ATTRIBUTE_REPARSE_POINT; }   // DT_LNK
+    _fs_fill_find(findData, dname, attributes);
     return true;
 }
 
@@ -883,8 +886,9 @@ export function stat(const string path) -> FsResult<FileInfo> {
 // ============================================================================
 
 // `visit(name, attributes)` for each entry of a directory but . and .., in the system's order; false
-// when the directory cannot be opened. The attributes are Windows' (FILE_ATTRIBUTE_*); on POSIX only
-// the directory bit is ever set. `name` lasts as long as the call. No allocation per entry.
+// when the directory cannot be opened. The attributes are Windows' (FILE_ATTRIBUTE_*); on POSIX a
+// directory has its bit, a symbolic link the reparse point's and no other, whatever it leads to.
+// `name` lasts as long as the call. No allocation per entry.
 export function each_entry(const string path, closure(string_view, int) -> void visit) -> bool {
     const string pattern = join(path, "*");
     u8<320> findData;

@@ -8,7 +8,9 @@
 // and jumps back to it from the bottom: two branches per iteration where one will do.
 // Rotation copies the header into the preheader as the entry guard; the original header
 // is then entered only from the latch and becomes the loop's bottom test, and the
-// header's in-loop successor becomes the new header.
+// header's in-loop successor becomes the new header. A block goes between the guard and the
+// loop (ssa-loop-rotate-preheader): LICM hoists into such a block only, and LoopIdiom and the
+// vectorizer leave a loop alone without one.
 //
 // Pre::LoopRotation already rotates what IRGen marks `.rotcond` -- a `while (c)` whose
 // test is its own block -- and it does so before SSA, which is why it can only copy one

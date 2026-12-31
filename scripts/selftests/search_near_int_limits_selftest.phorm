@@ -9,6 +9,7 @@
 // the rest of an aligned window around it) is ever read. Each search is made with no hit
 // and with a hit at its very last element, at every distance from the limit that changes
 // which window is last, and at every alignment of the buffer.
+import string;
 import testkit;
 
 #noinline function find_u8(const u8* p, int from, int n, int want) -> int {
@@ -40,6 +41,51 @@ import testkit;
         ++i;
     }
     return hit;
+}
+
+// A `size_t` counter: its first window starts below 0, and past 2^63 its values are negative
+// where the windows' positions are signed.
+#noinline function<T> find_sized(const T* p, size_t from, size_t n, T want) -> size_t {
+    for from..n : i { if (p[i] == want) { return i; } }
+    return n;
+}
+
+function<T> wrong_sized(T* buf, i64 at, size_t from, size_t span) -> int {
+    int wrong = 0;
+    const size_t n = from + span;
+    const T* base = &buf[at] -@ i64(from);
+    if (find_sized(base, from, n, T(1)) != n) { ++wrong; }
+    T* last = &buf[at + i64(span) - 1];
+    *last = T(1);
+    if (find_sized(base, from, n, T(1)) != n - 1) { ++wrong; }
+    *last = T(0);
+    // A hit on either side of the range is not one.
+    T* outside = &buf[at + i64(span)];
+    *outside = T(1);
+    buf[at - 1] = T(1);
+    if (find_sized(base, from, n, T(1)) != n) { ++wrong; }
+    if (find_sized(base, n, from, T(1)) != from) { ++wrong; }   // an empty range
+    *outside = T(0);
+    buf[at - 1] = T(0);
+    return wrong;
+}
+
+// Bounds around 2^63, where the vector loop has to stop taking them, bounds at the top of the
+// range, and first indices at and just above 0, at every alignment of T's in a window.
+function<T> sized_limits(const char* type) -> int {
+    T<1024> buf;
+    int middle = 0, top = 0, low = 0;
+    for 0..70 : k {
+        for (size_t span = 1; span < 300; span += 7) {
+            const i64 at = 256 + i64(k * 5 % 64);
+            const size_t near = (size_t(1) << 63) + 35 - k;
+            middle += wrong_sized(&buf[0], at, near - span, span);
+            top += wrong_sized(&buf[0], at, ~size_t(0) - k - span, span);
+            low += wrong_sized(&buf[0], at, k % 3, span);
+        }
+    }
+    return eq_i(`{type}, a size_t bound around 2^63`, middle, 0) + eq_i(`{type}, a size_t bound at the top`, top, 0) +
+           eq_i(`{type}, a size_t from 0`, low, 0);
 }
 
 // How many of the searches over [from, from + span) answered wrongly: none, then one that
@@ -105,5 +151,11 @@ function main() -> int {
         middle += wrong_int(&ints[0], 2051, 0, span) + wrong_int(&ints[0], 2051, 1000000, span);
     }
     fails += eq_i("away from the limits", middle, 0);
+
+    fails += sized_limits<u8>("bytes");
+    fails += sized_limits<u16>("words");
+    fails += sized_limits<int>("ints");
+    fails += sized_limits<i64>("longs");
+    fails += sized_limits<double>("doubles");
     return fails;
 }

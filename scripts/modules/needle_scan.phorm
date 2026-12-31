@@ -1,0 +1,607 @@
+// needle_scan.phorm -- one needle looked for again and again: where it stands (MemmemFinder,
+// memmem_triple), and the lines that hold it (lines_holding, count_lines_holding, leading_lines).
+//
+// What regex's scans and greph are made of. Apart from simd_scan, which `string` imports and so nearly
+// every program compiles: these are compiled once for each kind of filter, about 0.8 s of a cold
+// compile at -O2 (2026-12-31, laptop), which only a program that searches should wait for.
+//
+// The SIMD is the vectorizer's, as in simd_scan: loops of 64 positions that build match masks.
+
+import bits;        // ctz, clz, popcount: match masks
+import simd_scan;   // memchr, memrchr, count_byte, memmem_pair, memmem_rare_pair, memmem_whole_at, RARE_BYTE_RANK
+
+// A needle prepared once for many searches, as Rust's memchr::memmem::Finder: its rare pair is
+// chosen at construction, so a search pays only the scan (an HTTP server finding "\r\n\r\n"
+// in every request). It BORROWS the needle, as a string_view does: the needle must outlive it.
+export struct MemmemFinder {
+    const u8* needle;
+    size_t m;
+    size_t o1;   // the filter pair's offsets (memmem_rare_pair), o1 < o2
+    size_t o2;
+    size_t o3;   // and a third byte's (memmem_third_rare)
+}
+
+export function MemmemFinder(const u8* needle, size_t m) -> MemmemFinder {
+    MemmemFinder f;
+    f.needle =@ needle;
+    f.m = m;
+    f.o1 = 0;
+    f.o2 = m == 0 ? 0 : m - 1;
+    f.o3 = 0;
+    if (m >= 2) {
+        memmem_rare_pair(needle, m, &f.o1, &f.o2);
+        f.o3 = memmem_third_rare(needle, m, f.o1, f.o2);
+    }
+    return f;
+}
+
+// A haystack of fewer bytes past the needle's length has no step of 64 positions for memmem_triple.
+export const size_t TRIPLE_MIN = 63;
+
+// First position of the finder's needle in src[0..n), or n: memmem without choosing a pair.
+export function memmem_find(const MemmemFinder* f, const u8* src, size_t n) -> size_t {
+    const size_t m = f.m;
+    if (m == 0) { return 0; }
+    if (m > n) { return n; }
+    if (m == 1) { return memchr(src, n, f.needle[0]); }
+    if (n < m + TRIPLE_MIN) { return memmem_pair(src, n, 0, f.needle, m, f.o1, f.o2); }
+    return memmem_triple(src, n, 0, f.needle, m, f.o1, f.o2, f.o3);
+}
+
+// Whether the n bytes at a and at b are the same, a word at a time: for a needle found again and again,
+// where a byte loop's branches add up. The last word overlaps the one before.
+#inline function _same_bytes(const u8* a, const u8* b, size_t n) -> bool {
+    if (n >= 8) {
+        const size_t last = n - 8;
+        size_t i = 0;
+        while (i < last) {
+            if (*u64*(a +@ i) != *u64*(b +@ i)) { return false; }
+            i += 8;
+        }
+        return *u64*(a +@ last) == *u64*(b +@ last);
+    }
+    if (n >= 4) {
+        const size_t last = n - 4;
+        return *u32*(a) == *u32*(b) && *u32*(a +@ last) == *u32*(b +@ last);
+    }
+    return memmem_whole_at(a, b, n, 0, 0);
+}
+
+// memmem_whole_at for a lowercase needle whose ASCII letters match in either case.
+function _folded_whole_at(const u8* at, const u8* needle, size_t m) -> bool {
+    for 0..m : k {
+        const u8 want = needle[k];
+        const u8 case_bit = want >= 97 && want <= 122 ? 0x20 : 0;
+        if ((at[k] | case_bit) != want) { return false; }
+    }
+    return true;
+}
+
+// Three bytes of a needle, and the text read at each one's place in it: a needle at position i has
+// b1, b2 and b3 at at1[i], at2[i] and at3[i].
+struct NeedleFilter {
+    const u8* at1, at2, at3;
+    u8 b1, b2, b3;   // folded: with bit 0x20 set, as the text's bytes are before they are compared
+    size_t starts;   // the positions the needle fits at
+}
+
+#inline function NeedleFilter(const u8* src, size_t n, const u8* needle, size_t m,
+                              size_t o1, size_t o2, size_t o3, bool folded) -> NeedleFilter {
+    const u8 case_bit = folded ? 0x20 : 0;
+    NeedleFilter f;
+    f.at1 =@ src +@ o1;
+    f.at2 =@ src +@ o2;
+    f.at3 =@ src +@ o3;
+    f.b1 = needle[o1] | case_bit;
+    f.b2 = needle[o2] | case_bit;
+    f.b3 = needle[o3] | case_bit;
+    f.starts = n - m + 1;
+    return f;
+}
+
+// Bit k set, k in 0..64, iff the filter's bytes stand at position i + k: all three, or with `third`
+// false the first two.
+#inline function _filter_mask(const NeedleFilter* f, size_t i, bool folded, bool third) -> size_t {
+    const u8* at1 = f.at1 +@ i;
+    const u8* at2 = f.at2 +@ i;
+    const u8* at3 = f.at3 +@ i;
+    const u8 b1 = f.b1, b2 = f.b2, b3 = f.b3;
+    size_t mask = 0;
+    if (folded && third) {
+        for 0..64 : k {
+            const u8 x = at1[k], y = at2[k], z = at3[k];
+            if ((x | 0x20) == b1 && (y | 0x20) == b2 && (z | 0x20) == b3) { mask |= size_t(1) << k; }
+        }
+        return mask;
+    }
+    if (folded) {
+        for 0..64 : k {
+            const u8 x = at1[k], y = at2[k];
+            if ((x | 0x20) == b1 && (y | 0x20) == b2) { mask |= size_t(1) << k; }
+        }
+        return mask;
+    }
+    if (!third) {
+        for 0..64 : k {
+            const u8 x = at1[k], y = at2[k];
+            if (x == b1 && y == b2) { mask |= size_t(1) << k; }
+        }
+        return mask;
+    }
+    for 0..64 : k {
+        const u8 x = at1[k], y = at2[k], z = at3[k];
+        if (x == b1 && y == b2 && z == b3) { mask |= size_t(1) << k; }
+    }
+    return mask;
+}
+
+// The next positions at or after *at the needle may stand at, among those with 64 left: bit k for
+// *at + k, *at moved up to the step of 64 that has one; 0 when none has, *at then the first position
+// not looked at. Each step is tested by itself: a scan that ends at a hit then has one branch nobody
+// could foresee, where testing more at once has a second to find the hit's place. (The wide-scan pass
+// still joins steps once a scan has gone far without one: a loop of its own, which it needs for that.)
+#inline function _full_candidates(const NeedleFilter* f, size_t* at, bool folded, bool third) -> size_t {
+    const size_t starts = f.starts;
+    size_t i = *at;
+    while (i + 64 <= starts) {
+        const size_t mask = _filter_mask(f, i, folded, third);
+        if (mask != 0) { *at = i; return mask; }
+        i += 64;
+    }
+    *at = i;
+    return 0;
+}
+
+// _full_candidates of every position; 0 when the needle stands nowhere more.
+#inline function _next_candidates(const NeedleFilter* f, size_t* at, bool third) -> size_t {
+    const size_t starts = f.starts;
+    const size_t full = _full_candidates(f, at, false, third), i = *at;
+    if (full != 0 || i >= starts) { return full; }
+    // The last 64 positions, without those looked at.
+    if (starts >= 64) { return _filter_mask(f, starts - 64, false, third) >> (i - (starts - 64)); }
+    size_t mask = 0;
+    for i..starts : p {
+        if (f.at1[p] == f.b1 && f.at2[p] == f.b2) { mask |= size_t(1) << (p - i); }
+    }
+    return mask;
+}
+
+// A pair whose commoner byte is rarer than this seldom stands where the needle does not, and the
+// third byte's loads then cost more than the candidates it turns away: with AVX2 a third more for a
+// needle of `q` and `z` (103), against a third less for `static ` (12) (2026-12-31, on source code).
+const u8 RARE_ENOUGH_RANK = 25;
+
+// The offset of the byte a needle is filtered on besides its rare pair at o1 and o2: its rarest other
+// one, or o1 for none, where the pair is rare enough (RARE_ENOUGH_RANK) or it has no other.
+export function memmem_third_rare(const u8* needle, size_t m, size_t o1, size_t o2) -> size_t {
+    if (RARE_BYTE_RANK[needle[o1]] >= RARE_ENOUGH_RANK && RARE_BYTE_RANK[needle[o2]] >= RARE_ENOUGH_RANK) { return o1; }
+    size_t best = o1;
+    for 0..m : k {
+        if (k == o1 || k == o2) { continue; }
+        if (best == o1 || RARE_BYTE_RANK[needle[k]] > RARE_BYTE_RANK[needle[best]]) { best = k; }
+    }
+    return best;
+}
+
+// A line holding a needle: [start, stop) without its '\n', how many lines precede it, and how many of
+// its bytes precede the first needle in it.
+export struct HoldingLine { size_t start, stop, number, skip; }
+
+// Of 64 positions, the ones _filter_mask lets a needle start at, and the ones with a '\n' at the
+// first filter byte's place in it. A needle holds no '\n', so between two starts there is a '\n' at
+// that place exactly when they are on different lines; and the byte there is loaded already.
+struct Window { size_t hits, ends; }
+
+// The window at i. The hits are _filter_mask's.
+#inline function _window(const NeedleFilter* f, size_t i, bool folded, bool third) -> Window {
+    const u8* at1 = f.at1 +@ i;
+    const u8* at2 = f.at2 +@ i;
+    const u8* at3 = f.at3 +@ i;
+    const u8 b1 = f.b1, b2 = f.b2, b3 = f.b3;
+    size_t hits = 0, ends = 0;
+    if (folded && third) {
+        for 0..64 : k {
+            const u8 x = at1[k], y = at2[k], z = at3[k];
+            if (x == '\n') { ends |= size_t(1) << k; }
+            if ((x | 0x20) == b1 && (y | 0x20) == b2 && (z | 0x20) == b3) { hits |= size_t(1) << k; }
+        }
+    } else if (folded) {
+        for 0..64 : k {
+            const u8 x = at1[k], y = at2[k];
+            if (x == '\n') { ends |= size_t(1) << k; }
+            if ((x | 0x20) == b1 && (y | 0x20) == b2) { hits |= size_t(1) << k; }
+        }
+    } else if (third) {
+        for 0..64 : k {
+            const u8 x = at1[k], y = at2[k], z = at3[k];
+            if (x == '\n') { ends |= size_t(1) << k; }
+            if (x == b1 && y == b2 && z == b3) { hits |= size_t(1) << k; }
+        }
+    } else {
+        for 0..64 : k {
+            const u8 x = at1[k], y = at2[k];
+            if (x == '\n') { ends |= size_t(1) << k; }
+            if (x == b1 && y == b2) { hits |= size_t(1) << k; }
+        }
+    }
+    Window w;
+    w.hits = hits;
+    w.ends = ends;
+    return w;
+}
+
+// The positions from which a scan starts with a window of its own to go on at a cache line's start
+// (_first_window): about 20 cycles, which 4 to 6% of a longer scan pay for (2026-12-31, Zen 5).
+const size_t ALIGNED_FROM = 8192;
+
+// The window at 0 of a text with 64 positions or more, up to where the first filter byte is read at a
+// cache line's start; *next becomes that place, at most 64: a load of 64 bytes from there on is one
+// line's, where any other takes two.
+#inline function _first_window(const NeedleFilter* f, bool folded, bool third, size_t* next) -> Window {
+    const size_t span = 64 - f.at1 %@ 64;
+    const size_t seen = ~size_t(0) >> (64 - span);
+    Window w = _window(f, 0, folded, third);
+    w.hits &= seen;
+    w.ends &= seen;
+    *next = span;
+    return w;
+}
+
+// The window at i of the last positions, fewer than 64: bit k for i + k, none past them.
+#inline function _last_window(const NeedleFilter* f, size_t i, bool folded, bool third) -> Window {
+    const size_t starts = f.starts;
+    if (starts >= 64) {
+        Window w = _window(f, starts - 64, folded, third);
+        const size_t seen = i - (starts - 64);
+        w.hits >>= seen;
+        w.ends >>= seen;
+        return w;
+    }
+    const u8 case_bit = folded ? 0x20 : 0;
+    Window w;
+    for i..starts : p {
+        const u8 x = f.at1[p];
+        if (x == '\n') { w.ends |= size_t(1) << (p - i); }
+        if ((x | case_bit) == f.b1 && (f.at2[p] | case_bit) == f.b2) { w.hits |= size_t(1) << (p - i); }
+    }
+    return w;
+}
+
+// The hits of a window that are the first on their line. *open is 1 where the line the window starts
+// in has one before it, and becomes that of the next window. In `ends - hits` the first hit after a
+// '\n' borrows, and the borrow runs over the line's other hits to its '\n', which pays it.
+#inline function _first_hits(const Window* w, size_t* open) -> size_t {
+    const size_t less = w.ends - w.hits;
+    const size_t firsts = (less - open) & w.hits;
+    *open = (w.ends < w.hits ? 1 : 0) | (less < open ? 1 : 0);
+    return firsts;
+}
+
+// The `hits` of the window at `from` where the whole needle stands. A call, for the few windows that
+// have any: its loops would take the registers the scan around it carries its state in.
+#noinline function _whole_hits(const u8* from, size_t hits, const u8* needle, size_t m, bool folded) -> size_t {
+    size_t whole = hits, left = hits;
+    while (left != 0) {
+        const u8* at = from +@ ctz(left);
+        if (!(folded ? _folded_whole_at(at, needle, m) : _same_bytes(at, needle, m))) { whole ^= left & (0 - left); }
+        left &= left - 1;
+    }
+    return whole;
+}
+
+// How many lines hold the needle, compiled once for each `folded` and `third` (o3 != o1). It goes in
+// steps of 64 bytes and never starts again at a hit or at a line's end: a branch nobody could foresee.
+// Where lines end it asks from a hit to the end of the hit's line.
+#inline function _count_lines(const u8* src, size_t n, const u8* needle, size_t m, size_t o1, size_t o2, size_t o3,
+                              bool folded, bool third) -> size_t {
+    if (m > n) { return 0; }
+    const NeedleFilter f = NeedleFilter(src, n, needle, m, o1, o2, o3, folded);
+    const size_t starts = f.starts;
+    const bool whole = !folded && m <= (third ? 3 : 2);   // the filter's bytes are all the needle has
+    const size_t full = starts >= 64 ? starts - 63 : 0;   // a window at i < full has 64 positions
+    size_t count = 0, open = 0, i = 0;
+    if (full >= ALIGNED_FROM) {
+        Window w = _first_window(&f, folded, third, &i);
+        if (!whole && w.hits != 0) { w.hits = _whole_hits(src, w.hits, needle, m, folded); }
+        count = popcount(_first_hits(&w, &open));
+    }
+    while (open != 0 ? i < full : _full_candidates(&f, &i, folded, third) != 0) {
+        do {
+            Window w = _window(&f, i, folded, third);
+            if (!whole && w.hits != 0) { w.hits = _whole_hits(src +@ i, w.hits, needle, m, folded); }
+            count += popcount(_first_hits(&w, &open));
+            i += 64;
+        } while (open != 0 && i < full);
+    }
+    if (i < starts) {
+        Window w = _last_window(&f, i, folded, third);
+        w.hits = _whole_hits(src +@ i, w.hits, needle, m, folded);
+        count += popcount(_first_hits(&w, &open));
+    }
+    return count;
+}
+
+// The lines found in a text looked at up to some place, and the line that place is on: where it starts,
+// the '\n' before it, and whether it is the last one found, whose end is then still to come.
+struct LineList {
+    HoldingLine* found;
+    size_t most, count;
+    size_t from, before, open;
+}
+
+// Moves the place looked at over 64 bytes from src[base] on, whose '\n' are `ends`.
+#inline function _pass(LineList* s, size_t base, size_t ends) -> void {
+    s.before += popcount(ends);
+    s.from = ends != 0 ? base + 64 - clz(ends) : s.from;
+}
+
+// _pass, with the lines whose first hit is in the window w added; true when the list is full. The
+// window's ends begin at src[base], its hits `lead` bytes before that. A match starts at the needle, or
+// with `anchored` where its line does.
+//
+// No line's end is looked for: where the window has none after a hit, the next one's first `end` is it.
+// A line's place comes of the masks alone, with no branch on how the hits and the ends lie.
+#inline function _add_lines(LineList* s, const u8* src, size_t n, size_t base, size_t lead, const Window* w,
+                            bool anchored) -> bool {
+    const size_t ends = w.ends;
+    HoldingLine none = noinit;
+    HoldingLine* last = s.open != 0 ? s.found +@ (s.count - 1) : &none;
+    last.stop = base + ctz(ends);   // past the window where it has no end: written again at the next
+    size_t firsts = _first_hits(w, &s.open);
+    while (firsts != 0) {
+        const size_t k = ctz(firsts), below = ends & (firsts - 1) & ~firsts, above = ends >> k;
+        const size_t start = below != 0 ? base + 64 - clz(below) : s.from;
+        HoldingLine* line = s.found +@ s.count;
+        line.start = start;
+        line.stop = base + k + ctz(above);
+        line.number = s.before + popcount(below);
+        line.skip = anchored ? 0 : base + k - lead - start;
+        ++s.count;
+        if (s.count == s.most) {
+            if (above == 0) { line.stop = base + k + memchr(src +@ (base + k), n - base - k, '\n'); }
+            return true;
+        }
+        firsts &= firsts - 1;
+    }
+    _pass(s, base, ends);
+    return false;
+}
+
+// Moves the place looked at from src[seen] on to src[base], over bytes scanned for the needle only.
+// Inline, as all that takes the list is: with its address passed on, its fields would live in memory.
+#inline function _skip_to(LineList* s, const u8* src, size_t seen, size_t base, bool numbered) -> void {
+    const size_t bytes = base - seen;
+    if (numbered) { s.before += count_byte(src +@ seen, bytes, '\n'); }
+    const size_t end = memrchr(src +@ seen, bytes, '\n');
+    if (end < bytes) { s.from = seen + end + 1; }
+}
+
+// The number of the line after `line`, a numbered one of a text of n bytes; its own where it is the
+// last and ends without a '\n'.
+export function newlines_after(const HoldingLine* line, size_t n) -> size_t {
+    return line.number + (line.stop < n ? 1 : 0);
+}
+
+// How far _lines_holding goes on asking where lines end after a hit, in bytes: hits closer than this
+// are found by one loop, and their lines' starts and numbers are at hand.
+const size_t HITS_NEAR = 1024;
+
+// lines_holding, compiled once for each `folded` and `third` (o3 != o1). The '\n' between a stretch of
+// windows with their line ends and the next one are counted when there is a next.
+#inline function _lines_holding(LineList* s, const u8* src, size_t n, const u8* needle, size_t m, size_t o1, size_t o2,
+                                size_t o3, bool folded, bool third, bool numbered) -> void {
+    const NeedleFilter f = NeedleFilter(src, n, needle, m, o1, o2, o3, folded);
+    const size_t starts = f.starts;
+    const bool whole = !folded && m <= (third ? 3 : 2);   // the filter's bytes are all the needle has
+    const size_t full = starts >= 64 ? starts - 63 : 0;   // a window at i < full has 64 positions
+    size_t i = 0, seen = 0;                               // src[0..seen) is looked at for line ends
+    if (full >= ALIGNED_FROM) {
+        Window w = _first_window(&f, folded, third, &i);
+        if (!whole && w.hits != 0) { w.hits = _whole_hits(src, w.hits, needle, m, folded); }
+        if (w.hits != 0) {
+            _skip_to(s, src, 0, o1, numbered);
+            if (_add_lines(s, src, n, o1, o1, &w, false)) { return; }
+            seen = i + o1;
+        }
+    }
+    while (s.open != 0 ? i < full : _full_candidates(&f, &i, folded, third) != 0) {
+        _skip_to(s, src, seen, i + o1, numbered);
+        size_t stop = 0;
+        do {
+            Window w = _window(&f, i, folded, third);
+            if (w.hits != 0) {
+                if (!whole) { w.hits = _whole_hits(src +@ i, w.hits, needle, m, folded); }
+                stop = i + HITS_NEAR < full ? i + HITS_NEAR : full;
+            }
+            if ((w.hits | s.open) == 0) { _pass(s, i + o1, w.ends); }
+            else if (_add_lines(s, src, n, i + o1, o1, &w, false)) { return; }
+            i += 64;
+        } while (i < stop || (s.open != 0 && i < full));
+        seen = i + o1;
+    }
+    if (i < starts) {
+        Window w = _last_window(&f, i, folded, third);
+        w.hits = _whole_hits(src +@ i, w.hits, needle, m, folded);
+        if (w.hits != 0 || s.open != 0) {
+            _skip_to(s, src, seen, i + o1, numbered);
+            if (_add_lines(s, src, n, i + o1, o1, &w, false)) { return; }
+            seen = starts + o1;
+        }
+    }
+    if (s.open != 0) {
+        HoldingLine* last = s.found +@ (s.count - 1);
+        last.stop = seen + memchr(src +@ seen, n - seen, '\n');
+    }
+}
+
+// memmem_triple, compiled once for each `third` (o3 != o1).
+#inline function _memmem_triple(const u8* src, size_t n, size_t pos, const u8* needle, size_t m,
+                                size_t o1, size_t o2, size_t o3, bool third) -> size_t {
+    if (m > n) { return n; }
+    const NeedleFilter f = NeedleFilter(src, n, needle, m, o1, o2, o3, false);
+    size_t i = pos;
+    while (true) {
+        size_t mask = _next_candidates(&f, &i, third);
+        if (mask == 0) { return n; }
+        while (mask != 0) {
+            const size_t at = i + ctz(mask);
+            if (_same_bytes(src +@ at, needle, m)) { return at; }
+            mask &= mask - 1;
+        }
+        i += 64;
+    }
+}
+
+// The first occurrence of `needle` (m >= 2 bytes) at or after `pos` in src[0..n), or n, filtered on its
+// bytes at o1 and o2 and, where it is not o1, o3 (memmem_rare_pair, memmem_third_rare). A caller
+// stepping through many matches comes back for each, so it starts at once: no set-up but the bytes.
+export function memmem_triple(const u8* src, size_t n, size_t pos, const u8* needle, size_t m,
+                              size_t o1, size_t o2, size_t o3) -> size_t {
+    return o3 != o1 ? _memmem_triple(src, n, pos, needle, m, o1, o2, o3, true)
+                    : _memmem_triple(src, n, pos, needle, m, o1, o2, o3, false);
+}
+
+// How many lines of src[0..n) hold the needle: m >= 1 bytes, none of them '\n', filtered on its bytes
+// at o1 <= o2 (memmem_rare_pair; 0 and 0 for one byte). `folded`: it is lowercase, and its ASCII
+// letters match in either case.
+export function count_lines_holding(const u8* src, size_t n, const u8* needle, size_t m, size_t o1, size_t o2,
+                                    bool folded) -> size_t {
+    const size_t o3 = memmem_third_rare(needle, m, o1, o2);
+    if (folded) {
+        return o3 != o1 ? _count_lines(src, n, needle, m, o1, o2, o3, true, true)
+                        : _count_lines(src, n, needle, m, o1, o2, o3, true, false);
+    }
+    return o3 != o1 ? _count_lines(src, n, needle, m, o1, o2, o3, false, true)
+                    : _count_lines(src, n, needle, m, o1, o2, o3, false, false);
+}
+
+// The lines count_lines_holding counts, into `found`: the first `most` (at least 1), which it has room
+// for; how many. `newlines` unless null: the lines are numbered on from it, and it becomes the number
+// of the line after the last one found.
+export function lines_holding(const u8* src, size_t n, const u8* needle, size_t m, size_t o1, size_t o2,
+                              bool folded, size_t most, HoldingLine* found, size_t* newlines) -> size_t {
+    if (m > n) { return 0; }
+    const size_t o3 = memmem_third_rare(needle, m, o1, o2);
+    const bool numbered = newlines !=@ null;
+    LineList s;
+    s.found =@ found;
+    s.most = most;
+    s.before = numbered ? *newlines : 0;
+    if (folded && o3 != o1) { _lines_holding(&s, src, n, needle, m, o1, o2, o3, true, true, numbered); }
+    else if (folded) { _lines_holding(&s, src, n, needle, m, o1, o2, o3, true, false, numbered); }
+    else if (o3 != o1) { _lines_holding(&s, src, n, needle, m, o1, o2, o3, false, true, numbered); }
+    else { _lines_holding(&s, src, n, needle, m, o1, o2, o3, false, false, numbered); }
+    if (numbered && s.count > 0) { *newlines = newlines_after(s.found +@ (s.count - 1), n); }
+    return s.count;
+}
+
+// What a line starts with before the text leading_lines looks for: bytes of a set, one after another.
+export struct LeadingRun {
+    u8<32> set;     // its bytes below 0x80: b is one iff set[b & 15] & set[16 + (b >> 4)] is not 0
+    bool some;      // one of them at least
+    bool wide;      // the run can go on with a byte from 0x80 up, which only the caller can tell
+}
+
+// Puts the byte b < 0x80 in the run's set.
+export function add_byte(LeadingRun* run, u8 b) -> void {
+    const u8 bit = u8(1 << (b >> 4));
+    run.set[b & 15] |= bit;
+    run.set[16 + (b >> 4)] = bit;
+}
+
+// Of 64 positions: where a byte of the set stands, a '\n', the text's first and last bytes at their
+// distance, and a byte from 0x80 up.
+struct RunWindow { size_t inside, ends, text, high; }
+
+#inline function _run_window(const u8* at, const u8* set, u8 first, u8 last, size_t apart) -> RunWindow {
+    size_t inside = 0, ends = 0, text = 0, high = 0;
+    for 0..64 : k {
+        const u8 x = at[k], y = at[k + apart];
+        if ((set[x & 15] & set[16 + (x >> 4)]) != 0) { inside |= size_t(1) << k; }
+        if (x == '\n') { ends |= size_t(1) << k; }
+        if (x == first && y == last) { text |= size_t(1) << k; }
+        if (x >= 0x80) { high |= size_t(1) << k; }
+    }
+    RunWindow w;
+    w.inside = inside;
+    w.ends = ends;
+    w.text = text;
+    w.high = high;
+    return w;
+}
+
+// The window of the last `left` positions, which the text may not fit at.
+function _last_run_window(const u8* at, size_t left, const u8* set, u8 first, u8 last, size_t apart) -> RunWindow {
+    RunWindow w;
+    for 0..(left < 64 ? left : 64) : k {
+        const u8 x = at[k];
+        const size_t bit = size_t(1) << k;
+        if ((set[x & 15] & set[16 + (x >> 4)]) != 0) { w.inside |= bit; }
+        if (x == '\n') { w.ends |= bit; }
+        if (x == first && k + apart < left && at[k + apart] == last) { w.text |= bit; }
+        if (x >= 0x80) { w.high |= bit; }
+    }
+    return w;
+}
+
+// The lines of src[*at..n) that start with the run and then the text, *at being the start of a line:
+// into `found`, the first `most` (at least 1) of them, or where that is null all of them counted; how
+// many. The text is m >= 1 bytes, none of them '\n', and its first is not in the set; nor is '\n'.
+// *at becomes the start of the first line not looked at: past the last of `most` lines, n, or that of
+// a line only the caller can judge (LeadingRun.wide), which it goes on after. `newlines` unless null:
+// how many '\n' stand before *at, from which the lines are numbered; it is kept so.
+//
+// Where the runs that start a line stop comes of one addition: a line's start added to the mask of the
+// set's bytes carries through its run into the place after it.
+export function leading_lines(const u8* src, size_t n, size_t* at, const LeadingRun* run, const u8* text, size_t m,
+                              size_t most, HoldingLine* found, size_t* newlines) -> size_t {
+    LineList s;
+    s.found =@ found;
+    s.most = most;
+    s.from = *at;
+    s.before = newlines !=@ null ? *newlines : 0;
+    const bool listed = found !=@ null;
+    u8<32> set = noinit;
+    for 0..32 : k { set[k] = run.set[k]; }
+    const u8 first = text[0], last = text[m - 1];
+    const size_t full = n >= 63 + m ? n - 62 - m : 0;            // the text fits at all 64 positions from i < full
+    const size_t none = run.some ? 0 : ~size_t(0);               // the starts whose run may be empty
+    const size_t judged = run.wide ? ~size_t(0) : 0;
+    size_t i = *at;
+    size_t start = 1, going = 0;   // 1: a line starts at i; the run its line starts with reaches i
+    while (i < n) {
+        const RunWindow w = i < full ? _run_window(src +@ i, &set[0], first, last, m - 1)
+                                     : _last_run_window(src +@ i, n - i, &set[0], first, last, m - 1);
+        const size_t high = w.high & judged;
+        const size_t starts = ((w.ends << 1) | start) & (w.inside | high | none);
+        const size_t one = starts + w.inside, sum = one + going;
+        going = (one < starts ? 1 : 0) | (sum < one ? 1 : 0);
+        start = w.ends >> 63;
+        const size_t stops = sum & ~w.inside, unsure = stops & high;
+        Window lines;                    // up to the first line that is unsure
+        lines.hits = stops & w.text;
+        lines.ends = w.ends;
+        if (unsure != 0) {
+            const size_t sure = (size_t(1) << ctz(unsure)) - 1;
+            lines.hits &= sure;
+            lines.ends &= sure;
+        }
+        if (m > 2 && lines.hits != 0) { lines.hits = _whole_hits(src +@ i, lines.hits, text, m, false); }
+        if (!listed) {
+            s.count += popcount(lines.hits);
+            _pass(&s, i, lines.ends);
+        } else if (_add_lines(&s, src, n, i, 0, &lines, true)) {
+            const HoldingLine* last_line = found +@ (s.count - 1);
+            *at = last_line.stop < n ? last_line.stop + 1 : n;
+            if (newlines !=@ null) { *newlines = newlines_after(last_line, n); }
+            return s.count;
+        }
+        if (unsure != 0) { break; }
+        i += 64;
+    }
+    if (s.open != 0) { (found +@ (s.count - 1)).stop = n; }
+    *at = i < n ? s.from : n;
+    if (newlines !=@ null) { *newlines = s.before; }
+    return s.count;
+}
+

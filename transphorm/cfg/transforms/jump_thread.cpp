@@ -14,6 +14,7 @@
 #include <transphorm/phorm_flags.h>             // kScev + kJumpThread
 
 #include <transphorm/cfg/analyses/affine_iv.h>   // evalConstJcc -- the shared condition table
+#include <transphorm/cfg/analyses/const_operand.h>   // a block's own constants
 #include <transphorm/cfg/analyses/dominance.h>
 #include <transphorm/cfg/analyses/loops.h>
 #include <transphorm/cfg/analyses/mention_index.h>   // who names a value, kept across the run's edits
@@ -22,6 +23,7 @@
 #include <transphorm/cfg/cfg_debug.h>
 #include <transphorm/cfg/transforms/block_copy.h>              // a merge copied for its deciding predecessor
 #include <transphorm/cfg/transforms/cfg_edit.h>                // phi snapshot / prune-unreachable
+#include <transphorm/cfg/transforms/cfg_simplify.h>            // decideConstantBranch
 #include <transphorm/cfg/verify.h>                             // checkStrictSsa after each edit (PHORM_VERIFY)
 #include <transphorm/cfg/vreg_minter.h>
 
@@ -1636,13 +1638,24 @@ bool findKnownPathThread(CFG& cfg, AnalysisManager& am, const MentionIndex& ment
     KnownPathScan scan{cfg, dbg, dupMax, splitMerges ? splitBound : 0, facts};
 
     setupTimer.reset();
+    const ConstOperandResolver blockOnly;   // unbuilt: a block's own constants
     KnownPathEdge e{scan};
     for (size_t bi = cursor; bi < cfg.blocks.size(); ++bi) {
         cursor = bi;   // where a found edit was, so the sweep resumes there
         CFGBlock* P = cfg.blocks[bi].get();
         if (!P->reachable || !P->irBlock) continue;
+        // An edge P's own constants decide against is no path. The guard of a `for 0..64` is
+        // one, kept for the unroller (foldConstantCondBranch): copying the block after the
+        // loop for it would leave the branch there a merge that no pass can make a select.
+        bool taken = false;
+        const BasicBlock* only = nullptr;
+        if (P->successors.size() > 1 && decideConstantBranch(*P, blockOnly, taken)) {
+            const auto& in = P->irBlock->instructions;
+            only = in[in.size() - (taken ? 2 : 1)].targetBlock();
+        }
         for (CFGBlock* B : P->successors) {
             if (!B->reachable || !B->irBlock) continue;
+            if (only && B->irBlock != only) continue;
             if (B->loop && B->loop->header == B) continue;   // never around a header
             e.start(P, B);
             if (e.decide(out, edit)) return true;

@@ -709,19 +709,27 @@ void ConstPropRun::trackFlags(const Instruction& instr) {
 }
 
 // An RI op whose immediate makes it the identity on every value -- x - 0, x + 0, x | 0, x ^ 0,
-// x & -1 -- as a move of x. Only at full width: a narrower op's result is its low bytes
-// canonicalized (zero- or, under FLAG_SIGNED, sign-extended), which a move does not do. Not when
-// a later instruction reads the op's flags, which a move does not set. The loop vectorizer's trip
-// count `end - start` with a zero start was a second live copy of n. Returns true when it folded.
+// x & -1 -- as a move of x. A narrower unsigned op's result is its low bytes zero-extended, so it
+// becomes that extension, which goes where x is known to be zero-extended (a byte load's `x | 0`).
+// A narrower signed one stays: its reader extends it, and an extension here would be a second. Not
+// when a later instruction reads the op's flags, which a move does not set. The loop vectorizer's
+// trip count `end - start` with a zero start was a second live copy of n. Returns true when it folded.
 bool ConstPropRun::foldIntIdentity(Instruction& instr) {
     static const bool on = kFoldIntIdentity.asBool();
-    if (!on || instr.size != 8 || !x64::isVirtualReg(instr.rd) || instr.isRdFP()) return false;
+    if (!on || !x64::isVirtualReg(instr.rd) || instr.isRdFP()) return false;
+    const bool narrow = instr.size == 1 || instr.size == 2 || instr.size == 4;
+    if (instr.size != 8 && (!narrow || instr.hasFlag(FLAG_SIGNED))) return false;
     const bool zeroId = instr.op == Op::SUB_RI || instr.op == Op::ADD_RI || instr.op == Op::OR_RI ||
                         instr.op == Op::XOR_RI;
     const bool id = (zeroId && instr.imm == 0) || (instr.op == Op::AND_RI && instr.imm == -1);
     if (!id || flagsReadAfter(*block, instrIdx, *cfg.function)) return false;
     CFG_DEBUG_PRINT("ConstProp", "  int-identity %s: %s\n", cfg.function->name.c_str(), renderInstr(instr).c_str());
+    const uint8_t width = instr.size;
     instr = Instr::mov_rr(instr.rd, instr.rs1);
+    if (narrow) {
+        instr.op = Op::MOVX_RR;   // no FLAG_SIGNED: zero-extend
+        instr.size = width;
+    }
     modified = true;
     ++folded;
     return true;

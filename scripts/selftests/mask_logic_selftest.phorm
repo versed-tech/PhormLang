@@ -1,0 +1,169 @@
+// Self-test: masks whose bits are any function of an iteration's tests, and several masks a loop.
+//
+// At -O2 a loop that builds masks becomes vector compares, the masks computed from them by ANDs
+// and ORs (loop_idiom.cpp, lane_logic.cpp). Each mask is checked, for every window of 300 texts,
+// against the same predicate asked byte by byte through a function pointer. Two texts of three
+// hold few different bytes, so that every outcome of the tests happens in many lanes: letters the
+// tests name, newlines, spaces and bytes from 0x80. `spaces` (a range check and a bit test by the
+// time the pass sees it) and `arms` (a select) may stay loops; their masks must be right either way.
+import testkit;
+import rng;
+
+using ByteTest = function_ptr(u8, u8) -> bool;
+
+// The mask of the first `n` places from `src` on where `test` holds of a byte and the next.
+#noinline function asked(const u8* src, size_t n, ByteTest test) -> size_t {
+    size_t mask = 0;
+    for 0..n : k { if (test(src[k], src[k + 1])) { mask += size_t(1) << k; } }
+    return mask;
+}
+
+function is_end(u8 x, u8 y) -> bool { return x == '\n'; }
+function is_pair(u8 x, u8 y) -> bool { return x == '/' && y == '/'; }
+function is_space(u8 x, u8 y) -> bool {
+    return x == ' ' || x == '\t' || x == '\n' || x == '\r' || x == 11 || x == 12;
+}
+function is_other(u8 x, u8 y) -> bool { return x != 'a'; }
+function is_neither(u8 x, u8 y) -> bool { return x != 'a' && y != 'b'; }
+function is_nested(u8 x, u8 y) -> bool { return (x == 'a' || x == 'b') && (y == 'a' || y == '/'); }
+function is_mixed(u8 x, u8 y) -> bool { return x == 'a' && y != 'b' || x >= 0x80 && y < 0x80; }
+function is_unlike(u8 x, u8 y) -> bool { return (x == 'a') != (y == 'a'); }
+function is_chosen(u8 x, u8 y) -> bool { return x == 'a' ? y == 'b' : y == '\n'; }
+
+struct Masks { size_t a, b, c; }
+
+// Two masks that share a byte, and one that nests: a loop makes all three.
+#noinline function three_masks(const u8* src) -> Masks {
+    size_t ends = 0, pairs = 0, nested = 0;
+    for 0..64 : k {
+        const u8 x = src[k], y = src[k + 1];
+        if (x == '\n') { ends |= size_t(1) << k; }
+        if (x == '/' && y == '/') { pairs |= size_t(1) << k; }
+        if ((x == 'a' || x == 'b') && (y == 'a' || y == '/')) { nested |= size_t(1) << k; }
+    }
+    Masks m;
+    m.a = ends;
+    m.b = pairs;
+    m.c = nested;
+    return m;
+}
+
+// One mask from both arms of a branch, and one that only an `else` sets.
+#noinline function arms(const u8* src) -> Masks {
+    size_t chosen = 0, other = 0;
+    for 0..32 : k {
+        const u8 x = src[k], y = src[k + 1];
+        if (x == 'a') {
+            if (y == 'b') { chosen |= size_t(1) << k; }
+        } else {
+            other |= size_t(1) << k;
+            if (y == '\n') { chosen |= size_t(1) << k; }
+        }
+    }
+    Masks m;
+    m.a = chosen;
+    m.b = other;
+    return m;
+}
+
+// Six values of one byte.
+#noinline function spaces(const u8* src) -> size_t {
+    size_t mask = 0;
+    for 0..64 : k {
+        const u8 x = src[k];
+        if (x == ' ' || x == '\t' || x == '\n' || x == '\r' || x == 11 || x == 12) { mask |= size_t(1) << k; }
+    }
+    return mask;
+}
+
+#noinline function neither16(const u8* src) -> size_t {
+    size_t mask = 0;
+    for 0..16 : k {
+        const u8 x = src[k], y = src[k + 1];
+        if (x != 'a' && y != 'b') { mask |= size_t(1) << k; }
+    }
+    return mask;
+}
+
+#noinline function mixed(const u8* src) -> size_t {
+    size_t mask = 0;
+    for 0..64 : k {
+        const u8 x = src[k], y = src[k + 1];
+        if (x == 'a' && y != 'b' || x >= 0x80 && y < 0x80) { mask |= size_t(1) << k; }
+    }
+    return mask;
+}
+
+// Two updates of one mask, on outcomes that exclude each other.
+#noinline function unlike(const u8* src) -> size_t {
+    size_t mask = 0;
+    for 0..32 : k {
+        const u8 x = src[k], y = src[k + 1];
+        if (x == 'a' && y != 'a') { mask |= size_t(1) << k; }
+        if (x != 'a' && y == 'a') { mask |= size_t(1) << k; }
+    }
+    return mask;
+}
+
+// A byte looked up by its halves in two 16-entry tables: entries that share a bit are a match.
+#noinline function looked_up(const u8* src, const u8* tables) -> Masks {
+    u8<32> t = noinit;
+    for 0..32 : k { t[k] = tables[k]; }
+    size_t found = 0, ends = 0;
+    for 0..64 : k {
+        const u8 x = src[k];
+        if ((t[x & 15] & t[16 + (x >> 4)]) != 0) { found |= size_t(1) << k; }
+        if (x == '\n') { ends |= size_t(1) << k; }
+    }
+    Masks m;
+    m.a = found;
+    m.b = ends;
+    return m;
+}
+
+function looked_up_scalar(const u8* src, const u8* tables) -> size_t {
+    size_t mask = 0;
+    for 0..64 : k {
+        const u8 x = src[k];
+        if ((tables[x & 15] & tables[16 + (x >> 4)]) != 0) { mask += size_t(1) << k; }
+    }
+    return mask;
+}
+
+function main() -> int {
+    int fails = 0;
+    const auto BYTES = ['a', 'b', '/', '\n', ' ', '\t', '\r', 'z'];
+    u8<256> text;
+    u8<32> tables;
+    Rng g;
+    seed(&g, 7);
+    int masks = 0, both_arms = 0, six = 0, unequal = 0, mix = 0, twice = 0, lookups = 0;
+    for 0..300 : round {
+        for text : c {
+            const u64 r = next(&g), pick = next_below(&g, 11);
+            c = round % 3 == 2 ? u8(r & 255) : pick < len(BYTES) ? u8(BYTES[pick]) : u8(r & 127 | 128);
+        }
+        for tables : e { e = u8(next(&g) & next(&g) & 255); }
+        for 0..len(text) - 65 : at {
+            const u8* src = &text[at];
+            const Masks m = three_masks(src);
+            if (m.a != asked(src, 64, is_end) || m.b != asked(src, 64, is_pair) || m.c != asked(src, 64, is_nested)) { ++masks; }
+            const Masks a = arms(src);
+            if (a.a != asked(src, 32, is_chosen) || a.b != asked(src, 32, is_other)) { ++both_arms; }
+            if (spaces(src) != asked(src, 64, is_space)) { ++six; }
+            if (neither16(src) != asked(src, 16, is_neither)) { ++unequal; }
+            if (mixed(src) != asked(src, 64, is_mixed)) { ++mix; }
+            if (unlike(src) != asked(src, 32, is_unlike)) { ++twice; }
+            const Masks l = looked_up(src, &tables[0]);
+            if (l.a != looked_up_scalar(src, &tables[0]) || l.b != asked(src, 64, is_end)) { ++lookups; }
+        }
+    }
+    fails += eq_i("three masks of one loop", masks, 0);
+    fails += eq_i("a mask from both arms, one from an else", both_arms, 0);
+    fails += eq_i("six values of a byte", six, 0);
+    fails += eq_i("neither of two bytes", unequal, 0);
+    fails += eq_i("ANDs of equal, unequal and high-bit tests, ORed", mix, 0);
+    fails += eq_i("one mask updated twice", twice, 0);
+    fails += eq_i("a table lookup beside an equality", lookups, 0);
+    return fails;
+}

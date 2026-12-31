@@ -655,6 +655,9 @@
     <ClCompile Include="cfg\transforms\loop_deletion.cpp">
       <Filter>cfg\transforms</Filter>
     </ClCompile>
+    <ClCompile Include="cfg\transforms\lane_logic.cpp">
+      <Filter>cfg\transforms</Filter>
+    </ClCompile>
     <ClCompile Include="cfg\transforms\loop_idiom.cpp">
       <Filter>cfg\transforms</Filter>
     </ClCompile>
@@ -1405,6 +1408,9 @@
       <Filter>cfg\analyses</Filter>
     </ClInclude>
     <ClInclude Include="cfg\transforms\loop_deletion.h">
+      <Filter>cfg\transforms</Filter>
+    </ClInclude>
+    <ClInclude Include="cfg\transforms\lane_logic.h">
       <Filter>cfg\transforms</Filter>
     </ClInclude>
     <ClInclude Include="cfg\transforms\loop_idiom.h">

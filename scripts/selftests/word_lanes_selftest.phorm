@@ -1,0 +1,207 @@
+// Loops over 2-byte elements, which the loop vectorizer runs in word lanes: every result against a
+// loop it leaves scalar, over every trip 0..=TRIPS, signed and unsigned, with values over the whole
+// range of the type. The arithmetic is done in ints and stored as words, so a lane may use only what
+// the word itself decides: a right shift takes its operand's sign or zeros, and a shift of a sum,
+// whose 17th bit no word lane holds, has to stay right too.
+import string;
+import testkit;
+
+const i64 TRIPS = 100;   // past an unrolled loop of 16 word lanes, and every tail of it
+const i64 ROOM = TRIPS + 1;
+
+enum Kernel : u8 {
+    Copy, Fill, Add, Sub, Mul, And, Or, Xor, Neg, Not, Times5, Left, Right, RightOwn, Half,
+    Max, Min, Clamp, Relu, Under, Truth, Rotate, Mixed, Down
+}
+
+// Every sign and carry, in no order.
+function<T> element(i64 i) -> T { return T(i * 40503 + 12345); }
+
+#noinline function<T> copy(T* d, const T* a, i64 n) -> void { for 0..n : i { d[i] = a[i]; } }
+#noinline function<T> fill(T* d, i64 n, T x) -> void { for 0..n : i { d[i] = x; } }
+#noinline function<T> add(T* d, const T* a, const T* b, i64 n) -> void { for 0..n : i { d[i] = T(a[i] + b[i]); } }
+#noinline function<T> sub(T* d, const T* a, const T* b, i64 n) -> void { for 0..n : i { d[i] = T(a[i] - b[i]); } }
+#noinline function<T> mul(T* d, const T* a, const T* b, i64 n) -> void { for 0..n : i { d[i] = T(a[i] * b[i]); } }
+#noinline function<T> and_(T* d, const T* a, const T* b, i64 n) -> void { for 0..n : i { d[i] = T(a[i] & b[i]); } }
+#noinline function<T> or_(T* d, const T* a, const T* b, i64 n) -> void { for 0..n : i { d[i] = T(a[i] | b[i]); } }
+#noinline function<T> xor_(T* d, const T* a, const T* b, i64 n) -> void { for 0..n : i { d[i] = T(a[i] ^ b[i]); } }
+#noinline function<T> neg(T* d, const T* a, i64 n) -> void { for 0..n : i { d[i] = T(-a[i]); } }
+#noinline function<T> not_(T* d, const T* a, i64 n) -> void { for 0..n : i { d[i] = T(~a[i]); } }
+#noinline function<T> times5(T* d, const T* a, i64 n) -> void { for 0..n : i { d[i] = T(a[i] * 5 + 7); } }
+#noinline function<T> left(T* d, const T* a, i64 n) -> void { for 0..n : i { d[i] = T(a[i] << 3); } }
+#noinline function<T> right(T* d, const T* a, i64 n) -> void { for 0..n : i { d[i] = T(int(a[i]) >> 5); } }
+#noinline function<T> right_own(T* d, const T* a, i64 n) -> void { for 0..n : i { d[i] = a[i] >> T(15); } }
+#noinline function<T> half(T* d, const T* a, const T* b, i64 n) -> void {
+    for 0..n : i { d[i] = T((int(a[i]) + int(b[i])) >> 1); }
+}
+#noinline function<T> max_(T* d, const T* a, const T* b, i64 n) -> void {
+    for 0..n : i { d[i] = a[i] > b[i] ? a[i] : b[i]; }
+}
+#noinline function<T> min_(T* d, const T* a, const T* b, i64 n) -> void {
+    for 0..n : i { d[i] = a[i] < b[i] ? a[i] : b[i]; }
+}
+#noinline function<T> clamp_(T* d, const T* a, i64 n, T lo, T hi) -> void {
+    for 0..n : i {
+        const T x = a[i] < lo ? lo : a[i];
+        d[i] = x > hi ? hi : x;
+    }
+}
+#noinline function<T> relu(T* d, const T* a, i64 n) -> void { for 0..n : i { d[i] = a[i] < T(0) ? T(0) : a[i]; } }
+// Against an int the word may not hold: the vector loop has to leave those to the scalar one.
+#noinline function<T> under(T* d, const T* a, const T* b, i64 n, int most) -> void {
+    for 0..n : i {
+        const T x = a[i], y = b[i];   // both read in every iteration: a choice of values, no branch
+        d[i] = int(x) < most ? x : y;
+    }
+}
+#noinline function<T> truth(T* d, const T* a, const T* b, i64 n) -> void {
+    for 0..n : i { d[i] = a[i] > b[i] ? T(1) : T(0); }
+}
+#noinline function<T> rotate(T* d, const T* a, i64 n) -> void {
+    for 0..n : i { d[i] = T((u16(a[i]) << 3) | (u16(a[i]) >> 13)); }
+}
+#noinline function<T> mixed(T* d, const T* a, const T* b, i64 n) -> void {
+    for 0..n : i { d[i] = T(((a[i] ^ 21845) + b[i] * 3) & 4095); }
+}
+#noinline function<T> down(T* d, const T* a, const T* b, i64 n) -> void {
+    for (i64 i = n - 1; i >= 0; --i) { d[i] = T(a[i] - b[i]); }
+}
+
+// The reference: the call in its loop keeps that scalar.
+#noinline function<T> scalar(Kernel k, T x, T y, int most) -> T {
+    const int a = int(x), b = int(y);
+    switch (k) {
+        case Kernel::Copy: return x;
+        case Kernel::Fill: return T(-21555);
+        case Kernel::Add: return T(a + b);
+        case Kernel::Sub: return T(a - b);
+        case Kernel::Mul: return T(i64(a) * i64(b));
+        case Kernel::And: return T(a & b);
+        case Kernel::Or: return T(a | b);
+        case Kernel::Xor: return T(a ^ b);
+        case Kernel::Neg: return T(0 - a);
+        case Kernel::Not: return T(-1 - a);
+        case Kernel::Times5: return T(a * 5 + 7);
+        case Kernel::Left: return T(a * 8);
+        case Kernel::Right: return T(a >> 5);
+        case Kernel::RightOwn: return T(a >> 15);
+        case Kernel::Half: return T((a + b) >> 1);
+        case Kernel::Max: return a > b ? x : y;
+        case Kernel::Min: return a < b ? x : y;
+        case Kernel::Clamp: return a < 100 ? T(100) : a > 20000 ? T(20000) : x;
+        case Kernel::Relu: return a < 0 ? T(0) : x;
+        case Kernel::Under: return a < most ? x : y;
+        case Kernel::Truth: return a > b ? T(1) : T(0);
+        case Kernel::Rotate: return T((a & 65535) * 8 + ((a & 65535) >> 13));
+        case Kernel::Mixed: return T(((a ^ 21845) + b * 3) & 4095);
+        case Kernel::Down: return T(a - b);
+    }
+}
+
+// Runs kernel k and returns its name.
+function<T> run(Kernel k, T* d, const T* a, const T* b, i64 n, int most) -> const char* {
+    switch (k) {
+        case Kernel::Copy: copy(d, a, n); return "copy";
+        case Kernel::Fill: fill(d, n, T(-21555)); return "fill";
+        case Kernel::Add: add(d, a, b, n); return "add";
+        case Kernel::Sub: sub(d, a, b, n); return "sub";
+        case Kernel::Mul: mul(d, a, b, n); return "mul";
+        case Kernel::And: and_(d, a, b, n); return "and";
+        case Kernel::Or: or_(d, a, b, n); return "or";
+        case Kernel::Xor: xor_(d, a, b, n); return "xor";
+        case Kernel::Neg: neg(d, a, n); return "neg";
+        case Kernel::Not: not_(d, a, n); return "not";
+        case Kernel::Times5: times5(d, a, n); return "times 5";
+        case Kernel::Left: left(d, a, n); return "left shift";
+        case Kernel::Right: right(d, a, n); return "right shift";
+        case Kernel::RightOwn: right_own(d, a, n); return "right shift at the word's width";
+        case Kernel::Half: half(d, a, b, n); return "half of a sum";
+        case Kernel::Max: max_(d, a, b, n); return "max";
+        case Kernel::Min: min_(d, a, b, n); return "min";
+        case Kernel::Clamp: clamp_(d, a, n, T(100), T(20000)); return "clamp";
+        case Kernel::Relu: relu(d, a, n); return "zero for a negative";
+        case Kernel::Under: under(d, a, b, n, most); return "below an int";
+        case Kernel::Truth: truth(d, a, b, n); return "truth";
+        case Kernel::Rotate: rotate(d, a, n); return "rotate";
+        case Kernel::Mixed: mixed(d, a, b, n); return "several ops";
+        case Kernel::Down: down(d, a, b, n); return "downward";
+    }
+}
+
+function<T> check(Kernel k, const string type) -> int {
+    T<ROOM> a, b, d;
+    for 0..ROOM : i {
+        a[i] = element<T>(i);
+        b[i] = element<T>(i * 3 + 50);
+    }
+    const T mark = T(23130);
+    int bad = 0;
+    const char* name = "";
+    for [1234, 0, -1, 32767, 32768, 65535, 65536, -32768, -32769, 70000] : most {
+        for 0..=TRIPS : n {
+            for 0..ROOM : i { d[i] = mark; }
+            name =@ run(k, d.begin(), a.begin(), b.begin(), n, *most);
+            for 0..n : i { if (d[i] != scalar(k, a[i], b[i], *most)) { ++bad; } }
+            for n..ROOM : i { if (d[i] != mark) { ++bad; } }   // nothing written past the trip
+        }
+    }
+    string label = type;
+    label << ' ' << name;
+    return eq_i(label, bad, 0);
+}
+
+function<T> sweep(const string type) -> int {
+    int fails = 0;
+    for [Kernel::Copy, Kernel::Fill, Kernel::Add, Kernel::Sub, Kernel::Mul, Kernel::And, Kernel::Or, Kernel::Xor,
+         Kernel::Neg, Kernel::Not, Kernel::Times5, Kernel::Left, Kernel::Right, Kernel::RightOwn, Kernel::Half,
+         Kernel::Max, Kernel::Min, Kernel::Clamp, Kernel::Relu, Kernel::Under, Kernel::Truth, Kernel::Rotate,
+         Kernel::Mixed, Kernel::Down] : k {
+        fails += check<T>(*k, type);
+    }
+    return fails;
+}
+
+// The first element equal to t, or above it, and the first with one of `bits`.
+#noinline function<T> find_eq(const T* a, i64 n, T t) -> i64 {
+    for 0..n : i { if (a[i] == t) { return i; } }
+    return -1;
+}
+#noinline function<T> find_above(const T* a, i64 n, T t) -> i64 {
+    for 0..n : i { if (a[i] > t) { return i; } }
+    return -1;
+}
+#noinline function<T> find_bits(const T* a, i64 n, T bits) -> i64 {
+    for 0..n : i { if ((a[i] & bits) != T(0)) { return i; } }
+    return -1;
+}
+
+function<T> searches(const string type) -> int {
+    T<ROOM> a;
+    int bad = 0;
+    for 0..=TRIPS : n {
+        for 0..n : at {
+            for 0..ROOM : i { a[i] = T(7); }
+            a[at] = T(1032);
+            a[n] = T(1032);   // past the end, never to be found
+            const T* p = a.begin();
+            if (find_eq(p, n, T(1032)) != at || find_above(p, n, T(7)) != at || find_bits(p, n, T(1024)) != at) { ++bad; }
+            // One byte of the word alone does not match.
+            if (find_eq(p, n, T(1031)) != -1 || find_eq(p, n, T(8)) != -1) { ++bad; }
+            // From any element, so from every place in a vector.
+            if (find_eq(p +@ at, n - at, T(1032)) != 0) { ++bad; }
+        }
+    }
+    string label = type;
+    label << " searches";
+    return eq_i(label, bad, 0);
+}
+
+function main() -> int {
+    int fails = 0;
+    fails += sweep<i16>("i16");
+    fails += sweep<u16>("u16");
+    fails += searches<i16>("i16");
+    fails += searches<u16>("u16");
+    if (fails == 0) { print("[OK] word_lanes"); }
+    return fails;
+}

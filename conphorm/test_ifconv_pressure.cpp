@@ -624,8 +624,10 @@ TEST_CASE("if-conversion Exec: raster's fill compiles and covers a square", "[if
 // A select whose arms are 1 and 0, or x and x +- 1, is the compare's own bit: `setcc` for the
 // first, `x +- setcc` for the second. On a conditional count that takes the select off the
 // carried chain (`lea ; cmov` per element becomes one `add`; count_if ran at twice gcc's time).
-// A select between unrelated values, or arms two apart, stays a cmov.
+// A select between unrelated values, or arms two apart, stays a cmov. The counts stay scalar:
+// vectorized for 512 bits they count lanes under a mask to the last element, and hold no select.
 TEST_CASE("SelectSetcc: a select of 1 / 0 or of x and x + 1 is the compare's bit", "[cfg][ifconv][selectsetcc][exec]") {
+    const FlagOverride scalar("loop-vectorize", "0");
     const char* src = R"(
         #noinline function count_gt(int* p, int n, int thr) -> int {
             int k = 0;

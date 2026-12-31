@@ -55,28 +55,37 @@
 // The MASK-BUILD idiom
 // ============================================================================
 //
-// A loop that builds a bitmask of a byte predicate over a fixed window -- the
+// A loop that builds bitmasks of byte predicates over a fixed window -- the
 // form every byte scan in regex.phorm takes, the mask PCMPEQB + PMOVMSKB
 // compute:
 //
-//     size_t mask = 0;
-//     for 0..32 : k { if (src[i + k] == a && src[i + k + m - 1] == b) { mask |= size_t(1) << k; } }
+//     size_t hits = 0, ends = 0;
+//     for 0..64 : k {
+//         const u8 x = src[i + k], y = src[i + k + m - 1];
+//         if (x == a && y == b) { hits |= size_t(1) << k; }
+//         if (x == '\n') { ends |= size_t(1) << k; }
+//     }
 //
-// Recognized: an innermost loop with an IV {0,+,1} and a constant trip of 16 or
-// 32; exactly one other header phi, the mask, entering as 0; a chain of
-// compare-and-branch blocks from the header, each testing ONE byte expression for
-// EQUALITY with a loop-invariant value or a constant (a byte loaded at
-// `start + k`, optionally ORed with a constant: the case fold), all ANDed or all
-// ORed (`c == a || c == b`, memchr2); on success a block doing `mask | (1 << k)`;
-// and a join phi that takes the mask unchanged from every failing edge. No store,
-// no call, no side effect, and nothing but the mask used
+// Recognized: an innermost loop with an IV {0,+,1} and a constant trip of 16, 32 or
+// 64; every other header phi a mask, entering as 0; blocks that branch, each on one test of
+// a byte loaded at `start + k`: EQUALITY with a loop-invariant value or a constant (the byte
+// optionally ORed with a constant: the case fold), its high bit, or entries of 16-entry
+// tables, picked by the byte's halves and ANDed together, against zero; and masks updated by
+// `mask | (1 << k)`. No store, no call, no side effect, and nothing but the masks used
 // after the loop. Neither gcc nor LLVM recognizes this (they widen it as an OR
 // reduction at the mask's width); the precedent is LLVM's LoopIdiomRecognize.
 //
+// How the tests decide a bit is read off the control flow, not off its shape: which blocks
+// an iteration runs, and which value of the mask it leaves, are boolean functions of
+// the tests (lane_logic.h). So `&&`, `||`, `!=` and an `else` nest as they like.
+//
 // Replaced by vector code in the preheader, which then
-// jumps to the exit with the mask: per term a 16/32-byte load at `start`, ORed
+// jumps to the exit with the masks: a 16/32-byte load for each `start`, whichever masks read it, ORed
 // with the broadcast constant for a case fold, VPCMPEQB against the broadcast
-// compared byte; the terms ANDed or ORed; PMOVMSKB / VPMOVMSKB into the mask. The loop
+// compared byte (VPSHUFB for a table); each mask's function of the compares; PMOVMSKB / VPMOVMSKB
+// into the mask. A window of 64
+// is one 64-byte vector where the target's vectors are 512 bits (VPCMPB into k masks, KMOVQ),
+// else two halves of 32 and their bits put together. The loop
 // read exactly those bytes, so the loads stay in bounds. Exact only when the
 // compared value is a byte at the compare's width: a one-byte compare, or a
 // constant / value proven to lie in 0..255 -- otherwise the loop is kept.

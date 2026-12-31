@@ -576,27 +576,8 @@ bool slpFpOp(Op op, SlpElem e) {
     }
 }
 
-// An integer lane op as the tree reads it: its packed form at the lane width (a multiply of
-// bytes or of i64s has none here), and the register-register op the fused (_RM) and immediate
-// (_RI) forms are.
-Op slpIntPacked(Op rr, uint8_t bytes) {
-    // By lane width: 1, 2, 4, 8 bytes.
-    static const Op add[4] = {Op::VPADDB_RR, Op::VPADDW_RR, Op::VPADDD_RR, Op::VPADDQ_RR};
-    static const Op sub[4] = {Op::VPSUBB_RR, Op::VPSUBW_RR, Op::VPSUBD_RR, Op::VPSUBQ_RR};
-    static const Op mul[4] = {OpRegistry::NOP, Op::VPMULLW_RR, Op::VPMULLD_RR, OpRegistry::NOP};
-    const int w = bytes == 1 ? 0 : bytes == 2 ? 1 : bytes == 4 ? 2 : bytes == 8 ? 3 : -1;
-    if (w < 0) throw std::logic_error("slpIntPacked: a lane of " + std::to_string(bytes) + " bytes");
-    switch (rr) {
-        case Op::ADD_RR: return add[w];
-        case Op::SUB_RR: return sub[w];
-        case Op::AND_RR: return Op::VPAND_RR;
-        case Op::OR_RR:  return Op::VPOR_RR;
-        case Op::XOR_RR: return Op::VPXOR_RR;
-        case Op::IMUL_RR: return mul[w];
-        default: return OpRegistry::NOP;
-    }
-}
-
+// The register-register op an integer lane op's fused (_RM) and immediate (_RI) forms are, whose
+// packed form the tree takes (packedIntOf).
 Op slpIntRR(Op op) {
     switch (op) {
         case Op::ADD_RR: case Op::ADD_RM: case Op::ADD_RI: return Op::ADD_RR;
@@ -1359,7 +1340,7 @@ struct SlpBlock {
             return true;
         }
         const Op rr = slpIntRR(d.op);
-        packed = rr == OpRegistry::NOP ? OpRegistry::NOP : slpIntPacked(rr, e.bytes);
+        packed = rr == OpRegistry::NOP ? OpRegistry::NOP : packedIntOf(rr, e.bytes);
         if (packed == OpRegistry::NOP || d.size != e.bytes) {
             why = "an integer lane op with no packed form at " + std::to_string(e.bytes) + " bytes (" +
                   renderInstr(d) + ")";
@@ -4051,7 +4032,7 @@ bool slpLaneReduceIn(CFG& cfg, CFGBlock* B, DefInstrIndex& defs, const SlpLaneOr
         // The vector defined above the root, when this block defines it.
         const Instruction* vd = defInstrOf(defs.map, first->vec);
         if (!every || (inBlock(vd) && static_cast<size_t>(vd - ins.data()) >= i)) continue;
-        const Op packed = slpIntPacked(op, bytes);
+        const Op packed = packedIntOf(op, bytes);
         VRegMinter minter(cfg);
         InstrVec code;
         auto combine = [&](VReg rd, VReg a, VReg b, uint8_t size) { code.push_back(vop(packed, rd, a, b, size)); };

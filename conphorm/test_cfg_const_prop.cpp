@@ -269,6 +269,26 @@ TEST_CASE("ConstProp: an integer op that is the identity on every value becomes 
                                        Op::XOR_RR, Op::XOR_RI, Op::AND_RR, Op::AND_RI}, 5);
 }
 
+// The same on a narrower unsigned value: the op becomes the zero-extension it still is. simd_scan's
+// `needle[k] | case_bit` with a case_bit of 0 kept an `or r8b, 0` ahead of every search.
+TEST_CASE("ConstProp: a narrow unsigned op that is the identity becomes a zero-extension", "[cfg][const_prop][exec]") {
+    const char* src = R"(
+        #noinline function f(u8 x) -> u8 { return (x | u8(0)) ^ u8(0); }
+        #noinline function g(u32 x) -> u32 { return ((x - u32(0)) + u32(0)) | u32(0); }
+        #noinline function wraps(u8 x) -> u32 { const u8 y = x + u8(1); return u32(y | u8(0)); }
+        function main() -> int {
+            int bad = 0;
+            for 0..256 : v { if (f(u8(v)) != u8(v)) { ++bad; } }
+            if (g(u32(4294967295)) != u32(4294967295) || g(u32(7)) != u32(7)) { ++bad; }
+            if (wraps(u8(255)) != u32(0) || wraps(u8(127)) != u32(128)) { ++bad; }
+            return bad;
+        }
+    )";
+    requireRunsCleanNoLeak(src, 0);
+    requireConstPropRemoves(src, "f", {Op::OR_RR, Op::OR_RI, Op::XOR_RR, Op::XOR_RI}, 2);
+    requireConstPropRemoves(src, "g", {Op::SUB_RR, Op::SUB_RI, Op::ADD_RR, Op::ADD_RI, Op::OR_RR, Op::OR_RI}, 3);
+}
+
 // x * 0 and x & 0 are 0 whatever x is: each a constant after the pass, as LLVM's InstSimplify
 // folds them. Loop versioning's check computes a step times the IV's start, and a zero start
 // leaves `imul r, astep, 0` in the dispatch.

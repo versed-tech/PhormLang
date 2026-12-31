@@ -13,11 +13,18 @@
 #include <transphorm/cfg/cfg.h>
 #include <transphorm/cfg/cfg_debug.h>
 #include <transphorm/cfg/transforms/block_copy.h>
+#include <transphorm/cfg/transforms/live_range_split.h>   // insertOnSplitEdges
 #include <transphorm/cfg/transforms/loop_deletion.h>
+#include <transphorm/cfg/transforms/loop_invariance.h>    // loopEntryPred
 #include <transphorm/cfg/vreg_minter.h>
 
+#include <algorithm>
 #include <optional>
 #include <vector>
+
+Flag kSsaLoopRotatePreheader{"ssa-loop-rotate-preheader", FlagTier::Tuning, CacheImpact::ModuleOutput, true,
+    "ssa-loop-rotate: put a block between the entry guard and the rotated loop, which the passes that hoist out of a "
+    "loop or replace it need"};
 
 size_t maxCarriedForRotate() {
     static const size_t cap =
@@ -82,6 +89,24 @@ static const char* rotateDecline(const LoopInfo* L, int maxHeader, CFGBlock*& pr
     return blockCopyDecline(preheader, H, maxHeader);
 }
 
+// A block of its own on the edge from its guard into each loop headed by one of `headers`,
+// as LLVM's rotateLoop leaves it.
+void addPreheaders(CFG& cfg, AnalysisManager& am, const std::vector<BasicBlock*>& headers) {
+    am.getResult<LoopAnalysis>(cfg);
+    std::vector<EdgeInsertion> edges;
+    for (auto& Lp : cfg.loops) {
+        if (!Lp->header || std::find(headers.begin(), headers.end(), Lp->header->irBlock) == headers.end()) continue;
+        CFGBlock* guard = loopEntryPred(Lp.get());
+        if (guard && guard->successors.size() > 1)
+            edges.push_back(EdgeInsertion{ guard, Lp->header, {} });
+    }
+    if (edges.empty()) return;
+    const std::vector<CFGBlock*> made = insertOnSplitEdges(cfg, edges, "rot.preheader", "LoopRotate");
+    for (CFGBlock* b : made)
+        CFG_DEBUG_PRINT("LoopRotate", "%s: preheader %s\n", cfg.function->name.c_str(), blockId(b).c_str());
+    am.invalidate(ChangeKind::Cfg);
+}
+
 size_t rotateExitingHeaders(CFG& cfg, AnalysisManager& am) {
     if (!cfg.function) return 0;
     static const int maxHeader = kSsaLoopRotateMaxHeader.asInt();
@@ -106,6 +131,7 @@ size_t rotateExitingHeaders(CFG& cfg, AnalysisManager& am) {
     MentionIndex mentions(cfg);
     VRegMinter minter(cfg);
     size_t rotated = 0;
+    std::vector<BasicBlock*> newHeaders;
     for (BasicBlock* hdr : headers) {
         const LoopInfo* L = nullptr;
         for (auto& Lp : cfg.loops)
@@ -117,8 +143,12 @@ size_t rotateExitingHeaders(CFG& cfg, AnalysisManager& am) {
                             fname, blockId(L->header).c_str(), why);
             continue;
         }
+        for (CFGBlock* s : L->header->successors)
+            if (L->contains(s)) newHeaders.push_back(s->irBlock);
         copyBlockForPred(cfg, am, mentions, minter, preheader, L->header, ".rot", "LoopRotate");
         ++rotated;
     }
+    static const bool addsPreheader = kSsaLoopRotatePreheader.asBool();
+    if (addsPreheader) addPreheaders(cfg, am, newHeaders);
     return rotated;
 }

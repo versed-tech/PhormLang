@@ -26,6 +26,16 @@ Instruction vcmpk(Op op, VReg kd, VReg a, VReg b, uint8_t size, int64_t pred);
 // `scalar` (an XMM value) in every lane of `rd`, at rd's width: doubles or floats.
 Instruction broadcastInto(VReg rd, VReg scalar, bool f64);
 
+// The packed form of integer op `rr` (ADD_RR, SUB_RR, IMUL_RR, AND_RR, OR_RR, XOR_RR) over
+// `laneBytes`-byte lanes (1, 2, 4 or 8). OpRegistry::NOP for another op, and for a multiply of bytes
+// or qwords (AVX2 has neither).
+Op packedIntOf(Op rr, int laneBytes);
+
+// The packed compares of `laneBytes`-byte integer lanes (1, 2, 4 or 8) into a vector of masks:
+// equal, and signed greater.
+Op packedCmpEqOf(int laneBytes);
+Op packedCmpGtOf(int laneBytes);
+
 // The packed shift by imm8 that scalar shift `scalarShift` (SHL_RI, SHR_RI or SAR_RI) is over
 // `laneBytes`-byte lanes (2, 4 or 8): VPSLLW_RRI .. VPSRAD_RRI, the lane in the op and the vector
 // width the instruction's `size`. OpRegistry::NOP for an arithmetic qword shift (AVX2 has none)

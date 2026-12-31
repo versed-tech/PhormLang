@@ -32,6 +32,7 @@
 #pragma comment(lib, "psapi.lib")
 #else
 #include <signal.h>      // sigaction, sigaltstack, siginfo_t, SA_SIGINFO
+#include <sys/mman.h>    // mmap, munmap: a thread's alternate stack
 #include <execinfo.h>    // backtrace, backtrace_symbols_fd
 #include <ucontext.h>    // ucontext_t + mcontext gregs (REG_RIP, ...)
 #include <unistd.h>      // STDERR_FILENO, _exit
@@ -572,11 +573,31 @@ static void posixTerminateHandler() {
     std::abort();
 }
 
+#if defined(__linux__)
+// A thread's alternate signal stack, until the thread ends. Mapped, so that only a fault's report
+// touches its pages: as a thread_local array it was cleared at the start of every thread, those that
+// never install it included (17 page faults each).
+struct ThreadAltStack {
+    static constexpr size_t BYTES = 65536;
+    void* base = MAP_FAILED;
+
+    ~ThreadAltStack() {
+        if (base == MAP_FAILED) return;
+        stack_t now = {};
+        if (sigaltstack(nullptr, &now) == 0 && now.ss_sp == base) {   // not one put in its place since
+            stack_t off = {};
+            off.ss_flags = SS_DISABLE;
+            sigaltstack(&off, nullptr);
+        }
+        munmap(base, BYTES);
+    }
+};
+#endif
+
 void installThreadAltStack() {
 #if defined(__linux__)
-    // Per-thread 64 KiB alt stack, owned for the thread's lifetime. sigaltstack
-    // is per-thread; without this a worker's stack-corrupting fault has no stack
-    // to deliver the SA_ONSTACK handler on -> silent kill (no crash report).
+    // sigaltstack is per-thread; without this a worker's stack-corrupting fault has no
+    // stack to deliver the SA_ONSTACK handler on -> silent kill (no crash report).
     // Leave an EXISTING alt stack alone. ASan installs its own per thread
     // (use_sigaltstack=1 by default) and unmaps whatever is registered when the
     // thread exits -- so replacing it makes ASan try to free OUR buffer, which
@@ -589,11 +610,16 @@ void installThreadAltStack() {
         (cur.ss_flags & SS_DISABLE) == 0) {
         return;
     }
-    // Per-thread 64 KiB alt stack, owned for the thread's lifetime.
-    static thread_local char altStack[65536];
+    static thread_local ThreadAltStack own;
+    own.base = mmap(nullptr, ThreadAltStack::BYTES, PROT_READ | PROT_WRITE,
+                    MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (own.base == MAP_FAILED) {
+        crashPrintf("[CRASH] no memory for a thread's signal stack: a stack overflow on it will not be reported\n");
+        return;
+    }
     stack_t ss = {};
-    ss.ss_sp    = altStack;
-    ss.ss_size  = sizeof(altStack);
+    ss.ss_sp    = own.base;
+    ss.ss_size  = ThreadAltStack::BYTES;
     ss.ss_flags = 0;
     sigaltstack(&ss, nullptr);
 #endif

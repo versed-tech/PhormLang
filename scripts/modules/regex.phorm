@@ -34,6 +34,7 @@ import unicode_utf8;
 import unicode;   // CodepointSet, property_set, case_fold_simple, utf8_sequences (Unicode mode)
 import aho_corasick;   // a large alternation of literals (_alternation_literals)
 import simd_scan;      // memchr, memmem and its kernels, RARE_BYTE_RANK
+import needle_scan;    // memmem_triple, MemmemFinder, and the lines that hold a needle
 import bits;           // ctz: a match mask's lowest set bit
 #if (#defined(PROFILE_REGEX))
 import profile;   // gated: the engine slots compile in only under --define=PROFILE_REGEX
@@ -1704,14 +1705,11 @@ export struct Nfa {
     ByteClasses byte_classes;
 
     // The prefilter literal's RARE PAIR (memmem_rare_pair: offsets prefilter_rare1 <
-    // prefilter_rare2), which its scan filters on (_scan_prefilter_literal), and the pair broadcast
-    // for the unrolled kernel (memmem_avx).
-    // Populated once at hir_to_nfa time so the scan hot path just reads pointers
-    // (rebuilding per-call added ~26us / iter on dense-hit corpora).
-    u8<32> prefilter_first_bcast;
-    u8<32> prefilter_last_bcast;
+    // prefilter_rare2) and its next rarest byte (memmem_third_rare), which its scan filters on
+    // (_scan_prefilter_literal).
     size_t prefilter_rare1;
     size_t prefilter_rare2;
+    size_t prefilter_rare3;
 
     // FINGERPRINT prefilter (_build_fingerprint): the bytes a match can have at offsets 0..3,
     // as Teddy-4 tables (one bucket; lo0 hi0 .. lo3 hi3). Every match starts where its
@@ -1744,6 +1742,11 @@ export struct Nfa {
     // on hit-dense corpora the fast path also saves _engine_run_at per hit.
     bool pure_literal_pattern;
     string pure_literal_bytes;
+    bool is_text;   // the pattern is pure_literal_bytes, in either case or not, with no '\n' in it
+    // `^`, a repeated class and a text, and no more (_leading_text): the text, "" for any other
+    // pattern, and the class. leading_lines finds such a pattern's lines in one scan.
+    string leading_text;
+    LeadingRun leading_run;
     // Unicode mode at the pattern's top level: an empty match then never splits a
     // codepoint -- the search steps past it to the next scalar boundary.
     bool utf8_empty;
@@ -1906,6 +1909,11 @@ export struct Nfa {
     u8<16> alt_hi3;
     u8<4> alt_offs;   // the offsets the four tables classify (_choose_teddy_offsets)
     bool alt_tuned;   // alt_offs chosen from a haystack's byte counts (_alt_lit_tune)
+    // Two or three literals told apart by the bytes at two offsets (_choose_pairs): literal i's are
+    // alt_pairs[2 * i] at alt_pair_offs[0] and alt_pairs[2 * i + 1] at alt_pair_offs[1].
+    bool alt_paired;
+    u8<2> alt_pair_offs;
+    u8<6> alt_pairs;
 
     // Leftmost-first hazard : true when the pattern has an alternation
     // whose earlier (higher-priority) arm can match a proper PREFIX of a
@@ -2954,6 +2962,36 @@ function _hir_text_anchored(Hir* h) -> bool {
            h.nodes[first].body.Anchor.kind == ANCHOR_START_OF_STRING;
 }
 
+// The text of a pattern that is the start of a line, a class repeated by `*` or `+`, and that text,
+// with the class in `run`; "" for any other. What the class repeats takes all it can before the
+// text, which must then not begin with a byte of it: `^[a-z]*end` can match where the run goes on.
+function _leading_text(Hir* h, LeadingRun* run) -> string {
+    string text;
+    if (h.root < 0 || h.nodes[h.root].body.tag != HirBody::Concat) { return text; }
+    const int[] kids = h.nodes[h.root].body.Concat.kids;
+    if (len(kids) < 3) { return text; }
+    const HirBody* anchor = &h.nodes[kids[0]].body;
+    if (anchor.tag != HirBody::Anchor || anchor.Anchor.kind != ANCHOR_START_OF_LINE) { return text; }
+    const HirBody* repeated = &h.nodes[kids[1]].body;
+    const bool some = repeated.tag == HirBody::Plus;
+    if (!some && repeated.tag != HirBody::Star) { return text; }
+    const int child = some ? repeated.Plus.child : repeated.Star.child;
+    const u8 kind = h.nodes[child].body.tag;
+    if (kind != HirBody::Class && kind != HirBody::UClass) { return text; }
+    for 2..len(kids) : k {
+        const HirBody* body = &h.nodes[kids[k]].body;
+        if (body.tag != HirBody::Literal || body.Literal.byte == u8('\n')) { return ""; }
+        text << char(body.Literal.byte);
+    }
+    CharClass bytes;
+    _last_bytes(h, child, &bytes);
+    if (_class_test(&bytes, text[0])) { return ""; }
+    run.some = some;
+    for 0..128 : b { if (b != '\n' && _class_test(&bytes, u8(b))) { add_byte(run, u8(b)); } }
+    for 128..256 : b { if (_class_test(&bytes, u8(b))) { run.wide = true; } }
+    return text;
+}
+
 // The kind of the end anchor closing `h`'s top-level concatenation: ANCHOR_NONE_KIND when
 // none does, ANCHOR_SEVERAL_KIND when more than one.
 const u8 ANCHOR_NONE_KIND = 255;
@@ -3623,11 +3661,7 @@ function _has_lf_hazard(Hir* h) -> bool {
 // The fewest bytes a match must have for Teddy to look for it. Under four, the last offset is
 // classified again in the place of those missing, which a word list with one short word in it
 // (TODO|FIXME|XXX, if|for|while) is well worth.
-#if (#defined(TEDDY_ONE_LOAD))
-const size_t TEDDY_MIN_BYTES = 4;   // its offsets are four consecutive ones
-#else
 const size_t TEDDY_MIN_BYTES = 2;
-#endif
 
 // The four offsets a literal set's Teddy classifies, ascending, by the text's own byte
 // counts (`count`, _sample_byte_counts): of those inside the shortest literal (and the
@@ -3683,6 +3717,41 @@ function _alt_lit_tune(Nfa* nfa, char* input, size_t pos) -> void {
     nfa.alt_tuned = true;
     u64<256> count = _sample_byte_counts(input, pos);
     _alt_lit_set_offsets(nfa, &nfa.alt_literals, _choose_teddy_offsets(&nfa.alt_literals, &count));
+    nfa.alt_paired = _choose_pairs(nfa, &count);
+}
+
+// Bytes a place that has one of the pairs must be apart, by the counts, for the pairs to be searched:
+// each such place costs a look at the literals, a window a few cycles less than with the tables.
+const u64 PAIR_MIN_APART = 1024;
+
+// The two offsets at which the pairs of the literals' bytes are expected least often in the text of
+// `count` (_sample_byte_counts), and the pairs there, into the Nfa. False where there are more than
+// three literals or the pairs are common. An offset is at most the tables' farthest, whose reach
+// ends a search.
+function _choose_pairs(Nfa* nfa, u64<256>* count) -> bool {
+    const string[]* lits = &nfa.alt_literals;
+    const size_t words = len(*lits);
+    if (words < 2 || words > 3) { return false; }
+    const size_t offsets = nfa.alt_offs[3] + 1;
+    u64 least = ~u64(0);
+    for 0..offsets : first {
+        for first + 1..offsets : second {
+            u64 pairs = 0;
+            for *lits : l {
+                const u8* text = data(*l);
+                pairs += (*count)[text[first]] * (*count)[text[second]];
+            }
+            if (pairs >= least) { continue; }
+            least = pairs;
+            nfa.alt_pair_offs = [u8(first), u8(second)];
+        }
+    }
+    for *lits : l, i {
+        const u8* text = data(*l);
+        nfa.alt_pairs[2 * i] = text[nfa.alt_pair_offs[0]];
+        nfa.alt_pairs[2 * i + 1] = text[nfa.alt_pair_offs[1]];
+    }
+    return least <= FP_TUNE_BYTES * FP_TUNE_BYTES / PAIR_MIN_APART;
 }
 
 // The first four of `n` offsets, the last one repeated where there are fewer.
@@ -3698,22 +3767,6 @@ function _first_offsets(size_t n) -> u8<4> {
 function _four_rarest_offsets(u64[]* weight) -> u8<4> {
     size_t n = len(*weight);
     if (n <= 4) { return _first_offsets(n); }
-#if (#defined(TEDDY_ONE_LOAD))
-    // The one-load sweep shifts its three earlier bytes in from the chunk it loaded, so the
-    // four offsets are consecutive: the window of the lowest summed weight, ties to the earlier.
-    size_t best = 0;
-    u64 best_sum = 0;
-    for 0..n - 3 : w {
-        u64 sum = (*weight)[w] + (*weight)[w + 1] + (*weight)[w + 2] + (*weight)[w + 3];
-        if (w == 0 || sum < best_sum) {
-            best = w;
-            best_sum = sum;
-        }
-    }
-    u8<4> window;
-    for 0..4 : j { window[j] = u8(best + size_t(j)); }
-    return window;
-#else
     bool[] taken;
     resize(&taken, n);
     u8<4> offs;
@@ -3731,7 +3784,6 @@ function _four_rarest_offsets(u64[]* weight) -> u8<4> {
         }
     }
     return offs;
-#endif
 }
 
 // Build a PSHUFB classifier for "literal i has byte b at
@@ -3981,25 +4033,19 @@ export function hir_to_nfa(Hir* h) -> Nfa {
         _hir_is_prefilter_only(h, h.root, any_case_fold)) {
         nfa.pure_literal_pattern = true;
         nfa.pure_literal_bytes = lit;
+        nfa.is_text = len(lit) > 0 && memchr(data(&lit), len(lit), '\n') == len(lit);
     } else {
         nfa.pure_literal_pattern = false;
     }
-    // Populate the Mula broadcast buffers ONCE so the hot
-    // path just reads pointers (see the Nfa struct comment on
-    // `prefilter_first_bcast`).
+    nfa.leading_text = _leading_text(h, &nfa.leading_run);
+    // The bytes the literal's scan filters on, chosen once for all its searches.
     if (nfa.prefilter_enabled && len(lit) >= 1) {
         nfa.prefilter_rare1 = 0;
         nfa.prefilter_rare2 = len(lit) - 1;
+        nfa.prefilter_rare3 = 0;
         if (len(lit) >= 2) {
             memmem_rare_pair(data(lit), len(lit), &nfa.prefilter_rare1, &nfa.prefilter_rare2);
-        }
-        u8 first_b = lit[nfa.prefilter_rare1];
-        u8 last_b  = lit[nfa.prefilter_rare2];
-        // 32-wide : the kernel (memmem_avx) loads the full 32 bytes. Built ONCE here so no
-        // scan re-broadcasts.
-        for 0..32 : bi {
-            nfa.prefilter_first_bcast[bi] = first_b;
-            nfa.prefilter_last_bcast[bi]  = last_b;
+            nfa.prefilter_rare3 = memmem_third_rare(data(lit), len(lit), nfa.prefilter_rare1, nfa.prefilter_rare2);
         }
     }
 
@@ -4095,15 +4141,10 @@ export function hir_to_nfa(Hir* h) -> Nfa {
             if (shortest >= TEDDY_MIN_BYTES) {
                 // The first four bytes, until a haystack says which are rare (_alt_lit_tune).
                 if (_alt_lit_set_offsets(nfa, &alt_lits, _first_offsets(shortest))) {
-                    // The scanner uses a
-                    // single-block AVX2 Teddy-4 -- four classifier passes over
-                    // four offset loads (VPSHUFB per 128-lane) + AND-reduce +
-                    // VPMOVMSKB, register-resident across a 32-byte step-32
-                    // loop, tables held in ymm8..ymm15. No per-call heap. See
-                    // _alt_lit_scan below.
                     nfa.alt_lit_enabled = true;
                     nfa.alt_literals = alt_lits;
                     nfa.alt_tuned = false;
+                    nfa.alt_paired = false;
                 }
             }
         }
@@ -7685,35 +7726,8 @@ function _nfa_rejects(Nfa* nfa, char* input, size_t input_len) -> bool {
     return _nfa_literal_rejects(nfa, input, input_len) || _first_byte_rejects(nfa, input, input_len);
 }
 
-// Debug flag for the memmem Muła combined-block AVX2 path.
-// When true, each chunk emits an mfirst / mlast side-probe and prints
-// the mask compared against the AND-of-independent-scans. Left in the
-// source so an encoder regression on the VEX auto-SIB path surfaces via
-// `_MEMMEM_TRACE = true` without rewriting the debug scaffolding.
-const bool _MEMMEM_TRACE = false;
-
-// 16-byte broadcast of 0x0F, used inside _alt_lit_scan's #asm block
-// to mask the low nibble of each chunk byte. Module-scope const so
-// its address is a stable RIP-relative reference the loader keeps
-// live for the whole run.
-const u8<16> _TEDDY_NIB_MASK = [
-    u8(0x0F), u8(0x0F), u8(0x0F), u8(0x0F),
-    u8(0x0F), u8(0x0F), u8(0x0F), u8(0x0F),
-    u8(0x0F), u8(0x0F), u8(0x0F), u8(0x0F),
-    u8(0x0F), u8(0x0F), u8(0x0F), u8(0x0F),
-];
-
-// Teddy-4 alt-of-literals scanner. Four PSHUFB classifier
-// passes over the input (one per offset 0..3), ANDed byte-by-byte.
-// Each non-zero AND identifies which literal(s) might start there ;
-// memcmp confirms. Returns true with (out_pos, out_lit_len) on hit.
-//
-// Main SIMD path (`scan_len >= 32`) uses a single-chunk `#asm` inner
-// loop advancing by 13 bytes per chunk (chunk positions 13..15 have
-// no classifier data for offset 3, so the next chunk covers them).
-// No heap allocations ; all four classifiers live in XMM registers
-// across the AND-and-reduce. The verify path memcmps each candidate
-// literal.
+// The first of the pattern's alternate literals at or after `at`: true with its place and length
+// (_alt_lit_verify_scan, timed).
 function _alt_lit_scan(Nfa* nfa, char* input, size_t input_len,
                         size_t at, size_t* out_pos, size_t* out_lit_len) -> bool {
     u64 t0 = _prof_t0();
@@ -7747,7 +7761,7 @@ function _teddy_buckets(u8* tbl, u8* offs, u8* in, size_t p) -> u8 {
 
 // A scan's place: positions before `pos` are done; the candidates of the chunk at `base`
 // that are left are the bits of `mask`.
-export struct TeddyScan { size_t pos; size_t base; u32 mask; }
+export struct TeddyScan { size_t pos; size_t base; u64 mask; }
 
 function _teddy_scan_at(size_t from) -> TeddyScan {
     TeddyScan sc;
@@ -7757,255 +7771,69 @@ function _teddy_scan_at(size_t from) -> TeddyScan {
     return sc;
 }
 
-// The next candidate p (p + offs[3] < n) of the scan, or n. The AVX2 sweep loops inside
-// one #asm block over 32-byte chunks -- each loaded at the four offsets and classified by
-// that offset's tables, so no cross-lane shift -- leaving only on a chunk with a candidate
-// or exhaustion; that chunk's candidates are then handed out bit by bit, and positions
-// too close to the end for the chunk's farthest load go scalar.
+// The candidates of the first window of `step` positions, from *pos on, that has any, as a mask whose
+// bit k is the new *pos + k; 0 when no window has. `step` is a constant, 32 or 64: the mask is built
+// a vector at a time (the mask-build idiom's table lookup, which needs the tables in this frame).
+// The last window ends at the last position whose four bytes are in the input, over positions done
+// already. *pos + offs[3] < n and step + offs[3] <= n.
+#inline function _teddy_sweep(u8* tbl, u8* offs, u8* in, size_t n, size_t* pos, size_t step) -> u64 {
+    u8<128> t = noinit;
+    memcpy(&t[0], tbl, 128);
+    const u8* at0 = in +@ offs[0], at1 = in +@ offs[1], at2 = in +@ offs[2], at3 = in +@ offs[3];
+    const size_t end = n - offs[3], last = end - step;
+    size_t p = *pos;
+    while (p < end) {
+        const size_t from = p < last ? p : last;
+        u64 mask = 0;
+        for 0..step : k {
+            const u8 b0 = at0[from + k], b1 = at1[from + k], b2 = at2[from + k], b3 = at3[from + k];
+            const u8 c = t[b0 & 15] & t[16 + (b0 >> 4)] & t[32 + (b1 & 15)] & t[48 + (b1 >> 4)] &
+                         t[64 + (b2 & 15)] & t[80 + (b2 >> 4)] & t[96 + (b3 & 15)] & t[112 + (b3 >> 4)];
+            if (c != 0) { mask |= u64(1) << k; }
+        }
+        mask >>= p - from;
+        if (mask != 0) {
+            *pos = p;
+            return mask;
+        }
+        p = from + step;
+    }
+    return 0;
+}
+
+// The next candidate p (p + offs[3] < n) of the scan, or n: a window's candidates are handed out
+// bit by bit.
 function _teddy_next(u8* tbl, u8* offs, char* input, size_t n, TeddyScan* sc) -> size_t {
-    u8* in = input;
-    size_t span = 32 + offs[3];   // bytes a chunk's loads reach
-#if (#defined(TEDDY_ONE_LOAD))
-    if (offs[1] != offs[0] + 1 || offs[2] != offs[0] + 2 || offs[3] != offs[0] + 3) {
-        panic("_teddy_next: the one-load sweep needs four consecutive offsets");
+    if (sc.mask == 0) {
+        const size_t reach = offs[3];
+        if (sc.pos + reach >= n) { return n; }
+        u8* in = input;
+        if (n < 32 + reach) {
+            // An input shorter than a window's reach: a short line. The first classifier first:
+            // most positions fail it, and then cost two loads, not eight.
+            const size_t o0 = offs[0];
+            while (sc.pos + reach < n) {
+                const size_t p = sc.pos;
+                ++sc.pos;
+                const u8 b0 = in[p + o0];
+                if ((tbl[b0 & 15] & tbl[16 + (b0 >> 4)]) == 0) { continue; }
+                if (_teddy_buckets(tbl, offs, in, p) != 0) { return p; }
+            }
+            return n;
+        }
+        const size_t step = n >= 64 + reach ? 64 : 32;
+        size_t base = sc.pos;
+        sc.mask = step == 64 ? _teddy_sweep(tbl, offs, in, n, &base, 64) : _teddy_sweep(tbl, offs, in, n, &base, 32);
+        if (sc.mask == 0) {
+            sc.pos = n;
+            return n;
+        }
+        sc.base = base;
+        sc.pos = base + step;
     }
-#endif
-    while (true) {
-        if (sc.mask != 0) {
-            int bit = int(ctz(sc.mask));
-            sc.mask &= sc.mask - 1;
-            return sc.base + bit;
-        }
-#if (#defined(TEDDY_ONE_LOAD))
-        if (sc.pos + span <= n && sc.pos + size_t(offs[3]) < 32) {
-            // Too near the haystack's start for the chunk before to load: one position.
-            size_t p = sc.pos;
-            ++sc.pos;
-            if (_teddy_buckets(tbl, offs, in, p) != 0) { return p; }
-            continue;
-        }
-        const size_t room = span + 32;   // and the chunk before
-#else
-        const size_t room = span;
-#endif
-        // Too few bytes left for a chunk: the last one that fits, its positions before `pos` done.
-        size_t from = sc.pos;
-        u32 fresh = 0xFFFFFFFF;
-        if (from + span > n && n >= room && from + offs[3] < n) {
-            from = n - span;
-            fresh = fresh << u32(sc.pos - from);
-        }
-        if (from + span <= n) {
-#if (#defined(TEDDY_ONE_LOAD))
-            // ONE load a chunk: the 32 bytes at p + offs[3] for candidates p .. p + 31,
-            // classified by the last offset's tables; the bytes at offs[2], offs[1], offs[0]
-            // are that chunk shifted 1, 2, 3 bytes, the shifted-in bytes coming from the
-            // chunk before (VPERM2I128 pairs its high half with this one's low half, VPALIGNR
-            // shifts across both lanes). So bit j is still candidate p + j, and nothing
-            // loads across a chunk's cache lines but the one unaligned load.
-            u64 mask = 0;
-            size_t stop = 0;
-            u8* start = in +@ (from + size_t(offs[3]));      // the first chunk's last-offset byte
-            u8* limit_ptr = in +@ (n - 32);                  // the last chunk that fits
-            #asm out(rax, mask),
-                 out(r11, stop),
-                 in(rcx, start),
-                 in(rdx, limit_ptr),
-                 in(r8,  tbl),
-                 clobber(r10, xmm0, xmm1, xmm2, xmm3, xmm4, xmm5, xmm6, xmm7,
-                         xmm8, xmm9, xmm10, xmm11, xmm12, xmm13, xmm14, xmm15)
-            {
-                MOV    r10d, 15;                 // 0x0F nib mask -> ymm7
-                MOVD   xmm7, r10d;
-                VPBROADCASTB ymm7, xmm7;
-                VBROADCASTI128 ymm8,  [r8 + 0];   // lo0 (16B splat to both lanes)
-                VBROADCASTI128 ymm9,  [r8 + 16];  // hi0
-                VBROADCASTI128 ymm10, [r8 + 32];  // lo1
-                VBROADCASTI128 ymm11, [r8 + 48];  // hi1
-                VBROADCASTI128 ymm12, [r8 + 64];  // lo2
-                VBROADCASTI128 ymm13, [r8 + 80];  // hi2
-                VBROADCASTI128 ymm14, [r8 + 96];  // lo3
-                VBROADCASTI128 ymm15, [r8 + 112]; // hi3
-                VMOVDQU ymm5, [rcx - 32];         // the chunk before the first
-
-              sweep:
-                CMP  rcx, rdx;                   // cur vs last-valid-chunk ptr
-                JA   exhausted;
-                VMOVDQU ymm0, [rcx];             // the chunk: offs[3]'s bytes
-                VPERM2I128 ymm6, ymm5, ymm0, 0x21;   // the previous high half : this low half
-                // offs[3] : the chunk itself, by class3
-                VPAND   ymm2, ymm0, ymm7;
-                VPSRLW  ymm3, ymm0, 4;
-                VPAND   ymm3, ymm3, ymm7;
-                VPSHUFB ymm2, ymm14, ymm2;
-                VPSHUFB ymm3, ymm15, ymm3;
-                VPAND   ymm4, ymm2, ymm3;        // fp accumulator
-                // offs[2] : one byte back, by class2
-                VPALIGNR ymm1, ymm0, ymm6, 15;
-                VPAND   ymm2, ymm1, ymm7;
-                VPSRLW  ymm3, ymm1, 4;
-                VPAND   ymm3, ymm3, ymm7;
-                VPSHUFB ymm2, ymm12, ymm2;
-                VPSHUFB ymm3, ymm13, ymm3;
-                VPAND   ymm2, ymm2, ymm3;
-                VPAND   ymm4, ymm4, ymm2;
-                // offs[1] : two bytes back, by class1
-                VPALIGNR ymm1, ymm0, ymm6, 14;
-                VPAND   ymm2, ymm1, ymm7;
-                VPSRLW  ymm3, ymm1, 4;
-                VPAND   ymm3, ymm3, ymm7;
-                VPSHUFB ymm2, ymm10, ymm2;
-                VPSHUFB ymm3, ymm11, ymm3;
-                VPAND   ymm2, ymm2, ymm3;
-                VPAND   ymm4, ymm4, ymm2;
-                // offs[0] : three bytes back, by class0
-                VPALIGNR ymm1, ymm0, ymm6, 13;
-                VPAND   ymm2, ymm1, ymm7;
-                VPSRLW  ymm3, ymm1, 4;
-                VPAND   ymm3, ymm3, ymm7;
-                VPSHUFB ymm2, ymm8, ymm2;
-                VPSHUFB ymm3, ymm9, ymm3;
-                VPAND   ymm2, ymm2, ymm3;
-                VPAND   ymm4, ymm4, ymm2;
-                VMOVDQU ymm5, ymm0;              // this chunk is the next one's previous
-                // reduce : bit set = candidate (fp != 0)
-                VPXOR    ymm1, ymm1, ymm1;
-                VPCMPEQB ymm4, ymm4, ymm1;       // 0xFF where fp == 0
-                VPMOVMSKB r10d, ymm4;            // bit set where fp == 0
-                NOT    r10d;                     // invert : bit set = candidate
-                TEST   r10d, r10d;
-                JNE    found;
-                ADD  rcx, 32;
-                JMP  sweep;
-
-              found:
-                MOV  eax, r10d;
-                MOV  r11, rcx;                   // where it stopped
-                JMP  done;
-
-              exhausted:
-                XOR  eax, eax;                   // mask = 0 : swept to the end
-                MOV  r11, rcx;
-
-              done:
-                VZEROUPPER;
-            }
-#else
-            // The registers are all caller-saved (r12-r15 as the offsets cost the
-            // fingerprint's per-jump calls 4-12%): the first offset is folded into the
-            // chunk pointer, the other three are relative to it (r9, rax, r11), the mask
-            // is built in r10, and the block hands back where it stopped, not a delta.
-            u64 mask = 0;
-            size_t stop = 0;
-            size_t o0 = offs[0];
-            u8* start = in +@ (from + o0);           // the first chunk's offset-0 byte
-            u8* limit_ptr = in +@ (n - span + o0);   // the last such byte whose loads fit
-            #asm out(rax, mask),
-                 out(r11, stop),
-                 in(rcx, start),
-                 in(rdx, limit_ptr),
-                 in(r8,  tbl),
-                 in(r9,  offs[1] - o0),
-                 in(rax, offs[2] - o0),
-                 in(r11, offs[3] - o0),
-                 clobber(r10, xmm0, xmm1, xmm2, xmm3, xmm4, xmm5, xmm6, xmm7,
-                         xmm8, xmm9, xmm10, xmm11, xmm12, xmm13, xmm14, xmm15)
-            {
-                MOV    r10d, 15;                 // 0x0F nib mask -> ymm7
-                MOVD   xmm7, r10d;
-                VPBROADCASTB ymm7, xmm7;
-                VBROADCASTI128 ymm8,  [r8 + 0];   // lo0 (16B splat to both lanes)
-                VBROADCASTI128 ymm9,  [r8 + 16];  // hi0
-                VBROADCASTI128 ymm10, [r8 + 32];  // lo1
-                VBROADCASTI128 ymm11, [r8 + 48];  // hi1
-                VBROADCASTI128 ymm12, [r8 + 64];  // lo2
-                VBROADCASTI128 ymm13, [r8 + 80];  // hi2
-                VBROADCASTI128 ymm14, [r8 + 96];  // lo3
-                VBROADCASTI128 ymm15, [r8 + 112]; // hi3
-
-              sweep:
-                CMP  rcx, rdx;                   // cur vs last-valid-chunk ptr
-                JA   exhausted;
-                // fp0 : classify chunk[cur..] (offs[0], folded in) by class0
-                VMOVDQU ymm0, [rcx];
-                VPAND   ymm1, ymm0, ymm7;        // lo_nib
-                VPSRLW  ymm0, ymm0, 4;
-                VPAND   ymm2, ymm0, ymm7;        // hi_nib
-                VPSHUFB ymm3, ymm8, ymm1;
-                VPSHUFB ymm4, ymm9, ymm2;
-                VPAND   ymm6, ymm3, ymm4;        // fp accumulator
-                // fp1 : chunk[cur + offs[1] - offs[0]..] by class1
-                VMOVDQU ymm0, [rcx + r9];
-                VPAND   ymm1, ymm0, ymm7;
-                VPSRLW  ymm0, ymm0, 4;
-                VPAND   ymm2, ymm0, ymm7;
-                VPSHUFB ymm3, ymm10, ymm1;
-                VPSHUFB ymm4, ymm11, ymm2;
-                VPAND   ymm3, ymm3, ymm4;
-                VPAND   ymm6, ymm6, ymm3;
-                // fp2 : chunk[cur + offs[2] - offs[0]..] by class2
-                VMOVDQU ymm0, [rcx + rax];
-                VPAND   ymm1, ymm0, ymm7;
-                VPSRLW  ymm0, ymm0, 4;
-                VPAND   ymm2, ymm0, ymm7;
-                VPSHUFB ymm3, ymm12, ymm1;
-                VPSHUFB ymm4, ymm13, ymm2;
-                VPAND   ymm3, ymm3, ymm4;
-                VPAND   ymm6, ymm6, ymm3;
-                // fp3 : chunk[cur + offs[3] - offs[0]..] by class3
-                VMOVDQU ymm0, [rcx + r11];
-                VPAND   ymm1, ymm0, ymm7;
-                VPSRLW  ymm0, ymm0, 4;
-                VPAND   ymm2, ymm0, ymm7;
-                VPSHUFB ymm3, ymm14, ymm1;
-                VPSHUFB ymm4, ymm15, ymm2;
-                VPAND   ymm3, ymm3, ymm4;
-                VPAND   ymm6, ymm6, ymm3;
-                // reduce : all 32 positions valid ; bit set = candidate (fp != 0)
-                VPXOR    ymm5, ymm5, ymm5;
-                VPCMPEQB ymm6, ymm6, ymm5;       // 0xFF where fp == 0
-                VPMOVMSKB r10d, ymm6;            // bit set where fp == 0
-                NOT    r10d;                     // invert : bit set = candidate
-                TEST   r10d, r10d;
-                JNE    found;
-                ADD  rcx, 32;
-                JMP  sweep;
-
-              found:
-                MOV  eax, r10d;                  // the offsets are done with: the mask
-                MOV  r11, rcx;                   // where it stopped
-                JMP  done;
-
-              exhausted:
-                XOR  eax, eax;                   // mask = 0 : swept to the end
-                MOV  r11, rcx;
-
-              done:
-                VZEROUPPER;
-            }
-#endif
-            size_t delta = stop - bit_cast<size_t>(start);   // stop: an address, from the asm
-            if (mask == 0) {
-                sc.pos = from + delta;           // past the last full chunk: the tail
-            } else {
-                sc.base = from + delta;
-                sc.mask = u32(mask) & fresh;
-                sc.pos = sc.base + 32;
-            }
-            continue;
-        }
-        // An input shorter than a chunk's reach: a short line. The first classifier first:
-        // most positions fail it, and then cost two loads, not eight.
-        size_t o0 = offs[0];
-        while (sc.pos + offs[3] < n) {
-            size_t p = sc.pos;
-            ++sc.pos;
-            u8 b0 = in[p + o0];
-            if ((tbl[int(b0 & u8(0x0f))] & tbl[16 + (b0 >> 4)]) == 0) { continue; }
-            if (_teddy_buckets(tbl, offs, in, p) != 0) { return p; }
-        }
-        return n;
-    }
+    const size_t bit = ctz(sc.mask);
+    sc.mask &= sc.mask - 1;
+    return sc.base + bit;
 }
 
 // The fingerprint prefilter's probation (LazyDfa.prefilter).
@@ -8253,6 +8081,52 @@ function _fp_tune(Nfa* nfa, char* input, size_t input_len, size_t pos) -> void {
     _fp_set_offsets(nfa, _four_rarest_offsets(&weight));
 }
 
+// Bit k where one of the first `words` pairs of bytes, a constant, stands at at0[from + k], at1[from + k].
+#inline function _pair_window(const u8* at0, const u8* at1, size_t from, const u8<6> pairs, int words) -> u64 {
+    const u8 a0 = pairs[0], a1 = pairs[1], b0 = pairs[2], b1 = pairs[3], c0 = pairs[4], c1 = pairs[5];
+    u64 mask = 0;
+    for 0..64 : k {
+        const u8 x = at0[from + k], y = at1[from + k];
+        if ((x == a0 && y == a1) || (x == b0 && y == b1) || (words == 3 && x == c0 && y == c1)) {
+            mask |= u64(1) << k;
+        }
+    }
+    return mask;
+}
+
+// _teddy_sweep in windows of 64 for the places where a literal's pair of bytes stands (_choose_pairs).
+// `words`, a constant, is how many literals there are. *pos + reach < n and 64 + reach <= n.
+// The step is constant, which lets the compiler test several windows at once; the last window
+// overlaps the one before it.
+#inline function _pair_sweep(const Nfa* nfa, const u8* in, size_t n, size_t* pos, int words) -> u64 {
+    const u8* at0 = in +@ nfa.alt_pair_offs[0], at1 = in +@ nfa.alt_pair_offs[1];
+    const size_t end = n - nfa.alt_offs[3];
+    size_t p = *pos;
+    while (p + 64 <= end) {
+        const u64 mask = _pair_window(at0, at1, p, nfa.alt_pairs, words);
+        if (mask != 0) {
+            *pos = p;
+            return mask;
+        }
+        p += 64;
+    }
+    if (p >= end) { return 0; }
+    *pos = p;
+    return _pair_window(at0, at1, end - 64, nfa.alt_pairs, words) >> (p + 64 - end);
+}
+
+// The next place at which a literal may stand, or n (_teddy_next).
+function _alt_next(Nfa* nfa, char* input, size_t n, TeddyScan* sc) -> size_t {
+    const size_t reach = nfa.alt_offs[3];
+    if (sc.mask == 0 && nfa.alt_paired && sc.pos + reach < n && n >= 64 + reach) {
+        size_t base = sc.pos;
+        sc.mask = len(nfa.alt_literals) == 2 ? _pair_sweep(nfa, input, n, &base, 2) : _pair_sweep(nfa, input, n, &base, 3);
+        sc.base = base;
+        sc.pos = sc.mask == 0 ? n : base + 64;
+    }
+    return _teddy_next(&nfa.alt_lo0[0], &nfa.alt_offs[0], input, n, sc);
+}
+
 // The length of the literal standing at candidate `p`, or 0.
 function _alt_lit_at(Nfa* nfa, char* input, size_t n, size_t p) -> size_t {
     const u8 c = _teddy_buckets(&nfa.alt_lo0[0], &nfa.alt_offs[0], input, p);
@@ -8271,7 +8145,7 @@ function _alt_lit_count_lines(Nfa* nfa, char* d, size_t n) -> size_t {
     size_t count = 0;
     TeddyScan sc = _teddy_scan_at(0);
     while (true) {
-        const size_t p = _teddy_next(&nfa.alt_lo0[0], &nfa.alt_offs[0], d, n, &sc);
+        const size_t p = _alt_next(nfa, d, n, &sc);
         if (p >= n) { return count; }
         const size_t m = _alt_lit_at(nfa, d, n, p);
         if (m == 0) { continue; }
@@ -8288,10 +8162,9 @@ function _alt_lit_count_lines(Nfa* nfa, char* d, size_t n) -> size_t {
 function _alt_lit_verify_scan(Nfa* nfa, char* input, size_t input_len,
                               size_t at, size_t* out_pos, size_t* out_lit_len) -> bool {
     if (!nfa.alt_tuned && input_len - at >= FP_TUNE_BYTES) { _alt_lit_tune(nfa, input, at); }
-    u8* tbl = &nfa.alt_lo0[0];          // 8 x 16B tables, contiguous
     TeddyScan sc = _teddy_scan_at(at);
     while (true) {
-        size_t p = _teddy_next(tbl, &nfa.alt_offs[0], input, input_len, &sc);
+        const size_t p = _alt_next(nfa, input, input_len, &sc);
         if (p >= input_len) { break; }
         const size_t m = _alt_lit_at(nfa, input, input_len, p);
         if (m != 0) {
@@ -10174,7 +10047,7 @@ function _scan_for_literal(char* data_, size_t n, size_t start,
 
 // Nib mask used by `_scan_for_letter_ci_asm`. Module-scope
 // const so its address is a stable RIP-relative reference the loader
-// keeps live for the whole run (same shape as `_TEDDY_NIB_MASK`).
+// keeps live for the whole run.
 // Not a nib-mask per se -- it's a 16-byte scratch we
 // PSHUFB xmm0, [zero_bcast] to broadcast one byte across all lanes.
 const u8<16> _CI_ZERO_BCAST = [
@@ -10315,17 +10188,9 @@ function _scan_prefilter(Nfa* nfa, char* data_, size_t n, size_t pos) -> size_t 
     return hit;
 }
 
-// How far _scan_prefilter_literal looks with its own loop, which starts at once, before the
-// unrolled kernel (memmem_avx), which saves registers and sets up its tiers first, is worth its
-// start.
-const size_t NEAR_BYTES = 2048;
-
-// One function from the Nfa to the loop: a pattern with many matches comes through once for
-// each, and between matches the calls and their arguments cost as much as a short scan.
-//
-// A literal of 4 to 16 bytes is filtered on its RARE PAIR (memmem_rare_pair), 32 positions at a
-// time, and compared whole where both bytes stand: the first byte alone is often a common one
-// (`h` of `http`, 5% of English prose).
+// _scan_prefilter without its profile. The literal is filtered on its rarest bytes, 64 positions at a
+// time, and compared whole where they stand: the first byte alone is often a common one (`h` of
+// `http`, 5% of English prose).
 function _scan_prefilter_literal(Nfa* nfa, u8* data_, size_t n, size_t pos) -> size_t {
     u8* needle = data(nfa.prefilter_literal);
     const size_t m = len(nfa.prefilter_literal);
@@ -10339,45 +10204,8 @@ function _scan_prefilter_literal(Nfa* nfa, u8* data_, size_t n, size_t pos) -> s
     const size_t o1 = nfa.prefilter_rare1;
     const size_t o2 = nfa.prefilter_rare2;
     const size_t last = n - m;   // the last position the literal fits at
-    if (m < 4 || m > 16 || last - pos < 31) { return memmem_pair(data_, n, pos, needle, m, o1, o2); }
-
-    const size_t span = o2 - o1 + 1;
-    const u8 rare1 = needle[o1];
-    const u8 rare2 = needle[o2];
-    const bool near = last - pos <= NEAR_BYTES;
-    const size_t last_step = (near ? last : pos + NEAR_BYTES) - 31;
-    size_t i = pos;
-    while (true) {
-        size_t mask = pair_mask(data_ +@ o1, i, span, rare1, rare2);
-        // Nearly every step finds nothing: those in a loop of their own, two at a time, for in the
-        // outer loop each would jump around the comparison below. A hit in either leaves both
-        // steps' masks, from i.
-        while (mask == 0 && i + 64 <= last_step) {
-            mask = pair_mask(data_ +@ o1, i + 32, span, rare1, rare2)
-                 | (pair_mask(data_ +@ o1, i + 64, span, rare1, rare2) << 32);
-            i += mask == 0 ? 64 : 32;
-        }
-        while (mask != 0) {
-            const size_t cand = i + ctz(mask);
-            if (memmem_whole_at(data_ +@ cand, needle, m, 0, 0)) { return cand; }
-            mask &= mask - 1;
-        }
-        i += 32;
-        if (i > last_step) {
-            if (i >= last_step + 32) { break; }
-            i = last_step;   // the last step, over some positions the one before it found nothing at
-        }
-    }
-    if (near) { return n; }
-
-    // The kernel looks for needle[o1..o2] and verifies the bytes around it.
-    // It starts up to 31 positions early, on a 32-byte boundary: off one, half of its loads cross
-    // a cache line, 13 to 16% slower over a long text.
-    const size_t from = last_step + 32 - (bit_cast<u64>(data_ +@ (last_step + o1)) & 31);
-    const size_t rest = last - from + span;
-    const size_t off = memmem_avx(data_ +@ (from + o1), rest, needle +@ o1, span, &nfa.prefilter_first_bcast[0],
-                                  &nfa.prefilter_last_bcast[0], o1, m - 1 - o2);
-    return off < rest ? from + off : n;
+    if (last < TRIPLE_MIN) { return memmem_pair(data_, n, pos, needle, m, o1, o2); }
+    return memmem_triple(data_, n, pos, needle, m, o1, o2, nfa.prefilter_rare3);
 }
 
 // Line-anchored candidate generator (shared by match / find /
@@ -12329,25 +12157,67 @@ export function find_span_at_bytes(char* subject, size_t n, size_t from, Re r, C
     return _find_at(&r, subject, n, from, 0, out, cache);
 }
 
-// Whether the pattern is one text, in either case or not, with no '\n' in it: text_lines takes it.
-export function is_text(const Re* r) -> bool {
-    const string_view whole = r._nfa.pure_literal_bytes;
-    return len(whole) > 0 && memchr(data(&whole), len(whole), '\n') == len(whole);
+// Whether the pattern's lines are found by one scan for them, with no search for each: scan_lines
+// takes it. So are those of a text, and of a text after the bytes of a class that start a line.
+export function has_line_scan(const Re* r) -> bool {
+    return r._nfa.is_text || len(r._nfa.leading_text) > 0;
 }
 
 // The first `most` lines of the `n` bytes at `subject`, which start at the start of a line, that hold
-// the pattern's text (is_text), into `found` unless null; how many.
-export function text_lines(const char* subject, size_t n, const Re* r, size_t most, HoldingLine* found) -> size_t {
-    const string_view whole = r._nfa.pure_literal_bytes;
-    return lines_holding(subject, n, data(&whole), len(whole), r._nfa.prefilter_rare1, r._nfa.prefilter_rare2,
-                         r._nfa.prefilter_case_insensitive, most, found);
+// a match of a pattern with a line scan, into `found`; how many. `newlines` unless null: the lines
+// are numbered on from it, and it becomes the number of the line after the last one found.
+export function scan_lines(char* subject, size_t n, Re r, size_t most, HoldingLine* found, size_t* newlines) -> size_t {
+    if (r._nfa.is_text) {
+        const string_view whole = r._nfa.pure_literal_bytes;
+        return lines_holding(subject, n, data(&whole), len(whole), r._nfa.prefilter_rare1, r._nfa.prefilter_rare2,
+                             r._nfa.prefilter_case_insensitive, most, found, newlines);
+    }
+    return _leading_lines(subject, n, r, most, found, newlines);
+}
+
+// scan_lines for a text after the bytes of a class that start a line; `found` null: they are counted,
+// all of them. A line where the class may go on with a byte from 0x80 up is matched by itself.
+function _leading_lines(char* subject, size_t n, Re r, size_t most, HoldingLine* found, size_t* newlines) -> size_t {
+    const string_view text = r._nfa.leading_text;
+    if (len(text) == 0) { panic("scan_lines: the pattern has no line scan (has_line_scan)"); }
+    const size_t asked = newlines !=@ null ? *newlines : 0;
+    size_t count = 0, at = 0;
+    while (at < n && count < most) {
+        HoldingLine* next = null;
+        if (found !=@ null) { next =@ found +@ count; }
+        const size_t some = leading_lines(subject, n, &at, &r._nfa.leading_run, data(&text), len(text),
+                                          most - count, next, newlines);
+        count += some;
+        if (at >= n || count >= most) { break; }
+        const size_t stop = at + memchr(subject +@ at, n - at, '\n');
+        if (match_bytes(subject +@ at, stop - at, r)) {
+            if (found !=@ null) {
+                HoldingLine* line = found +@ count;
+                line.start = at;
+                line.stop = stop;
+                line.number = newlines !=@ null ? *newlines : 0;
+                line.skip = 0;
+            }
+            ++count;
+        }
+        if (newlines !=@ null && stop < n) { ++*newlines; }
+        at = stop + 1;
+    }
+    if (newlines !=@ null) { *newlines = count > 0 ? newlines_after(found +@ (count - 1), n) : asked; }
+    return count;
 }
 
 // How many lines of the `n` bytes at `subject`, which start at the start of a line, hold a match
-// within them. A pattern that is one literal is counted in one scan; any other steps through the
-// matches, on from the next line after each. `out` and `cache` are find_span_at_bytes', for scratch.
+// within them. A pattern with a line scan (has_line_scan), or that is a few words, is counted in one;
+// any other steps through the matches, on from the next line after each. `out` and `cache` are
+// find_span_at_bytes', for scratch.
 export function count_lines_bytes(char* subject, size_t n, Re r, CaptureSet* out, ReCache* cache) -> size_t {
-    if (is_text(&r)) { return text_lines(subject, n, &r, NPOS, null); }
+    if (r._nfa.is_text) {
+        const string_view whole = r._nfa.pure_literal_bytes;
+        return count_lines_holding(subject, n, data(&whole), len(whole), r._nfa.prefilter_rare1,
+                                   r._nfa.prefilter_rare2, r._nfa.prefilter_case_insensitive);
+    }
+    if (len(r._nfa.leading_text) > 0) { return _leading_lines(subject, n, r, NPOS, null, null); }
     if (_select_engine(&r, false) == EngineKind::AltLit) {
         bool within = true;   // no literal runs over a line's end
         for r._nfa.alt_literals : lit { within = within && memchr(data(*lit), len(*lit), '\n') == len(*lit); }

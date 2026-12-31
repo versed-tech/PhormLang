@@ -23,6 +23,7 @@
 #include <transphorm/mem_operand.h>
 #include <transphorm/op_registry.h>
 #include <transphorm/phorm_runtime.h>
+#include <transphorm/target_isa.h>
 
 #include <transphorm/cfg/cfg.h>
 #include <transphorm/cfg/vreg_minter.h>
@@ -684,8 +685,16 @@ TEST_CASE("Vector values: regex's batch scan holds its broadcasts in registers (
 // root may be `vporq` (its sources in 16..31; the movemask's own source is below 16 either way).
 struct WideLoop { std::string block, latch; };
 
+// A scan's own blocks: a listing's without the loop vectorizer's (`vec.*`), which are the
+// windows of the needle's comparison behind the scan.
+std::vector<ListingBlock> scanBlocks(const std::string& body) {
+    std::vector<ListingBlock> blocks = listingBlocks(body);
+    std::erase_if(blocks, [](const ListingBlock& b) { return b.label.starts_with("vec."); });
+    return blocks;
+}
+
 static std::vector<WideLoop> wideLoops(const std::string& body, int level) {
-    const std::vector<ListingBlock> blocks = listingBlocks(body);
+    const std::vector<ListingBlock> blocks = scanBlocks(body);
     std::vector<WideLoop> out;
     for (size_t b = 0; b < blocks.size(); ++b) {
         const std::string& text = blocks[b].text;
@@ -904,7 +913,7 @@ void rareHitScanAt(int level) {
     if (body.empty()) return;
     UNSCOPED_INFO(body);
     size_t windows = 0;
-    for (const ListingBlock& b : listingBlocks(body)) {
+    for (const ListingBlock& b : scanBlocks(body)) {
         const size_t at = b.text.find("vpmovmskb");
         if (at == std::string::npos) continue;
         ++windows;
@@ -1005,6 +1014,211 @@ TEST_CASE("Vector values: a mask of bytes' high bits is one compare against zero
     CHECK(countOf(highBody, "vpmovmskb") == 1);
     CHECK(countOf(lowBody, "vpcmpgtb") == 1);
     CHECK(countOf(lowBody, "vpmovmskb") == 1);
+}
+
+TEST_CASE("Vector values: a mask of 64 bytes is one 64-byte compare a term, or two halves",
+          "[vector][codegen][jit]") {
+    // Where the target's vectors are 512 bits each term compares 64 bytes into a k mask, and the
+    // masks' AND moves to the register whole; elsewhere the window is two halves of 32 bytes. The
+    // loop testing eight windows at once (wide scan) ORs the halves of all of them as vectors, and
+    // moves one mask.
+    if (legacyAllocator()) { SUCCEED("vector values are the SSA allocator's (legacy refuses them)"); return; }
+    const std::string src = R"(
+        #noinline function first_pair(const u8* p, size_t n, u8 a, u8 b) -> size_t {
+            size_t i = 0;
+            while (i + 66 <= n) {
+                size_t mask = 0;
+                for 0..64 : k {
+                    const u8 x = p[i + k];
+                    const u8 y = p[i + k + 2];
+                    if (x == a && y == b) { mask |= size_t(1) << k; }
+                }
+                if (mask != 0) { return mask; }
+                i += 64;
+            }
+            return 0;
+        }
+        function main() -> int {
+            u8* p = alloc(202);
+            for 0..202 : j { p[j] = 7; }
+            const size_t none = first_pair(p, 202, 1, 2);
+            p[130] = 1;
+            p[132] = 2;
+            p[191] = 1;
+            p[193] = 2;
+            const size_t both = first_pair(p, 202, 1, 2);
+            free(p);
+            return none == 0 && both == ((size_t(1) << 2) | (size_t(1) << 63)) ? 0 : 1;
+        }
+    )";
+    const std::string dump = asmOfZeroExit(src);
+    if (g_testOptLevel != OptLevel::O2) return;   // the idiom is -O2's
+    const std::string body = functionAsm(dump, "first_pair@");
+    REQUIRE(!body.empty());
+    INFO(body);
+    const bool kMasks = targetIsa().vectorBits == 512;
+    CHECK((countOf(body, "zmm") > 0) == kMasks);
+    auto between = [&](const char* from, const char* to) {
+        const size_t at = body.find(from), end = body.find(to, at);
+        REQUIRE(at != std::string::npos);
+        REQUIRE(end != std::string::npos);
+        return body.substr(at, end - at);
+    };
+    const std::string plain = between("\nwhile.body.b", "\nif.end.b");
+    CHECK(countOf(plain, "kmovq") == (kMasks ? 1 : 0));
+    CHECK(countOf(plain, "vpmovmskb") == (kMasks ? 0 : 2));
+    if (kMasks) return;   // k masks keep their own OR
+    const std::string wide = between("\nwide.header.b", "\nwide.strip.end.b");
+    CHECK(countOf(wide, "vpcmpeqb") == 32);
+    CHECK(countOf(wide, "vpmovmskb") == 1);
+}
+
+TEST_CASE("Vector values: one loop builds several masks from shared loads, and a borrow takes no branch",
+          "[vector][codegen][jit]") {
+    // The newlines and the matches of a window, both masks from one loop: a byte both ask about is
+    // loaded once, and the only branches left are the scan's own (its entry test and its latch).
+    // The borrow's compares follow a loop whose guard (0 < 64) is constant; the block after it was
+    // copied for the guard's never-taken edge, and the first compare then stayed a branch.
+    if (legacyAllocator()) { SUCCEED("vector values are the SSA allocator's (legacy refuses them)"); return; }
+    const std::string src = R"(
+        import bits;
+        #noinline function lines(const u8* p, size_t n, u8 a, u8 b) -> size_t {
+            size_t count = 0, open = 0, i = 0;
+            while (i + 65 <= n) {
+                size_t ends = 0, hits = 0;
+                for 0..64 : k {
+                    const u8 x = p[i + k], y = p[i + k + 1];
+                    if (x == 10) { ends |= size_t(1) << k; }
+                    if (x == a && y == b) { hits |= size_t(1) << k; }
+                }
+                const size_t less = ends - hits;
+                count += popcount((less - open) & hits);
+                open = (ends < hits ? 1 : 0) | (less < open ? 1 : 0);
+                i += 64;
+            }
+            return count;
+        }
+        function main() -> int {
+            u8* p = alloc(257);
+            for 0..257 : k { p[k] = k % 100 == 99 ? 10 : k % 5 == 0 ? 1 : 2; }
+            const size_t three = lines(p, 257, 1, 2), none = lines(p, 257, 2, 3);
+            free(p);
+            return three == 3 && none == 0 ? 0 : 1;
+        }
+    )";
+    const std::string dump = asmOfZeroExit(src);
+    if (g_testOptLevel != OptLevel::O2) return;   // the idiom is -O2's
+    const std::string body = functionAsm(dump, "lines@");
+    REQUIRE(!body.empty());
+    INFO(body);
+    const bool kMasks = targetIsa().vectorBits == 512;
+    CHECK(countOf(body, "  vmovdqu") == (kMasks ? 1 : 2));
+    CHECK(countOf(body, "  vpcmp") == (kMasks ? 3 : 6));
+    CHECK(countOf(body, "  kmovq") == (kMasks ? 2 : 0));
+    CHECK(countOf(body, "  vpmovmskb") == (kMasks ? 0 : 4));
+    CHECK(countOf(body, "  setb") == 2);
+    CHECK(countOf(body, "  j") == 2);
+}
+
+TEST_CASE("Vector values: a mask loop entered straight from a rotated loop's guard is a vector mask",
+          "[vector][codegen][jit]") {
+    // The scan is the outer loop's condition, so its own loop is rotated and enters the mask loop
+    // from a branch. Without a block between the two (ssa-loop-rotate-preheader) the mask was built
+    // a byte at a time.
+    if (legacyAllocator()) { SUCCEED("vector values are the SSA allocator's (legacy refuses them)"); return; }
+    const std::string src = R"(
+        #inline function next_window(const u8* p, size_t* at, size_t last, u8 a, u8 b) -> size_t {
+            size_t i = *at;
+            while (i + 64 <= last) {
+                size_t mask = 0;
+                for 0..64 : k {
+                    const u8 x = p[i + k], y = p[i + k + 1];
+                    if (x == a && y == b) { mask |= size_t(1) << k; }
+                }
+                if (mask != 0) { *at = i; return mask; }
+                i += 64;
+            }
+            *at = i;
+            return 0;
+        }
+        #noinline function windows(const u8* p, size_t last, u8 a, u8 b) -> size_t {
+            size_t count = 0, i = 0;
+            while (next_window(p, &i, last, a, b) != 0) {
+                const size_t stop = i + 128;
+                do { count += p[i]; i += 64; } while (i < stop && i < last);
+            }
+            return count;
+        }
+        function main() -> int {
+            u8* p = alloc(1025);
+            for 0..1025 : k { p[k] = 7; }
+            const size_t none = windows(p, 1024, 1, 2);
+            p[300] = 1;
+            p[301] = 2;
+            p[1023] = 1;
+            p[1024] = 2;
+            const size_t two = windows(p, 1024, 1, 2);
+            free(p);
+            return none == 0 && two == 21 ? 0 : 1;
+        }
+    )";
+    const std::string dump = asmOfZeroExit(src);
+    if (g_testOptLevel != OptLevel::O2) return;   // the idiom is -O2's
+    const std::string body = functionAsm(dump, "windows@");
+    REQUIRE(!body.empty());
+    INFO(body);
+    const bool kMasks = targetIsa().vectorBits == 512;
+    CHECK(countOf(body, kMasks ? "  kmovq" : "  vpmovmskb") > 0);
+}
+
+TEST_CASE("Vector values: a mask of a byte looked up by its halves is two shuffles a vector",
+          "[vector][codegen][jit]") {
+    // `(low[x & 15] & high[x >> 4]) != 0`, a set of bytes as two 16-entry tables. The window's
+    // start is clamped first, which makes the mask's zero a merge of two equal zeros: a select
+    // between them would hide that the mask starts at 0.
+    if (legacyAllocator()) { SUCCEED("vector values are the SSA allocator's (legacy refuses them)"); return; }
+    const std::string src = R"(
+        #noinline function in_set(const u8* p, size_t at, size_t last, const u8* low, const u8* high) -> size_t {
+            u8<16> lo = noinit, hi = noinit;
+            for 0..16 : k { lo[k] = low[k]; hi[k] = high[k]; }
+            size_t found = 0;
+            while (true) {
+                const size_t from = at < last ? at : last;
+                size_t mask = 0;
+                for 0..64 : k {
+                    const u8 x = p[from + k];
+                    if ((lo[x & 15] & hi[x >> 4]) != 0) { mask |= size_t(1) << k; }
+                }
+                found += mask;
+                if (at >= last) { return found; }
+                at += 64;
+            }
+        }
+        function main() -> int {
+            u8* p = alloc(256);
+            u8<16> low, high;
+            low['7' & 15] = 1;
+            high['7' >> 4] = 1;
+            low[0x9c & 15] = 2;
+            high[0x9c >> 4] = 2;
+            int bad = 0;
+            for 0..256 : j { p[j] = u8(j); }
+            // Bytes 0..63 hold '7' at 55, 128..191 hold 0x9c at 156.
+            if (in_set(p, 0, 0, &low[0], &high[0]) != size_t(1) << 55) { bad |= 1; }
+            if (in_set(p, 128, 128, &low[0], &high[0]) != size_t(1) << 28) { bad |= 2; }
+            if (in_set(p, 64, 192, &low[0], &high[0]) != size_t(1) << 28) { bad |= 4; }
+            free(p);
+            return bad;
+        }
+    )";
+    const std::string dump = asmOfZeroExit(src);
+    if (g_testOptLevel != OptLevel::O2) return;   // the idiom is -O2's
+    const std::string body = functionAsm(dump, "in_set@");
+    REQUIRE(!body.empty());
+    INFO(body);
+    const bool kMasks = targetIsa().vectorBits == 512;
+    CHECK(countOf(body, "  vpshufb") == (kMasks ? 2 : 4));
+    CHECK(countOf(body, "  vpmovmskb") == (kMasks ? 0 : 2));
 }
 
 TEST_CASE("Vector values: two mask loops back to back are both widened",

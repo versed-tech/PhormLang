@@ -88,13 +88,6 @@ bool isSignedOrderedJump(Op op) {
            op == Op::X86_JG || op == Op::X86_JGE;
 }
 
-namespace {
-
-// Ordered cond-jump kind: 0=< 1=<= 2=> 3=>= (signed/unsigned share a kind), or
-// -1 for a non-ordered jump (JE/JNE etc.). Signed and unsigned share a kind
-// because the trip math works on the resolved constants, which are non-negative
-// for a counted loop either way. Shared by the latch recognizer and the
-// phi-centric one further down.
 int orderedCmpKind(Op op) {
     switch (op) {
         case Op::X86_JL:  case Op::X86_JB:  return 0;
@@ -132,9 +125,7 @@ bool findDefInLoop(LoopInfo* L, VReg v, CFGBlock*& outBlk, int& outIdx) {
 // the recognizer must see through copies itself -- else the affine IV is
 // unrecognizable on any loop whose IV is a user variable (every `while`;
 // range-for's IV is compiler-managed and copy-free).
-// (resolveCopy is defined BELOW the anonymous namespace -- it is declared in
-//  affine_iv.h and used by the unroller's rename-cycle detection, so it needs
-//  external linkage. It still calls findDefInLoop, which stays internal.)
+// (resolveCopy is defined below; the unroller's rename-cycle detection uses it too.)
 
 // Like resolveCopy but ALSO threads a 32->64 MOVX_RR. A narrow IV's loop-carried
 // value picks up an extension in the cycle (the 32-bit increment feeds the 64-bit
@@ -153,7 +144,7 @@ bool findDefInLoop(LoopInfo* L, VReg v, CFGBlock*& outBlk, int& outIdx) {
 //     int acc = 0; int v = -1234567;
 //     for 0..4 : k { acc = acc + u8(v); v = v + 1; }
 //     // must fold to 490, the sum of v's low bytes, not -4938262, the sum of v.
-static bool isThreadableExt(const Instruction& def) {
+bool isThreadableExt(const Instruction& def) {
     if (InstrAccess::copySource(def) != NO_REG) return true;
     if (def.op != Op::MOVX_RR) return false;
     // Only the 32->64 widening threads; anything narrower changes the value.
@@ -221,8 +212,6 @@ VReg resolveCopyExtPhi(LoopInfo* L, VReg v) {
     }
 }
 
-} // namespace
-
 // See the declaration: which ordered jumps the recognizer accepts on an exit test.
 bool isRecognizedOrderedJump(Op op) {
     static const bool acceptUnsigned = kAffineIvUnsigned.asBool();
@@ -231,7 +220,7 @@ bool isRecognizedOrderedJump(Op op) {
 }
 
 // The facts constDefOf and constDefThroughCopies read from a value's def, from one instruction.
-static void recordDefFacts(const CFG& cfg, const Instruction& in, ConstDefIndex::Entry& e) {
+void recordDefFacts(const CFG& cfg, const Instruction& in, ConstDefIndex::Entry& e) {
     if (in.op == Op::MOV_RI) {
         e.isConst = true;
         e.imm = in.imm;
@@ -283,10 +272,8 @@ bool ConstDefIndex::undefinedAtBuild(VReg v) const {
     return v.num() < namesAtBuild && defKind[v.num()] == kNoDef;
 }
 
-namespace {
-
 // The facts of `v`'s first def found by scanning the function (an Entry with defs 0 if none).
-static ConstDefIndex::Entry defFactsByScan(CFG& cfg, VReg v) {
+ConstDefIndex::Entry defFactsByScan(CFG& cfg, VReg v) {
     ConstDefIndex::Entry e;
     for (auto& blk : cfg.blocks) {
         if (!blk->reachable || !blk->irBlock) continue;
@@ -303,7 +290,7 @@ static ConstDefIndex::Entry defFactsByScan(CFG& cfg, VReg v) {
 
 // defFactsByScan's answer, from the index where it is exact: a vreg with one def, or one the
 // function had, undefined, when the index was built.
-static ConstDefIndex::Entry defFactsOf(CFG& cfg, const ConstDefIndex& idx, VReg v) {
+ConstDefIndex::Entry defFactsOf(CFG& cfg, const ConstDefIndex& idx, VReg v) {
     ConstDefIndex::Entry known;
     if (idx.mentions) {
         // The scan's answer exactly: defs() is the walk's order, over a superset of the
@@ -360,8 +347,8 @@ static ConstDefIndex::Entry defFactsOf(CFG& cfg, const ConstDefIndex& idx, VReg 
 // `for 16..80` init arrives as phi(mov 16, mov 16) under two names; that is the constant 16,
 // and missing it leaves such a loop un-unrolled.
 // `wide`: a bit copy was crossed, so the constant must be the whole register.
-static bool constDefThroughCopies(CFG& cfg, const ConstDefIndex& idx, VReg v, int64_t& outConst,
-                                  VRegSet& visiting, bool wide) {
+bool constDefThroughCopies(CFG& cfg, const ConstDefIndex& idx, VReg v, int64_t& outConst,
+                           VRegSet& visiting, bool wide) {
     if (v == NO_REG || !visiting.insert(v).second) return false;
     const ConstDefIndex::Entry e = defFactsOf(cfg, idx, v);
     if (e.isConst) {
@@ -386,7 +373,7 @@ static bool constDefThroughCopies(CFG& cfg, const ConstDefIndex& idx, VReg v, in
     return true;
 }
 
-static bool constDefThroughCopies(CFG& cfg, const ConstDefIndex& idx, VReg v, int64_t& outConst) {
+bool constDefThroughCopies(CFG& cfg, const ConstDefIndex& idx, VReg v, int64_t& outConst) {
     VRegSet visiting;
     return constDefThroughCopies(cfg, idx, v, outConst, visiting, false);
 }
@@ -424,8 +411,6 @@ bool collectBoundChain(LoopInfo* L, VReg v,
     chain.push_back(def);                               // operands already pushed (dep order)
     return true;
 }
-
-} // namespace
 
 VReg resolveCopy(LoopInfo* L, VReg v) {
     // Def-lookup is loop-scoped (single-def-in-loop); the copy-follow logic is
@@ -889,8 +874,6 @@ bool phiIsInvariantCarry(LoopInfo* L, CFGBlock* header, int phiIdx, VReg& outSou
     return true;
 }
 
-namespace {
-
 // Invert an ordered compare: the logical negation of `iv <cmp> bound`. Used to
 // state a CONTINUE-when-taken test as the EXIT condition every consumer of
 // LoopIV::boundCmpKind expects.
@@ -1013,8 +996,6 @@ void findIVEqualityExit(LoopInfo* L, LoopIV& iv) {
         return;   // first equality exit wins
     }
 }
-
-} // namespace
 
 bool findEqualityBranch(CFGBlock* B, EqualityBranch& out) {
     if (!B || !B->irBlock) return false;

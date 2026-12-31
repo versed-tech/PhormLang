@@ -7,10 +7,10 @@
 #include <transphorm/ir_access.h>
 #include <transphorm/ir_core.h>
 #include <transphorm/ir_instruction.h>
-#include <transphorm/ir_operand_shape.h>   // requireXmmRdRs1: vex3's op fixes its classes
 #include <transphorm/mem_operand.h>              // writesMemory: the mask idiom stores nothing
 #include <transphorm/op_registry.h>
 #include <transphorm/phorm_flags.h>
+#include <transphorm/target_isa.h>
 
 #include <transphorm/cfg/analyses/affine_iv.h>        // analyzeAffineIV / latchIvCompare / latchContinueJcc
 #include <transphorm/cfg/analyses/const_operand.h>    // ConstOperandResolver -- the guards' block-local constants
@@ -25,8 +25,10 @@
 #include <transphorm/cfg/transforms/cfg_edit.h>                     // phi snapshot / prune / realign / collapse
 #include <transphorm/cfg/transforms/cfg_simplify.h>                 // decideConstantBranch
 #include <transphorm/cfg/transforms/dominating_condition.h>         // decidedByDominatingGuard
+#include <transphorm/cfg/transforms/lane_logic.h>                   // LaneFn, LaneLogic: a mask's bit from its tests
 #include <transphorm/cfg/transforms/loop_deletion.h>                // collectLoopDefs / anyDefUsedOutsideLoop
 #include <transphorm/cfg/transforms/loop_invariance.h>              // DefBlockMap / DefInstrMap / vregInvariantInLoop
+#include <transphorm/cfg/transforms/vec_build.h>                    // vop, vcmpk
 
 #include <algorithm>
 #include <bit>        // std::countr_zero: an element's shift
@@ -82,6 +84,12 @@ const char* fnNameOf(const CFG& cfg) {
 
 bool isLoopControl(const Instruction& in) {
     return isJumpOp(in.op) || in.op == Op::CMP_RR || in.op == Op::CMP_RI;
+}
+
+// Whether `in` may do more than compute a value or steer the loop: write memory, call.
+bool hasEffectInLoop(const Instruction& in) {
+    if (in.op == OpRegistry::PHI || in.op == OpRegistry::NOP || isLoopControl(in)) return false;
+    return InstrAccess::hasSideEffects(in.op) || writesMemory(in.op) || isAggregateMemOp(in.op);
 }
 
 // The recognizers' view of the function, one for all three until one of them edits it. Each
@@ -470,36 +478,76 @@ VReg emitLowAddress(const StridedLoop& s, VReg addr0, VReg count, ScevExpander& 
 
 // ---- The mask-build idiom (loop_idiom.h) ------------------------------------
 
-// One test the mask's bit makes: an equality, `(byte[start + k] | orImm) == rhs`, or a
-// byte's high bit, `byte[start + k] >= 0x80` (highBitSet) or `< 0x80` (an ASCII test).
+// The most tables one test looks bytes up in: Teddy's four bytes, a low and a high half each.
+constexpr size_t kMaxNibbleLookups = 8;
+
+// Half of the byte at start + k as the index into a 16-entry byte table of the frame. The frame is
+// mapped whole, so all 16 entries can be loaded whichever the loop reads.
+struct NibbleLookup {
+    const Scev* start = nullptr;
+    VReg loadReg = NO_REG;          // the byte load's result
+    bool high = false;              // byte >> 4, not byte & 15
+    SlotAddr table;                 // its entry 0
+};
+
+// One test the loop branches on, of the byte at start + k: an equality, `(byte | orImm) == rhs`; its
+// high bit, `byte >= 0x80`; or table entries that, ANDed together, are not zero.
 struct MaskTerm {
     bool    highBit = false;        // the high-bit test, not an equality: no rhs
-    bool    highBitSet = true;      // which outcome is the term holding
     const Scev* start = nullptr;    // the byte the term reads is start + k
     bool    hasOr = false;          // the case fold: the byte ORed with a constant first
     int64_t orImm = 0;
     bool    rhsIsImm = false;
     int64_t rhsImm = 0;
     VReg    rhs = NO_REG;           // loop-invariant, available ahead of the loop
-    uint8_t cmpBytes = 8;           // the compare's width
     VReg    loadReg = NO_REG;       // the byte load's result: where the source reads it
-    bool    unconditional = false;  // read on every iteration (or the same byte as one that is)
+    std::vector<NibbleLookup> lookups;   // when not empty, the test, and only this
+
+    // The same test of the same byte.
+    bool sameAs(const MaskTerm& o) const {
+        return lookups.empty() && o.lookups.empty() && highBit == o.highBit && start == o.start &&
+               hasOr == o.hasOr && orImm == o.orImm && rhsIsImm == o.rhsIsImm && rhsImm == o.rhsImm && rhs == o.rhs;
+    }
 };
 
-// One loop the pass recognizes as building `mask |= (terms all hold) << k`.
+// One of the masks a loop builds.
+struct BuiltMask {
+    VReg phi = NO_REG;              // the header phi
+    VReg join = NO_REG;             // the latch-edge value: the mask after one iteration
+    uint8_t width = 8;              // of its narrowest update, in bytes
+    int root = -1;                  // the node of MaskSite::logic that computes its bits
+};
+
+// One loop the pass recognizes as building masks, `mask |= size_t(1) << k` on some outcomes of its tests.
 struct MaskSite {
     LoopInfo* L = nullptr;
     AffineIV iv;
-    int64_t trip = 0;               // 16 or 32: the window, one bit per byte
-    VReg maskPhi = NO_REG;          // the header phi of the mask
-    VReg join = NO_REG;             // the latch-edge value: the mask after one iteration
-    CFGBlock* setBlock = nullptr;   // the block doing `mask | (1 << k)`
-    uint8_t maskWidth = 8;
-    // The terms ORed rather than ANDed: `c == a || c == b` (memchr2), whose chain takes
-    // the EQUAL edge to the update and the other on to the next compare.
-    bool anyOf = false;
-    std::vector<MaskTerm> terms;    // in the order the loop tests them
+    int64_t trip = 0;               // 16, 32 or 64: the window, one bit per byte
+    std::vector<MaskTerm> terms;    // the tests, by the number LaneFn knows them by
+    std::vector<BuiltMask> masks;
+    LaneLogic logic;                // what computes the masks' bits from the tests
 };
+
+// The most ANDs of tests one mask's bit may be the OR of.
+constexpr size_t kMaxMaskProducts = 16;
+// The most blocks a loop building masks may have: a test, an update and a join for each term.
+constexpr size_t kMaxMaskBlocks = 4 * kMaxLaneTests;
+
+// On which outcomes of the tests an iteration runs a block, and where it goes from there.
+struct BlockGate {
+    LaneFn runs;
+    LaneFn jumps;                          // of those, where its conditional branch is taken
+    const BasicBlock* taken = nullptr;     // null without one
+    const BasicBlock* next = nullptr;
+
+    LaneFn goesTo(const BasicBlock* to) const {
+        LaneFn f;
+        if (taken == to) f = f | jumps;
+        if (next == to) f = f | (runs & ~jumps);
+        return f;
+    }
+};
+using BlockGates = FlatMap<const CFGBlock*, BlockGate>;
 
 // The value `v` is, looking through copies and zero-extensions: the def that
 // computes it. Null when it has no def inside the function.
@@ -562,6 +610,312 @@ const char* matchByteExpr(VReg x, LoopInfo* L, ScalarEvolution& sev,
     return nullptr;
 }
 
+// The address of a nibble lookup, taken apart into the table and the index. `v` is a sum of the
+// slot's address, constants and one index; `narrow` once the walk is inside an index computed below
+// 64 bits, where a constant has to stay small for the sum not to wrap. False when it is not one.
+bool splitTableAddress(VReg v, const DefInstrMap& defIns, bool narrow, int depth,
+                       std::optional<SlotAddr>& base, int64_t& offset, const Instruction*& index) {
+    const Instruction* d = defInstrOf(defIns, v);
+    if (!d || depth == 0) return false;
+    switch (d->op) {
+        case Op::MOV_RR: case Op::COPY:
+            return splitTableAddress(d->rs1, defIns, narrow, depth - 1, base, offset, index);
+        case Op::MOVX_RR:   // of either sign: the entry's index is below 128 (matchNibbleLookup)
+            return splitTableAddress(d->rs1, defIns, true, depth - 1, base, offset, index);
+        case Op::ADD_RI:
+            offset += d->imm;
+            if (narrow && (d->imm < 0 || d->imm > 112)) return false;
+            return splitTableAddress(d->rs1, defIns, narrow, depth - 1, base, offset, index);
+        case Op::ADD_RR:
+            return splitTableAddress(d->rs1, defIns, narrow, depth - 1, base, offset, index) &&
+                   splitTableAddress(d->rs2, defIns, narrow, depth - 1, base, offset, index);
+        case Op::LEA_R: {
+            const std::optional<SlotAddr> slot = slotAddress(*d);
+            if (!slot || base || narrow) return false;
+            base = slot;
+            return true;
+        }
+        case Op::AND_RI: case Op::SHR_RI:
+            if (index || d->imm != (d->op == Op::AND_RI ? 15 : 4)) return false;
+            index = d;
+            return true;
+        default:
+            return false;
+    }
+}
+
+// Is the byte loaded by `load` an entry of a 16-entry table of the frame, picked by half of the byte at
+// start + k? Fills `t` and returns null, or the reason it is not.
+const char* matchNibbleLookup(const Instruction& load, LoopInfo* L, ScalarEvolution& sev,
+                              const DefInstrMap& defIns, NibbleLookup& t) {
+    if ((load.op != Op::MOVX_RM && load.op != Op::MOV_RM) || load.operandBytes() != 1 || load.hasFlag(FLAG_SIGNED))
+        return "a looked-up value that is not a byte load";
+    const MemOperand at = memOperand(load);
+    const RegAddr* addr = std::get_if<RegAddr>(&at);
+    if (!addr || addr->seg != 0 || addr->base == NO_REG || (addr->index != NO_REG && addr->scale > 1))
+        return "a table entry whose address is not a base and an index";
+    std::optional<SlotAddr> base;
+    int64_t offset = addr->disp;
+    const Instruction* index = nullptr;
+    const bool split = splitTableAddress(addr->base, defIns, false, 12, base, offset, index) &&
+                       (addr->index == NO_REG || splitTableAddress(addr->index, defIns, false, 12, base, offset, index));
+    if (!split || !base || !index) return "an entry that is not `table[byte & 15]` or `table[byte >> 4]`, the table a local buffer";
+    // A Local's index is its distance below the frame's base: the 16 entries lie in the locals.
+    t.table = *base;
+    t.table.offset += static_cast<int32_t>(offset);
+    if (!isLocalFrameSlot(t.table.slot) || t.table.offset < 0 ||
+        t.table.offset + 16 > static_cast<int64_t>(frameSlotIndex(t.table.slot)))
+        return "a table that is not within the function's locals";
+    t.high = index->op == Op::SHR_RI;
+    MaskTerm byte;
+    if (const char* why = matchByteExpr(index->rs1, L, sev, defIns, byte)) return why;
+    if (byte.hasOr) return "a case-folded byte looked up in a table";
+    t.start = byte.start;
+    t.loadReg = byte.loadReg;
+    return nullptr;
+}
+
+// `v` as table entries ANDed together, appended to `out`; null, or the reason it is not that.
+const char* matchNibbleLookups(VReg v, LoopInfo* L, ScalarEvolution& sev, const DefInstrMap& defIns,
+                               std::vector<NibbleLookup>& out) {
+    const Instruction* d = throughCopies(v, defIns);
+    if (!d) return "a tested value with no definition";
+    if (d->op == Op::AND_RR) {
+        if (const char* why = matchNibbleLookups(d->rs1, L, sev, defIns, out)) return why;
+        return matchNibbleLookups(d->rs2, L, sev, defIns, out);
+    }
+    if (out.size() == kMaxNibbleLookups) return "more tables than fit the registers";
+    NibbleLookup t;
+    if (const char* why = matchNibbleLookup(*d, L, sev, defIns, t)) return why;
+    out.push_back(t);
+    return nullptr;
+}
+
+// The compared value of the equality `cmp` into `t`; null, or why the vector cannot compare with it.
+const char* matchComparedValue(IdiomScan& scan, const MaskSite& s, const Instruction& cmp, MaskTerm& t) {
+    const DefInstrMap& defIns = scan.defIns();
+    if (cmp.op == Op::CMP_RI) {
+        t.rhsIsImm = true;
+        t.rhsImm = cmp.imm;
+    } else {
+        t.rhs = cmp.rs2;
+        if (const Instruction* k = throughCopies(t.rhs, defIns); k && k->op == Op::MOV_RI) {
+            t.rhsIsImm = true;
+            t.rhsImm = k->imm;
+        }
+    }
+    if (!t.rhsIsImm) {
+        if (!vregInvariantInLoop(t.rhs, s.L, scan.defBlk())) return "a byte compared with a value that varies";
+        if (!scan.exp().availableAt(t.rhs, s.iv.preheader)) return "a compared value not available ahead of the loop";
+    }
+    // EXACTNESS. The vector compares a byte lane with the low byte of the
+    // broadcast value. The loop compares at the compare's width the byte (0..255, ORed
+    // with the fold constant) with the whole value -- the same answer only
+    // when the compare is one byte wide, or the value is itself a byte: a
+    // constant in 0..255, or an unsigned one-byte value (the class the spiller
+    // already relies on, reloading it zero-extended).
+    if (t.hasOr && (t.orImm < 0 || t.orImm > 255)) return "a case-fold constant that is not a byte";
+    if (cmp.size == 1) return nullptr;
+    if (t.rhsIsImm) return t.rhsImm < 0 || t.rhsImm > 255 ? "a compared constant outside 0..255" : nullptr;
+    // A one-byte unsigned value, or one zero-extended from a byte: the
+    // implicit `u8 -> int` widening at the compare writes a fresh
+    // register (coerce-widen-value), whose class is the wide type but
+    // whose value is the byte's. The widening is the first def behind the
+    // copies (throughCopies steps past it, to whatever made the byte) or
+    // stands behind a wider one. Of a `u8` parameter it is by now a move from
+    // the byte's class to the wide one (elimRedundantExt), with no def behind
+    // it: there the type at the moves' origin says what the value is.
+    const VReg origin = InstrAccess::traceCopyOrigin(t.rhs, [&](VReg r) { return defInstrOf(defIns, r); });
+    const Function::VRegType rt = scan.cfg.function->typeOf(origin);
+    const Instruction* nearest = defInstrOf(defIns, origin);
+    auto fromByte = [](const Instruction* wd) {
+        return wd && (wd->op == Op::MOVX_RR || wd->op == Op::MOVX_RM) &&
+               wd->size == 1 && !wd->hasFlag(FLAG_SIGNED);
+    };
+    const bool byteType = rt.known && rt.bytes == 1 && !rt.isSigned;
+    if (byteType || fromByte(nearest) || fromByte(throughCopies(t.rhs, defIns))) return nullptr;
+    CFG_DEBUG_PRINT("LoopIdiom", "  mask build: compared value v%d is `%s`, of %d bytes%s\n",
+                    static_cast<int>(t.rhs.num()),
+                    nearest ? renderInstr(*nearest).c_str() : "no def",
+                    rt.known ? static_cast<int>(rt.bytes) : -1, rt.isSigned ? " signed" : "");
+    return "a compared value not proven to fit a byte";
+}
+
+// The test `cmp ; jcc` makes, into `t`, and whether the branch is taken where it holds; null, or why it
+// is no test of a byte.
+const char* matchMaskTest(IdiomScan& scan, const MaskSite& s, const Instruction& cmp, const Instruction& jcc,
+                          MaskTerm& t, bool& takenWhenHolds) {
+    if (cmp.op != Op::CMP_RR && cmp.op != Op::CMP_RI) return "a branch that does not follow a compare";
+    ScalarEvolution& sev = scan.sev();
+    const DefInstrMap& defIns = scan.defIns();
+    // A HIGH-BIT TEST: the byte against 0x80, unsigned (`p[k] >= 0x80` or `< 0x80`).
+    t.highBit = (jcc.op == Op::X86_JB || jcc.op == Op::X86_JAE) && cmp.op == Op::CMP_RI &&
+                (cmp.imm == 0x80 || (cmp.size == 1 && cmp.imm == -0x80));
+    if (!t.highBit && jcc.op != Op::X86_JE && jcc.op != Op::X86_JNE)
+        return "a branch that is not an equality or high-bit test";
+    if (!t.highBit && cmp.op == Op::CMP_RI && cmp.imm == 0) {
+        // Table entries ANDed together, a test that holds where they are NOT zero.
+        const char* why = matchNibbleLookups(cmp.rs1, s.L, sev, defIns, t.lookups);
+        if (!why) {
+            takenWhenHolds = jcc.op == Op::X86_JNE;
+            return nullptr;
+        }
+        CFG_DEBUG_PRINT("LoopIdiom", "  mask build: no table lookup -- %s\n", why);
+        t.lookups.clear();
+    }
+    takenWhenHolds = t.highBit ? jcc.op == Op::X86_JAE : jcc.op == Op::X86_JE;
+    if (const char* why = matchByteExpr(cmp.rs1, s.L, sev, defIns, t)) return why;
+    if (!t.highBit) return matchComparedValue(scan, s, cmp, t);
+    // No compared value. A byte's high bit is the same at every compare width (a
+    // zero-extended byte and a sign-extended one are at or above 0x80 exactly when
+    // bit 7 is set); a case fold that sets the bit would decide the test itself.
+    return t.hasOr && (t.orImm & 0x80) != 0 ? "a case-fold constant that sets the high bit" : nullptr;
+}
+
+// Where block `b` goes, and on which outcomes, into its gate `g`, whose `runs` is known; a test not seen
+// before joins the site's. Null, or why the block is no part of a mask build.
+const char* readBranch(IdiomScan& scan, MaskSite& s, const CFGBlock* b, BlockGate& g) {
+    const InstrVec& ins = b->irBlock->instructions;
+    if (b == s.iv.latch) return nullptr;   // its branch is the loop's own
+    if (ins.empty() || ins.back().op != Op::X86_JMP) return "a block that does not end in a jump";
+    g.next = ins.back().targetBlock();
+    const size_t n = ins.size();
+    if (n < 2 || !isCondJumpOp(ins[n - 2].op)) return nullptr;
+    if (n < 3) return "a branch that does not follow a compare";
+    MaskTerm t;
+    bool takenWhenHolds = false;
+    if (const char* why = matchMaskTest(scan, s, ins[n - 3], ins[n - 2], t, takenWhenHolds)) return why;
+    const auto known = std::find_if(s.terms.begin(), s.terms.end(), [&](const MaskTerm& u) { return u.sameAs(t); });
+    const int number = static_cast<int>(known - s.terms.begin());
+    if (known == s.terms.end()) {
+        if (number == kMaxLaneTests) return "more tests than a mask takes";
+        s.terms.push_back(t);
+    }
+    const LaneFn holds = LaneFn::test(number);
+    g.taken = ins[n - 2].targetBlock();
+    g.jumps = g.runs & (takenWhenHolds ? holds : ~holds);
+    return nullptr;
+}
+
+// The gate of each of the loop's blocks, each after the blocks that lead to it.
+const char* gateBlocks(IdiomScan& scan, MaskSite& s, BlockGates& gates) {
+    const std::vector<CFGBlock*>& blocks = s.L->blocks;
+    if (blocks.size() > kMaxMaskBlocks) return "more blocks than a mask build's";
+    while (gates.size() < blocks.size()) {
+        const size_t before = gates.size();
+        for (const CFGBlock* b : blocks) {
+            if (gates.count(b)) continue;
+            BlockGate g;
+            bool ready = true;
+            if (b == s.L->header) g.runs = LaneFn::always();
+            else
+                for (const CFGBlock* p : b->predecessors) {
+                    auto from = gates.find(p);
+                    if (from == gates.end()) { ready = false; break; }
+                    g.runs = g.runs | from->second.goesTo(b->irBlock);
+                }
+            if (!ready) continue;
+            if (const char* why = readBranch(scan, s, b, g)) return why;
+            gates.emplace(b, g);
+        }
+        if (gates.size() == before) return "a cycle within an iteration";
+    }
+    return nullptr;
+}
+
+// THE LOADS MUST HAPPEN ON EVERY ITERATION. The idiom reads all of a term's bytes; a
+// term reached only when an earlier one held (`a && b`, the
+// short circuit) reads its byte only there, and a byte the source never reads
+// may sit on a page that is not mapped. gcc's rule (tree-if-conv.cc
+// ifcvt_memrefs_wont_trap): a conditional load may become unconditional only
+// when the same reference is read unconditionally in the loop -- here, by a term
+// at the same address -- or lies within a known array bound,
+// which a raw pointer never does. Unconditional = its block dominates the latch.
+// The addresses have to be computable ahead of the loop, too.
+const char* checkMaskLoads(IdiomScan& scan, const MaskSite& s) {
+    FlatSet<const Scev*> always;
+    std::vector<std::pair<const Scev*, VReg>> loads;
+    for (const MaskTerm& t : s.terms) {
+        if (t.lookups.empty()) loads.emplace_back(t.start, t.loadReg);
+        for (const NibbleLookup& l : t.lookups) loads.emplace_back(l.start, l.loadReg);
+    }
+    for (const auto& [start, load] : loads) {
+        auto at = scan.defBlk().find(load);
+        if (at != scan.defBlk().end() && s.L->contains(at->second) &&
+            DominanceAnalysis::dominates(at->second, s.iv.latch))
+            always.insert(start);
+    }
+    for (const auto& [start, load] : loads) {
+        if (!scan.exp().canExpand(start, s.iv.preheader)) return "a byte address not computable ahead of the loop";
+        if (always.count(start)) continue;
+        CFG_DEBUG_PRINT("LoopIdiom", "  mask build: byte[%s + k] is loaded where not every iteration reaches\n",
+                        scan.sev().str(start).c_str());
+        return "a byte the source reads only on some outcomes of an earlier compare (a short-circuit load)";
+    }
+    return nullptr;
+}
+
+// The outcomes no byte gives: equal to two constants, or to one whose high bit is another.
+LaneFn impossibleOutcomes(const std::vector<MaskTerm>& terms) {
+    LaneFn f;
+    for (size_t i = 0; i < terms.size(); ++i)
+        for (size_t j = 0; j < terms.size(); ++j) {
+            const MaskTerm& a = terms[i];
+            const MaskTerm& b = terms[j];
+            if (i == j || !a.rhsIsImm || !b.lookups.empty() || a.start != b.start ||
+                a.hasOr != b.hasOr || a.orImm != b.orImm)
+                continue;
+            const LaneFn equal = LaneFn::test(static_cast<int>(i)), other = LaneFn::test(static_cast<int>(j));
+            if (b.highBit) f = f | (equal & ((a.rhsImm & 0x80) != 0 ? ~other : other));
+            else if (b.rhsIsImm && ((a.rhsImm ^ b.rhsImm) & 0xFF) != 0) f = f | (equal & other);
+        }
+    return f;
+}
+
+// Is `v` the bit `1 << k`?
+bool isBitOfIteration(VReg v, const MaskSite& s, const DefInstrMap& defIns) {
+    const Instruction* shl = throughCopies(v, defIns);
+    if (!shl || shl->op != Op::SHL_RR || shl->rs2 != s.iv.ivPhiResult) return false;
+    const Instruction* one = throughCopies(shl->rs1, defIns);
+    return one && one->op == Op::MOV_RI && one->imm == 1;
+}
+
+// On which outcomes a value the iteration gives mask `m` has bit k, into `out`: the mask as it came in has
+// not, one just ORed with `1 << k` has, and a phi has it where the edge taken brings one that does.
+// `m.width` is narrowed to each update's. Null, or why `v` is no such value.
+const char* bitOfValue(IdiomScan& scan, const MaskSite& s, const BlockGates& gates, VReg v, BuiltMask& m,
+                       VRegMap<LaneFn>& known, LaneFn& out) {
+    const Instruction* d = throughCopies(v, scan.defIns());
+    if (!d) return "a mask from outside the loop";
+    if (d->rd == m.phi) { out = LaneFn{}; return nullptr; }
+    if (auto it = known.find(d->rd); it != known.end()) { out = it->second; return nullptr; }
+    if (d->op == Op::OR_RR) {
+        const DefInstrMap& defIns = scan.defIns();
+        const VReg mask = isBitOfIteration(d->rs2, s, defIns) ? d->rs1
+                        : isBitOfIteration(d->rs1, s, defIns) ? d->rs2 : NO_REG;
+        if (mask == NO_REG) return "the ORed bit is not `1 << k`";
+        if (const char* why = bitOfValue(scan, s, gates, mask, m, known, out)) return why;
+        m.width = std::min<uint8_t>(m.width, d->size == 0 ? 8 : d->size);
+        out = LaneFn::always();
+    } else if (d->op == OpRegistry::PHI) {
+        auto at = scan.defBlk().find(d->rd);
+        const CFGBlock* join = at == scan.defBlk().end() ? nullptr : at->second;
+        if (!join || !s.L->contains(join) || join == s.L->header) return "a mask from outside the iteration";
+        if (d->callArgs.size() != join->predecessors.size()) return "a malformed phi";
+        LaneFn any;
+        for (size_t p = 0; p < d->callArgs.size(); ++p) {
+            LaneFn arg;
+            if (const char* why = bitOfValue(scan, s, gates, d->callArgs[p], m, known, arg)) return why;
+            any = any | (arg & gates.find(join->predecessors[p])->second.goesTo(join->irBlock));
+        }
+        out = any;
+    } else {
+        return "the mask is not updated by an OR";
+    }
+    known.emplace(d->rd, out);
+    return nullptr;
+}
+
 // Is L a mask-build loop? Fills `s` and returns null when it is; otherwise the
 // reason it is not, for the decline trace.
 const char* recognizeMaskBuild(IdiomScan& scan, LoopInfo* L, MaskSite& s) {
@@ -580,6 +934,8 @@ const char* recognizeMaskBuild(IdiomScan& scan, LoopInfo* L, MaskSite& s) {
                         (int)iv.cmpLhs.num(), (int)iv.ivStepped.num());
         return "the latch does not test the stepped IV";
     }
+    s.trip = constantTrip(iv);
+    if (s.trip != 16 && s.trip != 32 && s.trip != 64) return "the trip is not a constant 16, 32 or 64";
     if (!iv.preheader || !iv.latch || !iv.exit) return "no preheader, latch or exit";
     // A DEDICATED preheader: the replacement takes its `jmp header`.
     if (!iv.preheader->irBlock || iv.preheader->successors.size() != 1 ||
@@ -591,7 +947,7 @@ const char* recognizeMaskBuild(IdiomScan& scan, LoopInfo* L, MaskSite& s) {
             if (!L->contains(succ) && (succ != iv.exit || b != iv.latch))
                 return "more than one exit edge";
 
-    // The header: the IV phi and ONE other, the mask, entering as 0.
+    // The header: the IV phi and the masks, each entering as 0.
     size_t preIdx = SIZE_MAX, latchIdx = SIZE_MAX;
     for (size_t p = 0; p < L->header->predecessors.size(); ++p) {
         if (L->header->predecessors[p] == iv.preheader) preIdx = p;
@@ -600,234 +956,73 @@ const char* recognizeMaskBuild(IdiomScan& scan, LoopInfo* L, MaskSite& s) {
     if (preIdx == SIZE_MAX || latchIdx == SIZE_MAX) return "the header's edges are not preheader and latch";
     for (const Instruction& in : L->header->irBlock->instructions) {
         if (in.op != OpRegistry::PHI || in.rd == iv.ivPhiResult) continue;
-        if (s.maskPhi != NO_REG) return "more than one value carried around the loop";
         if (in.callArgs.size() <= std::max(preIdx, latchIdx)) return "a malformed header phi";
-        s.maskPhi = in.rd;
-        s.join = in.callArgs[latchIdx];
         if (!provablyZero(in.callArgs[preIdx], scan.defIns(), 4)) return "the mask does not start at 0";
+        BuiltMask m;
+        m.phi = in.rd;
+        m.join = in.callArgs[latchIdx];
+        s.masks.push_back(m);
     }
-    if (s.maskPhi == NO_REG) return "no value carried besides the IV";
-    const DefInstrMap& defIns = scan.defIns();
+    if (s.masks.empty()) return "no value carried besides the IV";
 
-    // The join: a phi taking the mask unchanged on every edge but one, whose value
-    // is `mask | (1 << k)`.
-    const Instruction* joinDef = nullptr;
-    CFGBlock* joinBlock = nullptr;
-    for (CFGBlock* b : L->blocks)
-        for (const Instruction& in : b->irBlock->instructions)
-            if (in.op == OpRegistry::PHI && in.rd == s.join) { joinDef = &in; joinBlock = b; }
-    if (!joinDef) return "the mask's latch value is not a join phi";
-    VReg updated = NO_REG;
-    for (size_t p = 0; p < joinDef->callArgs.size(); ++p) {
-        if (joinDef->callArgs[p] == s.maskPhi) continue;
-        if (updated != NO_REG) return "the mask changes on more than one path";
-        updated = joinDef->callArgs[p];
-        s.setBlock = joinBlock->predecessors[p];
-    }
-    if (updated == NO_REG) return "the mask never changes";
-    const Instruction* orI = throughCopies(updated, defIns);
-    if (!orI || orI->op != Op::OR_RR) return "the mask is not updated by an OR";
-    const VReg bit = (orI->rs1 == s.maskPhi) ? orI->rs2 : (orI->rs2 == s.maskPhi) ? orI->rs1 : NO_REG;
-    if (bit == NO_REG) return "the OR does not read the mask";
-    const Instruction* shl = throughCopies(bit, defIns);
-    if (!shl || shl->op != Op::SHL_RR || shl->rs2 != iv.ivPhiResult) return "the ORed bit is not `1 << k`";
-    const Instruction* one = throughCopies(shl->rs1, defIns);
-    if (!one || one->op != Op::MOV_RI || one->imm != 1) return "the ORed bit is not `1 << k`";
-    // The trip after the shape, which turns most loops down without SCEV.
-    ScalarEvolution& sev = scan.sev();
-    const ScevTripCount tc = sev.getTripCount(L);
-    if (tc.kind != ScevTripCount::Exact || (tc.trip != 16 && tc.trip != 32))
-        return "the trip is not a constant 16 or 32";
-    s.trip = tc.trip;
-    s.maskWidth = orI->size == 0 ? 8 : orI->size;
-    if (s.maskWidth * 8 < s.trip) return "the mask is narrower than the window";
-
-    // The predicate: a chain of `cmp; jcc; jmp` blocks from the header. ANDed terms
-    // (`a && b`): the EQUAL edge continues the chain to the set block, every other edge
-    // goes to the join with the mask unchanged. ORed (`a || b`): the EQUAL edge goes to
-    // the set block, the other continues, and the last one's goes to the join.
-    FlatSet<CFGBlock*> chain;
-    CFGBlock* cur = L->header;
-    bool modeKnown = false;
-    while (cur != (s.anyOf ? joinBlock : s.setBlock)) {
-        if (s.terms.size() >= 4) return "more than four compares";
-        if (!chain.insert(cur).second || !L->contains(cur)) return "the compares do not form a chain";
-        if (cur != L->header && cur->predecessors.size() != 1) return "a compare block entered from two places";
-        const auto& ins = cur->irBlock->instructions;
-        if (ins.size() < 3) return "a compare block without a two-way branch";
-        const Instruction& jmp = ins[ins.size() - 1];
-        const Instruction& jcc = ins[ins.size() - 2];
-        const Instruction& cmp = ins[ins.size() - 3];
-        if (jmp.op != Op::X86_JMP) return "a branch that is not an equality test";
-        if (cmp.op != Op::CMP_RR && cmp.op != Op::CMP_RI) return "a branch that does not follow a compare";
-        // A HIGH-BIT TEST: the byte against 0x80, unsigned (`p[k] >= 0x80` or `< 0x80`). Its
-        // holding side is the one an equality's EQUAL edge would be: onward in an AND chain
-        // (the other goes to the join), to the update in an OR chain.
-        const bool highBitTest = (jcc.op == Op::X86_JB || jcc.op == Op::X86_JAE) &&
-                                 cmp.op == Op::CMP_RI &&
-                                 (cmp.imm == 0x80 || (cmp.size == 1 && cmp.imm == -0x80));
-        if (!highBitTest && jcc.op != Op::X86_JE && jcc.op != Op::X86_JNE)
-            return "a branch that is not an equality or high-bit test";
-        BasicBlock* eqTarget = (jcc.op == Op::X86_JE) ? jcc.targetBlock() : jmp.targetBlock();
-        BasicBlock* neTarget = (jcc.op == Op::X86_JE) ? jmp.targetBlock() : jcc.targetBlock();
-        bool highBitSet = true;
-        if (highBitTest) {
-            BasicBlock* setSide = (jcc.op == Op::X86_JAE) ? jcc.targetBlock() : jmp.targetBlock();
-            BasicBlock* clearSide = (jcc.op == Op::X86_JAE) ? jmp.targetBlock() : jcc.targetBlock();
-            const bool toJoin = setSide == joinBlock->irBlock || clearSide == joinBlock->irBlock;
-            const bool andChain = modeKnown ? !s.anyOf : toJoin;
-            BasicBlock* holds = andChain ? (setSide == joinBlock->irBlock ? clearSide : setSide)
-                                         : (setSide == s.setBlock->irBlock ? setSide : clearSide);
-            highBitSet = holds == setSide;
-            eqTarget = holds;
-            neTarget = holds == setSide ? clearSide : setSide;
-        }
-        if (!modeKnown) {
-            // The header's compare says which: its unequal edge to the join is an AND
-            // chain (and a lone compare), its equal edge to the update an OR chain.
-            s.anyOf = neTarget != joinBlock->irBlock && eqTarget == s.setBlock->irBlock;
-            modeKnown = true;
-        }
-        BasicBlock* leaves = s.anyOf ? eqTarget : neTarget;
-        BasicBlock* goesOn = s.anyOf ? neTarget : eqTarget;
-        if (!s.anyOf && leaves != joinBlock->irBlock) return "a failing compare that does not go to the join";
-        if (s.anyOf && leaves != s.setBlock->irBlock) return "an equal compare that does not go to the mask update";
-        CFGBlock* next = nullptr;
-        for (CFGBlock* succ : cur->successors) if (succ->irBlock == goesOn) next = succ;
-        if (!next) return "a compare whose continuing edge leaves the loop";
-
-        MaskTerm t;
-        VReg lhs = cmp.rs1;
-        t.highBit = highBitTest;
-        t.highBitSet = highBitSet;
-        if (!highBitTest && cmp.op == Op::CMP_RI) {
-            t.rhsIsImm = true;
-            t.rhsImm = cmp.imm;
-        } else if (!highBitTest) {
-            t.rhs = cmp.rs2;
-            if (const Instruction* k = throughCopies(t.rhs, defIns); k && k->op == Op::MOV_RI) {
-                t.rhsIsImm = true;
-                t.rhsImm = k->imm;
-            }
-        }
-        if (const char* why = matchByteExpr(lhs, L, sev, defIns, t)) return why;
-        t.cmpBytes = (cmp.size == 0) ? 8 : cmp.size;
-        if (t.highBit) {
-            // No compared value. A byte's high bit is the same at every compare width (a
-            // zero-extended byte and a sign-extended one are at or above 0x80 exactly when
-            // bit 7 is set); a case fold that sets the bit would decide the test itself.
-            if (t.hasOr && (t.orImm & 0x80) != 0) return "a case-fold constant that sets the high bit";
-        } else {
-            if (!t.rhsIsImm) {
-                if (!vregInvariantInLoop(t.rhs, L, scan.defBlk())) return "a byte compared with a value that varies";
-                if (!scan.exp().availableAt(t.rhs, iv.preheader)) return "a compared value not available ahead of the loop";
-            }
-            // EXACTNESS. The vector compares a byte lane with the low byte of the
-            // broadcast value. The loop compares at `cmpBytes` the byte (0..255, ORed
-            // with the fold constant) with the whole value -- the same answer only
-            // when the compare is one byte wide, or the value is itself a byte: a
-            // constant in 0..255, or an unsigned one-byte value (the class the spiller
-            // already relies on, reloading it zero-extended).
-            if (t.hasOr && (t.orImm < 0 || t.orImm > 255)) return "a case-fold constant that is not a byte";
-            if (t.cmpBytes > 1) {
-                if (t.rhsIsImm) {
-                    if (t.rhsImm < 0 || t.rhsImm > 255) return "a compared constant outside 0..255";
-                } else {
-                    // A one-byte unsigned value, or one zero-extended from a byte: the
-                    // implicit `u8 -> int` widening at the compare writes a fresh
-                    // register (coerce-widen-value), whose class is the wide type but
-                    // whose value is the byte's. The widening is the first def behind the
-                    // copies (throughCopies steps past it, to whatever made the byte) or
-                    // stands behind a wider one. Of a `u8` parameter it is by now a move from
-                    // the byte's class to the wide one (elimRedundantExt), with no def behind
-                    // it: there the type at the moves' origin says what the value is.
-                    const VReg origin = InstrAccess::traceCopyOrigin(
-                        t.rhs, [&](VReg r) { return defInstrOf(defIns, r); });
-                    const Function::VRegType rt = scan.cfg.function->typeOf(origin);
-                    const Instruction* nearest = defInstrOf(defIns, origin);
-                    auto fromByte = [](const Instruction* wd) {
-                        return wd && (wd->op == Op::MOVX_RR || wd->op == Op::MOVX_RM) &&
-                               wd->size == 1 && !wd->hasFlag(FLAG_SIGNED);
-                    };
-                    const bool byteType = rt.known && rt.bytes == 1 && !rt.isSigned;
-                    if (!byteType && !fromByte(nearest) && !fromByte(throughCopies(t.rhs, defIns))) {
-                        CFG_DEBUG_PRINT("LoopIdiom", "  mask build: compared value v%d is `%s`, of %d bytes%s\n",
-                                        static_cast<int>(t.rhs.num()),
-                                        nearest ? renderInstr(*nearest).c_str() : "no def",
-                                        rt.known ? static_cast<int>(rt.bytes) : -1, rt.isSigned ? " signed" : "");
-                        return "a compared value not proven to fit a byte";
-                    }
-                }
-            }
-        }
-        if (!scan.exp().canExpand(t.start, iv.preheader)) return "a byte address not computable ahead of the loop";
-        // THE LOAD MUST HAPPEN ON EVERY ITERATION. The idiom reads all W bytes of every
-        // term; a term the chain reaches only when the earlier ones held (`a && b`, the
-        // short circuit) reads its byte only there, and a byte the source never reads
-        // may sit on a page that is not mapped. gcc's rule (tree-if-conv.cc
-        // ifcvt_memrefs_wont_trap): a conditional load may become unconditional only
-        // when the same reference is read unconditionally in the loop -- here, a term
-        // already admitted at the same address -- or lies within a known array bound,
-        // which a raw pointer never does. Unconditional = its block dominates the latch.
-        {
-            const DefBlockMap& defBlk = scan.defBlk();
-            auto lb = defBlk.find(t.loadReg);
-            CFGBlock* loadBlk = (lb == defBlk.end()) ? nullptr : lb->second;
-            const bool everyIter = loadBlk && L->contains(loadBlk) &&
-                                   DominanceAnalysis::dominates(loadBlk, iv.latch);
-            bool sameRefRead = false;
-            for (const MaskTerm& u : s.terms) if (u.start == t.start && u.unconditional) sameRefRead = true;
-            t.unconditional = everyIter || sameRefRead;
-            if (!t.unconditional) {
-                CFG_DEBUG_PRINT("LoopIdiom", "  mask build: term %zu loads byte[%s + k] at %s, "
-                                "which not every iteration reaches\n",
-                                s.terms.size(), sev.str(t.start).c_str(),
-                                loadBlk ? blockId(loadBlk).c_str() : "?");
-                return "a byte the source reads only on some outcomes of an earlier compare (a short-circuit load)";
-            }
-        }
-        s.terms.push_back(t);
-        cur = next;
-    }
+    // The tests an iteration branches on, and on which of their outcomes each mask's bit is set.
+    BlockGates gates;
+    if (const char* why = gateBlocks(scan, s, gates)) return why;
     if (s.terms.empty()) return "no compare before the mask update";
-    // ORed, the update is entered from every compare; ANDed, from the last alone.
-    if (s.setBlock->predecessors.size() != (s.anyOf ? s.terms.size() : 1))
-        return "the mask update entered from somewhere besides the compares";
-    for (CFGBlock* p : s.setBlock->predecessors)
-        if (!chain.count(p)) return "the mask update entered from somewhere besides the compares";
-    if (joinBlock != iv.latch) return "the join is not the latch";
-    if (L->blocks.size() != chain.size() + 2) return "blocks besides the compares, the update and the latch";
+    const LaneFn cannotHappen = impossibleOutcomes(s.terms);
+    for (BuiltMask& m : s.masks) {
+        VRegMap<LaneFn> known;
+        LaneFn set;
+        if (const char* why = bitOfValue(scan, s, gates, m.join, m, known, set)) return why;
+        if (m.width * 8 < s.trip) return "the mask is narrower than the window";
+        m.root = s.logic.add(set, cannotHappen, kMaxMaskProducts);
+        if (m.root < 0) return "a mask bit that depends on no byte, or on too many outcomes";
+    }
+    if (const char* why = checkMaskLoads(scan, s)) return why;
 
     // Nothing else happens: no store, no call, no effect. The phis and the loop's
     // own compares and branches are the shape just matched.
     for (CFGBlock* b : L->blocks)
         for (const Instruction& in : b->irBlock->instructions) {
-            if (in.op == OpRegistry::PHI || in.op == OpRegistry::NOP || isLoopControl(in)) continue;
-            if (InstrAccess::hasSideEffects(in.op) || writesMemory(in.op) || isAggregateMemOp(in.op)) {
+            if (hasEffectInLoop(in)) {
                 CFG_DEBUG_PRINT("LoopIdiom", "  mask build: `%s` has an effect\n", renderInstr(in).c_str());
                 return "an instruction with a side effect";
             }
         }
 
-    // Nothing but the mask is used after the loop.
+    // Nothing but the masks is used after the loop.
     VRegSet defs;
     collectLoopDefs(L, defs);
-    defs.erase(s.join);
-    if (anyDefUsedOutsideLoop(scan.mentions(), L, defs)) return "a loop value besides the mask is used after the loop";
+    for (const BuiltMask& m : s.masks) defs.erase(m.join);
+    if (anyDefUsedOutsideLoop(scan.mentions(), L, defs)) return "a loop value besides the masks is used after the loop";
     return nullptr;
 }
 
 // ---- What every idiom former shares --------------------------------------------
 
+// The loops `recognize` takes, each with what it read off them; `refusal` words the trace of the others.
+template <typename Site, typename Recognize>
+std::vector<Site> sitesOf(IdiomScan& scan, const char* refusal, Recognize recognize) {
+    std::vector<Site> sites;
+    for (auto& Lp : scan.cfg.loops) {
+        Site s;
+        if (const char* why = recognize(Lp.get(), s))
+            CFG_DEBUG_PRINT("LoopIdiom", "%s: loop@%s %s -- %s\n", scan.fn, blockId(Lp->header).c_str(), refusal, why);
+        else
+            sites.push_back(std::move(s));
+    }
+    return sites;
+}
+
 // The loops a batch of sites replaces go away, or stop dominating the code after them, when
 // the batch is applied, so nothing they define may be handed to another site's expansion: a
 // second fill of one buffer otherwise starts at the address the first loop computed in its
-// body. `keptOf` names the one value of a site's loop that outlives it (NO_REG for none).
-template <typename Sites, typename KeptOf>
-void retireSiteLoops(ScevExpander& exp, const Sites& sites, KeptOf keptOf) {
+// body. `kept` holds the values of the sites' loops that outlive them.
+template <typename Sites>
+void retireSiteLoops(ScevExpander& exp, const Sites& sites, const std::vector<VReg>& kept) {
     VRegSet defs;
     for (const auto& s : sites) collectLoopDefs(s.L, defs);
-    for (const auto& s : sites) defs.erase(keptOf(s));
+    for (VReg v : kept) defs.erase(v);
     exp.forget(defs);
 }
 
@@ -901,19 +1096,11 @@ size_t formFillIdioms(IdiomScan& scan) {
     CFG& cfg = scan.cfg;
     const char* fn = scan.fn;
 
-    std::vector<FillSite> sites;
-    for (auto& Lp : cfg.loops) {
-        FillSite s;
-        if (const char* why = recognizeFill(scan, Lp.get(), minElems, s)) {
-            CFG_DEBUG_PRINT("LoopIdiom", "%s: loop@%s declined -- %s\n", fn,
-                            blockId(Lp->header).c_str(), why);
-            continue;
-        }
-        sites.push_back(s);
-    }
+    const std::vector<FillSite> sites = sitesOf<FillSite>(
+        scan, "declined", [&](LoopInfo* L, FillSite& s) { return recognizeFill(scan, L, minElems, s); });
     if (sites.empty()) return 0;
     ScevExpander& exp = scan.exp();
-    retireSiteLoops(exp, sites, [](const FillSite&) { return NO_REG; });
+    retireSiteLoops(exp, sites, {});
 
     // ---- Instructions first: every expansion lands in a preheader, before the CFG
     //      changes (the expander's window), and the preheader's `jmp header` is
@@ -974,18 +1161,11 @@ size_t formCopyIdioms(IdiomScan& scan) {
     CFG& cfg = scan.cfg;
     const char* fn = scan.fn;
 
-    std::vector<CopySite> sites;
-    for (auto& Lp : cfg.loops) {
-        CopySite s;
-        if (const char* why = recognizeCopy(scan, Lp.get(), s)) {
-            CFG_DEBUG_PRINT("LoopIdiom", "%s: loop@%s not a copy -- %s\n", fn, blockId(Lp->header).c_str(), why);
-            continue;
-        }
-        sites.push_back(s);
-    }
+    const std::vector<CopySite> sites = sitesOf<CopySite>(
+        scan, "not a copy", [&](LoopInfo* L, CopySite& s) { return recognizeCopy(scan, L, s); });
     if (sites.empty()) return 0;
     ScevExpander& exp = scan.exp();
-    retireSiteLoops(exp, sites, [](const CopySite&) { return NO_REG; });
+    retireSiteLoops(exp, sites, {});
 
     std::vector<StridedRewire> rewires;
     for (const CopySite& s : sites) {
@@ -1051,44 +1231,62 @@ size_t formCopyIdioms(IdiomScan& scan) {
     return rewires.size();
 }
 
+// The test `t`, or its complement, as the trace words it.
+std::string maskTestText(const MaskTerm& t, bool negated, const ScalarEvolution& sev) {
+    std::string text = "(";
+    for (const NibbleLookup& l : t.lookups) {
+        if (text.size() > 1) text += " & ";
+        text += "table" + std::to_string(&l - t.lookups.data()) + "[byte[" + sev.str(l.start) + " + k]" +
+                (l.high ? " >> 4]" : " & 15]");
+    }
+    if (!t.lookups.empty()) return text + (negated ? ") == 0" : ") != 0");
+    text += "byte[" + sev.str(t.start) + " + k]";
+    if (t.hasOr) text += " | " + std::to_string(t.orImm);
+    if (t.highBit) return text + (negated ? ") < 0x80" : ") >= 0x80");
+    return text + (negated ? ") != " : ") == ") +
+           (t.rhsIsImm ? std::to_string(t.rhsImm) : "v" + std::to_string(t.rhs.num()));
+}
+
+// What node `n` of the site's logic computes, as the trace words it.
+std::string maskNodeText(const MaskSite& s, int n, const ScalarEvolution& sev) {
+    const LaneNode& node = s.logic.nodes[n];
+    if (node.kind == LaneNode::Kind::Test) return maskTestText(s.terms[node.a], node.negated, sev);
+    auto operand = [&](int k) {   // an OR within an AND, or an AND within an OR, in brackets
+        const LaneNode::Kind kind = s.logic.nodes[k].kind;
+        const std::string text = maskNodeText(s, k, sev);
+        return kind == LaneNode::Kind::Test || kind == node.kind ? text : "[" + text + "]";
+    };
+    return operand(node.a) + (node.kind == LaneNode::Kind::And ? " && " : " || ") + operand(node.b);
+}
+
 // Every loop recognized as a mask build, each traced; `replace` only words the trace.
 std::vector<MaskSite> collectMaskSites(IdiomScan& scan, bool replace) {
-    std::vector<MaskSite> sites;
-    for (auto& Lp : scan.cfg.loops) {
-        MaskSite s;
-        if (const char* why = recognizeMaskBuild(scan, Lp.get(), s)) {
-            CFG_DEBUG_PRINT("LoopIdiom", "%s: loop@%s not a mask build -- %s\n", scan.fn,
-                            blockId(Lp->header).c_str(), why);
-            continue;
-        }
-        std::string terms;
-        for (const MaskTerm& t : s.terms) {
-            if (!terms.empty()) terms += s.anyOf ? " || " : " && ";
-            terms += "(byte[" + scan.sev().str(t.start) + " + k]";
-            if (t.hasOr) terms += " | " + std::to_string(t.orImm);
-            if (t.highBit) {
-                terms += t.highBitSet ? ") >= 0x80" : ") < 0x80";
-                continue;
-            }
-            terms += ") == ";
-            terms += t.rhsIsImm ? std::to_string(t.rhsImm) : "v" + std::to_string(t.rhs.num());
-        }
-        CFG_DEBUG_PRINT("LoopIdiom", "%s: loop@%s -> %s: mask build, %lld bytes into a "
-                        "%u-byte mask, bit k = %s\n", scan.fn, blockId(s.L->header).c_str(),
-                        replace ? "replaced" : "would replace",
-                        (long long)s.trip, (unsigned)s.maskWidth, terms.c_str());
-        sites.push_back(s);
+    std::vector<MaskSite> sites = sitesOf<MaskSite>(
+        scan, "not a mask build", [&](LoopInfo* L, MaskSite& s) { return recognizeMaskBuild(scan, L, s); });
+    if (!cfgDebugActive()) return sites;
+    for (const MaskSite& s : sites) {
+        std::string bits;
+        for (const BuiltMask& m : s.masks)
+            bits += (bits.empty() ? "bit k = " : "; bit k = ") + maskNodeText(s, m.root, scan.sev());
+        CFG_DEBUG_PRINT("LoopIdiom", "%s: loop@%s -> %s: mask build, %lld bytes into %zu mask(s), %s\n",
+                        scan.fn, blockId(s.L->header).c_str(), replace ? "replaced" : "would replace",
+                        (long long)s.trip, s.masks.size(), bits.c_str());
     }
     return sites;
 }
+
+// A mask's value after its loop, and the register that holds it now.
+struct MaskValue {
+    VReg join = NO_REG;
+    VReg mask = NO_REG;
+};
 
 struct MaskRewire {
     CFGBlock* pre = nullptr;
     CFGBlock* exit = nullptr;
     CFGBlock* latch = nullptr;
     LoopInfo* L = nullptr;
-    VReg join = NO_REG;
-    VReg mask = NO_REG;
+    std::vector<MaskValue> masks;
 };
 
 // A loop's preheader: the one predecessor of its header outside it, entering
@@ -1105,8 +1303,9 @@ CFGBlock* maskPreheaderOf(LoopInfo* P) {
 // WHERE A BROADCAST GOES: the preheader of the outermost loop around the mask
 // loop in which its source byte is invariant and available -- so a scan loop
 // that rebuilds the mask per window broadcasts once, as regex_native does with
-// its prebuilt vectors. `src` NO_REG is a constant, invariant everywhere.
-CFGBlock* maskBroadcastHome(const MaskSite& s, VReg src, const DefBlockMap& defBlk,
+// its prebuilt vectors. `src` NO_REG is a constant, invariant everywhere, or with
+// `fromMemory` a table of the frame, which stays inside a loop that writes memory.
+CFGBlock* maskBroadcastHome(const MaskSite& s, VReg src, bool fromMemory, const DefBlockMap& defBlk,
                             const char* fn) {
     CFGBlock* home = s.iv.preheader;
     CFGBlock* srcDef = nullptr;
@@ -1147,8 +1346,14 @@ CFGBlock* maskBroadcastHome(const MaskSite& s, VReg src, const DefBlockMap& defB
             if (!DominanceAnalysis::dominates(witness, latch)) return false;
         return true;
     };
+    auto mayWrite = [](const LoopInfo* P) {
+        for (CFGBlock* b : P->blocks)
+            for (const Instruction& in : b->irBlock->instructions)
+                if (hasEffectInLoop(in)) return true;
+        return false;
+    };
     if (!hoist) return home;
-    // A call inside P does not stop the hoist: the spiller recomputes a
+    // A call inside P does not stop the hoist of a value: the spiller recomputes a
     // broadcast after a call instead of spilling it (BeladySpiller's 32-byte
     // split), which is what made memmem's hoist past its memcmp a win.
     for (LoopInfo* P = s.L->parent; P; P = P->parent) {
@@ -1157,6 +1362,7 @@ CFGBlock* maskBroadcastHome(const MaskSite& s, VReg src, const DefBlockMap& defB
         if (srcDef && (P->contains(srcDef) || !DominanceAnalysis::dominates(srcDef, ph)))
             break;
         if (!everyIteration(P)) break;
+        if (fromMemory && mayWrite(P)) break;
         home = ph;
     }
     return home;
@@ -1167,7 +1373,9 @@ CFGBlock* maskBroadcastHome(const MaskSite& s, VReg src, const DefBlockMap& defB
 void emitMaskBuild(const MaskSite& s, ScevExpander& exp, const DefBlockMap& defBlk, const char* fn,
                    std::vector<MaskRewire>& rewires) {
     CFGBlock* pre = s.iv.preheader;
-    const uint8_t W = static_cast<uint8_t>(s.trip);
+    // A window of 64 is one vector whose compares land in k masks, or two halves of 32.
+    const bool kMasks = s.trip == 64 && targetIsa().vectorBits == 512;
+    const uint8_t W = static_cast<uint8_t>(kMasks ? 64 : std::min<int64_t>(s.trip, 32));
     InstrVec out;
     // A byte in every lane: VMOVD then VPBROADCASTB, both VEX (AVX2, which the
     // backend already assumes). NO legacy-SSE instruction anywhere in this
@@ -1197,7 +1405,7 @@ void emitMaskBuild(const MaskSite& s, ScevExpander& exp, const DefBlockMap& defB
                    code.begin(), code.end());
     };
     auto bcast = [&](VReg gpr) {
-        CFGBlock* home = maskBroadcastHome(s, gpr, defBlk, fn);
+        CFGBlock* home = maskBroadcastHome(s, gpr, false, defBlk, fn);
         InstrVec code;
         const VReg b = bcastInto(gpr, code);
         placeAt(home, code);
@@ -1209,7 +1417,7 @@ void emitMaskBuild(const MaskSite& s, ScevExpander& exp, const DefBlockMap& defB
     auto bcastImm = [&](int64_t imm) {
         const int64_t byte = imm & 0xFF;
         if (auto it = immBcast.find(byte); it != immBcast.end()) return it->second;
-        CFGBlock* home = maskBroadcastHome(s, NO_REG, defBlk, fn);
+        CFGBlock* home = maskBroadcastHome(s, NO_REG, false, defBlk, fn);
         InstrVec code;
         const VReg g = exp.mint();
         code.push_back(Instr::mov_ri(g, byte));
@@ -1219,56 +1427,162 @@ void emitMaskBuild(const MaskSite& s, ScevExpander& exp, const DefBlockMap& defB
         return b;
     };
     auto vex3 = [&](Op op, VReg a, VReg b) {   // VEX three-operand, W bytes
-        opshape::requireXmmRdRs1(op, "formMaskBuildIdioms");
-        const VReg d = exp.mintVector(W);
-        Instruction i{op};
-        i.rd = d;
-        i.rs1 = a;
-        i.rs2 = b;
-        i.size = W;
+        const Instruction i = vop(op, exp.mintVector(W), a, b, W);
         out.push_back(i);
-        return d;
+        return i.rd;
+    };
+    auto cmpk = [&](VReg a, VReg b, int predicate) {   // signed bytes: 0 EQ, 1 LT, 6 GT
+        const Instruction i = vcmpk(Op::VPCMPB_KRRI, exp.mintMask(), a, b, W, predicate);
+        out.push_back(i);
+        return i.rd;
     };
     // The addresses expand straight into the preheader (before its jmp).
-    std::vector<VReg> addrs;
-    for (const MaskTerm& t : s.terms) {
-        const VReg a = exp.expand(t.start, pre);
+    FlatMap<const Scev*, VReg> addrs;
+    auto addAddress = [&](const Scev* start) {
+        if (addrs.count(start)) return;
+        const VReg a = exp.expand(start, pre);
         if (a == NO_REG)
             throw std::runtime_error(std::string("formMaskBuildIdioms (") + fn +
                                      "): a byte address did not expand at the preheader");
-        addrs.push_back(a);
+        addrs.emplace(start, a);
+    };
+    for (const MaskTerm& t : s.terms) {
+        if (t.lookups.empty()) addAddress(t.start);
+        for (const NibbleLookup& l : t.lookups) addAddress(l.start);
     }
+    // What each term compares with, and its tables, each in every 128-bit lane, where VPSHUFB looks its
+    // lane's bytes up.
     std::vector<VReg> orB(s.terms.size(), NO_REG), rhsB(s.terms.size(), NO_REG);
+    std::vector<std::vector<VReg>> tables(s.terms.size());
     for (size_t i = 0; i < s.terms.size(); ++i) {
         const MaskTerm& t = s.terms[i];
         if (t.hasOr) orB[i] = bcastImm(t.orImm);
+        if (!t.lookups.empty()) rhsB[i] = bcastImm(0);
+        else if (!t.highBit) rhsB[i] = t.rhsIsImm ? bcastImm(t.rhsImm) : bcast(t.rhs);
+        for (const NibbleLookup& l : t.lookups) {
+            Instruction ld{W == 16 ? Op::VMOVDQU_RM : Op::VBROADCASTI128_RM};
+            ld.rd = exp.mintVector(W);
+            ld.size = W;
+            setMemOperand(ld, l.table);
+            placeAt(maskBroadcastHome(s, NO_REG, true, defBlk, fn), InstrVec{ld});
+            tables[i].push_back(ld.rd);
+        }
+    }
+    // Lanes in a vector or a k mask: those that hold, or with `inverted` those that do not. A vector
+    // compare gives only equality, so its complement stays inverted until an ANDN takes it as it is or
+    // the finished bits are flipped.
+    struct Lanes {
+        VReg reg = NO_REG;
+        bool inverted = false;
+    };
+    FlatMap<const Scev*, VReg> loaded;   // the W bytes of this half of the window, each address loaded once
+    std::vector<VReg> compared;          // a term's compare, which both it and its complement read
+    auto bytesAt = [&](const Scev* start, int32_t at) {
+        if (auto it = loaded.find(start); it != loaded.end()) return it->second;
+        Instruction ld{Op::VMOVDQU_RM};   // size picks VEX.128 / VEX.256 / EVEX.512
+        ld.rd = exp.mintVector(W);
+        ld.size = W;
+        setMemOperand(ld, RegAddr{addrs.find(start)->second, NO_REG, 0, at, 0});
+        out.push_back(ld);
+        loaded.emplace(start, ld.rd);
+        return ld.rd;
+    };
+    // The entries term i looks up, ANDed together.
+    auto lookedUp = [&](size_t i, int32_t at) {
+        const VReg lowHalf = bcastImm(15);
+        VReg acc = NO_REG;
+        for (size_t k = 0; k < tables[i].size(); ++k) {
+            const NibbleLookup& t = s.terms[i].lookups[k];
+            VReg half = bytesAt(t.start, at);
+            if (t.high) {   // a shift of words: the mask below drops the bits from the byte above
+                Instruction down = vop(Op::VPSRLW_RRI, exp.mintVector(W), half, NO_REG, W);
+                down.imm = 4;
+                out.push_back(down);
+                half = down.rd;
+            }
+            const VReg entry = vex3(Op::VPSHUFB_RR, tables[i][k], vex3(Op::VPAND_RR, half, lowHalf));
+            acc = acc == NO_REG ? entry : vex3(Op::VPAND_RR, acc, entry);
+        }
+        return acc;
+    };
+    // The lanes where term i holds, or where it does not, among the W bytes `at` into the window.
+    auto lanesOf = [&](size_t i, bool negated, int32_t at) {
+        const MaskTerm& t = s.terms[i];
+        const bool table = !t.lookups.empty();
+        VReg lhs = compared[i];
+        if (lhs == NO_REG || kMasks || t.highBit) {
+            lhs = table ? lookedUp(i, at) : bytesAt(t.start, at);
+            if (t.hasOr) lhs = vex3(Op::VPOR_RR, lhs, orB[i]);
+        }
         // A high-bit term compares its bytes, as signed, with 0 (set: 0 > byte) or with
         // 0xFF = -1 (clear: byte > -1).
-        if (t.highBit) rhsB[i] = bcastImm(t.highBitSet ? 0 : 0xFF);
-        else rhsB[i] = t.rhsIsImm ? bcastImm(t.rhsImm) : bcast(t.rhs);
+        if (t.highBit) {
+            const VReg bound = bcastImm(negated ? 0xFF : 0);
+            if (kMasks) return Lanes{cmpk(lhs, bound, negated ? 6 : 1), false};
+            return Lanes{negated ? vex3(Op::VPCMPGTB_RR, lhs, bound) : vex3(Op::VPCMPGTB_RR, bound, lhs), false};
+        }
+        const bool wantsUnequal = table != negated;   // looked-up entries hold where they are not zero
+        if (kMasks) return Lanes{cmpk(lhs, rhsB[i], wantsUnequal ? 4 : 0), false};
+        if (compared[i] == NO_REG) compared[i] = vex3(Op::VPCMPEQB_RR, lhs, rhsB[i]);
+        return Lanes{compared[i], wantsUnequal};
+    };
+    // Two nodes ANDed or ORed. An OR is the complement of the complements' AND.
+    auto joined = [&](LaneNode::Kind kind, Lanes a, Lanes b) {
+        const bool either = kind == LaneNode::Kind::Or;
+        if (kMasks) {
+            out.push_back(Instr::k_rrr(either ? Op::KORQ_KKK : Op::KANDQ_KKK, exp.mintMask(), a.reg, b.reg));
+            return Lanes{out.back().rd, false};
+        }
+        const bool notA = a.inverted != either, notB = b.inverted != either;
+        if (notA && notB) return Lanes{vex3(Op::VPOR_RR, a.reg, b.reg), !either};
+        if (notA) return Lanes{vex3(Op::VPANDN_RR, a.reg, b.reg), either};   // ~a & b
+        if (notB) return Lanes{vex3(Op::VPANDN_RR, b.reg, a.reg), either};
+        return Lanes{vex3(Op::VPAND_RR, a.reg, b.reg), either};
+    };
+    // Every mask's bits for one half of the window after the other, the later half's above the earlier's.
+    std::vector<Lanes> lanes(s.logic.nodes.size());
+    MaskRewire r{pre, s.iv.exit, s.iv.latch, s.L, {}};
+    for (int32_t at = 0; at < s.trip; at += W) {
+        loaded.clear();
+        compared.assign(s.terms.size(), NO_REG);
+        for (size_t n = 0; n < lanes.size(); ++n) {
+            const LaneNode& node = s.logic.nodes[n];
+            lanes[n] = node.kind == LaneNode::Kind::Test ? lanesOf(node.a, node.negated, at)
+                                                         : joined(node.kind, lanes[node.a], lanes[node.b]);
+        }
+        for (size_t i = 0; i < s.masks.size(); ++i) {
+            const VReg bits = exp.mint();
+            const VReg from = lanes[s.masks[i].root].reg;
+            if (kMasks) {
+                out.push_back(Instr::kmovq_rk(bits, from));
+            } else {
+                // VPMOVMSKB at both widths: size 16 encodes `vpmovmskb r32, xmm`.
+                Instruction mm{Op::VPMOVMSKB_YMM_RR};
+                mm.rd = bits;
+                mm.rs1 = from;
+                mm.size = W;
+                out.push_back(mm);
+            }
+            if (at == 0) {
+                r.masks.push_back(MaskValue{s.masks[i].join, bits});
+                continue;
+            }
+            Instruction up = Instr::shl_ri(exp.mint(), bits, W);
+            up.size = 8;
+            out.push_back(up);
+            Instruction both = Instr::or_rr(exp.mint(), r.masks[i].mask, up.rd);
+            both.size = 8;
+            out.push_back(both);
+            r.masks[i].mask = both.rd;
+        }
     }
-    VReg acc = NO_REG;
-    for (size_t i = 0; i < s.terms.size(); ++i) {
-        const MaskTerm& t = s.terms[i];
-        const VReg v = exp.mintVector(W);
-        Instruction ld{Op::VMOVDQU_RM};   // size picks VEX.128 / VEX.256
-        ld.rd = v;
-        ld.size = W;
-        setMemOperand(ld, RegAddr{addrs[i], NO_REG, 0, 0, 0});
-        out.push_back(ld);
-        const VReg lhs = t.hasOr ? vex3(Op::VPOR_RR, v, orB[i]) : v;
-        const VReg eq = !t.highBit ? vex3(Op::VPCMPEQB_RR, lhs, rhsB[i])
-                      : t.highBitSet ? vex3(Op::VPCMPGTB_RR, rhsB[i], lhs)    // 0 > byte
-                                     : vex3(Op::VPCMPGTB_RR, lhs, rhsB[i]);   // byte > -1
-        acc = (acc == NO_REG) ? eq : vex3(s.anyOf ? Op::VPOR_RR : Op::VPAND_RR, acc, eq);
+    for (size_t i = 0; i < s.masks.size(); ++i) {
+        if (!lanes[s.masks[i].root].inverted) continue;
+        Instruction flip = Instr::xor_ri(exp.mint(), r.masks[i].mask, s.trip == 16 ? 0xFFFF : -1);
+        flip.size = s.trip == 64 ? 8 : 4;
+        out.push_back(flip);
+        r.masks[i].mask = flip.rd;
     }
-    // VPMOVMSKB at both widths: size 16 encodes `vpmovmskb r32, xmm`.
-    const VReg mask = exp.mint();
-    Instruction mm{Op::VPMOVMSKB_YMM_RR};
-    mm.rd = mask;
-    mm.rs1 = acc;
-    mm.size = W;
-    out.push_back(mm);
     // No vzeroupper here: a hoisted broadcast stays live across this point, and
     // vzeroupper would zero its upper half. finalizeYmmFunction places one at
     // each call and exit where the uppers may be dirty.
@@ -1277,7 +1591,7 @@ void emitMaskBuild(const MaskSite& s, ScevExpander& exp, const DefBlockMap& defB
     pins.pop_back();                                   // the `jmp header`
     pins.insert(pins.end(), out.begin(), out.end());
     pins.push_back(Instr::jmp(s.iv.exit->irBlock));
-    rewires.push_back(MaskRewire{pre, s.iv.exit, s.iv.latch, s.L, s.join, mask});
+    rewires.push_back(std::move(r));
 }
 
 // AND THE GUARD, now that its loop is gone. A `for 0..N` with constant N enters
@@ -1318,7 +1632,10 @@ size_t formMaskBuildIdioms(IdiomScan& scan, bool replace) {
 
     std::vector<MaskSite> sites = collectMaskSites(scan, replace);
     if (!replace || sites.empty()) return 0;
-    retireSiteLoops(scan.exp(), sites, [](const MaskSite& s) { return s.join; });
+    std::vector<VReg> kept;
+    for (const MaskSite& s : sites)
+        for (const BuiltMask& m : s.masks) kept.push_back(m.join);
+    retireSiteLoops(scan.exp(), sites, kept);
 
     // ---- Instructions first: the vector code lands at the end of each preheader
     //      (the expander's window, before the CFG changes), which then jumps to the
@@ -1326,13 +1643,14 @@ size_t formMaskBuildIdioms(IdiomScan& scan, bool replace) {
     std::vector<MaskRewire> rewires;
     for (const MaskSite& s : sites) emitMaskBuild(s, scan.exp(), scan.defBlk(), scan.fn, rewires);
 
-    // ---- Then the values and the CFG. Every use of the mask's latch value after
+    // ---- Then the values and the CFG. Every use of a mask's latch value after
     //      the loop reads the computed mask; the exit's phis take it on the new
     //      edge from the preheader; the loop, now unreachable, falls away.
     for (const MaskRewire& r : rewires)
         for (auto& blk : cfg.blocks) {
             if (!blk->irBlock || r.L->contains(blk.get())) continue;
-            for (Instruction& in : blk->irBlock->instructions) replaceVRegUse(in, r.join, r.mask);
+            for (Instruction& in : blk->irBlock->instructions)
+                for (const MaskValue& m : r.masks) replaceVRegUse(in, m.join, m.mask);
         }
     std::vector<PhiArgsByPred> caps = cfgSnapshotPhis(cfg);
     for (const MaskRewire& r : rewires)

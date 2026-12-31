@@ -356,11 +356,9 @@ void ClobberRun::checkUse(const ClobberVState& st, CFGBlock* blk, bool report, V
 }
 
 void ClobberRun::checkUses(const ClobberVState& st, CFGBlock* blk, bool report, const Instruction& in, size_t idx) {
-    const bool rdFP = in.isRdFP();
-    const bool rsFP = in.isRsFP();
     // Per-operand register class from the operand-shape authority, NOT the
-    // blanket instruction flag -- see slotIsFP at the top of this file for
-    // why, and for the false positive that rule exists to prevent.
+    // blanket instruction flag -- see slotIsFP (ir_access.h) for why, and for
+    // the false positive that rule exists to prevent.
     const opshape::OperandShape sh = opshape::operandShape(in.op);
 
     // --- uses (classed per operand role, by slot or register file) ---
@@ -379,10 +377,10 @@ void ClobberRun::checkUses(const ClobberVState& st, CFGBlock* blk, bool report, 
         auto present = [](const opshape::Slot& sl) {
             return sl.role == opshape::Role::Present;
         };
-        if (!present(sh.rs1)) checkUse(st, blk, report, in.rs1, slotCls(sh.rs1, in.rs1, rsFP), idx, "rs1");
-        if (!present(sh.rs2)) checkUse(st, blk, report, in.rs2, slotCls(sh.rs2, in.rs2, rsFP), idx, "rs2");
-        if (!present(sh.rs3)) checkUse(st, blk, report, in.rs3, slotCls(sh.rs3, in.rs3, rsFP), idx, "rs3");
-        if (InstrAccess::isRdUse(in.op)) checkUse(st, blk, report, in.rd, slotCls(sh.rd, in.rd, rdFP), idx, "rd");  // stores/DROP
+        if (!present(sh.rs1)) checkUse(st, blk, report, in.rs1, opshape::slotRegCls(sh.rs1.cls, in.rs1), idx, "rs1");
+        if (!present(sh.rs2)) checkUse(st, blk, report, in.rs2, opshape::slotRegCls(sh.rs2.cls, in.rs2), idx, "rs2");
+        if (!present(sh.rs3)) checkUse(st, blk, report, in.rs3, opshape::slotRegCls(sh.rs3.cls, in.rs3), idx, "rs3");
+        if (InstrAccess::isRdUse(in.op)) checkUse(st, blk, report, in.rd, opshape::slotRegCls(sh.rd.cls, in.rd), idx, "rd");  // stores/DROP
         checkUse(st, blk, report, in.mask, RegCls::Mask, idx, "mask");
         for (size_t i = 0; i < in.callArgs.size(); ++i)
             checkUse(st, blk, report, in.callArgs[i], ((in.xmmArgMask >> i) & 1u) != 0 ? RegCls::Vec : RegCls::Gpr, idx, "callArg");
@@ -458,7 +456,6 @@ void ClobberRun::applyAsmEffects(ClobberVState& st, const AsmBlockPayload& pl) {
 }
 
 void ClobberRun::applyEffects(ClobberVState& st, const Instruction& in) {
-    const bool rdFP = in.isRdFP();
     const opshape::OperandShape sh = opshape::operandShape(in.op);
     Function* fn = cfg.function;
 
@@ -475,7 +472,7 @@ void ClobberRun::applyEffects(ClobberVState& st, const Instruction& in) {
     } else {
         VReg d = InstrAccess::getDef(in);
         if (x64::isPhysicalIndex(d)) {
-            const RegCls c = slotCls(sh.rd, d, rdFP);
+            const RegCls c = opshape::slotRegCls(sh.rd.cls, d);
             if (c != RegCls::Gpr || (d != physGpr(x64::RSP) && d != physGpr(x64::RBP))) st.of(c, d) = true;
         }
     }
@@ -869,14 +866,14 @@ static void verifyParamMarshal(CFG& cfg) {
         // memory base/index must not be read as XMM; mirrors verifyNoClobberedUse).
         const opshape::OperandShape sh = opshape::operandShape(in.op);
         // A mask register is never a parameter's arrival register: its reads are no token's.
-        auto readSlot = [&](VReg r, const opshape::Slot& sl, bool flag) {
-            const RegCls c = slotCls(sl, r, flag);
+        auto readSlot = [&](VReg r, const opshape::Slot& sl) {
+            const RegCls c = opshape::slotRegCls(sl.cls, r);
             if (c != RegCls::Mask) markRead(r, c == RegCls::Vec);
         };
-        readSlot(in.rs1, sh.rs1, in.isRsFP());
-        readSlot(in.rs2, sh.rs2, in.isRsFP());
-        readSlot(in.rs3, sh.rs3, in.isRsFP());
-        if (InstrAccess::isRdUse(in.op)) readSlot(in.rd, sh.rd, in.isRdFP());  // stores
+        readSlot(in.rs1, sh.rs1);
+        readSlot(in.rs2, sh.rs2);
+        readSlot(in.rs3, sh.rs3);
+        if (InstrAccess::isRdUse(in.op)) readSlot(in.rd, sh.rd);  // stores
         for (size_t i = 0; i < in.callArgs.size(); ++i)
             markRead(in.callArgs[i], ((in.xmmArgMask >> i) & 1u) != 0);
         if (in.op == OpRegistry::RETURN) markRead(in.retValue(), in.hasFlag(FLAG_RESULT_FP));
@@ -884,7 +881,7 @@ static void verifyParamMarshal(CFG& cfg) {
         // Effects: a reg→reg move carries the source token; any other write
         // installs a non-arrival value. (Stores define no register.)
         const VReg d = InstrAccess::getDef(in);
-        if (x64::isPhysicalIndex(d) && slotCls(sh.rd, d, in.isRdFP()) != RegCls::Mask) {
+        if (x64::isPhysicalIndex(d) && opshape::slotRegCls(sh.rd.cls, d) != RegCls::Mask) {
             const bool dfp = slotIsFP(sh.rd, in.isRdFP());
             const bool isMove = in.op == Op::MOV_RR || in.op == Op::MOVSD_RR ||
                                 in.op == Op::MOVSS_RR || in.op == Op::COPY;
@@ -1276,7 +1273,7 @@ static void verifyNoStackPointerDef(CFG& cfg) {
             // file rd names, or it reports every `movss xmm4, ...` as a stack-pointer
             // write. Measured: 28 such reports in floating_point_selftest before this
             // line existed.
-            if (slotCls(opshape::operandShape(in.op).rd, in.rd, in.isRdFP()) != RegCls::Gpr) continue;
+            if (opshape::rdCls(in.core()) != RegCls::Gpr) continue;
             // Relative to itself for the arithmetic forms, or restored from RBP by a
             // framed epilogue. `mov rsp, <imm>` and `mov rsp, <other reg>` are exactly
             // what this exists to catch, so neither is spelled allowed.
@@ -1305,10 +1302,10 @@ static void verifyNoStackPointerDef(CFG& cfg) {
 template <typename F>
 static void forEachClassedOperand(const Instruction& in, bool callArgs, F&& f) {
     const opshape::OperandShape sh = opshape::operandShape(in.op);
-    if (sh.rd.present())  f(in.rd,  slotCls(sh.rd,  in.rd,  in.isRdFP()), "rd");
-    if (sh.rs1.present()) f(in.rs1, slotCls(sh.rs1, in.rs1, in.isRsFP()), "rs1");
-    if (sh.rs2.present()) f(in.rs2, slotCls(sh.rs2, in.rs2, in.isRsFP()), "rs2");
-    if (sh.rs3.present()) f(in.rs3, slotCls(sh.rs3, in.rs3, in.isRsFP()), "rs3");
+    if (sh.rd.present())  f(in.rd,  opshape::slotRegCls(sh.rd.cls,  in.rd),  "rd");
+    if (sh.rs1.present()) f(in.rs1, opshape::slotRegCls(sh.rs1.cls, in.rs1), "rs1");
+    if (sh.rs2.present()) f(in.rs2, opshape::slotRegCls(sh.rs2.cls, in.rs2), "rs2");
+    if (sh.rs3.present()) f(in.rs3, opshape::slotRegCls(sh.rs3.cls, in.rs3), "rs3");
     if (in.mask != NO_REG) f(in.mask, RegCls::Mask, "mask");
     if (callArgs && in.op != OpRegistry::PHI)
         for (size_t i = 0; i < in.callArgs.size(); ++i)
@@ -1638,7 +1635,7 @@ void phorm_verify::checkStrictSsa(CFG& cfg, AnalysisManager& am, const char* sta
                     const VReg v = slots[s].second;
                     if (!(sl.isDef() || sl.isUse()) || sl.cls == opshape::Cls::Dynamic || !x64::isVirtualReg(v))
                         continue;
-                    fixedCheck(names[s], slotCls(sl, v, false), v);
+                    fixedCheck(names[s], opshape::slotRegCls(sl.cls, v), v);
                 }
                 if (x64::isVirtualReg(in.mask)) fixedCheck("mask", RegCls::Mask, in.mask);
                 // A 256-bit result read from a SCALAR XMM value reads lanes nothing wrote: only a

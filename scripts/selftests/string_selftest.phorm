@@ -29,6 +29,54 @@ function to_string(Pt p) -> string {
     return s;
 }
 
+// `val`'s digits, one division for each.
+function digits_of(u64 val) -> string {
+    string backward;
+    u64 left = val;
+    while (left >= 10) {
+        backward << char('0' + left % 10);
+        left /= 10;
+    }
+    string s;
+    s << char('0' + left);
+    for 0..len(backward) : i { s << backward[len(backward) - 1 - i]; }
+    return s;
+}
+
+// Every number of up to five digits, what stands on either side of each power of ten and of its
+// multiples, and numbers of every length in between, against a digit at a time: in a string of its
+// own, and appended to an inline string and to one with room.
+function t_decimals() -> int {
+    u64[] vals;
+    for 0..100000 : i { push(vals, i); }
+    u64 power = 1;
+    for 0..20 : _ {
+        for 1..10 : k {
+            push(vals, power * k - 1);
+            push(vals, power * k);
+            push(vals, power * k + 1);
+        }
+        power *= 10;
+    }
+    u64 x = 1;
+    for 0..20000 : i {
+        x = x * 6364136223846793005 + 1442695040888963407;
+        push(vals, x >> (i % 64));
+    }
+    int wrong = 0;
+    string roomy;
+    reserve(&roomy, 100);
+    for vals : v {
+        const string want = digits_of(*v);
+        string inline_ = "n=";
+        inline_ << *v;
+        clear(&roomy);
+        roomy << "n=" << *v << ';';
+        if (to_string(*v) != want || inline_ != "n=" + want || roomy != "n=" + want + ";") { ++wrong; }
+    }
+    return eq_i("decimal digits", wrong, 0);
+}
+
 function main() -> int {
     int fails = 0;
 
@@ -367,8 +415,8 @@ function main() -> int {
     append(&viaShift, cs);
     fails += eq_s("a const char* through << and append", viaShift, "f64f64");
     fails += eq_s("to_string of a const char*", to_string(cs), "f64");
-    // Integers, each width at its edges: a digit loop, with i64's least value, whose magnitude
-    // no i64 holds.
+    fails += t_decimals();
+    // Integers, each width at its edges, with i64's least value, whose magnitude no i64 holds.
     fails += eq_s("to_string int 0", to_string(0), "0");
     fails += eq_s("to_string int 7", to_string(7), "7");
     fails += eq_s("to_string int -7", to_string(-7), "-7");

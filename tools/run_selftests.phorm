@@ -395,23 +395,25 @@ function prewarm_script() -> string {
 }
 
 // The pre-warm compile at `opt`: the whole compile pool (-1, hardware_concurrency/2), since
-// nothing else runs yet. PHORM_PARALLEL_THREADS is child_opts' FIFTH positional entry.
+// nothing else runs yet. PHORM_PARALLEL_THREADS is child_opts' FIFTH positional entry. Not run:
+// a module's start-up code may want its data file beside the program (math_ref), and this
+// program stands in the temp directory.
 function run_prewarm(string script, string opt) -> CfgRun {
     RunOpts o = child_opts(false);
     o.env_vals[4] = "-1";
-    return run_child(phorm_argv(opt, script), o);
+    return run_child(phorm_argv(opt, script, true), o);
 }
 
 // Run one (test, config) through phorm.
 function run_cfg(string script, bool jit, string opt) -> CfgRun {
-    return run_child(phorm_argv(opt, script), child_opts(jit));
+    return run_child(phorm_argv(opt, script, g_compile_only), child_opts(jit));
 }
 
-// A child's command line: the phorm under test at `opt` on `script`, compile only under
-// --compile-only.
-function phorm_argv(const string opt, const string script) -> string[] {
+// A child's command line: the phorm under test at `opt` on `script`, which it compiles and, unless
+// `compile_only`, runs.
+function phorm_argv(const string opt, const string script, bool compile_only) -> string[] {
     string[] argv = [g_phorm, opt];
-    if (g_compile_only) { push(argv, string("--norun")); }
+    if (compile_only) { push(argv, string("--norun")); }
     push(argv, script);
     return argv;
 }

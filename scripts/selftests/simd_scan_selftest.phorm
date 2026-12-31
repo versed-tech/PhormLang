@@ -1,5 +1,5 @@
-// Self-test: simd_scan (memchr, memmem and its pieces, ascii_prefix), and unicode_utf8's
-// validation on top of ascii_prefix.
+// Self-test: simd_scan (memchr, memmem and its pieces, ascii_prefix), needle_scan (MemmemFinder,
+// memmem_triple, the lines that hold a needle), and unicode_utf8's validation on top of ascii_prefix.
 //
 // Every scan is checked against a scalar reference written here, at the sizes where its
 // shape changes: around the 16- and 32-byte chunks (a hit in the last partial chunk is the
@@ -11,6 +11,7 @@
 // minutes under ASan; the interpreter runs it at -O2.
 // selftest-configs: interp-O2 jit-O0 jit-O2
 import simd_scan;
+import needle_scan;
 import unicode_utf8;
 import string;
 import array;
@@ -70,38 +71,86 @@ function ref_lines(const string hay, const string needle) -> size_t {
     return count;
 }
 
+// How far into its buffer lines_wrong puts a text: another place in a cache line for each.
+size_t g_shift = 0;
+
 // The lines holding `needle`, in either case when `folded`: 1 if the count is wrong, saying where.
 function lines_wrong(const string what, const string hay, const string needle, bool folded) -> int {
     size_t o1 = 0;
     size_t o2 = 0;
     if (len(needle) > 1) { memmem_rare_pair(bytes_of(needle), len(needle), &o1, &o2); }
-    const size_t got = lines_holding(bytes_of(hay), len(hay), bytes_of(needle), len(needle), o1, o2, folded, NPOS, null);
-    return eq_z(what, got, ref_lines(folded ? to_lower(hay) : hay, needle));
+    const string text = folded ? to_lower(hay) : hay;
+    const size_t want = ref_lines(text, needle);
+    g_shift = (g_shift + 1) % 64;
+    const string held = filler(g_shift, 5) + hay;
+    const u8* src = bytes_of(held) +@ g_shift;
+    const size_t n = len(hay);
+    const u8* word = bytes_of(needle);
+    const size_t m = len(needle);
+    int f = eq_z(what, count_lines_holding(src, n, word, m, o1, o2, folded), want);
+    // The lines themselves, three at a time: numbered on from 7, and not.
+    for 0..2 : numbered {
+        HoldingLine<3> found;
+        size_t newlines = 7, count = 0, at = 0, bad = 0;
+        while (at < n) {
+            const size_t some = lines_holding(src +@ at, n - at, word, m, o1, o2, folded, 3, &found[0],
+                                              numbered == 1 ? &newlines : null);
+            const size_t base = at;
+            for 0..some : k {
+                const HoldingLine* l = &found[k];
+                const size_t start = base + l.start, stop = base + l.stop;
+                const string line = substr(text, start, stop - start);
+                const bool whole = (start == 0 || hay[start - 1] == '\n') && (stop == n || hay[stop] == '\n')
+                    && start >= at && ref_find(line, "\n") == len(line);
+                const bool first = l.skip == ref_find(line, needle);
+                const bool counted = numbered == 0 || l.number == 7 + newlines_before(hay, start);
+                if (!whole || !first || !counted) { ++bad; }
+                at = stop + 1;
+            }
+            count += some;
+            if (some < 3) { break; }
+        }
+        f += eq_z(`{what}: lines, numbered={numbered}`, count, want);
+        f += eq_z(`{what}: wrong lines, numbered={numbered}`, bad, 0);
+        if (numbered == 1) { f += eq_z(`{what}: newlines`, newlines, 7 + newlines_before(hay, at < n ? at : n)); }
+    }
+    return f;
+}
+
+function newlines_before(const string hay, size_t n) -> size_t {
+    size_t count = 0;
+    for 0..n : k { if (hay[k] == '\n') { ++count; } }
+    return count;
 }
 
 // Where the lines are, and that the count asked for ends the scan.
 function t_found_lines() -> int {
     int f = 0;
     const string hay = "a zq and zq\nnone\n\nzq\nlast ZQ, zq";
-    const size_t[] at = [2, 18, 26], stop = [11, 20, 32];
+    const size_t[] start = [0, 18, 21], stop = [11, 20, 32], number = [0, 3, 4], skip = [2, 0, 5];
     HoldingLine<4> found;
     for 1..5 : most {
         const size_t want = most < 3 ? most : 3;
-        f += eq_z(`{most} lines`, lines_holding(bytes_of(hay), len(hay), bytes_of("zq"), 2, 0, 1, true, most, &found[0]), want);
+        size_t newlines = 0;
+        f += eq_z(`{most} lines`, lines_holding(bytes_of(hay), len(hay), bytes_of("zq"), 2, 0, 1, true, most, &found[0], &newlines), want);
         for 0..want : k {
-            f += eq_z(`{most} lines: {k} starts`, found[k].at, at[k]);
+            f += eq_z(`{most} lines: {k} starts`, found[k].start, start[k]);
             f += eq_z(`{most} lines: {k} ends`, found[k].stop, stop[k]);
+            f += eq_z(`{most} lines: {k} number`, found[k].number, number[k]);
+            f += eq_z(`{most} lines: {k} skip`, found[k].skip, skip[k]);
         }
+        f += eq_z(`{most} lines: newlines`, newlines, most == 1 ? 1 : 4);
     }
     return f;
 }
 
 // The needle at every position of texts around the 32-byte step, in lines of 7 and 40 bytes, alone and
-// with a second one after it: on the same line, which counts once, or on a later one.
+// with a second one after it: on the same line, which counts once, or on a later one. The last needle
+// has no rare pair, and is filtered on a third byte.
 function t_count_lines() -> int {
     int f = 0;
-    const string[] needles = ["z", "zq", "z-rq", "zebra-quartz"];
-    const size_t[] sizes = [1, 31, 32, 33, 64, 100];
+    const string[] needles = ["z", "zq", "z-rq", "zebra-quartz", "static"];
+    const size_t[] sizes = [1, 31, 32, 33, 63, 64, 65, 100, 127, 128, 129, 200];
     const size_t[] widths = [7, 40];
     for needles : needle {
         for sizes : sz {
@@ -128,6 +177,33 @@ function t_count_lines() -> int {
     return f;
 }
 
+// Texts of up to 1500 bytes with needles and line ends all over them, close together or some hundreds of
+// bytes apart: lines from empty to longer than several windows, with no hit, one or many.
+function t_many_hits() -> int {
+    int f = 0;
+    const string[] needles = ["z", "zq", "zqr", "z-rq", "zebra-quartz", "static"];
+    const size_t[] gaps = [6, 50, 400];
+    u64 x = 2026;
+    for needles : needle {
+        for gaps : gap {
+            for 0..100 : round {
+                string text = filler(20 + round * 15, round);
+                size_t k = 0;
+                while (true) {
+                    x = x * 6364136223846793005 + 1442695040888963407;
+                    k += (x >> 33) % (2 * gap);
+                    if (k + len(*needle) > len(text)) { break; }
+                    if ((x >> 20) % 2 == 0) { text[k] = '\n'; }
+                    else { text = planted(text, *needle, k); }
+                    ++k;
+                }
+                f += lines_wrong(`"{*needle}" about {*gap} apart, round {round}`, text, *needle, round % 4 == 3);
+            }
+        }
+    }
+    return f;
+}
+
 function main() -> int {
     int fails = 0;
     const size_t[] sizes = [size_t(0), size_t(1), size_t(2), size_t(3), size_t(4), size_t(15),
@@ -138,6 +214,7 @@ function main() -> int {
 
     fails += t_count_lines();
     fails += t_found_lines();
+    fails += t_many_hits();
 
     // --- memchr: the byte at every position, and absent ---
     for sizes : sz {
@@ -275,6 +352,45 @@ function main() -> int {
                                                           bytes_of(needle), 5, o1, o2), 200);
     }
 
+    // --- memmem_triple from every start, at sizes around its steps of 64: the needle at every third
+    // position, beside bytes that pass the filter and are no needle. The first two
+    // needles are filtered on a rare pair, the others on a third byte too; their lengths take every
+    // way of comparing them whole ---
+    {
+        const auto needles = ["xyzwv", "xq", "ran", "static", "on the lines or"];
+        for needles : text, which {
+            const string needle = *text;
+            const u8* w = bytes_of(needle);
+            const size_t m = len(needle);
+            const MemmemFinder finder = MemmemFinder(w, m);
+            const size_t o1 = finder.o1, o2 = finder.o2, o3 = finder.o3;
+            fails += ok("a third byte where the pair is common", which < 2 ? o3 == o1 : o3 != o1 && o3 != o2 && o3 < m);
+            int bad = 0;
+            const auto spans = [63, 64, 65, 127, 150];   // TRIPLE_MIN and up
+            for spans : span {
+                const size_t n = m + *span;
+                for (size_t at = 0; at + m <= n; at += 3) {
+                    string s = filler(n, 17);
+                    const size_t period = m + 4;
+                    for 0..n : k {   // the filter's bytes everywhere the needle is not
+                        const size_t p = k % period;
+                        if (p < m) { s[k] = p == o1 || p == o2 || p == o3 ? needle[p] : '-'; }
+                    }
+                    s = planted(s, needle, at);
+                    const u8* d = bytes_of(s);
+                    for 0..n : from {
+                        // By the bytes: a short needle can also stand where only its filter's were put.
+                        size_t want = from;
+                        while (want + m <= n && !memmem_whole_at(d +@ want, w, m, 0, 0)) { ++want; }
+                        if (want + m > n) { want = n; }
+                        if (memmem_triple(d, n, from, w, m, o1, o2, o3) != want) { ++bad; }
+                    }
+                }
+            }
+            fails += eq_i("memmem_triple from every start", bad, 0);
+        }
+    }
+
     // --- ascii_prefix: all ASCII, and the first non-ASCII byte at every position ---
     for sizes : sz {
         const string base = filler(*sz, 19);
@@ -303,6 +419,35 @@ function main() -> int {
     for 0..=100 : n {
         const string s = repeat("z", n + 2);
         fails += eq_z(`count_byte of all, n={n}`, count_byte(bytes_of(s), n, 'z'), n);
+    }
+
+    // --- count_newlines: every length across four windows, line ends at three densities, with no
+    // zero byte, one at each place, and one just past the end ---
+    {
+        int bad = 0;
+        for [2, 7, 90] : every {
+            for 0..=260 : n {
+                string s = filler(n + 1, 31);
+                size_t want = 0;
+                for 0..n : i {
+                    if (i % *every == 0) { s[i] = '\n'; }
+                    if (s[i] == '\n') { ++want; }
+                }
+                bool nul = true;
+                if (count_newlines(bytes_of(s), n, &nul) != want || nul) { ++bad; }
+                s[n] = 0;
+                if (count_newlines(bytes_of(s), n, &nul) != want || nul) { ++bad; }
+                if (n == 0) { continue; }
+                const size_t at = (n * 37) % n;
+                for [size_t(0), at, n - 1] : z {
+                    const char was = s[*z];
+                    s[*z] = 0;
+                    if (count_newlines(bytes_of(s), n, &nul) != want - (was == '\n' ? 1 : 0) || !nul) { ++bad; }
+                    s[*z] = was;
+                }
+            }
+        }
+        fails += eq_i("count_newlines", bad, 0);
     }
 
     // --- classify / classify_until / compress_bitmap: two table pairs, every byte value ---

@@ -10,7 +10,7 @@ import string;
 import testkit;
 import regex;
 import result;
-import simd_scan;
+import needle_scan;
 import re;
 
 // regex's split, its views joined with `|`, so one string states the whole result.
@@ -333,6 +333,38 @@ function t_required_holds() -> int {
     return f;
 }
 
+// Two and three words in a text long enough to choose two bytes of each by (_choose_pairs): at every
+// distance from a window's ends, beside places that have the two bytes and not the word, and at the
+// text's last byte. Against the same words among too many others to be searched for that way.
+function t_word_pairs() -> int {
+    const char*[] patterns = ["TODO|FIXME", "TODO|FIXME|XXX", "ab|cd", "Zq|Zqx|yZ", "Safari|Chrome|Firefox"];
+    const char*[] words = ["TODO", "FIXME", "XXX", "ab", "cd", "Zq", "Zqx", "yZ", "Safari", "Chrome", "Firefox"];
+    const char*[] near = ["TOD.", "T.DO", "F.XME", "FIX.E", "XX.", "a.b", "Z.q", "SaFari", "Chr.me", "Fi.efox", "\n"];
+    int wrong = 0;
+    for patterns : p {
+        regex.Re r = must(re_compile(*p, ""));
+        regex.Re oracle = must(re_compile(`(?:{*p})|Q1|Q2|Q3|Q4|Q5|Q6|Q7|Q8`, ""));
+        for 0..5 : k {
+            string text;
+            for (size_t gap = 0; len(text) < 70000; ++gap) {
+                // The last text's gaps are long enough for the scan to test several windows at once.
+                for 0..(k == 4 ? 8300 + gap * 75 : gap % 197) : _ { text << '.'; }
+                text << (gap % 3 == k % 3 ? words[(gap + k) % len(words)] : near[(gap * 5 + k) % len(near)]);
+            }
+            text << words[(k * 3) % len(words)];
+            regex.CaptureSet caps, caps2;
+            regex.ReCache cache, cache2;
+            if (_bounds(text, r) != _bounds(text, oracle) ||
+                count_lines_bytes(data(&text), len(text), r, &caps, &cache) !=
+                    count_lines_bytes(data(&text), len(text), oracle, &caps2, &cache2)) {
+                print(`/{*p}/ differs on text {k}`);
+                ++wrong;
+            }
+        }
+    }
+    return eq_i("a few words found by two bytes each", wrong, 0);
+}
+
 // A pattern that is a few words, an alternation's neighbours pulled into its arms, against the same
 // pattern with an arm no text here matches, which is not one.
 function t_word_sets() -> int {
@@ -369,6 +401,75 @@ function t_word_sets() -> int {
     }
     int f = eq_i("the lines and matches of a pattern that is not a few words", wrong, 0);
     f += ok("some of both", hits > tried / 10 && hits < tried);
+    return f;
+}
+
+// A pattern whose lines one scan finds, against each line matched by itself with the pattern and an
+// arm no text here matches, which has no such scan: the count, and the lines three at a time with
+// their numbers. The class goes on with bytes from 0x80 up in some, and may stop where a window does.
+function t_line_scans() -> int {
+    const char*[] patterns = ["^\\s+//", "^\\s*//", "^\\s*#include", "^[a-c]+x", "^[a-c]*xyz", "^[^x]*xy", "^\\w+;",
+                              "^\\s*x", "^[ \\t]*\\x{e9}", "(?-u)^[^x]+x", "xy", "#include"];
+    const char*[] pieces = ["\n", "\n", " ", "  ", "\t", "//", "/", "a", "b", "x", "xy", "xyz", ";", "#include",
+                            "\xC3\xA9", "\xC2\xA0", "                                              "];
+    const char*[] others = ["^[a-c]+b", "^\\s+", "\\s+//", "^\\s+//$", "^\\s+a\\nb", "^(\\s+)//", "(?i)^\\s+ab"];
+    int f = 0;
+    for others : p { string plain = *p; f += ok(`no scan for {plain}`, !has_line_scan(must(re_compile(plain, "m")))); }
+    u32 seed = 3;
+    int wrong = 0;
+    size_t lines = 0, held = 0;
+    for patterns : p {
+        string plain = *p;
+        regex.Re r = must(re_compile(plain, "m"));
+        regex.Re oracle = must(re_compile(`(?:{plain})|Q{{9}}`, "m"));
+        f += ok(`a scan for {plain}`, has_line_scan(r) && !has_line_scan(oracle));
+        for 0..200 : round {
+            string text;
+            for 0..(round % 90) : _ {
+                seed = seed * 1103515245 + 12345;
+                text << pieces[(seed >> 16) % 17];
+            }
+            const size_t n = len(text);
+            char* d = data(&text);
+            // The lines, as many as a batch holds at a time.
+            HoldingLine[] found;
+            HoldingLine<3> batch;
+            size_t newlines = 0, at = 0, some = 3;
+            while (some == 3 && at < n) {
+                some = scan_lines(d +@ at, n - at, r, 3, &batch[0], &newlines);
+                const size_t base = at;
+                for 0..some : k {
+                    batch[k].start += base;
+                    batch[k].stop += base;
+                    push(&found, batch[k]);
+                    at = batch[k].stop + 1;
+                }
+            }
+            size_t start = 0, number = 0, want = 0;
+            bool same = true;
+            while (start < n) {
+                const size_t stop = start + memchr(d +@ start, n - start, '\n');
+                if (match_bytes(d +@ start, stop - start, oracle)) {
+                    same = same && want < len(found) && found[want].start == start && found[want].stop == stop
+                        && found[want].number == number;
+                    ++want;
+                }
+                ++number;
+                start = stop + 1;
+            }
+            regex.CaptureSet caps;
+            regex.ReCache cache;
+            const size_t count = count_lines_bytes(d, n, r, &caps, &cache);
+            if (!same || len(found) != want || count != want) {
+                if (wrong == 0) { print(`/{plain}/ on "{text}": {count} lines, {len(found)} listed, want {want}`); }
+                ++wrong;
+            }
+            lines += number;
+            held += want;
+        }
+    }
+    f += eq_i("the lines of patterns with a scan of their own", wrong, 0);
+    f += ok("some of both", held > lines / 20 && held < lines);
     return f;
 }
 
@@ -503,7 +604,9 @@ function main() -> int {
     fails += t_skips();
     fails += t_required_before();
     fails += t_required_holds();
+    fails += t_word_pairs();
     fails += t_word_sets();
+    fails += t_line_scans();
     fails += t_near();
     fails += t_count_lines();
     fails += t_split();

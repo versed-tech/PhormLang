@@ -219,31 +219,30 @@ fastest everywhere). Linux is an AMD Ryzen 9 9950X, Windows an Intel Core Ultra 
 
 | searches | Linux: greph | ripgrep | bgrep | Windows: greph | ripgrep | bgrep |
 |---|---|---|---|---|---|---|
-| 48 MiB access log, one CPU (14) | 1.00 | 1.99 | 2.22 | 1.00 | 2.22 | 1.92 |
-| 48 MiB access log, 16 CPUs (14) | 1.00 | 3.81 | 1.89 | 1.00 | 3.61 | 1.89 |
-| 48 MiB of C++ source, one CPU (12) | 1.03 | 1.20 | 1.14 | 1.00 | 2.04 | 1.17 |
-| 48 MiB of C++ source, 16 CPUs (12) | 1.00 | 2.33 | 1.23 | 1.00 | 3.16 | 1.34 |
-| Phorm's source tree, 16 CPUs (4) | 1.06 | 1.84 | 1.17 | 1.00 | 2.99 | 1.47 |
-| LLVM's source tree, 16 CPUs (5) | 1.02 | 1.48 | 1.02 | 1.00 | 1.72 | 1.26 |
-| all 62, with a one-line file | 1.01 | 2.08 | 1.49 | 1.00 | 2.58 | 1.53 |
+| 48 MiB access log, one CPU (14) | 1.00 | 2.14 | 2.37 | 1.00 | 2.26 | 1.97 |
+| 48 MiB access log, 16 CPUs (14) | 1.00 | 3.73 | 1.85 | 1.00 | 3.57 | 1.88 |
+| 48 MiB of C++ source, one CPU (12) | 1.00 | 1.40 | 1.34 | 1.00 | 2.17 | 1.27 |
+| 48 MiB of C++ source, 16 CPUs (12) | 1.00 | 2.41 | 1.30 | 1.00 | 3.11 | 1.35 |
+| Phorm's source tree, 16 CPUs (4) | 1.00 | 2.01 | 1.33 | 1.00 | 3.09 | 1.49 |
+| LLVM's source tree, 16 CPUs (5) | 1.01 | 1.53 | 1.06 | 1.00 | 1.74 | 1.28 |
+| all 62, with a one-line file | 1.00 | 2.20 | 1.59 | 1.00 | 2.61 | 1.57 |
 
-On Windows greph is the fastest in all 62. On Linux it is the fastest, or level with the fastest, in
-49, and bgrep in 14.
+On Windows greph is the fastest in all 62. On Linux it is the fastest in 59, and bgrep in 3.
 
-**Where greph is behind.** On Linux, listing Phorm's tree (`--files`) takes it 26% longer than bgrep by
-the least time, though not by the median; `-n TODO|FIXME` on LLVM's tree 9%. In one large file, on one
-CPU, bgrep is 5 to 7% ahead in four counts of the C++ source (`getOperand`, `TODO|FIXME|XXX`,
-`static (bool|void) \w+\(`, `^\s+//`).
+**Where greph is behind.** On Linux, by the least time, bgrep is 6% ahead on `-n TODO|FIXME` in LLVM's
+tree, though not by the median, 4% on the one-line file, and level on one count of the log. Outside
+these 62, `-l` over a tree of 57,000 files, many of them large and not text, takes greph 8% longer.
 
 **These texts are ones greph was tuned on.** The log is generated (`bench/fetch_corpora.phorm`), and
 greph was made fast on a log of the same kind. On the C++ source five searches first took it 2.5 to
 7.2 times as long as the fastest program, and the engine was changed for them before these numbers
-were taken; so was the way greph walks a tree. A search of another kind may find another such case.
+were taken; so were the compiler's vectorizer, for the loops that look for a text, and the way greph
+walks a tree. A search of another kind may find another such case.
 
 In the tables below a time is the least of the rounds, in ms (lower is better). "One CPU" gives each
 program one thread (`-j1`) on one CPU; "16 CPUs" lets each choose its own number of threads.
 ripgrep searches one file with one thread, so more CPUs do not help it there. The C++ source is the
-first 48 MiB of LLVM's `.cpp` and `.h` files, joined. Phorm's tree is 1,245 files, LLVM's
+first 48 MiB of LLVM's `.cpp` and `.h` files, joined. Phorm's tree is 1,248 files, LLVM's
 (`llvm/lib` and `llvm/include`) 7,096. "One line" is a file of one line on one CPU, which is mostly
 start-up.
 
@@ -251,95 +250,95 @@ start-up.
 
 | access log | greph, one CPU | ripgrep | bgrep | greph, 16 CPUs | ripgrep | bgrep |
 |---|---|---|---|---|---|---|
-| `-c zzzqqq` | 6.3 | 6.9 | 6.3 | 5.6 | 8.9 | 5.6 |
-| `-c PATCH` | 7.2 | 9.6 | 7.0 | 5.0 | 10.4 | 5.5 |
-| `-c -i firefox` | 7.4 | 15.4 | 8.0 | 5.2 | 16.7 | 6.4 |
-| `-c Chrome\|Firefox\|Safari` | 12.6 | 20.9 | 16.4 | 6.1 | 22.4 | 6.8 |
-| `-c (Chrome\|Firefox)/1` | 11.6 | 19.7 | 15.7 | 6.2 | 21.1 | 7.6 |
-| `-c (GET\|POST) /api/v[0-9]+/users/` | 11.9 | 14.7 | 14.1 | 5.3 | 16.9 | 7.4 |
-| `-c [0-9]+\.[0-9]+\.[0-9]+\.[0-9]+ - carol` | 9.3 | 17.6 | 13.3 | 5.5 | 19.4 | 7.0 |
-| `-c [a-z]+/[0-9]+ HTTP` | 9.1 | 14.6 | 103.0 | 4.8 | 16.2 | 29.0 |
-| `-c (GET\|POST\|PUT) .*firefox` | 6.4 | 55.7 | 80.4 | 4.4 | 56.0 | 24.0 |
-| `-c [a-z]+[0-9]+[a-z]+[0-9]+` | 71.5 | 105.4 | 71.2 | 9.3 | 106.0 | 21.5 |
-| `-n Safari` | 16.2 | 42.3 | 17.0 | 10.6 | 42.1 | 13.0 |
-| `-n Chrome\|Firefox\|Safari` | 26.0 | 67.2 | 27.9 | 12.5 | 65.4 | 18.2 |
-| `-o [a-z]+/[a-z]+` | 104.8 | 202.6 | 782.5 | 62.4 | 203.2 | 207.8 |
-| `-o "[^"]+"` | 88.0 | 240.2 | 1599.4 | 87.5 | 239.9 | 423.4 |
+| `-c zzzqqq` | 6.1 | 7.1 | 6.3 | 5.0 | 8.5 | 5.2 |
+| `-c PATCH` | 6.9 | 10.0 | 7.2 | 5.2 | 10.3 | 5.8 |
+| `-c -i firefox` | 7.5 | 15.5 | 8.2 | 5.4 | 17.5 | 5.8 |
+| `-c Chrome\|Firefox\|Safari` | 10.1 | 21.1 | 16.5 | 5.8 | 23.4 | 8.3 |
+| `-c (Chrome\|Firefox)/1` | 8.6 | 19.9 | 15.8 | 5.6 | 21.8 | 7.9 |
+| `-c (GET\|POST) /api/v[0-9]+/users/` | 10.4 | 14.9 | 14.2 | 6.0 | 16.3 | 7.6 |
+| `-c [0-9]+\.[0-9]+\.[0-9]+\.[0-9]+ - carol` | 9.7 | 17.7 | 13.6 | 5.7 | 19.7 | 7.2 |
+| `-c [a-z]+/[0-9]+ HTTP` | 9.5 | 14.9 | 102.9 | 6.3 | 16.5 | 29.7 |
+| `-c (GET\|POST\|PUT) .*firefox` | 6.6 | 55.9 | 80.3 | 5.6 | 58.2 | 24.0 |
+| `-c [a-z]+[0-9]+[a-z]+[0-9]+` | 71.4 | 105.4 | 71.1 | 10.2 | 106.4 | 21.6 |
+| `-n Safari` | 13.9 | 42.7 | 17.0 | 9.5 | 42.7 | 12.9 |
+| `-n Chrome\|Firefox\|Safari` | 22.4 | 65.8 | 27.7 | 12.3 | 67.4 | 17.7 |
+| `-o [a-z]+/[a-z]+` | 104.8 | 203.3 | 778.3 | 62.5 | 204.0 | 208.0 |
+| `-o "[^"]+"` | 88.7 | 241.0 | 1592.1 | 89.3 | 241.1 | 422.6 |
 
 | C++ source | greph, one CPU | ripgrep | bgrep | greph, 16 CPUs | ripgrep | bgrep |
 |---|---|---|---|---|---|---|
-| `-c zzzqqq` | 6.3 | 6.9 | 6.3 | 4.5 | 8.6 | 5.3 |
-| `-c getOperand` | 7.3 | 8.0 | 6.9 | 5.1 | 9.2 | 5.3 |
-| `-c -i todo` | 8.4 | 9.8 | 8.5 | 4.7 | 11.6 | 5.0 |
-| `-c TODO\|FIXME\|XXX` | 9.5 | 8.9 | 9.0 | 5.8 | 11.0 | 6.0 |
-| `-c static (bool\|void) \w+\(` | 9.2 | 11.4 | 8.6 | 6.1 | 13.3 | 6.5 |
-| `-c \bint \w+ =` | 14.8 | 15.7 | 14.6 | 6.7 | 17.5 | 7.4 |
-| `-c [A-Z][a-z]+Inst\b` | 9.8 | 13.5 | 14.7 | 6.0 | 13.6 | 6.9 |
-| `-c ^\s+//` | 18.6 | 36.5 | 17.7 | 6.8 | 37.0 | 8.2 |
-| `-c unsigned .*= 0;` | 11.3 | 10.9 | 11.3 | 6.1 | 12.4 | 6.2 |
-| `-n getOperand` | 9.0 | 10.8 | 8.9 | 5.1 | 12.3 | 7.8 |
-| `-n return (true\|false);` | 13.5 | 15.1 | 14.5 | 6.2 | 16.8 | 10.2 |
-| `-o [A-Za-z]+Ptr` | 11.2 | 12.1 | 30.9 | 7.2 | 12.2 | 15.3 |
+| `-c zzzqqq` | 6.1 | 7.0 | 6.3 | 4.4 | 8.4 | 6.0 |
+| `-c getOperand` | 6.8 | 7.8 | 6.9 | 5.3 | 9.6 | 5.5 |
+| `-c -i todo` | 6.3 | 9.8 | 8.7 | 5.2 | 11.8 | 5.8 |
+| `-c TODO\|FIXME\|XXX` | 7.4 | 8.9 | 9.1 | 5.5 | 11.0 | 6.1 |
+| `-c static (bool\|void) \w+\(` | 8.1 | 11.5 | 8.7 | 5.7 | 13.3 | 6.1 |
+| `-c \bint \w+ =` | 8.9 | 15.7 | 14.4 | 6.7 | 17.7 | 8.2 |
+| `-c [A-Z][a-z]+Inst\b` | 9.7 | 13.0 | 14.7 | 5.8 | 14.8 | 6.9 |
+| `-c ^\s+//` | 10.0 | 36.1 | 17.7 | 5.7 | 38.3 | 8.1 |
+| `-c unsigned .*= 0;` | 10.3 | 10.8 | 11.2 | 6.0 | 11.8 | 7.1 |
+| `-n getOperand` | 8.5 | 10.9 | 8.9 | 5.8 | 13.0 | 8.1 |
+| `-n return (true\|false);` | 11.8 | 15.2 | 14.4 | 6.1 | 17.2 | 10.1 |
+| `-o [A-Za-z]+Ptr` | 10.7 | 11.7 | 30.9 | 7.1 | 13.5 | 15.5 |
 
 | trees, 16 CPUs, and one line | greph | ripgrep | bgrep |
 |---|---|---|---|
-| Phorm, `-n PikeState` | 5.9 | 11.4 | 7.7 |
-| Phorm, `-n \bint \w+ =` | 7.1 | 11.7 | 9.4 |
-| Phorm, `-n TODO\|FIXME` | 6.9 | 11.0 | 7.5 |
-| Phorm, `--files` | 5.8 | 10.5 | 4.6 |
-| LLVM, `-n SelectionDAGISel` | 9.9 | 13.0 | 10.2 |
-| LLVM, `-n \bint \w+ =` | 10.7 | 16.1 | 10.9 |
-| LLVM, `-n TODO\|FIXME` | 10.7 | 14.9 | 9.8 |
-| LLVM, `-l -i copyright` | 8.9 | 13.6 | 9.2 |
-| LLVM, `--files` | 5.1 | 7.7 | 5.0 |
+| Phorm, `-n PikeState` | 6.9 | 12.3 | 8.1 |
+| Phorm, `-n \bint \w+ =` | 7.4 | 13.5 | 10.4 |
+| Phorm, `-n TODO\|FIXME` | 6.0 | 12.2 | 8.3 |
+| Phorm, `--files` | 4.7 | 11.7 | 6.5 |
+| LLVM, `-n SelectionDAGISel` | 9.2 | 13.0 | 10.1 |
+| LLVM, `-n \bint \w+ =` | 10.5 | 16.3 | 11.5 |
+| LLVM, `-n TODO\|FIXME` | 10.8 | 15.8 | 10.2 |
+| LLVM, `-l -i copyright` | 9.4 | 12.6 | 9.9 |
+| LLVM, `--files` | 3.9 | 7.2 | 4.2 |
 | one line, `-c import` | 2.7 | 3.2 | 2.6 |
 
 ### greph on Windows
 
 | access log | greph, one CPU | ripgrep | bgrep | greph, 16 CPUs | ripgrep | bgrep |
 |---|---|---|---|---|---|---|
-| `-c zzzqqq` | 25.9 | 60.3 | 28.4 | 20.8 | 60.0 | 22.8 |
-| `-c PATCH` | 28.9 | 60.9 | 31.1 | 21.1 | 61.9 | 23.4 |
-| `-c -i firefox` | 29.8 | 69.3 | 32.0 | 21.2 | 69.2 | 23.7 |
-| `-c Chrome\|Firefox\|Safari` | 37.8 | 78.1 | 48.6 | 21.2 | 76.9 | 26.7 |
-| `-c (Chrome\|Firefox)/1` | 37.3 | 76.5 | 42.8 | 21.6 | 76.3 | 25.8 |
-| `-c (GET\|POST) /api/v[0-9]+/users/` | 35.8 | 68.7 | 42.5 | 22.1 | 69.3 | 25.7 |
-| `-c [0-9]+\.[0-9]+\.[0-9]+\.[0-9]+ - carol` | 32.0 | 70.9 | 41.3 | 21.5 | 70.8 | 25.9 |
-| `-c [a-z]+/[0-9]+ HTTP` | 33.4 | 67.5 | 160.9 | 21.4 | 68.0 | 56.1 |
-| `-c (GET\|POST\|PUT) .*firefox` | 26.1 | 122.8 | 151.1 | 21.1 | 124.2 | 53.3 |
-| `-c [a-z]+[0-9]+[a-z]+[0-9]+` | 133.3 | 189.6 | 138.7 | 28.1 | 190.7 | 49.3 |
-| `-n Safari` | 53.7 | 135.2 | 53.8 | 33.1 | 139.0 | 113.7 |
-| `-n Chrome\|Firefox\|Safari` | 70.7 | 185.9 | 78.5 | 39.2 | 187.3 | 149.3 |
-| `-o [a-z]+/[a-z]+` | 186.6 | 322.5 | 1295.4 | 104.7 | 323.5 | 397.0 |
-| `-o "[^"]+"` | 184.3 | 411.5 | 2684.9 | 183.3 | 414.5 | 835.4 |
+| `-c zzzqqq` | 26.9 | 63.3 | 30.6 | 22.0 | 63.0 | 23.3 |
+| `-c PATCH` | 29.1 | 64.8 | 32.4 | 22.1 | 64.3 | 24.1 |
+| `-c -i firefox` | 30.1 | 71.3 | 34.6 | 22.6 | 74.0 | 25.5 |
+| `-c Chrome\|Firefox\|Safari` | 37.7 | 81.0 | 50.4 | 23.4 | 80.4 | 27.9 |
+| `-c (Chrome\|Firefox)/1` | 35.6 | 79.0 | 45.8 | 22.9 | 80.1 | 27.5 |
+| `-c (GET\|POST) /api/v[0-9]+/users/` | 37.3 | 71.0 | 43.8 | 23.7 | 72.2 | 26.9 |
+| `-c [0-9]+\.[0-9]+\.[0-9]+\.[0-9]+ - carol` | 34.3 | 72.5 | 43.2 | 22.8 | 73.2 | 26.0 |
+| `-c [a-z]+/[0-9]+ HTTP` | 35.5 | 69.7 | 164.0 | 22.9 | 69.4 | 57.6 |
+| `-c (GET\|POST\|PUT) .*firefox` | 28.8 | 125.4 | 151.9 | 22.4 | 126.9 | 53.7 |
+| `-c [a-z]+[0-9]+[a-z]+[0-9]+` | 135.7 | 194.8 | 140.8 | 28.7 | 194.3 | 50.1 |
+| `-n Safari` | 48.5 | 137.5 | 55.4 | 32.3 | 141.9 | 120.8 |
+| `-n Chrome\|Firefox\|Safari` | 64.3 | 178.1 | 78.1 | 39.8 | 186.3 | 150.6 |
+| `-o [a-z]+/[a-z]+` | 188.8 | 325.1 | 1290.3 | 104.7 | 326.1 | 413.9 |
+| `-o "[^"]+"` | 186.5 | 418.7 | 2693.8 | 185.0 | 418.7 | 891.0 |
 
 | C++ source | greph, one CPU | ripgrep | bgrep | greph, 16 CPUs | ripgrep | bgrep |
 |---|---|---|---|---|---|---|
-| `-c zzzqqq` | 25.7 | 60.0 | 28.7 | 20.5 | 60.3 | 22.4 |
-| `-c getOperand` | 27.4 | 62.2 | 29.6 | 21.2 | 61.8 | 23.3 |
-| `-c -i todo` | 30.3 | 59.0 | 32.8 | 21.0 | 59.6 | 23.2 |
-| `-c TODO\|FIXME\|XXX` | 30.9 | 58.2 | 34.0 | 21.8 | 58.3 | 24.2 |
-| `-c static (bool\|void) \w+\(` | 31.9 | 68.4 | 35.1 | 22.0 | 68.7 | 25.1 |
-| `-c \bint \w+ =` | 41.3 | 75.7 | 45.3 | 23.9 | 75.7 | 27.1 |
-| `-c [A-Z][a-z]+Inst\b` | 32.2 | 69.4 | 44.6 | 21.2 | 69.6 | 25.9 |
-| `-c ^\s+//` | 48.1 | 105.1 | 50.6 | 23.1 | 105.4 | 27.4 |
-| `-c unsigned .*= 0;` | 34.1 | 66.5 | 39.2 | 22.3 | 66.8 | 24.6 |
-| `-n getOperand` | 32.6 | 67.4 | 34.9 | 21.3 | 68.6 | 44.5 |
-| `-n return (true\|false);` | 40.7 | 74.4 | 44.3 | 22.3 | 75.5 | 54.0 |
-| `-o [A-Za-z]+Ptr` | 35.6 | 70.6 | 71.2 | 22.1 | 70.4 | 49.3 |
+| `-c zzzqqq` | 25.8 | 60.2 | 29.5 | 21.3 | 59.7 | 23.7 |
+| `-c getOperand` | 28.0 | 62.0 | 31.1 | 22.1 | 64.3 | 24.3 |
+| `-c -i todo` | 27.7 | 59.0 | 33.2 | 22.6 | 61.1 | 25.6 |
+| `-c TODO\|FIXME\|XXX` | 29.2 | 57.8 | 34.8 | 21.9 | 59.6 | 25.5 |
+| `-c static (bool\|void) \w+\(` | 30.6 | 68.2 | 35.8 | 23.1 | 70.6 | 26.0 |
+| `-c \bint \w+ =` | 33.3 | 77.4 | 46.9 | 23.9 | 77.4 | 28.0 |
+| `-c [A-Z][a-z]+Inst\b` | 33.7 | 70.3 | 45.1 | 22.3 | 70.7 | 27.6 |
+| `-c ^\s+//` | 34.0 | 105.8 | 51.5 | 22.3 | 106.1 | 28.7 |
+| `-c unsigned .*= 0;` | 35.2 | 67.1 | 39.3 | 23.4 | 68.8 | 26.1 |
+| `-n getOperand` | 32.8 | 68.3 | 36.2 | 21.9 | 68.2 | 42.2 |
+| `-n return (true\|false);` | 38.2 | 73.6 | 44.6 | 23.0 | 74.8 | 53.0 |
+| `-o [A-Za-z]+Ptr` | 35.3 | 70.3 | 71.0 | 23.3 | 71.1 | 48.8 |
 
 | trees, 16 CPUs, and one line | greph | ripgrep | bgrep |
 |---|---|---|---|
-| Phorm, `-n PikeState` | 45.3 | 128.2 | 64.2 |
-| Phorm, `-n \bint \w+ =` | 46.5 | 133.2 | 68.9 |
-| Phorm, `-n TODO\|FIXME` | 45.9 | 130.3 | 65.1 |
-| Phorm, `--files` | 32.8 | 113.6 | 51.6 |
-| LLVM, `-n SelectionDAGISel` | 81.6 | 151.8 | 102.2 |
-| LLVM, `-n \bint \w+ =` | 88.8 | 158.0 | 105.6 |
-| LLVM, `-n TODO\|FIXME` | 85.3 | 156.4 | 103.1 |
-| LLVM, `-l -i copyright` | 79.9 | 152.4 | 98.5 |
-| LLVM, `--files` | 22.7 | 29.6 | 32.9 |
-| one line, `-c import` | 10.7 | 13.0 | 13.1 |
+| Phorm, `-n PikeState` | 42.6 | 131.3 | 64.4 |
+| Phorm, `-n \bint \w+ =` | 48.3 | 137.0 | 69.2 |
+| Phorm, `-n TODO\|FIXME` | 43.9 | 131.9 | 65.5 |
+| Phorm, `--files` | 33.7 | 117.0 | 51.8 |
+| LLVM, `-n SelectionDAGISel` | 82.0 | 156.0 | 105.5 |
+| LLVM, `-n \bint \w+ =` | 88.8 | 166.9 | 113.9 |
+| LLVM, `-n TODO\|FIXME` | 88.0 | 163.8 | 106.7 |
+| LLVM, `-l -i copyright` | 82.0 | 154.6 | 98.0 |
+| LLVM, `--files` | 22.4 | 28.8 | 32.5 |
+| one line, `-c import` | 11.1 | 13.2 | 13.8 |
 
 How to run it is in [bench/README.md](../bench/README.md), "greph against ripgrep and bgrep".
 

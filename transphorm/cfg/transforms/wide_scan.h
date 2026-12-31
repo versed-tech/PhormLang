@@ -26,6 +26,11 @@
 //   L:  unchanged; entered at w it redoes those windows one at a time and finds the
 //       exact one, as gcc's scalar epilogue restarts the iteration.
 //
+// A window's mask may be several vectors' (64 bytes on a 32-byte target: two movemasks, one
+// shifted over the other). W then ORs the vectors of every window and moves one mask, and a
+// window with a candidate makes its whole mask again. What L's path computes without the
+// window's position (a needle byte loaded and splatted in the loop) W computes once, ahead.
+//
 // THE CANDIDATE LOOP is beyond what gcc and LLVM do: both leave the vector loop on a hit
 // and restart in scalar code, which RESCANS the rest of the iteration -- 2.6 us of
 // memmem's 4.4 us gap to hand-written SIMD, where the round trip itself is 0.1. Its walk is a loop with ONE header (it
@@ -37,7 +42,8 @@
 // L GOES FIRST AND EARNS W. Every entry -- the first, and each return from L's candidate
 // path (every one, where that path stores or calls and there is no candidate loop: regex's
 // `_batch_region` records each hit) -- runs L, which hands its next window to W
-// after 32 of them (wide-scan-plain-windows): its latch compares with a bound set once per entry, and
+// after 32 of them (wide-scan-plain-windows; 128 where a window is longer than the target's
+// vector, wide-scan-plain-halves): its latch compares with a bound set once per entry, and
 // one compare on its exit edge tells the hand-off from the real exit. Re-entering
 // W straight after a candidate would re-test windows the iteration that found it already
 // passed; with hits in most groups (`the` over prose) that runs 0.75x of the plain scan.

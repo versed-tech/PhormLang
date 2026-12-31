@@ -51,7 +51,8 @@ struct TypeInfo;          // type_info.h -- stackAllocType returns a pointer to 
 // XMM files SHARE the vreg index space, so `getDef(in) == 4` is true for both
 // `rsp` and `xmm4`, and a check that skips this asks its question of the wrong
 // register file.
-// A MASK slot is neither: a caller asking this of one has no answer, and throws.
+// A MASK slot is neither: a caller asking this of one has no answer, and throws
+// (opshape::slotRegCls tells the three files apart).
 inline bool slotIsFP(const opshape::Slot& sl, bool flagFallback) {
     switch (sl.cls) {
         case opshape::Cls::Xmm:     return true;
@@ -61,22 +62,6 @@ inline bool slotIsFP(const opshape::Slot& sl, bool flagFallback) {
     }
     throw std::logic_error("slotIsFP: a MASK slot is neither the XMM nor the GPR file");
 }
-
-// slotIsFP's three-way form: the register file of operand `r` in slot `sl` (the vector file
-// is RegCls::Vec). A Dynamic slot (a COPY) takes a physical mask register's file from its
-// number, else `flagFallback` decides vector or GPR as slotIsFP does.
-inline RegCls slotCls(const opshape::Slot& sl, VReg r, bool flagFallback) {
-    switch (sl.cls) {
-        case opshape::Cls::Xmm:     return RegCls::Vec;
-        case opshape::Cls::Gpr:     return RegCls::Gpr;
-        case opshape::Cls::Mask:    return RegCls::Mask;
-        case opshape::Cls::Dynamic:
-            if (x64::isPhysicalMask(r)) return RegCls::Mask;
-            return flagFallback ? RegCls::Vec : RegCls::Gpr;
-    }
-    throw std::logic_error("slotCls: an operand class out of range");
-}
-
 
 // Per-operand register constraints are in `inphorm/operand_constraints.h`,
 // which exposes `inphorm::OperandConstraints` and `inphorm::OperandConstraint`

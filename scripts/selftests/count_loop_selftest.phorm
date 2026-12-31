@@ -1,0 +1,224 @@
+// Counting loops (`if (a[i] == t) { ++n; }`), which the loop vectorizer widens at the elements' width
+// whatever the counter's: every result against a loop it leaves scalar, over every trip 0..=TRIPS and
+// thresholds that hold nowhere, in some elements and in all. Elements of 1, 2, 4 and 8 bytes and both FP
+// types; every order of the compare, signed and unsigned; counters of 1, 2, 4 and 8 bytes that do not
+// start at 0 and count up or down; two conditions in one loop, nested, and joined by && and ||; a
+// count beside a sum and beside a store; the truth stored as an element.
+import string;
+import testkit;
+
+const i64 TRIPS = 200;   // past an unrolled loop of 32 byte lanes, and every tail of it
+
+// Values on both sides of zero and of each type's sign bit, in no order.
+function<T> element(i64 i) -> T { return T((i * 7919 + 13) % 251 - 120); }
+
+// The reference: the call in its loop keeps it scalar.
+#noinline function<T> holds(const T x, const T t, int order) -> bool {
+    switch (order) {
+        case 0: return x == t;
+        case 1: return x != t;
+        case 2: return x < t;
+        case 3: return x <= t;
+        case 4: return x > t;
+        default: return x >= t;
+    }
+}
+#noinline function<T> reference(const T* a, i64 n, T t, int order) -> i64 {
+    i64 count = 0;
+    for 0..n : i {
+        if (holds(a[i], t, order)) { ++count; }
+    }
+    return count;
+}
+
+#noinline function<T, C> count_eq(const T* a, i64 n, T t, C count) -> C {
+    for 0..n : i { if (a[i] == t) { ++count; } }
+    return count;
+}
+#noinline function<T, C> count_ne(const T* a, i64 n, T t, C count) -> C {
+    for 0..n : i { if (a[i] != t) { ++count; } }
+    return count;
+}
+#noinline function<T, C> count_lt(const T* a, i64 n, T t, C count) -> C {
+    for 0..n : i { if (a[i] < t) { ++count; } }
+    return count;
+}
+#noinline function<T, C> count_le(const T* a, i64 n, T t, C count) -> C {
+    for 0..n : i { if (a[i] <= t) { ++count; } }
+    return count;
+}
+#noinline function<T, C> count_gt(const T* a, i64 n, T t, C count) -> C {
+    for 0..n : i { if (a[i] > t) { ++count; } }
+    return count;
+}
+#noinline function<T, C> count_ge(const T* a, i64 n, T t, C count) -> C {
+    for 0..n : i { if (a[i] >= t) { ++count; } }
+    return count;
+}
+// The count as a select's value, and counted down.
+#noinline function<T, C> count_down(const T* a, i64 n, T t, C count) -> C {
+    for 0..n : i { count -= a[i] == t ? C(1) : C(0); }
+    return count;
+}
+
+function<T, C> sweep(const string label) -> int {
+    T<TRIPS> a;
+    for 0..TRIPS : i { a[i] = element<T>(i); }
+    int bad = 0;
+    const C from = 5;
+    for [0, 1, 7, 100, 199] : at {
+        const T t = a[*at];
+        for 0..=TRIPS : n {
+            const T* p = a.begin();
+            if (count_eq(p, n, t, from) != C(5 + reference(p, n, t, 0))) { ++bad; }
+            if (count_ne(p, n, t, from) != C(5 + reference(p, n, t, 1))) { ++bad; }
+            if (count_lt(p, n, t, from) != C(5 + reference(p, n, t, 2))) { ++bad; }
+            if (count_le(p, n, t, from) != C(5 + reference(p, n, t, 3))) { ++bad; }
+            if (count_gt(p, n, t, from) != C(5 + reference(p, n, t, 4))) { ++bad; }
+            if (count_ge(p, n, t, from) != C(5 + reference(p, n, t, 5))) { ++bad; }
+            if (count_down(p, n, t, from) != C(5 - reference(p, n, t, 0))) { ++bad; }
+        }
+    }
+    return eq_i(label, bad, 0);
+}
+
+// Two conditions, each its own counter; one inside the other; joined.
+#noinline function<T> count_two(const T* a, i64 n, T lo, T hi, i64* above) -> i64 {
+    i64 below = 0, over = 0;
+    for 0..n : i {
+        if (a[i] < lo) { ++below; }
+        if (a[i] > hi) { ++over; }
+    }
+    *above = over;
+    return below;
+}
+#noinline function<T> count_and(const T* a, const T* b, i64 n, T lo, T hi) -> i64 {
+    i64 count = 0;
+    for 0..n : i { if (a[i] > lo && b[i] < hi) { ++count; } }
+    return count;
+}
+#noinline function<T> count_or(const T* a, const T* b, i64 n, T lo, T hi) -> i64 {
+    i64 count = 0;
+    for 0..n : i { if (a[i] > lo || b[i] < hi) { ++count; } }
+    return count;
+}
+#noinline function<T> count_nested(const T* a, const T* b, i64 n, T lo, T hi, i64* outer) -> i64 {
+    i64 inner = 0, all = 0;
+    for 0..n : i {
+        if (a[i] > lo) {
+            ++all;
+            if (b[i] < hi) { ++inner; }
+        }
+    }
+    *outer = all;
+    return inner;
+}
+// Beside a sum of the elements, and beside a store.
+#noinline function<T> count_and_sum(const T* a, i64 n, T t, T* sum) -> i64 {
+    i64 count = 0;
+    T s = T(0);
+    for 0..n : i {
+        s += a[i];
+        if (a[i] == t) { ++count; }
+    }
+    *sum = s;
+    return count;
+}
+#noinline function<T> count_and_copy(T* o, const T* a, i64 n, T t) -> i64 {
+    i64 count = 0;
+    for 0..n : i {
+        o[i] = a[i];
+        if (a[i] > t) { ++count; }
+    }
+    return count;
+}
+// The truth as an element.
+#noinline function<T> mark(T* o, const T* a, i64 n, T t) -> void {
+    for 0..n : i { o[i] = a[i] > t ? T(1) : T(0); }
+}
+
+function<T> shapes(const string label) -> int {
+    T<TRIPS> a, b;
+    for 0..TRIPS : i { a[i] = element<T>(i); b[i] = element<T>(i * 3 + 1); }
+    const T lo = a[7], hi = b[100];
+    const T* p = a.begin();
+    const T* q = b.begin();
+    int two = 0, joined = 0, nested = 0, beside = 0, marks = 0;
+    for 0..=TRIPS : n {
+        i64 both = 0, either = 0;
+        T total = T(0);
+        for 0..n : i {
+            const bool l = holds(a[i], lo, 4), h = holds(b[i], hi, 2);
+            if (l && h) { ++both; }
+            if (l || h) { ++either; }
+            total += a[i];
+        }
+        i64 above = -1, outer = -1;
+        if (count_two(p, n, lo, hi, &above) != reference(p, n, lo, 2) || above != reference(p, n, hi, 4)) { ++two; }
+        if (count_and(p, q, n, lo, hi) != both) { ++joined; }
+        if (count_or(p, q, n, lo, hi) != either) { ++joined; }
+        if (count_nested(p, q, n, lo, hi, &outer) != both || outer != reference(p, n, lo, 4)) { ++nested; }
+        T sum = T(0);
+        if (count_and_sum(p, n, lo, &sum) != reference(p, n, lo, 0) || sum != total) { ++beside; }
+        T<TRIPS> o, m;
+        for 0..TRIPS : i { o[i] = T(9); m[i] = T(9); }
+        if (count_and_copy(o.begin(), p, n, lo) != reference(p, n, lo, 4)) { ++beside; }
+        mark(m.begin(), p, n, lo);
+        for 0..TRIPS : i {
+            if (o[i] != (i < n ? a[i] : T(9))) { ++beside; }
+            if (m[i] != (i < n ? (holds(a[i], lo, 4) ? T(1) : T(0)) : T(9))) { ++marks; }
+        }
+    }
+    int fails = eq_i(label + ": two counters", two, 0);
+    fails += eq_i(label + ": && and ||", joined, 0);
+    fails += eq_i(label + ": one condition inside another", nested, 0);
+    fails += eq_i(label + ": beside a sum and a store", beside, 0);
+    fails += eq_i(label + ": the truth stored", marks, 0);
+    return fails;
+}
+
+// NaN: no order holds, and only != does.
+function nans() -> int {
+    double<TRIPS> a;
+    for 0..TRIPS : i { a[i] = i % 3 == 0 ? 0.0 / 0.0 : double(i % 5); }
+    int bad = 0;
+    for 0..=TRIPS : n {
+        const double* p = a.begin();
+        if (count_eq(p, n, 2.0, 0) != reference(p, n, 2.0, 0)) { ++bad; }
+        if (count_ne(p, n, 2.0, 0) != reference(p, n, 2.0, 1)) { ++bad; }
+        if (count_lt(p, n, 2.0, 0) != reference(p, n, 2.0, 2)) { ++bad; }
+        if (count_le(p, n, 2.0, 0) != reference(p, n, 2.0, 3)) { ++bad; }
+        if (count_gt(p, n, 2.0, 0) != reference(p, n, 2.0, 4)) { ++bad; }
+        if (count_ge(p, n, 2.0, 0) != reference(p, n, 2.0, 5)) { ++bad; }
+    }
+    return eq_i("NaN elements", bad, 0);
+}
+
+function main() -> int {
+    int fails = 0;
+    fails += sweep<u8, size_t>("u8, 64-bit count");
+    fails += sweep<u8, int>("u8, 32-bit count");
+    fails += sweep<u8, u8>("u8, 8-bit count");
+    fails += sweep<i8, i64>("i8, 64-bit count");
+    fails += sweep<i16, i64>("i16, 64-bit count");
+    fails += sweep<u16, int>("u16, 32-bit count");
+    fails += sweep<u16, u16>("u16, 16-bit count");
+    fails += sweep<int, int>("i32, 32-bit count");
+    fails += sweep<int, i64>("i32, 64-bit count");
+    fails += sweep<u32, u8>("u32, 8-bit count");
+    fails += sweep<i64, i64>("i64, 64-bit count");
+    fails += sweep<u64, int>("u64, 32-bit count");
+    fails += sweep<float, int>("f32, 32-bit count");
+    fails += sweep<float, i64>("f32, 64-bit count");
+    fails += sweep<double, i64>("f64, 64-bit count");
+    fails += sweep<double, int>("f64, 32-bit count");
+    fails += shapes<u8>("u8");
+    fails += shapes<i16>("i16");
+    fails += shapes<int>("i32");
+    fails += shapes<i64>("i64");
+    fails += shapes<float>("f32");
+    fails += shapes<double>("f64");
+    fails += nans();
+    if (fails == 0) { print("[OK] count_loop"); }
+    return fails;
+}
