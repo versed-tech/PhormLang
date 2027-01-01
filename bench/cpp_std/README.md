@@ -136,17 +136,19 @@ predicates contribute 0 + 1 + 1 + 1 (`find` locates `b_val` at index 3, so it is
 not `NPOS`), and the non-empty block adds `len - 1 = 36` and `end - begin = 37`.
 37 + 37 + 111 + 37 + 3 + 36 + 37 = 298; 3 x 298 = 894.
 
-**deque: `8 * B + 49` per element type, TU total 16531.** `B` is
+**deque: `8 * B + 49` per element type, TU total 13795.** `B` is
 `_deque_block_cap<T>()`: `4096 / sizeof(T)`, at least 16, or 16 for a type of 256
 bytes or more. The loops are sized off `B` so every element type crosses a block
 boundary. Reading the operation sequence off `exercise_deque`, the count reaches
 `2B + 18`, is read twice (once directly, once through the const reader), drops by
 16 across the eight-and-eight drain, is read twice more, then contributes 1 for
 `empty` after `clear` and 8 for the refill:
-`2(2B+18) + 2(2B+2) + 1 + 8 = 8B + 49`. That is 8241 for `int` (B = 1024) and
-4145 each for `Point` and `Owning` (8 bytes, B = 512):
-`8 * (1024 + 512 + 512) + 3 * 49 = 16531`. Verify per type, not only in total, so
-a compensating pair of errors cannot hide in the sum.
+`2(2B+18) + 2(2B+2) + 1 + 8 = 8B + 49`. That is 8241 for `int` (B = 1024), 4145
+for `Point` (8 bytes, B = 512) and 1409 for `Owning`, which holds one 24-byte
+`Array` (B = 170): `8 * (1024 + 512 + 170) + 3 * 49 = 13795`. Verify per type, not
+only in total, so a compensating pair of errors cannot hide in the sum. The two
+`deque_tu` files still subtract 16531, the total for an 8-byte `Owning`, so both
+return -2736 instead of 0: the same value on each side.
 
 **small_array: `7 * N + 10`, TU total 114 at N = 4 over 3 types (3 x 38).**
 Accumulating only lengths and flags, never a capacity after the spill (that is
@@ -339,8 +341,9 @@ is not comparable.
 * **`-O2` is a shared flag name, not a shared amount of optimization.** A
   compile-time comparison at `-O2` compares different amounts of work. The `-O0`
   columns do not have that problem and are what a parity claim should rest on.
-  The `phorm-O0L` column is Phorm's legacy allocator path (`PHORM_SSA_REGALLOC=0`),
-  the `-O0` compile fast path.
+  The `phorm-O0L` column is the linear-scan register allocator
+  (`PHORM_SSA_REGALLOC=0`), which is what a plain `-O0` uses; `phorm-O0` is the
+  same level with the SSA allocator of `-O1` and `-O2`.
 * **Execution rows.** Each row has its own iteration count, calibrated so the
   fastest `-O2` C++ column takes about 30 ms: one shared count had rows about 50x
   apart. Both languages read the same counts, so the ratios survive. The C++ twins
@@ -368,6 +371,68 @@ is not comparable.
   instrument cannot resolve the quantity. It does not mean the faster arm is
   faster.
 
+## Compile-time results
+
+Measured 2026-12-31 at `73c145e` on a laptop (Intel Core Ultra X7 358H, 16 cores,
+Windows 11), turbo off, against g++ 16.2.0 (MinGW-w64) and clang++ 22.1.0. Each
+cell is the median over the rounds of one whole compiler run, process start
+included, in ms. g++ and clang++ use one thread for a file. Phorm is shown on one
+thread and with its compile pool at the default size.
+
+Sum over the 13 containers:
+
+| | Phorm, 1 thread | Phorm, pool | clang++ | g++ |
+|---|---|---|---|---|
+| `-O0` | 2125 | 2046 | 3264 | 7376 |
+| `-O2` | 10659 | 4533 | 7437 | 13631 |
+
+Per container at `-O2`:
+
+| container | Phorm, 1 thread | Phorm, pool | clang++ | g++ |
+|---|---|---|---|---|
+| array | 680 | 318 | 451 | 791 |
+| bitset | 608 | 355 | 365 | 805 |
+| deque | 574 | 295 | 500 | 920 |
+| omap | 1694 | 488 | 1321 | 1947 |
+| oset | 928 | 359 | 726 | 1367 |
+| priority_queue | 690 | 330 | 615 | 1123 |
+| ring_array | 415 | 252 | 354 | 644 |
+| small_array | 528 | 265 | 427 | 770 |
+| span | 295 | 210 | 251 | 437 |
+| stable_array | 346 | 201 | 305 | 541 |
+| string | 2221 | 748 | 900 | 1976 |
+| umap | 956 | 359 | 713 | 1314 |
+| uset | 723 | 354 | 508 | 996 |
+
+The array exerciser over 16 element types, `-O2`: Phorm 3377 on one thread and 677
+with the pool, clang++ 3662, g++ 4610.
+
+* **One thread each.** At `-O2` Phorm takes less time than g++ on every container
+  but `string`, and more than clang++ on all of them: 1.4 times as long over the
+  sum. At `-O0` it takes less than both over the sum.
+* **With the pool**, Phorm's `-O2` takes 0.61 of clang++'s time and a third of
+  g++'s. `bitset` is level with clang++. The pool gains almost nothing at `-O0`,
+  where these programs are mostly process start. This is the wait for one file: a
+  C++ project of many files also runs several compilers side by side, which is not
+  measured here.
+* **The two sides return the same values** in all 13 programs, but Phorm compiles
+  more. The share of its `-O2` compile spent on functions that clang++ does not
+  emit for the same program, matched by name: `string` 39%, `span` 15%,
+  `stable_array` 13%, `array` 10%, `ring_array` 9%, `uset` 8%, 2 to 6% for the
+  rest. Nothing in the tables is adjusted for it.
+* **Precision.** The one-thread column is from a run of 3 rounds in which the
+  driver reported the clock capped but not steady; the others are from a run of 5
+  without that warning. clang++'s and g++'s `-O2` sums agree within 3% between the
+  two. One container's rounds typically spread by about 20%, so a difference under
+  about 10% in one row means nothing.
+
+The commands, run under `PHORM_CONFIG=configs/bench.conf`:
+
+```
+phorm -O2 bench/cpp_std_compile.phorm --no-exec --types 1,4,16 --rounds 3 --levels O0,O2 --scalar
+phorm -O2 bench/cpp_std_compile.phorm --no-exec --types 1,4,16 --rounds 5 --levels O0,O2 --parallel
+```
+
 ## Known limits of the correspondence
 
 * **`priority_queue` compile row.** `priority_queue.phorm` imports `algorithm`
@@ -388,8 +453,12 @@ is not comparable.
 * **`string` compile row.** The backtick interpolation sigil is a comptime
   `#literal` macro and C++ has no such facility. `string.phorm` gates it on
   `NO_STRING_INTERP` and the driver passes that define on the Phorm compile axis,
-  so the row is like-for-like for the string type, not for the sigil. The same
-  trick gates `pair`'s `{}` map literal.
+  so the sigil is not in the row. The same trick gates `pair`'s `{}` map literal.
+  The row is still not like for like: Phorm compiles its own number formatting
+  (`float_decimal`, `bignat`), byte search (`simd_scan`) and UTF-8 (`unicode_utf8`)
+  where the port calls the C library or has nothing, and it compiles the whole
+  module where C++ emits only the functions the program uses. See "Compile-time
+  results" for how much that is.
 * **One `-O2` warning.** `array.hpp` can produce one gcc warning in `string`'s
   exerciser build ("array subscript -1 is outside array bounds"): gcc inlines
   `_set_size`, proves the SSO arm active and concludes `arr.ptr - 8` is index -1,
@@ -402,9 +471,11 @@ is not comparable.
   states. `stable_array` never reaches it (its only argument is at least 1), but a
   port that "fixed" the discrepancy would measure a different function than the one
   Phorm runs.
-* **`find` and the hash mirror the module.** `pstring::find` keeps the two-arm
-  dispatch (`memchr` + `memcmp` for needles of 4 bytes or fewer, Boyer-Moore-Horspool
-  with a 256-entry skip table beyond that). `_hash_bytes` is the module's
+* **The hash mirrors the module; `find` does not.** `pstring::find` uses `memchr` +
+  `memcmp` for needles of 4 bytes or fewer and Boyer-Moore-Horspool with a
+  256-entry skip table beyond that. The module's `find` calls `simd_scan`'s
+  `memmem`, which filters on the needle's two rarest bytes, so the `string.search`
+  row compares two algorithms. `_hash_bytes` is the module's
   length-branched mix with the loop bound `i + 16 <= n`; both exercisers check two
   36-byte keys differing at byte 17, so a port that reintroduced the old
   `i + 32 <= n` bound (which leaves bytes `[16, n-16)` unread for

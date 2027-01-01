@@ -363,7 +363,8 @@ database, not here.
 
 The paired corpus of Phorm containers and their C++ twins, with a driver for the
 compile-time ladder and the execution rows, is described in
-[`cpp_std/README.md`](cpp_std/README.md).
+[`cpp_std/README.md`](cpp_std/README.md), which also has the latest compile times
+against g++ and clang++, on one thread and with Phorm's compile pool.
 
 ```sh
 phorm bench/check_cpp_std_twins.phorm      # the twins' loop shapes agree; exits 1 on a finding
