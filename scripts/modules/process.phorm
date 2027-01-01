@@ -732,13 +732,17 @@ function comspec_path() -> string {
     return win_normalize_sep(c);
 }
 
-// Parse parent env block "K=V\0K=V\0...\0\0" into a string→string map,
+// Parse parent env block "K=V\0K=V\0...\0\0" into a map of its entries,
 // apply the RunOpts overrides, and serialize back to a fresh block. The
 // caller owns the returned u8[] for the duration of the CreateProcess
 // call; the block must stay alive only for that long.
+//
+// Windows' variable names ignore case, so an entry is found by its name in
+// lower case: an override "PATH" replaces the parent's "Path". With both in
+// the block the child saw the parent's.
 function build_env_block(RunOpts* opts) -> u8[] {
     u8[] block;
-    umap<string, string> map;
+    umap<string, string> map;       // name in lower case -> "K=V"
 
     if (!opts.env_replace) {
         char* env = _GetEnvironmentStrings();
@@ -754,12 +758,7 @@ function build_env_block(RunOpts* opts) -> u8[] {
                 if (p !=@ start && *start != '=') {
                     string entry = start;
                     size_t eq = find(entry, "=", 0);
-                    if (eq != NPOS) {
-                        string k = substr(entry, 0, eq);
-                        string v = substr(entry, eq + 1,
-                                          len(entry) - eq - 1);
-                        set(map, k, v);
-                    }
+                    if (eq != NPOS) { set(map, to_lower(substr(entry, 0, eq)), entry); }
                 }
                 ++@p;  // skip NUL between entries
             }
@@ -771,16 +770,14 @@ function build_env_block(RunOpts* opts) -> u8[] {
     // means last write wins.
     size_t nover = len(opts.env_keys);
     for 0..nover : i {
-        set(map, opts.env_keys[i], opts.env_vals[i]);
+        string entry = opts.env_keys[i];
+        entry << "=" << opts.env_vals[i];
+        set(map, to_lower(opts.env_keys[i]), entry);
     }
 
     // Serialize: K=V\0K=V\0\0
-    string[] ks = keys(map);
-    for ks : k {
-        for 0..len(k) : i { push(&block, u8(charAt(k, i))); }
-        push(&block, '=');
-        string v = get(map, k);
-        for 0..len(v) : i { push(&block, u8(charAt(v, i))); }
+    for map : _, entry {
+        for 0..len(entry) : i { push(&block, u8(charAt(entry, i))); }
         push(&block, 0);
     }
     push(&block, 0);

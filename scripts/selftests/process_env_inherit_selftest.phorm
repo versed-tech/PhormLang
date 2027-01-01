@@ -36,6 +36,19 @@ function main() -> int {
     fails += ok("a listed variable reaches the child", contains(out, string("ZZ_LISTED=listed")));
     fails += ok("an unlisted parent variable reaches it too", contains(out, inherited));
 
+    // A name in another case is the same variable on Windows, and replaces the parent's; elsewhere
+    // it is another variable, beside it.
+    RunOpts recased = RunOpts();
+    recased.env_keys.push("phorm_modules_path");
+    recased.env_vals.push("recased");
+    string both = child_env(&recased);
+    fails += ok("a variable listed in another case reaches the child", contains(both, string("phorm_modules_path=recased")));
+#if (PLATFORM == "Windows")
+    fails += ok("and replaces the parent's", !contains(both, inherited));
+#else
+    fails += ok("beside the parent's", contains(both, inherited));
+#endif
+
     RunOpts replaced = RunOpts();
     replaced.env_replace = true;
     replaced.env_keys.push("ZZ_LISTED");
